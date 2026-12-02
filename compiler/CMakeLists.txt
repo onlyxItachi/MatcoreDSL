@@ -719,6 +719,14 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" -B
           "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/source_pattern_peel/tests.py")
       set_tests_properties(benchmark.source_pattern_peel.runner PROPERTIES TIMEOUT 60)
+      add_test(NAME benchmark.source_timing_method.runner
+        COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/source_timing_method/tests.py")
+      add_test(NAME benchmark.source_timing_method.adversarial
+        COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/source_timing_method/adversarial_tests.py")
+      set_tests_properties(benchmark.source_timing_method.runner
+        benchmark.source_timing_method.adversarial PROPERTIES TIMEOUT 60)
     endif()
     if(MDSLC_ENABLE_NATIVE_FRONTEND)
       set(MDSLC_REGION_TEST_AVAILABLE 0)
