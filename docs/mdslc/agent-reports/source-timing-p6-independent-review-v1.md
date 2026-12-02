@@ -1,7 +1,8 @@
 # P6 independent protocol and evidence review
 
-**Provisional, before collection.** A synthetic pass is not authority to time
-the workload. The experiment is Issue [#108](https://github.com/onlyxItachi/MatcoreDSL/issues/108),
+**Final independent disposition: [one bounded physical PASS](#one-physical-collection-independent-raw-reconstruction-2026-12-03).**
+The first sections preserve the pre-collection review; a synthetic pass alone
+was not authority to time the workload. The experiment is Issue [#108](https://github.com/onlyxItachi/MatcoreDSL/issues/108),
 against producer `344c254e98ab4b36744c262320c68857b2d5041f`. The reviewer wrote
 the [independent tests](../../../compiler/benchmarks/source_timing_method/adversarial_tests.py),
 not the collector, timed source, compiler, or estimator.
@@ -199,3 +200,93 @@ per-process host records and a separately associated machine identity are
 adequate for the bounded single-host claim; no new host-selection rule is
 justified. Actual collection, if independently authorized after the remaining
 regression gates, still needs its own complete raw reconstruction.
+
+## One physical collection: independent raw reconstruction, 2026-12-03
+
+**PASS within the registered discrimination scope.** The reviewer independently
+reconstructed the one collection, `/var/tmp/mdslc-p6-producer.q5Ujn4Mg/collection-v1`,
+using Python standard-library integer, binary32, byte-hash, JSON and exact
+rational arithmetic, without importing the controller, its estimator, or its
+acceptance helpers. No new benchmark, compiler, host probe or retry was
+requested. The raw records determine the verdict; in that reconstruction,
+`result.json` and `closed.json` are checked against the independent result.
+
+| Pair | Discovery: fixed orientation, exact ratio | Confirmation: fixed orientation, exact ratio |
+| --- | --- | --- |
+| 0 | `AB`, B/A = 16,183,976 / 16,769,011 | `BA`, B/A = 6,053,756 / 6,065,791 |
+| 1 | `HA`, H/A = 216,639,125 / 48,145,619 | `AH`, H/A = 111,542,914 / 25,265,781 |
+| 2 | `AH`, H/A = 216,971,116 / 48,281,109 | `HA`, H/A = 111,466,049 / 25,030,677 |
+| 3 | `BA`, B/A = 48,220,760 / 48,295,039 | `AB`, B/A = 49,220,587 / 48,622,858 |
+
+Each of the 16 process means is `sum(end_ns - begin_ns)/(5 × 512)` using its
+five raw measured records, never the warmup. All matched the retained rational
+vector exactly. All B/A ratios (0.965112..1.012293, rounded) are within
+[10/11,11/10]; all H/A ratios (4.414782..4.499664) exceed 3/2. Max/min spans
+are 1.048887 for the null contrasts, 1.019227 for the work contrasts and
+1.049557 for all base-process means, each below 6/5. Minimum measured wall was
+9,593,452 ns, above 1,000,000 ns; maximum was 45,019,529 ns. The two blocking
+probes reported 20,089,721 and 20,119,371 ns, with resolution 1 ns and
+successful syscalls. All conjunctive criteria pass separately. The H/A values
+are calibration contrasts for *changed work*, not a source-variant speedup or
+an inferred mathematical relationship between K and latency.
+
+- All 18 planned slots ran in order with unique PIDs. Both endpoints and 16
+  measured processes matched their expected commands, zero exits, empty stderr,
+  five-entry secret-free environment, cwd, affinity and CPU. All A/B null
+  commands used the very same absolute binary/argv and eight mapped paths.
+  H differed only by the cell argument. All eight current mapped-file hashes,
+  including the timed binary, requested private DSO and canonical runtime,
+  rejoined the accepted preparation. This is not continuous mapping sampling.
+- All 96 aggregate rows joined strictly ordered child ticks to their parent
+  launch window; reconstructed wall exactly equals `end_ns − begin_ns`.
+  Placement, per-process start/end, owner size 80, payload and Result counts
+  matched. From the four-A/fixed-B input equations the independent oracle
+  checked every K prefix (largest absolute integer 438/840) and encoded each
+  output via `struct` binary32. All 80 measured and 16 warmup ordered hashes
+  agreed, covering **40,960 measured calls / 50,012,160 elements** and
+  **8,192 warmup calls / 10,002,432 elements**. The receipts preserve hashes
+  and verification counts, not copies of all output arrays. Both endpoint
+  controls had all 17 categories and 442 isolated numerical/effect checks.
+- Of 80 measured aggregates, 66 had zero involuntary switches, 13 had one and
+  one had two. **All were retained** with equal estimator weight. All voluntary
+  switch deltas and all warmup involuntary deltas were zero. The diagnostic
+  interval is wider than the wall interval; the counts do not quantify
+  interference. Maximum owned payload was 2,784,112 bytes; maximum observed
+  peak RSS was 17,571,840 bytes. These are different quantities.
+- All 36 bounded host snapshots met the registered predicates: CPU2 available,
+  logical count 24, load1 0.598145..0.630371, no named build/test process,
+  recorded temperature 48.875..67.250 °C, CPU2/14 siblings, performance governor
+  and boost=1. Same-boot external hardware observations enclosing the campaign
+  identify Ryzen AI 9 HX 370, family 26/model 36, Linux x86_64; they are not
+  continuous thermal, SMT, frequency, exclusivity, or absolute clock evidence.
+- Exact inventory: 113 files / 126,616 total bytes, including 86,746 raw bytes
+  for the 18 children. Every raw file hash, parent launch/host record, seal,
+  exclusive-create claim, reviewed gate and overall deadline was checked.
+  Elapsed collection wall was 3.984481709 s. All originals remain at the
+  recorded paths; these paths/hashes are not a remote backup guarantee.
+
+Fifteen mutations of in-memory copies were rejected **after recomputing** all
+interior command byte hashes, raw counts and outer seals: distinct null-role
+environment or binary; another null stream rewritten with the current PID;
+thread duration substituted for wall; a missing confirmation row; a K35 hash
+on the H arm; one fewer retained call; short sleep; an injected mapping; an
+extra launch; an invented unrun slot; edited work ratio or process denominator;
+late closure; missing thermal/host witness. An otherwise unchanged recatalogued
+copy passed. This challenges derivation and consistency under trusted capture;
+it does not authenticate arbitrary wholly forged evidence.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Gate | `df5740346d261d8e85aebcaee4da5ffc094984e242b6ec577ad98d058878ba2a` |
+| Begin / result | `14ba8efe8e032d4d17c6548da10f332db80defbb56c8b60149c497d2be079402` / `5a7a59fabe9f9fd22b01e38da25a520711f4c7e484f522ec30f9758f21435816` |
+| Sealed catalog / closed | `a74cbcffc114570ff4b6226605a6282b18aa4922d2fe001a8d05c94550be2a51` / `f9d404c2c5d7e435fc752758dc4b48176e112b315c69357c8008f1f4b09f80ac` |
+| External hardware before / after | `121daa67818f31f5b3addc44e156eca976d675d352b0f14a13c5c7013fdc9ba7` / `3e9f360273ee08132fb05b7bba6e3b2e4a43f004ef01f04eb4e2effbad7b6a8b` |
+| Canonical / branch-local CTest XML | `ecedd3356e804d06ac864adff90fff9ed8bf9beb69c2c04a1943151795b13e73` / `5057b8df664868322a43850b954ce2cec311ec2d0f4e740228502408cec448eb` |
+
+The independently parsed local JUnit XML has 347 and four executed cases
+respectively, zero failures/errors/skips. That is local regression evidence,
+not hosted CI or a rerun of this experiment. The physical PASS establishes only
+that this coarse, retained-ownership wall estimator met these controls for
+this executable, workload, host, and two fixed blocks. No conclusion transfers
+to other allocator, cache or kernel paths, individual-call tails, P1/P5,
+source-variant ranking, or automatic selection.
