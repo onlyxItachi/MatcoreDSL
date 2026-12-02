@@ -3,6 +3,8 @@ import hashlib
 import unittest
 from fractions import Fraction
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import protocol as c
 import source
@@ -45,6 +47,28 @@ class Contract(unittest.TestCase):
         for value in (False,0,-2,2.0):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 c.judge([[value,*data[0][1:]],*data[1:]])
+
+    def test_prelaunch_deadline_crossing_has_replayable_no_child_witness(self):
+        import evidence as e
+        import run
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp); (root/"raw").mkdir()
+            inert=root/"fixture"; inert.touch()
+            prepared={"data":{"instances":{"timed":{"binary":str(inert),"modules":[str(inert)]}},
+                              "pins":{str(inert):e.ident(inert)}}}
+            e.write(root/"host-00-before.json",dict(tick=100,cpu=2,affinity=[2],logical=24,
+                    load1=0.1,build_test=[],temperatures={},kernel="fixture",machine="x86_64",
+                    governor="unavailable",boost="unavailable",siblings="unavailable"))
+            e.write(root/"launch-00.json",dict(tick=9999))
+            with patch.object(e,"now",return_value=10001), patch.object(e.subprocess,"Popen",
+                    side_effect=AssertionError("a deadline-refused child must never start")):
+                with self.assertRaisesRegex(e.Refused,"prelaunch-deadline"):
+                    e.run_command(root,0,[str(inert),"--verify-only"],10000,c.PROCESS_SEC,c.CPU)
+            self.assertEqual(list((root/"raw").iterdir()),[])
+            self.assertEqual(e.read(root/"halt-00.json"),dict(tick=10001,deadline_ns=10000))
+            result=run.trace(root,prepared,1,10000,True,e.now()+c.NS)
+            self.assertEqual(result,dict(states=["REFUSED_BEFORE_PROCESS"]+["NOT_RUN"]*17,
+                             last_ns=10001,decision=dict(status="INCONCLUSIVE",reason="prelaunch-deadline")))
 
 
 if __name__=="__main__":
