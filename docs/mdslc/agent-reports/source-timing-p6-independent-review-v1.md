@@ -115,3 +115,87 @@ hosted execution, or performance qualification was part of this lane. Actual
 source/SDK/assembly/host compatibility, independent review of the real
 preparation, and an independent reconstruction of any real collection remain
 separate gates. No P6 measurement verdict or P1/P5 reclassification follows.
+
+## Real preparation: independent offline audit, 2026-12-03
+
+**Preparation accepted for the fixed harness `29acc3e606ecaac508bfe31c98dadeadb7517f2c`.**
+The integration owner produced `/var/tmp/mdslc-p6-producer.q5Ujn4Mg/prepared-v1`.
+The reviewer read the real files without reissuing source, executing a prepared
+binary, disassembling anew, invoking the compiler/toolchain, or running a clock
+probe. This supersedes the *pending actual preparation* label above, not the
+other operator gates. No measurement verdict follows.
+
+| Evidence | Independently checked SHA-256 |
+| --- | --- |
+| Producer observation | `f0adb96d70572b2de7f4125dff070489f1acf8c3688c999b246e6682458eb387` |
+| Relocated SDK inventory | `310765004f113ca850025d05a9618733b4e6528b2df81b210f4d84ffb0022ee3` |
+| Prepared record | `23df1ed4e131dae0f74de821f5401c47ccd4b73ff7c4bb27254ace1df36b6813` |
+| Prepared seal | `32472c2ea9dbdfabf1894da25730793de7e18f87246ba7558960e9226db10b1c` |
+| Plan | `10c8748c4a41f2f178da7df711d2b0f8becce018504bbda2506f33a229e6ee79` |
+| Timed executable / control executable | `6b411bd6864581de09bb145ebe6cd747ad2efa69b917502fb14a159213a6a975` / `0e6decfdbdba7706893547b6a3afaaf4de3c7298a146282a25cc97c6452f4ed5` |
+| Timed DSO / control DSO | `b565c1cdc99e5d934ba2f348a076f9e97b91c645c87626ef7a2763903e33ebdc` / `9577cbe300486701dcb664fb5e64e23e835b2a1803bd78305f775594be0ff718` |
+| Issued LLVM / relocatable object, both instances | `74917868812d7759e441d419bec9b17085ce5ac0ffd70cb4e5ee33cc91f36c68` / `a96ba49a478b7b26be49544bd04b6b43109f66953519eaa492ddf19c99c697dd` |
+
+Independent standard-library reconstruction rehashed all 115 payload files
+(117 including preparation record/seal), 62 pinned inputs, 13 harness files,
+five producer log/cache identities and 23 installed SDK entries including two
+symlinks. All seven tool/driver loader listings joined their pins (48 distinct
+dependency paths); these are dependency listings, not active mapping samples
+for every compiler subprocess. The three source inputs, two executables, two
+private bundles, raw command directories and files match the closed inventory.
+All 30 direct command windows were ordered, successful and within their caps;
+every argv, byte count and output digest was retained, and stderr was empty.
+Commands 21 and 29 were the only CPU2 execution children, namely timed
+`--preflight` and the connected control. No `--measure` or `--verify-only`
+invocation: **no P6 wall samples or sleep probes**. Raw 174,342 bytes, generated
+484,690 bytes; observed start-to-seal 17.604392290 seconds. The producer's
+separate focused regression log shows 5/5; this audit does not certify the
+full suite or hosted CI.
+
+Both source-specific length-framed bindings, eight actual stage/object fields
+per bundle, the runtime and linked DSO identities matched. The timed native
+preflight listed the expected eight mapped paths and reported `sizeof(Result)`
+80, 442 checks and these independent integer witnesses in K35/139/140 order:
+`[-20,-106,306,338]`, `[301,14,85,-148]`, `[303,11,79,-157]`. The separate
+connected raw stdout reported 68 cases, 111,292 checks, zero failures,
+`host_sanitized=0`. That executable's loader listing is not itself an in-process
+mapping report. Distinct source contexts and DSO bytes are expected; the
+arithmetic identity transfer uses the joined primitive stages and actual code.
+
+The fresh issued `gemm.ll` loads A's dimension 1 as `%75`; `%99` starts at
+zero, is tested `%99 < %75`, selects A's column and B's row, and advances by one.
+`%128 = fmul` and `%129 = fadd` precede the store. The reviewer independently
+parsed ELF64 section/symbol/relocation tables directly from the two objects and
+two final DSOs. In *each* DSO, the local worker (826 bytes) and local C wrapper
+(843 bytes) match the corresponding object bodies outside exactly five
+four-byte `R_X86_64_PLT32`/`memset` relocations per body. Each changed
+displacement resolves to `0x30d0`, the retained `memset@plt`; the linked
+worker and wrapper contain the scalar multiply/add and runtime loop. This is
+dataflow and code identity evidence, not a count of executed instructions.
+
+For the actual timed executable, 110 retained direct x86 call sites in the
+aggregate matched the relative displacement and destination in its ELF bytes.
+The normal path reserves at `0x9267`, reads the wall clock at `0x929b`, calls
+the source wrapper at `0x92cc`, emplaces the Result at `0x92db`, loops until
+the fixed count, and reads the wall clock at `0x9329`. The destructor inside
+the loop at `0x92e9` receives the moved-from stack temporary, **not** the
+retained vector. `inspect` starts afterward at `0x93c1`; the normal retained
+vector destructor is at `0x9a53`. These are addresses in this binary only.
+
+Ten independent in-memory mutations were refused: wrong SDK digest, tool hash,
+missing catalogued output, fabricated tool dependency, seal before the last
+process, reversed command chronology, relabelled preflight as measurement,
+wrong issued stage, control DSO substituted from the timed instance, and
+forged suffix witness. No original was edited. The implementation's offline
+`audit_prepared` replay separately accepted all 30 commands with subprocess/
+fork/spawn/system and live-host sampling blocked; that is corroboration, not
+the independent oracle.
+
+The reviewer separately observed the named machine as AMD Ryzen AI 9 HX 370,
+Linux `7.0.0-44-generic` x86_64, CPU2 siblings `2,14`, existing performance
+governor. This contemporaneous host observation does not establish past
+affinity, exclusivity, actual frequency or clock calibration. The planned
+per-process host records and a separately associated machine identity are
+adequate for the bounded single-host claim; no new host-selection rule is
+justified. Actual collection, if independently authorized after the remaining
+regression gates, still needs its own complete raw reconstruction.
