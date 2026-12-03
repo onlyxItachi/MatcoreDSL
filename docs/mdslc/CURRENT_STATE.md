@@ -1,9 +1,9 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: `ef865b868e1640de1b54656c29262c749bc507cd`,
-normal merge of [PR #131](https://github.com/onlyxItachi/MatcoreDSL/pull/131).
-See the [P7 integration record](agent-reports/source-pattern-p7-integration-v1.md)
-and preceding [P6 method checkpoint](agent-reports/source-timing-p6-integration-v1.md).
+Latest canonical engineering checkpoint: `be27ee044c3e1cfa8114a422bffd04cde19d9e70`,
+normal merge of [PR #132](https://github.com/onlyxItachi/MatcoreDSL/pull/132).
+See the [vector-admission integration record](agent-reports/vector-element-count-integration-v1.md)
+and preceding [P7 checkpoint](agent-reports/source-pattern-p7-integration-v1.md).
 The latest source feature remains [PR #105](https://github.com/onlyxItachi/MatcoreDSL/pull/105);
 P5's executed producer/SDK remains frozen at `1ad7fe56b5fcb10efe37e523206228e9ef303f6a`.
 
@@ -33,16 +33,19 @@ Legacy mutating GEMM and separate platform/Python lanes remain intact.
 
 ## Material change and evidence
 
-[P7](../performance/cpu/source-pattern-p7-2026-12-03.md) qualified one fixed
-strict M/K/N = 33/35/37 whole-source-call comparison: requested peeled 5x3 had
-65.4–66.6% lower latency than old 5x3 across all eight matched contrasts on the
-recorded Linux x64 host. All 160 measured aggregates and 32 warmups remain;
-independent artifact/raw audits passed. All 26 final-head hosted jobs succeeded,
-with actual hardware skips retained. This is one bounded observation, not
-isolated peeling causality, a default policy or general performance claim.
-[P6](../performance/cpu/source-timing-p6-2026-12-03.md) supplies the preceding
-null/work-control method proof. The measured SDK producer remains
-`344c254e98ab4b36744c262320c68857b2d5041f`, not either later merge SHA.
+[#120](https://github.com/onlyxItachi/MatcoreDSL/issues/120) is fixed: the optional
+whole-static vector inspection recipe bounds the transient M*N*K count before
+upstream Transform, which also bounds all three rank-two vector counts.
+This is signed-count admission,
+not a mathematical shape limit, hardware vector width or execution change.
+Independent review and all 26 exact-head hosted jobs passed; new Debug and
+ASan+UBSan gates actually ran. Local scratch refusals and hosted skips remain
+explicit in the detailed record rather than being relabelled passes.
+
+The preceding [P7 result](../performance/cpu/source-pattern-p7-2026-12-03.md)
+qualified 65.4–66.6% lower whole-call latency for peeled versus old 5x3 on one
+strict 33/35/37 workload/host. It is not isolated peeling causality or a general
+ranking. Its measured SDK remains `344c254e98ab4b36744c262320c68857b2d5041f`.
 
 [P5](../performance/cpu/source-pattern-p5-2026-11-10.md) is complete but
 `INCONCLUSIVE_TIMING`: all 18 ratios null, 78/270 measured aggregates rejected
@@ -65,9 +68,8 @@ Experimental API/ABI is not frozen. Issue #15 remains partial/open; #20 design-o
 
 ## Exactly one next boundary
 
-**[Issue #120: checked whole-static vector element-count admission](https://github.com/onlyxItachi/MatcoreDSL/issues/120).**
-The optional inspection recipe creates transient M*N*K vectors, not just final
-rank-two vectors. Bound their representability before upstream Transform,
-without limiting mathematical tensor shapes or choosing hardware widths.
-The separate candidate [PR #132](https://github.com/onlyxItachi/MatcoreDSL/pull/132)
-is under qualification; no merge or new execution authority is implied here.
+**[Issue #116: strict sm89 object-checker immediate-FMA coverage](https://github.com/onlyxItachi/MatcoreDSL/issues/116).**
+The single-GEMM test gate misses documented FFMA32I/HFMA2_32I instructions.
+Check actual opcode/modifier fields with hardware-independent falsifiers and
+retained artifact compatibility. This repairs qualification evidence, not a
+known wrong generated result; no kernel, runtime or numerical policy changes.

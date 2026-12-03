@@ -46,8 +46,10 @@ through PR #128. P7 / #129, merged through PR #131, qualified one old/peeled 5x3
 comparison: the peeled route had 65.4–66.6% lower whole-call latency in all eight
 contrasts on one 33/35/37 workload/host. Neither defaults nor runtime policy changed.
 See the [P7 integration record](agent-reports/source-pattern-p7-integration-v1.md).
-The immediate bounded engineering frontier is now the private representability
-guard in #120, as recorded in CURRENT_STATE; broader timing needs its own gates.
+The private representability guard in #120 is now merged through PR #132, with
+actual Debug and sanitizer coverage. The immediate bounded frontier is #116's
+strict sm89 qualification-checker repair, as recorded in CURRENT_STATE;
+broader timing needs its own gates.
 Do not rerun or reinterpret P1/P5, infer speed from code generation, or treat
 sleep-only stopwatch calibration as CPU-work sensitivity evidence.
 Do not infer Vulkan source/runtime execution, GPU timing work or concurrent
