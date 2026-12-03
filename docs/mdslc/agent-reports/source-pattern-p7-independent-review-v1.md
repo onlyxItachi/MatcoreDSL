@@ -2,8 +2,8 @@
 
 This report concerns [Issue #129](https://github.com/onlyxItachi/MatcoreDSL/issues/129),
 after the P6 canonical merge `25fb987aa413ab245fda58222214b6d931b7ac1b`.
-The design and synthetic review below preceded the separate untimed physical
-preparation review at the end. Neither is a P7 latency comparison.
+The design and synthetic review below preceded the untimed physical preparation
+and the single physical comparison. Their evidence and dispositions are separate.
 
 ## What the design can answer
 
@@ -224,3 +224,89 @@ not authenticate an adversary able to fabricate the entire trusted capture.
 correctness and oracle gate for **one** collection, conditional on the root
 operator's remaining prerequisites and quiescent host checks. No timing has
 been inferred from preparation, and no source or runtime policy is qualified.
+
+## Single physical collection: independent raw disposition
+
+**QUALIFIED / MATERIALLY_LOWER.** All eight predeclared matched peeled/old
+whole-source-call latency ratios were below 2/3 on this fixed workload and
+host. Their range was **0.33444420–0.34571622**. This is the preregistered
+ordinal engineering result for these issued executables, not a general
+peeling speedup. No repeat or alternative estimator was used.
+
+I reconstructed the result with Python's standard library, with no campaign
+imports, target execution, external processes or network. Starting from the
+two fixed orders, I paired the raw process observations, recomputed every
+individual mean from all five intervals divided by 2,560 retained calls, and
+compared exact rational values for all 32 means and 16 ratios with the sealed
+result. These are four **chronological occurrences per contrast**, not four
+pooled role means; decisions used unrounded values.
+
+| Contrast | Discovery 1 | Discovery 2 | Confirmation 1 | Confirmation 2 |
+| --- | ---: | ---: | ---: | ---: |
+| O2/O1 publication null | 1.03198575 | 0.99949144 | 1.00049987 | 1.02063908 |
+| Q2/Q1 publication null | 0.98973885 | 0.98191273 | 1.00025698 | 1.02624555 |
+| Q1/O1 matched primary | 0.33728260 | 0.33995488 | 0.33514949 | 0.34571622 |
+| Q2/O2 matched primary | 0.33596886 | 0.33495870 | 0.33444420 | 0.34215319 |
+
+Every null was within [10/11,11/10]. The null max/min spans were 1.032511
+and 1.045149, and the combined eight-primary span was 1.033704, all below
+6/5. Per-publication spans (O1/O2/Q1/Q2) were 1.010925/1.036426/1.037262/
+1.025818; within-kind O/Q spans were 1.039824/1.037262, also below 6/5.
+Observed per-process mean ranges: O1 25.152–25.427 µs, O2 25.235–26.154 µs,
+Q1 8.461–8.776 µs, Q2 8.464–8.683 µs per whole call. Absolute old and
+peeled values were deliberately not required to be stable *together*.
+
+Directly checked all 34 completed unique-PID child commands, their physical
+role-specific binary/source/object/private DSO, expected loaded module sets
+at native start and finish, closed environment/argv/cwd, parent windows and
+ordered native wall ticks. This rejoined the gate, exclusive attempt marker,
+frozen producer/harness inputs and preparations; it does not provide
+continuous module monitoring. The two endpoint wall probes observed
+20,584,764 and 20,068,923 ns; both endpoints completed all 17 named control
+categories and 442 checks. All 160 measured aggregates (4,307,866–14,899,888
+ns) cleared the 1 ms floor; all 32 warmups were recorded separately. The
+independent four-sequence binary32 integer-prefix oracle recovered the ordered
+hash 0xc39392caca6a7325 in every aggregate: 81,920 measured calls /
+100,024,320 checked elements, plus 16,384 warmup calls / 20,004,864 elements.
+The receipts retain output hashes and verification counts, not every array.
+
+Measured involuntary switches: 146 intervals had zero, 14 had one. Warmups:
+29 had zero, three had one. Voluntary deltas were zero. No rows were filtered
+or reweighted; the diagnostic interval is wider than the timed loop. All
+68 before/after host checks passed, logical count 24, CPU2 on 2/14 SMT
+siblings, performance governor/boost on, load1 0.75830–0.93799, recorded
+temperatures 52.625–67.125 °C, kernel 7.0.0-44-generic. There was no named
+build/test in these snapshots. Background CI metadata polling may have
+overlapped: no claim of continuous host exclusivity, fixed frequency or
+causal isolation from scheduling/allocator/cache effects.
+
+The one collection finished in 6.333895485 s, with 168,160 raw bytes and
+242,057 bytes across all 209 regular files. Peak recorded RSS 19,902,464 B
+is not the separately bounded owned payload (2,683,732 B). The original
+catalog contained no unknown files or directories. On copies in memory,
+**25 counterfactuals failed even after interior command hashes, raw budget,
+outer catalog and closing seal link were recomputed**; an unchanged recatalogued
+copy succeeded. Examples: same-kind binary substitution, changed map/argv/
+environment, replayed prior PID-window data, replacing wall with thread
+time, wrong K/hash/element count, removed/reordered confirmation rows,
+false endpoint/clock proof, stale estimate or invented suffix, short/late
+closure, missing host/chronology entries or changed plan/preparation. This
+tests consistency under a trusted capture, not resistance to arbitrary
+wholly forged observations.
+
+| Physical evidence or independent external receipt | SHA-256 |
+| --- | --- |
+| gate | `50d2b1965a1fc16e7467c9c6cb01a078fb2f675f00d89470f8cd98f95dec194b` |
+| begin | `acd9953aac19c7bb580e6c427f4d09673bbbc048a33880299144956a4d658b1a` |
+| result | `f61dc3ba94ba63890089af0feaa6d5f5b27da491c6528feb42c856983e5741d6` |
+| catalog | `c92f91efd9d75d8bd98d0a059ded12bef39cc7d2da38902af8435959da4e64c7` |
+| closed | `0454043f0516be541116bfe6b5e3dd9517628a0e8a508f7b8e64f00da87941d8` |
+| independent-collection-review.py | `509d42c65625b94fc5a3f47debdb2065908a25c9e4d7370e8172119de1507f6e` |
+| independent-collection-review.txt | `e1c586021104932005820b2c4e3ee1e89d50a43078b4b3d4c121ccad4462446e` |
+
+The external reconstruction script/output are siblings of `collection-v1`
+under `/var/tmp/mdslc-p7-compare.veyht1IL`, not additions to either capsule.
+The report does not infer confidence intervals, BLAS parity, equivalence,
+isolated leaf throughput, a default selector, other workloads or another ISA
+from this result. P1/P5/P6 retain their original interpretations. Final
+integration and hosted regression qualification are separate from this audit.
