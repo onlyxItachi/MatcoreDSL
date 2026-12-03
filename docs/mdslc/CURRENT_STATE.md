@@ -1,9 +1,9 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: `30112dcbe9d7d3df69c563b5fd56a06cb6c0a829`,
-normal merge of [PR #123](https://github.com/onlyxItachi/MatcoreDSL/pull/123)
-after the Windows, exact-version and scratch-root repairs (#125, #124, #126).
-See the [repair integration record](agent-reports/bounded-repairs-integration-20261126.md).
+Latest canonical engineering checkpoint: `25fb987aa413ab245fda58222214b6d931b7ac1b`,
+normal merge of [PR #128](https://github.com/onlyxItachi/MatcoreDSL/pull/128).
+See the [P6 integration record](agent-reports/source-timing-p6-integration-v1.md)
+and the earlier [bounded repairs](agent-reports/bounded-repairs-integration-20261126.md).
 The latest source feature remains [PR #105](https://github.com/onlyxItachi/MatcoreDSL/pull/105);
 P5's executed producer/SDK remains frozen at `1ad7fe56b5fcb10efe37e523206228e9ef303f6a`.
 
@@ -33,16 +33,14 @@ Legacy mutating GEMM and separate platform/Python lanes remain intact.
 
 ## Material change and evidence
 
-Exact GPU tool-version gates now reject near matches, ambiguous headers and
-contradictory NVIDIA release fields. Windows CI selects an installed compatible
-MSVC toolset without changing pinned Clang; empty snapshot paths fail explicitly.
-Installed-package test runners now guard canonical path identity, reject unowned
-roots and retain each run in a new owned child instead of resetting old data.
-The contraction verifier rejects null maps before context access and preserves
-valid zero-result DOT maps. All four reviewed heads passed their 26 retained
-hosted checks. Per-worker skips and earlier failed qualifications remain recorded.
-No execution authority or numerical policy
-changed; source-time tiles retain their [existing qualification](agent-reports/source-output-peel-qualification-v1.md).
+[P6](../performance/cpu/source-timing-p6-2026-12-03.md) passed one frozen
+source-call wall-latency null/work-control experiment on the recorded Linux x64
+host. All scheduling observations remain included; independent artifact and
+raw-data audits passed. The producer's 347 local tests, four branch registrations
+and 26 final-head hosted jobs passed, with hosted hardware skips recorded as
+skips. This qualifies only the declared measurement controls: no source-variant
+speedup, default policy or new execution authority. The measured SDK producer
+remains `344c254e98ab4b36744c262320c68857b2d5041f`, not the later merge SHA.
 
 [P5](../performance/cpu/source-pattern-p5-2026-11-10.md) is complete but
 `INCONCLUSIVE_TIMING`: all 18 ratios null, 78/270 measured aggregates rejected
@@ -65,10 +63,9 @@ Experimental API/ABI is not frozen. Issue #15 remains partial/open; #20 design-o
 
 ## Exactly one next boundary
 
-**[P6 / Issue #108: qualify one source-call timing method](https://github.com/onlyxItachi/MatcoreDSL/issues/108).**
-Test a fixed wall-clock method, including scheduling delays, against an identical
-binary/argv pair and verified extra CPU work. Freeze what is timed, allocation/
-returned-ownership lifetime, sample inclusion and order before fresh data; use a
-fresh confirmation block and independent raw-data audit. The method may fail.
-Even a pass cannot rescue P1/P5 or establish a source-variant speedup, ranking or
-automatic policy. No P6 implementation or execution is recorded.
+**[P7 / Issue #129: one old-versus-peeled 5x3 source-call comparison](https://github.com/onlyxItachi/MatcoreDSL/issues/129).**
+P6 justifies attempting a prospective comparison, not claiming its outcome.
+Use one fixed workload with independently published same-kind controls, matched
+ownership/strict semantics and separately frozen order, materiality and budgets.
+Review actual issued code and reconstruct every raw result independently. No
+P7 collection, peeling benefit, P1/P5 rescue or automatic policy is yet established.
