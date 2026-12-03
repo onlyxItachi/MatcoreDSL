@@ -74,3 +74,36 @@ Independent adversarial review, affected/full regressions, final-head hosted CI
 and dependency integration remain required. No merge qualification follows from
 the author checks alone. No API/ABI, target, schedule, provider policy, imported
 artifact interface or public numerical permission changed.
+
+## Broader local regression: actual failures retained
+
+The clean `93d88beaa8475081ac77fa81d2db341842d65cb5` Release run selected
+354 CTests: **351 passed, three failed, zero skipped**, 1208.61 seconds.
+Only the two historical unmarked installed scratch roots were excluded; #121
+has separate real installed-payload evidence, not passes within this selection.
+The [independent source/artifact review](issue114-independent-review-v1.md)
+accepted proceeding to broader qualification, not merging on focused tests alone.
+
+Two source-inaccessible package tests refused their stale configure-time f7c483
+binding before executing payloads. Root had configured before the #114 commits;
+the normal build updated benchmark provenance but not those registrations.
+Reconfigure the final clean source and rerun both; do not bypass the binding.
+
+The third failure was the unchanged `2_2.asan_full_oob` control: its intended
+heap-overflow diagnostic began but lacked the required generated function frame
+before the existing 60-second timeout. A same-environment traced replay passed
+in 21.26 seconds and showed llvm-symbolizer making external debug-information
+connections. All seven full-tile controls then passed with only DEBUGINFOD_URLS
+emptied (0.75 seconds total, no network connections in the trace), preserving
+the overflow, generated-frame and timeout requirements. The original stall's
+network cause is inferred, not directly traced. The original failure remains;
+no sanitizer assertion, product behavior or test harness was weakened. These
+diagnostic runtimes are not kernel performance measurements.
+
+Full log/XML SHA-256:
+`444d323748a7de9ff1e5eee1bd3381c5542f7c88505cdcdaf635fd11abbe06b4` /
+`4753d59275c8cecb092d2537497e3373469b052e599fa7b117cf6a3f8dee9cd1`.
+Separate default replay log: `a8059291dbba27b0b6b71e5f5b8126e88dd475678dff758d43ace89a8f831b9b`;
+offline seven-test log: `7cf9f9e10d012e1705a4f79416d35f834d5890a088683de369b29e9a9f50e1c1`.
+Raw diagnostic detail is `full-regression-disposition.md` beside these receipts.
+The two package reruns and exact final-head hosted gates remain prerequisites.
