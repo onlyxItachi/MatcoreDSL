@@ -1,8 +1,21 @@
 """Effective producer destinations for the two disposable installed-package tests."""
 
+import ntpath
 import os
 from pathlib import Path, PureWindowsPath
 from typing import NamedTuple
+
+
+def reserved_windows_component(part: str) -> bool:
+    # Work component-by-component: e.g. "a:b" is an invalid component even
+    # though ntpath treats it as a drive-qualified path, not a reserved name.
+    if ":" in part:
+        return True
+    if hasattr(ntpath, "isreserved"):  # Python 3.13+
+        return ntpath.isreserved(part)
+    # Older pathlib handles DOS device names, not these other reserved forms.
+    return (part.endswith((" ", ".")) or any(c in '<>"|?*' or ord(c) < 32 for c in part)
+            or PureWindowsPath(part).is_reserved())
 
 
 class InstallLayout(NamedTuple):
@@ -29,10 +42,7 @@ class InstallLayout(NamedTuple):
                     or any(c in value for c in (';', '"', '${', '$<', '$ENV{', '$CACHE{', '\0'))
                     or any(PureWindowsPath(p).drive for p in win.parts)):
                 raise ValueError(f"unsafe producer install layout: {line!r}")
-            if os.name == "nt" and any(
-                ":" in part or part.endswith((" ", ".")) or PureWindowsPath(part).is_reserved()
-                for part in win.parts
-            ):
+            if os.name == "nt" and any(reserved_windows_component(p) for p in win.parts):
                 raise ValueError(f"unsafe Windows producer install layout: {line!r}")
             paths.append(Path(value))
         return cls(*paths)

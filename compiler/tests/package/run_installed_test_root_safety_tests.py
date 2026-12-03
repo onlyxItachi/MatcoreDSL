@@ -28,7 +28,7 @@ sys.dont_write_bytecode = True
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS))
 import installed_test_scratch as scratch
-from installed_test_layout import InstallLayout, without_runtime_overrides
+from installed_test_layout import InstallLayout, reserved_windows_component, without_runtime_overrides
 
 
 RUNNERS = {
@@ -191,6 +191,16 @@ class InstalledTestRootSafety(unittest.TestCase):
                     self.assertIn("install layout", result.stdout)
                     self.assertNotIn(INSTALL_BOUNDARY, result.stdout)
                     self.assertEqual(outside.read_bytes(), b"untouched")
+
+    def test_reserved_windows_components_on_every_host(self) -> None:
+        for part in ("bin", "libexec", "matcore", "sdk", "include", "vendor", "libs",
+                     "assets", "data", "données communes", "control", "LPT20"):
+            with self.subTest(part=part):
+                self.assertFalse(reserved_windows_component(part))
+        for part in ("CON", "nul.txt", "COM1.log", "LPT³", "a:b", "stream:data",
+                     "ends.", "ends ", "wild*", "a?b", "a\tb"):
+            with self.subTest(part=part):
+                self.assertTrue(reserved_windows_component(part))
 
     def test_foreign_runtime_is_not_a_loader_fallback(self) -> None:
         provider, other = self.root / "provider", self.root / "other-sdk"

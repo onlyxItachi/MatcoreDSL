@@ -43,6 +43,13 @@ Author checks (Linux; not native package qualification):
   `libexec/matcore,sdk/include,vendor/libs,assets/data`: generated
   `${_IMPORT_PREFIX}/sdk/include`, `$ORIGIN/../../vendor/libs`. The generated
   layout records contain the respective exact four values.
+- Independent review found that Python 3.15 removed
+  `PureWindowsPath.is_reserved()`. The runner now uses `ntpath.isreserved`
+  on 3.13+ and the older pathlib device-name check only on older versions.
+  A host-independent test exercises positive directory names and reserved
+  Windows components. The full synthetic suite passed on Linux with both
+  Python 3.12.13 (fallback) and 3.15.0a7 (new API): 30 passed, 2 native
+  Windows-only skips per interpreter, 32 methods each.
 
 Native default and custom execution of *both* installed tests, Linux and
 Windows, remains an integration gate. The hosted Windows step freezes the
