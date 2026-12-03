@@ -407,6 +407,7 @@ jobs:
             -DMDSLC_ENABLE_OPENBLAS=OFF \
             -DMDSLC_REQUIRE_OPENBLAS=OFF \
             -DMDSLC_ENABLE_MATCORE_MLIR=ON \
+            -DMDSLC_ENABLE_EXPERIMENTAL_MLIR_VECTOR_READINESS=ON \
             -DMDSLC_ENABLE_EXPERIMENTAL_REGIONS=ON \
             -DMDSLC_ENABLE_EXPERIMENTAL_SPIRV_ISSUER=ON \
             -DMDSLC_EXPERIMENTAL_CPU_GEMM_SCHEDULE=row-contiguous \
@@ -443,6 +444,9 @@ jobs:
 
       - name: Test exact-MLIR Debug validation
         run: |
+          ctest --test-dir build-mdslc-debug -N -R '^mlir\.structured\.gemm-vector-readiness-v1$' \
+            | tee build-mdslc-debug/vector-readiness-test-list.txt
+          grep -Fx 'Total Tests: 1' build-mdslc-debug/vector-readiness-test-list.txt
           ctest --test-dir build-mdslc-debug -N -R '^generated_spirv\.(issuer|adversarial)$' \
             | tee build-mdslc-debug/spirv-issuer-test-list.txt
           grep -Fx 'Total Tests: 2' build-mdslc-debug/spirv-issuer-test-list.txt
@@ -506,6 +510,7 @@ jobs:
             -DMDSLC_ENABLE_OPENBLAS=OFF \
             -DMDSLC_REQUIRE_OPENBLAS=OFF \
             -DMDSLC_ENABLE_MATCORE_MLIR=ON \
+            -DMDSLC_ENABLE_EXPERIMENTAL_MLIR_VECTOR_READINESS=ON \
             -DMDSLC_ENABLE_EXPERIMENTAL_REGIONS=ON \
             -DMDSLC_ENABLE_EXPERIMENTAL_SPIRV_ISSUER=ON \
             -DMDSLC_EXPERIMENTAL_CPU_GEMM_SCHEDULE=row-contiguous \
@@ -553,6 +558,13 @@ jobs:
             build-mdslc-asan-ubsan/focused-test-list.txt
           ctest --test-dir build-mdslc-asan-ubsan --output-on-failure -j1 \
             -R "${sanitizer_tests}"
+          # The private vector recipe's arithmetic/metadata guard is a separate
+          # fixed sanitizer gate; retain the established 236-test scope above.
+          ctest --test-dir build-mdslc-asan-ubsan -N -R '^mlir\.structured\.gemm-vector-readiness-v1$' \
+            | tee build-mdslc-asan-ubsan/vector-readiness-test-list.txt
+          grep -Fx 'Total Tests: 1' build-mdslc-asan-ubsan/vector-readiness-test-list.txt
+          ctest --test-dir build-mdslc-asan-ubsan --output-on-failure -V -j1 \
+            -R '^mlir\.structured\.gemm-vector-readiness-v1$'
           # A separate fixed gate; do not dilute or renumber the retained 236.
           ctest --test-dir build-mdslc-asan-ubsan -N -R '^generated_spirv\.(issuer|adversarial)$' \
             | tee build-mdslc-asan-ubsan/spirv-issuer-test-list.txt

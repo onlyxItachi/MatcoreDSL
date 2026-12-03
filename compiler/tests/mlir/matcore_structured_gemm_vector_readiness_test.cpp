@@ -16,13 +16,16 @@
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallVector.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -128,6 +131,98 @@ struct PipelineFixture {
       structured = bridge::deriveStructuredGemmHandoffV1(*semantic.module);
   }
 };
+
+void testWholeStaticElementCountAdmission() {
+  constexpr auto maximum = std::numeric_limits<std::int64_t>::max();
+  constexpr auto minimum = std::numeric_limits<std::int64_t>::min();
+  // These are arithmetic-only witnesses. Never vectorize accepted large
+  // metadata or allocate its logical tensor/vector contents.
+  std::vector<std::array<std::int64_t, 3>> shapes = {
+      {1, 1, 1}, {2, 3, 4}, {maximum, 1, 1}, {maximum - 1, 1, 1},
+      {maximum / 2, 2, 1}, {maximum / 2 + 1, 2, 1},
+      {maximum / 3, 3, 1}, {maximum / 3 + 1, 3, 1},
+      {7, 7, maximum / 49}, {2, 3, maximum / 6},
+      {2, 3, maximum / 6 + 1},
+      {std::int64_t{1} << 32, std::int64_t{1} << 31, 1},
+      {std::int64_t{1} << 21, std::int64_t{1} << 21,
+       std::int64_t{1} << 21},
+      {(std::int64_t{1} << 21) - 1, std::int64_t{1} << 21,
+       std::int64_t{1} << 21},
+      {maximum, maximum, maximum}, {0, 1, 1}, {-1, 1, 1},
+      {minimum, 1, 1}, {0, 0, 0}};
+  // A separate 192-bit oracle cannot overflow for three positive signed-i64
+  // inputs; unlike the implementation it uses no quotient admission rule.
+  for (auto shape : shapes) {
+    std::sort(shape.begin(), shape.end());
+    do {
+      bool expected = true;
+      llvm::APInt product(192, 1);
+      for (const auto dimension : shape) {
+        if (dimension <= 0) {
+          expected = false;
+          break;
+        }
+        product *= llvm::APInt(192, static_cast<std::uint64_t>(dimension));
+      }
+      expected = expected && product.ule(llvm::APInt(192, maximum));
+      check(bridge::isWholeStaticGemmVectorShapeRepresentableV1(
+                shape[0], shape[1], shape[2]) == expected,
+            "whole-static volume admission must match wide integer oracle "
+            "for every axis permutation");
+    } while (std::next_permutation(shape.begin(), shape.end()));
+  }
+  check(bridge::isWholeStaticGemmVectorShapeRepresentableV1(maximum, 1, 1),
+        "representable logical elements must not acquire a byte-size cap");
+}
+
+void testUnrepresentableVectorShapes(v1::Module capture) {
+  constexpr auto large = std::uint64_t{1} << 32;
+  constexpr auto half = std::uint64_t{1} << 31;
+  constexpr auto cube = std::uint64_t{1} << 21;
+  // M,K,N order: output, lhs and rhs overflow separately; then every pair
+  // fits but the canonical M*N*K input/multiply vector does not.
+  const std::array<std::array<std::uint64_t, 3>, 4> shapes = {{
+      {large, 1, half}, {large, half, 1}, {1, large, half},
+      {cube, cube, cube}}};
+  for (const auto &shape : shapes) {
+    makeStaticGemm(capture, shape[0], shape[1], shape[2]);
+    PipelineFixture fixture(capture);
+    check(static_cast<bool>(fixture.semantic),
+          "large dimensions remain valid mathematical semantics");
+    check(static_cast<bool>(fixture.structured),
+          "large dimensions remain valid structured metadata");
+    if (!fixture.semantic || !fixture.structured)
+      continue;
+    const auto before =
+        bridge::serializeDeterministicMlir(*fixture.structured.module);
+    const auto rejected =
+        bridge::deriveStructuredGemmVectorReadinessV1(*fixture.structured.module);
+    check(!rejected && !rejected.module,
+          "overflow admission must publish no derived module/certificate");
+    checkContains(rejected.error, "transient M*N*K vector element counts",
+                  "overflow refusal must identify the recipe count domain");
+    check(bridge::serializeDeterministicMlir(*fixture.structured.module) == before,
+          "overflow refusal must preserve original structured semantics");
+  }
+
+  auto two_sites = makeTwoSiteStaticCapture(capture);
+  makeStaticGemmOperation(two_sites.operations.back(), cube, cube, cube);
+  PipelineFixture fixture(two_sites);
+  check(static_cast<bool>(fixture.structured),
+        "mixed small/large site metadata must structure successfully");
+  if (!fixture.structured)
+    return;
+  const auto before =
+      bridge::serializeDeterministicMlir(*fixture.structured.module);
+  const auto rejected =
+      bridge::deriveStructuredGemmVectorReadinessV1(*fixture.structured.module);
+  check(!rejected && !rejected.module,
+        "all sites must pass admission before any partial result publication");
+  checkContains(rejected.error, "transient M*N*K vector element counts",
+                "later overflowing site must fail the same count admission");
+  check(bridge::serializeDeterministicMlir(*fixture.structured.module) == before,
+        "mixed-site refusal must preserve every original function");
+}
 
 template <typename OpTy> OpTy findOne(mlir::ModuleOp module) {
   OpTy result;
@@ -883,6 +978,11 @@ void testInitialOutputReadRejected(v1::Module capture) {
 
 int main() {
   const v1::Module capture = readCapture();
+  testWholeStaticElementCountAdmission();
+  // Do not cascade a broken arithmetic guard into oversized IR admission.
+  if (failures != 0)
+    return 1;
+  testUnrepresentableVectorShapes(capture);
   testStaticVectorContract(capture);
   testDynamicUpstreamNoOpControl(capture);
   testDynamicNeedsPriorSchedule(capture);
