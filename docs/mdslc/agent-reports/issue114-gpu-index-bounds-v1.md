@@ -107,3 +107,20 @@ Separate default replay log: `a8059291dbba27b0b6b71e5f5b8126e88dd475678dff758d43
 offline seven-test log: `7cf9f9e10d012e1705a4f79416d35f834d5890a088683de369b29e9a9f50e1c1`.
 Raw diagnostic detail is `full-regression-disposition.md` beside these receipts.
 The two package reruns and exact final-head hosted gates remain prerequisites.
+
+### Separate resolution of the two package refusals
+
+At clean report-only follow-up `3b55c968ff45582ab63f541ff65b94ee1f3fd95f`,
+root reconfigured the existing producer without changing its options; both
+registrations now name that actual source. Normal build completed five provenance
+and benchmark actions. With DEBUGINFOD_URLS empty, five selected CTests passed:
+scratch/layout safety, **both real source-inaccessible package payloads**, SASS
+and GPU issuer. Zero failures/skips, 214.70 seconds. A separate exact vector gate
+passed 388 checks/zero failures; repository hygiene and whitespace passed.
+These resolve the configuration refusals, not rewrite the failed earlier run.
+Both old unmarked scratch roots and the frozen P6/P7 SDKs remain untouched.
+
+Refreshed log/XML SHA-256:
+`5cd6edbcc4712adb718f393602585636939202faabdee8dc3d8a506d57b650db` /
+`db0968aaef080da878059d502a21ea4c3e30ba79bd6f1626109343751f44b0f3`.
+Final-head hosted qualification and dependency integration remain required.
