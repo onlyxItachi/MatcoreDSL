@@ -31,16 +31,62 @@ def check_header(data, target):
                 "not a gfx1150 AMDGPU shared image")
 
 
+KERNEL = "__matcore_strict_gemm_f32_v1_kernel"
+# The standalone sm_89 cuobjdump --dump-sass format: a line-leading PC
+# comment, optional lane/uniform predicate, mnemonic.modifiers, operands, ';'.
+# Hex encoding words are ordinary comments, not instructions.
+PC = r"/\*[a-fA-F0-9]+\*/"
+COMMENTS = re.compile(r"(?P<pc>^[ \t]*" + PC + r")|//[^\n]*|/\*.*?\*/", re.M | re.S)
+ROW = re.compile(PC + r"[ \t]*(?:@!?U?P(?:[0-6]|T)[ \t]+)?"
+                 r"([A-Z][A-Z0-9_]*(?:\.[A-Z0-9_]+)*)(?:[ \t]+([^;]*))?;")
+FORBIDDEN_SASS = {"FFMA", "FFMA32I", "HFMA2", "HFMA2_32I", "HMMA", "IMMA", "MMA"}
+
+
+def check_sass(assembly, stage):
+    # Preserve line boundaries when removing explanatory/encoding comments.
+    text = COMMENTS.sub(lambda m: m[0] if m["pc"] else " " + "\n"*m[0].count("\n"), assembly)
+    targets, kernel_ops = set(), set()
+    function = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("/*"):
+            row = ROW.fullmatch(line)
+            require(row is not None, "malformed cuobjdump instruction row")
+            op, *modifiers = row[1].split(".")
+            operands = row[2] or ""
+            require("/*" not in operands and "*/" not in operands, "malformed cuobjdump comment")
+            require(op not in FORBIDDEN_SASS and "FTZ" not in modifiers,
+                    "forbidden fused/matrix or flush-to-zero arithmetic: " + row[1])
+            if op in ("FMUL", "FADD"):
+                fields = operands.split(",")
+                require(len(fields) == 3 and all(field.strip() for field in fields),
+                        "malformed cuobjdump scalar arithmetic operands")
+            if function == KERNEL:
+                kernel_ops.add(op)
+        elif re.match(r"(?:code for|\.target)\b", line):
+            field = re.fullmatch(r"(?:code for|\.target)\s+(\S+)", line)
+            require(field is not None, "malformed cuobjdump target")
+            targets.add(field[1])
+        elif field := re.fullmatch(r"Function\s*:\s*(\S+)", line):
+            function = field[1]
+        else:
+            # The pinned standalone dump also prints directives, labels and a
+            # dotted separator. Do not silently drop a malformed instruction.
+            require(";" not in line and (line.startswith(".") or re.fullmatch(r"[\w.$]+:", line)),
+                    "unrecognized cuobjdump line")
+    require(targets == {"sm_89"}, "wrong disassembled CUDA target")
+    require(kernel_ops, "missing instructions for issued kernel")
+    if stage == "gemm":
+        require({"FMUL", "FADD"} <= kernel_ops, "missing separate f32 multiply/add")
+
+
 def check_assembly(assembly, target, stage):
-    require("__matcore_strict_gemm_f32_v1_kernel" in assembly, "missing issued kernel")
     if target == "nvvm":
-        require(re.search(r"\bsm_89\b", assembly), "wrong disassembled CUDA target")
-        require(not re.search(r"\b(?:FFMA|HFMA2|HMMA|IMMA|MMA)\b|\.FTZ\b", assembly),
-                "forbidden fused/matrix or flush-to-zero arithmetic")
-        if stage == "gemm":
-            require(re.search(r"\bFMUL\b", assembly) and re.search(r"\bFADD\b", assembly),
-                    "missing separate f32 multiply/add")
+        check_sass(assembly, stage)
     else:
+        require(KERNEL in assembly, "missing issued kernel")
         require("file format elf64-amdgpu" in assembly, "wrong disassembled AMDGPU format")
         require(not re.search(r"\bv_(?:fma|mad|mfma|wmma)[a-z0-9_]*\b", assembly),
                 "forbidden fused/matrix arithmetic")
@@ -106,12 +152,19 @@ def main():
         forged = bytearray(data)
         struct.pack_into("<I", forged, 48, 0)  # No qualified architecture.
         negatives.append(rejects(stage + ":wrong-architecture", lambda: check_header(forged, args.target)))
-        forbidden = "FFMA R0, R1, R2, R3;" if args.target == "nvvm" else "v_fma_f32 v0, v1, v2, v3"
-        negatives.append(rejects(stage + ":fused-arithmetic",
-            lambda: check_assembly(assembly + "\n" + forbidden, args.target, stage)))
         if args.target == "nvvm":
-            negatives.append(rejects(stage + ":flush-to-zero",
-                lambda: check_assembly(assembly + "\nFMUL.FTZ R0, R1, R2;", args.target, stage)))
+            # Mutate only the disassembly text, retaining the positive FMUL/FADD
+            # witnesses. No replacement image or device execution is involved.
+            for label, instruction in (("fused-arithmetic", "FFMA R0, R1, R2, R3;"),
+                                       ("immediate-fma", "@!P0 FFMA32I R0, R1, 0.5, R3;"),
+                                       ("immediate-half-fma", "HFMA2_32I R0, R1, 0.5, R3;"),
+                                       ("flush-to-zero", "FMUL.FTZ R0, R1, R2;")):
+                negative = assembly + "\n        /*fff0*/   " + instruction
+                negatives.append(rejects(stage + ":" + label,
+                    lambda: check_assembly(negative, args.target, stage)))
+        else:
+            negatives.append(rejects(stage + ":fused-arithmetic",
+                lambda: check_assembly(assembly + "\nv_fma_f32 v0, v1, v2, v3", args.target, stage)))
         if stage == "gemm":
             absent = re.sub(r"\bFMUL\b|\bv_mul_f32(?:_e(?:32|64))?\b", "REMOVED", assembly)
             negatives.append(rejects("gemm:missing-multiply",
