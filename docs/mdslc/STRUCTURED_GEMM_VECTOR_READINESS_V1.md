@@ -295,11 +295,17 @@ following local surfaces passed:
 - staged install inspection: no vector-readiness header, library, package
   target, or tool was installed.
 
-The existing four-row exact-21 Release workflow now enables the seam only in
-its OpenBLAS-disabled, Matcore-MLIR-enabled row. That row requires the exact
-vector test to be registered before running the complete suite. The other
-Release rows and existing Debug, sanitizer, and Windows configurations retain
-default-OFF coverage without renaming or adding hosted checks.
+At the original PR #27 checkpoint, the four-row exact-21 Release workflow
+enabled the seam only in its OpenBLAS-disabled, Matcore-MLIR-enabled row.
+That row required exact vector-test registration before the complete suite;
+the other Release rows, Debug, sanitizer and Windows retained default-OFF.
+The #120 hardening additionally opts Debug and ASan+UBSan into this private
+seam, with exact one-test registration checks and a separate sanitizer gate.
+The existing 236/2/44/4 sanitizer groups are unchanged. This configuration
+change is not itself evidence that the new hosted jobs have passed; see the
+[independent review](agent-reports/vector-element-count-independent-review-v1.md)
+and the eventual integration checkpoint for exact qualification. The prebuilt
+upstream LLVM/MLIR libraries are not rebuilt or fully sanitizer-instrumented.
 
 Independent exact-head review was GO with no remaining findings. The reviewed
 head passed all 19 hosted checks, including the opt-in vector row and both
