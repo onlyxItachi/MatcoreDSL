@@ -1,13 +1,15 @@
 # Performance evidence roadmap v1
 
-Direction update: 2026-11-10. The owner explicitly selects performance after the
+Direction update: 2026-11-10; evidence/status updated 2026-12-03.
+The owner explicitly selects performance after the
 chosen correctness boundary. Correctness remains mandatory for each measured
 operation/realization; this does **not** mean implementing every future math
 operation before timing the existing qualified GEMM route. Broader-math coverage
 remains separately documented, not a dependency of this plan.
 
-This document scopes evidence work and links its completed results. It reports
-no speedup, optimal tile, dispatch threshold, provider parity or new target qualification.
+This document scopes evidence work and links its completed bounded results.
+It establishes no universal speedup, optimal tile, dispatch threshold, provider
+parity or new target qualification.
 [CURRENT_STATE.md](CURRENT_STATE.md) owns the current canonical engineering
 checkpoint; the existing SPIR-V issuer correctness boundary is independent of the
 CPU source-time route measured here and confers no Vulkan source/runtime authority.
@@ -18,9 +20,10 @@ qualification. The reviewed follow-up trace is complete (#101); its private
 full-N/tail correctness gate (#102, P4 below) is now merged as PR #103.
 Its separately explicit source connection (#104 / PR #105, P4b) has completed
 qualification. P5's fixed collection is complete and entirely timing-inconclusive.
-Exactly one follow-up is [P6 / #108](https://github.com/onlyxItachi/MatcoreDSL/issues/108):
-prospective source-call measurement-method qualification, not an optimization or
-permission to reinterpret either completed campaign.
+The separate [P6 / #108](https://github.com/onlyxItachi/MatcoreDSL/issues/108)
+method qualification and [P7 / #129](https://github.com/onlyxItachi/MatcoreDSL/issues/129)
+old/peeled comparison have now completed. P7 records one qualified whole-call
+latency improvement, not permission to reinterpret either earlier campaign.
 
 ## P1 — Authenticated source-time strict output-tile comparison
 
@@ -168,7 +171,7 @@ No retry, sample rescue, timing-rule change or speed inference from register
 promotion follows. P1 stays immutable and its different retention contract
 precludes a cross-campaign timing ratio.
 
-## Exactly one next boundary — P6 measurement-method qualification
+## P6 — completed measurement-method qualification
 
 [Issue #108](https://github.com/onlyxItachi/MatcoreDSL/issues/108) requires one
 prospective observed-wall source-call method with same-binary null, verified
@@ -178,5 +181,24 @@ data. A sleep-only design was rejected: an observer reporting a fixed baseline
 plus that phase could pass while ignoring CPU work. Reuse existing infrastructure;
 do not build a general framework. Failed/inconclusive qualification is legitimate.
 This cannot recover P1/P5 ratios, establish peeling speedup, qualify unrelated
-allocator/cache paths or select an ISA/provider/default policy. No P6 execution
-or new performance claim is recorded here.
+allocator/cache paths or select an ISA/provider/default policy. One frozen
+collection passed the null/work/order/interval gates, retaining all observations;
+PR #128 normally merged it as `25fb987aa413ab245fda58222214b6d931b7ac1b`.
+See the [method result](../performance/cpu/source-timing-p6-2026-12-03.md).
+
+## P7 — completed bounded old/peeled comparison
+
+PR #131 normally merged at `ef865b868e1640de1b54656c29262c749bc507cd` after
+independent artifact/raw-data review and 26 final-head hosted jobs succeeded.
+One frozen strict 33/35/37 source workload compared explicit old/peeled 5x3
+requests, matched 512-Result retention and two ordinary publications per kind.
+All eight peeled/old ratios were 0.334444–0.345716; all 160 measured aggregates
+and 32 warmups remained. This is 65.4–66.6% lower whole-call latency on that
+host/workload, not isolated peeling causality or a general ranking. No fresh
+collection was run by CI. [Detailed result](../performance/cpu/source-pattern-p7-2026-12-03.md)
+and [integration evidence](agent-reports/source-pattern-p7-integration-v1.md).
+
+P1/P5 remain negative/inconclusive under their original frozen rules. No
+automatic choice, provider threshold or BLAS-parity conclusion follows from P7.
+Any broader workload/target comparison needs a separate preregistered contract;
+CURRENT_STATE names the immediate engineering boundary, not an implicit P8 sweep.

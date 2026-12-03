@@ -1,9 +1,9 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: `25fb987aa413ab245fda58222214b6d931b7ac1b`,
-normal merge of [PR #128](https://github.com/onlyxItachi/MatcoreDSL/pull/128).
-See the [P6 integration record](agent-reports/source-timing-p6-integration-v1.md)
-and the earlier [bounded repairs](agent-reports/bounded-repairs-integration-20261126.md).
+Latest canonical engineering checkpoint: `ef865b868e1640de1b54656c29262c749bc507cd`,
+normal merge of [PR #131](https://github.com/onlyxItachi/MatcoreDSL/pull/131).
+See the [P7 integration record](agent-reports/source-pattern-p7-integration-v1.md)
+and preceding [P6 method checkpoint](agent-reports/source-timing-p6-integration-v1.md).
 The latest source feature remains [PR #105](https://github.com/onlyxItachi/MatcoreDSL/pull/105);
 P5's executed producer/SDK remains frozen at `1ad7fe56b5fcb10efe37e523206228e9ef303f6a`.
 
@@ -33,14 +33,16 @@ Legacy mutating GEMM and separate platform/Python lanes remain intact.
 
 ## Material change and evidence
 
-[P6](../performance/cpu/source-timing-p6-2026-12-03.md) passed one frozen
-source-call wall-latency null/work-control experiment on the recorded Linux x64
-host. All scheduling observations remain included; independent artifact and
-raw-data audits passed. The producer's 347 local tests, four branch registrations
-and 26 final-head hosted jobs passed, with hosted hardware skips recorded as
-skips. This qualifies only the declared measurement controls: no source-variant
-speedup, default policy or new execution authority. The measured SDK producer
-remains `344c254e98ab4b36744c262320c68857b2d5041f`, not the later merge SHA.
+[P7](../performance/cpu/source-pattern-p7-2026-12-03.md) qualified one fixed
+strict M/K/N = 33/35/37 whole-source-call comparison: requested peeled 5x3 had
+65.4–66.6% lower latency than old 5x3 across all eight matched contrasts on the
+recorded Linux x64 host. All 160 measured aggregates and 32 warmups remain;
+independent artifact/raw audits passed. All 26 final-head hosted jobs succeeded,
+with actual hardware skips retained. This is one bounded observation, not
+isolated peeling causality, a default policy or general performance claim.
+[P6](../performance/cpu/source-timing-p6-2026-12-03.md) supplies the preceding
+null/work-control method proof. The measured SDK producer remains
+`344c254e98ab4b36744c262320c68857b2d5041f`, not either later merge SHA.
 
 [P5](../performance/cpu/source-pattern-p5-2026-11-10.md) is complete but
 `INCONCLUSIVE_TIMING`: all 18 ratios null, 78/270 measured aggregates rejected
@@ -63,9 +65,9 @@ Experimental API/ABI is not frozen. Issue #15 remains partial/open; #20 design-o
 
 ## Exactly one next boundary
 
-**[P7 / Issue #129: one old-versus-peeled 5x3 source-call comparison](https://github.com/onlyxItachi/MatcoreDSL/issues/129).**
-P6 justifies attempting a prospective comparison, not claiming its outcome.
-Use one fixed workload with independently published same-kind controls, matched
-ownership/strict semantics and separately frozen order, materiality and budgets.
-Review actual issued code and reconstruct every raw result independently. No
-P7 collection, peeling benefit, P1/P5 rescue or automatic policy is yet established.
+**[Issue #120: checked whole-static vector element-count admission](https://github.com/onlyxItachi/MatcoreDSL/issues/120).**
+The optional inspection recipe creates transient M*N*K vectors, not just final
+rank-two vectors. Bound their representability before upstream Transform,
+without limiting mathematical tensor shapes or choosing hardware widths.
+The separate candidate [PR #132](https://github.com/onlyxItachi/MatcoreDSL/pull/132)
+is under qualification; no merge or new execution authority is implied here.

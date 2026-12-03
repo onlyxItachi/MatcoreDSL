@@ -1,6 +1,6 @@
 # MDSLC roadmap
 
-Status date: 2026-11-10. This roadmap is gate-driven and additive to the existing
+Status date: 2026-12-03. This roadmap is gate-driven and additive to the existing
 Python/JIT lineage. **Correctness is the gate; performance is the next objective
 inside the qualified envelope.** The owner's later direction explicitly enters
 the performance-evidence phase after the selected correctness boundary; it does
@@ -16,8 +16,8 @@ not an executed correctness qualification or performance result.
   `6d30a204aa6f7224b736c2035de15ce20b0e6b3d`. This re-entry began at PR #94's
   documentation checkpoint `b2597bed52de46604574f76eb33663788a5ab994`.
 - [Performance evidence roadmap v1](PERFORMANCE_EVIDENCE_ROADMAP_V1.md) defines
-  the completed P1/P5 authenticated source-time comparisons and the next
-  measurement-method gate, without automatic dispatch thresholds.
+  the retained P1/P5 outcomes, completed P6 measurement-method gate and bounded
+  P7 comparison, without automatic dispatch thresholds.
 - [Mathematical correctness roadmap v1](MATHEMATICAL_CORRECTNESS_ROADMAP_V1.md)
   records actual operation coverage and future broader-math gates. Those gates
   remain useful proposals, not prerequisites for P1 or the current work queue.
@@ -40,9 +40,14 @@ upstream diagnosis (#101) motivated the private full-N/tail correctness gate
 (#102), merged as PR #103 without switching source/default routes. PR #105
 completed the separately explicit authenticated source connection. P5 / PR #107
 then collected one fixed campaign after qualification: every timing ratio is
-unqualified, despite passing correctness and identity audits. Exactly one next
-gate follows: [#108](https://github.com/onlyxItachi/MatcoreDSL/issues/108), a bounded
-prospective source-call measurement method with null/CPU-work/order falsifiers.
+unqualified, despite passing correctness and identity audits. P6 / #108 then
+qualified its separately frozen observed-wall null/CPU-work/order controls
+through PR #128. P7 / #129, merged through PR #131, qualified one old/peeled 5x3
+comparison: the peeled route had 65.4–66.6% lower whole-call latency in all eight
+contrasts on one 33/35/37 workload/host. Neither defaults nor runtime policy changed.
+See the [P7 integration record](agent-reports/source-pattern-p7-integration-v1.md).
+The immediate bounded engineering frontier is now the private representability
+guard in #120, as recorded in CURRENT_STATE; broader timing needs its own gates.
 Do not rerun or reinterpret P1/P5, infer speed from code generation, or treat
 sleep-only stopwatch calibration as CPU-work sensitivity evidence.
 Do not infer Vulkan source/runtime execution, GPU timing work or concurrent
