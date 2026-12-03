@@ -1,9 +1,9 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: `be27ee044c3e1cfa8114a422bffd04cde19d9e70`,
-normal merge of [PR #132](https://github.com/onlyxItachi/MatcoreDSL/pull/132).
-See the [vector-admission integration record](agent-reports/vector-element-count-integration-v1.md)
-and preceding [P7 checkpoint](agent-reports/source-pattern-p7-integration-v1.md).
+Latest canonical engineering checkpoint: `08be6ad3e71650fd0dd54e930d24ccb1025b53a4`,
+normal merge of [PR #133](https://github.com/onlyxItachi/MatcoreDSL/pull/133).
+See the [SASS-gate integration record](agent-reports/issue116-integration-v1.md)
+and preceding [vector admission](agent-reports/vector-element-count-integration-v1.md).
 The latest source feature remains [PR #105](https://github.com/onlyxItachi/MatcoreDSL/pull/105);
 P5's executed producer/SDK remains frozen at `1ad7fe56b5fcb10efe37e523206228e9ef303f6a`.
 
@@ -33,14 +33,12 @@ Legacy mutating GEMM and separate platform/Python lanes remain intact.
 
 ## Material change and evidence
 
-[#120](https://github.com/onlyxItachi/MatcoreDSL/issues/120) is fixed: the optional
-whole-static vector inspection recipe bounds the transient M*N*K count before
-upstream Transform, which also bounds all three rank-two vector counts.
-This is signed-count admission,
-not a mathematical shape limit, hardware vector width or execution change.
-Independent review and all 26 exact-head hosted jobs passed; new Debug and
-ASan+UBSan gates actually ran. Local scratch refusals and hosted skips remain
-explicit in the detailed record rather than being relabelled passes.
+[#116](https://github.com/onlyxItachi/MatcoreDSL/issues/116) is fixed: the strict
+single-GEMM sm89 object test reads instruction opcode/modifier fields, including
+immediate-FMA spellings missed by the previous scan. Six CPU-only test methods,
+retained genuine disassembly and independent adversarial checks support this
+bounded gate repair. All 26 exact-head hosted jobs passed; ten applicable Linux
+suites ran the new test. This is not a complete SASS decoder or new GPU execution.
 
 The preceding [P7 result](../performance/cpu/source-pattern-p7-2026-12-03.md)
 qualified 65.4–66.6% lower whole-call latency for peeled versus old 5x3 on one
@@ -68,8 +66,8 @@ Experimental API/ABI is not frozen. Issue #15 remains partial/open; #20 design-o
 
 ## Exactly one next boundary
 
-**[Issue #116: strict sm89 object-checker immediate-FMA coverage](https://github.com/onlyxItachi/MatcoreDSL/issues/116).**
-The single-GEMM test gate misses documented FFMA32I/HFMA2_32I instructions.
-Check actual opcode/modifier fields with hardware-independent falsifiers and
-retained artifact compatibility. This repairs qualification evidence, not a
-known wrong generated result; no kernel, runtime or numerical policy changes.
+**[Issue #121: effective install-layout qualification](https://github.com/onlyxItachi/MatcoreDSL/issues/121).**
+Make relocated consumers and the C17 probe follow the actual configured GNU
+install directories, retaining source/build identity and private scratch safety.
+Qualify default and nested layouts on Linux and Windows without changing public
+ABI, defaults, execution semantics or artifact-publication policy.
