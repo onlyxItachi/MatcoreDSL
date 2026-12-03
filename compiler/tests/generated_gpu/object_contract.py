@@ -34,7 +34,9 @@ def check_header(data, target):
 KERNEL = "__matcore_strict_gemm_f32_v1_kernel"
 # The standalone sm_89 cuobjdump --dump-sass format: a line-leading PC
 # comment, optional lane/uniform predicate, mnemonic.modifiers, operands, ';'.
-# Hex encoding words are ordinary comments, not instructions.
+# Hex encoding words are ordinary comments, not instructions. Operands remain
+# opaque apart from the FMUL/FADD three-nonempty-field check below; this is not
+# an assembler validator for arbitrary submitted text.
 PC = r"/\*[a-fA-F0-9]+\*/"
 COMMENTS = re.compile(r"(?P<pc>^[ \t]*" + PC + r")|//[^\n]*|/\*.*?\*/", re.M | re.S)
 ROW = re.compile(PC + r"[ \t]*(?:@!?U?P(?:[0-6]|T)[ \t]+)?"

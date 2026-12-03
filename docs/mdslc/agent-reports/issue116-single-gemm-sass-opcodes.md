@@ -15,8 +15,11 @@ opcode and dot modifiers from operands, metadata, labels and encoding/comments.
 The previous fused/matrix opcode bans and FTZ modifier ban remain image-wide;
 the two immediate spellings are also forbidden. The issued kernel must contain
 actual instructions; GEMM needs separate FMUL and FADD rows in that function,
-while fill need not perform arithmetic. Malformed/unsupported instruction-row
-syntax fails rather than disappearing from the scan. This is **not** an
+while fill need not perform arithmetic. Unsupported PC/predicate/opcode-slot or
+terminator syntax fails rather than disappearing from the scan; FMUL/FADD also
+require three nonempty operand fields. Operand spellings are otherwise opaque:
+for example, this is not an assembler validator for a detached `.FTZ` operand.
+This is **not** an
 exhaustive SASS decoder, opcode/rounding-mode policy, or instruction semantics,
 reachability, numerical-correctness or untrusted-image execution proof.
 The ELF target, embedding identity, import and defined-symbol checks remain.
