@@ -33,11 +33,21 @@ void registerStructuredGemmVectorReadinessDialectsV1(
 // tile sizes, vector widths, scalable-vector choices, or target information.
 std::string structuredGemmVectorReadinessTransformV1();
 
+// Arithmetic-only admission for this private whole-static-problem recipe.
+// Upstream creates transient M*N*K vectors even when the final contraction
+// contains only rank-two vectors. Every logical element count must fit signed
+// i64. This is not a byte-size, hardware, profitability or source tensor limit;
+// acceptance does not promise practical transformation or machine lowering.
+bool isWholeStaticGemmVectorShapeRepresentableV1(std::int64_t m,
+                                                std::int64_t n,
+                                                std::int64_t k);
+
 // Applies the schedule above to a clone of an exact verified structured GEMM
 // handoff. Only fully static positive rank-2 f32 GEMM is admitted: upstream
 // regular vectorization cannot select a target-independent vector shape for a
-// dynamic problem. The result is inspection-only and carries no execution
-// authority.
+// dynamic problem. All operand/output/transient element counts must also fit
+// signed i64 before the clone/Transform. The result is inspection-only and
+// carries no execution authority.
 StructuredGemmVectorReadinessResultV1
 deriveStructuredGemmVectorReadinessV1(mlir::ModuleOp structured_module);
 

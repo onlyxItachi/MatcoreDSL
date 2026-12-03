@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -304,6 +305,11 @@ bool getStaticGemmShape(mlir::func::FuncOp function,
     error = "static GEMM vector readiness requires positive consistent M/K/N";
     return false;
   }
+  if (!isWholeStaticGemmVectorShapeRepresentableV1(m, n, k)) {
+    error = "whole-static GEMM vector readiness requires operand, output and "
+            "transient M*N*K vector element counts representable in signed i64";
+    return false;
+  }
   mnk = {m, n, k};
   return true;
 }
@@ -554,6 +560,21 @@ bool applyUpstreamTransform(mlir::ModuleOp payload, std::string &error) {
 }
 
 } // namespace
+
+bool isWholeStaticGemmVectorShapeRepresentableV1(std::int64_t m,
+                                                std::int64_t n,
+                                                std::int64_t k) {
+  if (m <= 0 || n <= 0 || k <= 0)
+    return false;
+  constexpr auto limit = std::numeric_limits<std::int64_t>::max();
+  if (m > limit / n)
+    return false;
+  // Positivity makes this full-volume bound sufficient for MK, KN and MN,
+  // including permuted/projected f32 and i1 types in the pinned transform.
+  // Do not replace it with only the final rank-two operand checks.
+  const std::int64_t mn = m * n;
+  return mn <= limit / k;
+}
 
 void registerStructuredGemmVectorReadinessDialectsV1(
     mlir::MLIRContext &context) {

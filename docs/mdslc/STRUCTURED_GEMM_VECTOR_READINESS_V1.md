@@ -91,7 +91,7 @@ reauthenticate source bytes.
 exact verified certified structured GEMM
                  |
                  v
-static positive rank-2 f32 admission
+static positive rank-2 f32 + logical element-count admission
                  |
                  v
 clone source module; source remains immutable
@@ -194,6 +194,36 @@ machine reduction order.
 
 ## Build and dependency firewall
 
+### Whole-static element-count admission (#120)
+
+The private recipe also requires positive `M*N*K <= INT64_MAX`, checked
+without overflowing either intermediate multiplication, before cloning or
+transforming any function. With positive extents this bounds `M*K`, `K*N`
+and `M*N` as well. It is a representability condition on this inspection
+recipe, not a mathematical tensor-size, allocation-byte, target-width or
+profitability limit. Accepted large counts are not a promise of practical
+transformation or machine lowering; the source semantic layer is unchanged.
+
+This stronger-than-final-rank-two check follows the pinned implementation:
+[LLVM 21.1.8 vectorization](https://github.com/llvm/llvm-project/blob/llvmorg-21.1.8/mlir/lib/Dialect/Linalg/Transforms/Vectorization.cpp#L1423)
+first creates canonical `M*N*K` vector types for the input reads and multiply.
+Transfer permutations preserve their volume before reducing them to the
+rank-two inputs visible in the final golden. Separately, output zero-broadcast
+folding calls [dense-splat validation](https://github.com/llvm/llvm-project/blob/llvmorg-21.1.8/mlir/lib/IR/BuiltinAttributes.cpp#L1076),
+which queries the logical `M*N` count before its four-byte-splat early exit.
+[ShapedType's count](https://github.com/llvm/llvm-project/blob/llvmorg-21.1.8/mlir/lib/IR/BuiltinTypeInterfaces.cpp#L35)
+uses signed multiplication. No observed pre-fix crash is claimed.
+
+Arithmetic-only tests cover exact signed-i64 boundaries, all axis placements,
+invalid nonpositive inputs and a 192-bit independent product oracle. Large
+accepted values never enter a transform. Rejected metadata exercises all
+three pairwise overflows, a full-volume overflow with every pair representable,
+and a later invalid site after a valid one: refusal returns no derived module
+and leaves the source unchanged. The guard dominates the existing upstream
+transform; it does not make arbitrary submitted MLIR a safe import boundary.
+
+### Build configuration
+
 The new library and test exist only when
 `MDSLC_ENABLE_EXPERIMENTAL_MLIR_VECTOR_READINESS=ON`. The option defaults OFF
 and requires `MDSLC_ENABLE_MATCORE_MLIR=ON`. Transform, Tensor, UB, and Vector
@@ -215,7 +245,7 @@ the only executable GEMM path.
 
 ## Mechanical falsification
 
-The focused suite currently performs 285 checks, including:
+The original checkpoint's focused suite performed 285 checks, including:
 
 - non-square exact topology and deterministic golden output;
 - repeat derivation and cross-context parse/print verification;
@@ -265,11 +295,17 @@ following local surfaces passed:
 - staged install inspection: no vector-readiness header, library, package
   target, or tool was installed.
 
-The existing four-row exact-21 Release workflow now enables the seam only in
-its OpenBLAS-disabled, Matcore-MLIR-enabled row. That row requires the exact
-vector test to be registered before running the complete suite. The other
-Release rows and existing Debug, sanitizer, and Windows configurations retain
-default-OFF coverage without renaming or adding hosted checks.
+At the original PR #27 checkpoint, the four-row exact-21 Release workflow
+enabled the seam only in its OpenBLAS-disabled, Matcore-MLIR-enabled row.
+That row required exact vector-test registration before the complete suite;
+the other Release rows, Debug, sanitizer and Windows retained default-OFF.
+The #120 hardening additionally opts Debug and ASan+UBSan into this private
+seam, with exact one-test registration checks and a separate sanitizer gate.
+The existing 236/2/44/4 sanitizer groups are unchanged. This configuration
+change is not itself evidence that the new hosted jobs have passed; see the
+[independent review](agent-reports/vector-element-count-independent-review-v1.md)
+and the eventual integration checkpoint for exact qualification. The prebuilt
+upstream LLVM/MLIR libraries are not rebuilt or fully sanitizer-instrumented.
 
 Independent exact-head review was GO with no remaining findings. The reviewed
 head passed all 19 hosted checks, including the opt-in vector row and both
