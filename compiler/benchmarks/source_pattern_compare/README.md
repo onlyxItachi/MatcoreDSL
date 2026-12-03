@@ -126,7 +126,7 @@ children. Benchmark-owned payload and retained raw each ≤64 MiB; new products
 ## Acquisition and independent replay
 
 Use only a trusted clean checkout in isolated Python (no site or ambient import
-paths). Non-hosted synthetic tests run without issuing or timing native code:
+paths). Synthetic tests run without issuing or timing native code:
 
 ```sh
 python3 -I -S -B tests.py
