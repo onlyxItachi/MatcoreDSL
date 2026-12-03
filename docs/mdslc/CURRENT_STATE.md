@@ -1,11 +1,9 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: `08be6ad3e71650fd0dd54e930d24ccb1025b53a4`,
-normal merge of [PR #133](https://github.com/onlyxItachi/MatcoreDSL/pull/133).
-See the [SASS-gate integration record](agent-reports/issue116-integration-v1.md)
-and preceding [vector admission](agent-reports/vector-element-count-integration-v1.md).
-The latest source feature remains [PR #105](https://github.com/onlyxItachi/MatcoreDSL/pull/105);
-P5's executed producer/SDK remains frozen at `1ad7fe56b5fcb10efe37e523206228e9ef303f6a`.
+Latest canonical engineering checkpoint: `457148fbc7813fa3f89f9add203e96c4cbca3f27`,
+normal merge of [PR #135](https://github.com/onlyxItachi/MatcoreDSL/pull/135).
+See the [install-layout integration record](agent-reports/issue121-integration-v1.md)
+and preceding [SASS-gate checkpoint](agent-reports/issue116-integration-v1.md).
 
 ## Architecture
 
@@ -33,23 +31,21 @@ Legacy mutating GEMM and separate platform/Python lanes remain intact.
 
 ## Material change and evidence
 
-[#116](https://github.com/onlyxItachi/MatcoreDSL/issues/116) is fixed: the strict
-single-GEMM sm89 object test reads instruction opcode/modifier fields, including
-immediate-FMA spellings missed by the previous scan. Six CPU-only test methods,
-retained genuine disassembly and independent adversarial checks support this
-bounded gate repair. All 26 exact-head hosted jobs passed; ten applicable Linux
-suites ran the new test. This is not a complete SASS decoder or new GPU execution.
+[#121](https://github.com/onlyxItachi/MatcoreDSL/issues/121) is fixed: installed
+Runtime include paths and the planner's relative loader path now follow actual
+GNU install directories. Default/nested relocated consumer and C17 packages ran
+on Linux and Windows. Independent source review and all 26 final-head hosted
+jobs passed; Windows' custom test did not replace the frozen default ZIP.
+This is packaging qualification, not new execution authority or an ABI change.
 
-The preceding [P7 result](../performance/cpu/source-pattern-p7-2026-12-03.md)
+The [P7 result](../performance/cpu/source-pattern-p7-2026-12-03.md)
 qualified 65.4–66.6% lower whole-call latency for peeled versus old 5x3 on one
 strict 33/35/37 workload/host. It is not isolated peeling causality or a general
 ranking. Its measured SDK remains `344c254e98ab4b36744c262320c68857b2d5041f`.
 
-[P5](../performance/cpu/source-pattern-p5-2026-11-10.md) is complete but
-`INCONCLUSIVE_TIMING`: all 18 ratios null, 78/270 measured aggregates rejected
-solely for nonzero involuntary switches, 0/15 pairs qualified. No win/loss ratio
-or clock defect follows. P1 remains globally inconclusive with its one bounded
-2.45145x old-5x3 loss unchanged; neither campaign is reclassified or repeated.
+[P5](../performance/cpu/source-pattern-p5-2026-11-10.md) and P1 remain globally
+inconclusive; their negative results, source identities and raw evidence are
+unchanged. No parity, default-dispatch or general performance policy follows.
 
 ## Unsupported or unproven
 
@@ -66,8 +62,8 @@ Experimental API/ABI is not frozen. Issue #15 remains partial/open; #20 design-o
 
 ## Exactly one next boundary
 
-**[Issue #121: effective install-layout qualification](https://github.com/onlyxItachi/MatcoreDSL/issues/121).**
-Make relocated consumers and the C17 probe follow the actual configured GNU
-install directories, retaining source/build identity and private scratch safety.
-Qualify default and nested layouts on Linux and Windows without changing public
-ABI, defaults, execution semantics or artifact-publication policy.
+**[Issue #114: explicit GPU block-index bounds](https://github.com/onlyxItachi/MatcoreDSL/issues/114).**
+Qualify rejection of recipe-external inherent bounds in the exact outlined GEMM
+classifier. Generic MLIR verification and a discardable-attribute sweep do not
+establish that contract. Preserve issued products; no kernel, target, schedule,
+numerical permission or runtime-authority change.

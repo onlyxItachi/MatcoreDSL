@@ -546,6 +546,35 @@ jobs:
           "MDSLC_WINDOWS_ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Get-FileHash -Algorithm SHA256 $zip
 
+      # Default ZIP, checked binaries and receipts are already frozen. Only
+      # the producer build is reused; installed tests use new owned run roots.
+      - name: Validate non-default relocated Windows install layout
+        shell: pwsh
+        run: |
+          $build = $env:MDSLC_WINDOWS_RELEASE_BUILD
+          cmake -S compiler -B $build `
+            -DCMAKE_INSTALL_BINDIR:STRING=libexec/matcore `
+            -DCMAKE_INSTALL_INCLUDEDIR:STRING=sdk/include `
+            -DCMAKE_INSTALL_LIBDIR:STRING=vendor/libs `
+            -DCMAKE_INSTALL_DATADIR:STRING=assets/data
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $layout = Get-Content (Join-Path $build "mdslc-installed-test-layout.txt") -Encoding utf8
+          if (($layout -join ";") -cne "bindir=libexec/matcore;includedir=sdk/include;libdir=vendor/libs;datadir=assets/data") {
+            throw "Custom installed tests do not have the requested producer layout"
+          }
+          cmake --build $build --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $junit = Join-Path $env:RUNNER_TEMP "mdslc-windows-layout-ctest.xml"
+          ctest --test-dir $build -R "^(consumer\.installed|package\.installed_c17_abi)$" `
+            --no-tests=error --output-on-failure --output-junit $junit -j1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cases = @(([xml](Get-Content -Raw $junit)).testsuite.testcase)
+          if ((($cases.name | Sort-Object) -join ";") -cne "consumer.installed;package.installed_c17_abi" -or
+              @($cases | Where-Object { $_.status -ne "run" }).Count -ne 0) {
+            throw "Expected both custom-layout installed tests to execute"
+          }
+          "MDSLC_WINDOWS_LAYOUT_JUNIT=$junit" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Upload Windows x64 distribution candidate
         uses: actions/upload-artifact@v4
         with:
@@ -556,5 +585,6 @@ jobs:
             ${{ env.MDSLC_WINDOWS_CONSUMER_REPORT }}
             ${{ env.MDSLC_WINDOWS_RELEASE_CTEST_JUNIT }}
             ${{ env.MDSLC_WINDOWS_DEBUG_CTEST_JUNIT }}
+            ${{ env.MDSLC_WINDOWS_LAYOUT_JUNIT }}
           if-no-files-found: error
           retention-days: 14

@@ -2,7 +2,18 @@ cmake_minimum_required(VERSION 3.24)
 
 project(MatcoreDSLInstalledConsumer LANGUAGES CXX)
 
-find_package(MatcoreDSL 0.1 CONFIG REQUIRED)
+if(DEFINED MATCOREDSL_EXPECT_CONFIG)
+  # In package validation only, do not discover an unrelated SDK through
+  # an inherited prefix, registry or system directory.
+  find_package(MatcoreDSL 0.1 CONFIG REQUIRED PATHS "${CMAKE_PREFIX_PATH}" NO_DEFAULT_PATH)
+  file(REAL_PATH "${MatcoreDSL_CONFIG}" found_config)
+  file(REAL_PATH "${MATCOREDSL_EXPECT_CONFIG}" expected_config)
+  if(NOT found_config STREQUAL expected_config)
+    message(FATAL_ERROR "expected relocated ${expected_config}; found ${found_config}")
+  endif()
+else()
+  find_package(MatcoreDSL 0.1 CONFIG REQUIRED)
+endif()
 
 set(MATCOREDSL_CONSUMER_SEMANTIC_PIPELINE "" CACHE STRING
     "Optional semantic-pipeline override for package validation")

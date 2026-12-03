@@ -7,14 +7,17 @@ target_link_libraries(matcore-plan PRIVATE
   MatcoreDSL::Runtime
 )
 set_property(TARGET matcore-plan PROPERTY EXPORT_NAME PlanInspector)
-if(APPLE)
+if(UNIX)
+  # The inspector links the public C ABI; BINDIR need not be one component.
+  file(RELATIVE_PATH matcore_plan_to_runtime
+    "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
+  if(APPLE)
+    set(matcore_plan_origin "@loader_path")
+  else()
+    set(matcore_plan_origin "\$ORIGIN")
+  endif()
   set_property(TARGET matcore-plan PROPERTY INSTALL_RPATH
-    "@loader_path/../${CMAKE_INSTALL_LIBDIR}")
-elseif(UNIX)
-  # The installed inspector authenticates runtime ISA evidence through the
-  # public C ABI. Keep that dependency prefix-relative after relocation.
-  set_property(TARGET matcore-plan PROPERTY INSTALL_RPATH
-    "\$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+    "${matcore_plan_origin}/${matcore_plan_to_runtime}")
 endif()
 
 if(BUILD_TESTING)
