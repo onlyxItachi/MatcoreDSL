@@ -135,12 +135,12 @@ int main() {
       "int x = missing_first;\n" + deprecatedUse + "int y = missing_second;\n",
       "not-the-input.mdsl");
   const auto &diagnostics = badSyntax.error;
-  const auto first = diagnostics.find(
+  const auto firstError = diagnostics.find(
       "/__mdsl_private__/input.cpp:1:9: error: use of undeclared identifier 'missing_first'");
-  const auto second = diagnostics.find(
+  const auto secondError = diagnostics.find(
       "/__mdsl_private__/input.cpp:4:9: error: use of undeclared identifier 'missing_second'");
-  check(!badSyntax.syntax_valid && !badSyntax && first < second &&
-        second != std::string::npos && diagnostics.find("not-the-input.mdsl") == std::string::npos &&
+  check(!badSyntax.syntax_valid && !badSyntax && firstError < secondError &&
+        secondError != std::string::npos && diagnostics.find("not-the-input.mdsl") == std::string::npos &&
         diagnostics.find("warning:") == std::string::npos &&
         diagnostics.find("note:") == std::string::npos,
         "ordered physical errors without an unrelated warning group: " + diagnostics);
