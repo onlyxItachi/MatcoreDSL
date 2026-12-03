@@ -1,8 +1,9 @@
-# P7 independent review: proposal and synthetic gates
+# P7 independent review
 
 This report concerns [Issue #129](https://github.com/onlyxItachi/MatcoreDSL/issues/129),
 after the P6 canonical merge `25fb987aa413ab245fda58222214b6d931b7ac1b`.
-It does **not** report a P7 native execution, measurement or result.
+The design and synthetic review below preceded the separate untimed physical
+preparation review at the end. Neither is a P7 latency comparison.
 
 ## What the design can answer
 
@@ -130,3 +131,96 @@ verify the catalog, identity and chronological joins, and reconstruct the
 entire disposition from raw observations separately from the collector. A
 qualified outcome would still not isolate peeling, establish an optimizer
 rule, reclassify P1/P5 or qualify a second target.
+
+## Actual preparation: seven issued products, no P7 measurement
+
+**Accepted.** The root operator completed one untimed preparation using the
+frozen harness `7318371798e115114ac113fe00bca36cef9e14e6` and retained
+344c254 SDK. This review used independent stdlib code reading original files
+and ELF tables, with no campaign estimator/ELF/verifier imports and no
+generated binary, compiler, or new preparation subprocess. The capsule is
+`/var/tmp/mdslc-p7-compare.veyht1IL/prepared-v1`; record and seal SHA-256:
+
+- `194a173e026b91b9ee5b33afaae29bfacf63d16915f32fc48c7722462fb2ff34`
+- `4771e203a6616c4044e29dc3a15e76ad1038924b8dd0588c5143dd66dc0e7177`
+
+I rehashed all 310 catalogued files (record and seal are additional), 82
+distinct single-link owned source/product files, 72 tool/loaded-file pins,
+21 harness inputs and the 23-entry historical SDK inventory. The recorded
+historical commit/tree and fixture Git blobs, seven tool dependency closures
+and producer/build-log digests rejoined the retained P6 originals. The
+76 unique-PID commands were ordered within their own/common deadlines; all
+used the specified argv/cwd/environment, had zero exit/empty stderr, and
+qualified numerical children were pinned to CPU2. There was no measurement
+or endpoint sleep invocation. Preparation took 60.035074555 s, 687,177 raw
+bytes and 1,695,488 product/input bytes; these do not measure peak RSS.
+
+All four timed source reads matched the frozen rendered source digest.
+Matched roots really did have equal same-root source contexts across kinds;
+the two physical roots had different contexts in this issuance. The table
+contains SHA-256 prefixes; full values are in the sealed record above.
+
+| Role | Source context | Binding | Executable | Actually requested private DSO |
+| --- | --- | --- | --- | --- |
+| O1 | 98ed5df1316 | 365bdaf9b6c | a1dbfb726a1 | 6a9ca01f32d |
+| O2 | 5d045125eab | 1d6f99084d4 | 6ebc0d1abf9 | 8ce3288d0e8 |
+| Q1 | 98ed5df1316 | 0bc4382aaf5 | 438f079fc23 | b7bb9f104f8 |
+| Q2 | 5d045125eab | 6dffe35592a | ed8fd6a2a69 | 05e755f6b68 |
+
+For every product I independently recomputed the old/peeled domain-separated
+binding over the actual manifest prefix, all eight stage hashes and DSO hash.
+All joined the correct physical output, source entry, request and loader
+dependencies. The four timed preflights' observed modules exactly matched
+the expected binary/own private DSO/canonical Runtime and recorded system
+libraries; the other three products' loader lists and successful control
+commands are not represented as during-execution mapping samples.
+Same-kind controls and timed products shared all issued stage bytes.
+Semantic, structured and bufferized stages agreed across kinds; the
+scheduled/LLVM/object implementations were appropriately different. Old
+LLVM had one strict mul/add body under dynamic K; peeled had two, with full
+width 3 and residue starting at `3*floor(N/3)`. The intended untiled K
+starts at zero, tests the dynamic K dimension and increments by one. No
+reassociation/contraction permissions were inferred from the integer inputs.
+
+Independent ELF64 decoding compared each complete ET_REL leaf/wrapper with
+the actual linked DSO functions: all non-relocation bytes agreed. Old's
+778/763-byte functions had five actual PLT32 calls to memset each; peeled's
+1,717/78-byte functions had five calls to memset and one wrapper-to-private-
+leaf call. Displacements were resolved to actual PLT/GOT/dynamic symbols
+or the intended local symbol; no relocation was treated as an unchecked hole.
+All seven actual LLVM/object products matched the retained known 5x3 stage
+bytes of their own kind. These are structural joins, not an assertion that
+an imported primitive can be executed.
+
+The four complete executable files differed but their entire host `.text`
+was byte-identical, SHA-256
+`2e8623b2cc25fd4f65c2a0bbf1d163bf9c12cf3f96b6caa054034bf8ad18257d`.
+For each executable the aggregate (2,224 bytes), Data::call (306), and wall
+helper (267) exactly matched the retained P6 host functions without masking
+a single byte. Every disassembly instruction's extent and all 127 direct
+call targets across the three functions rejoined the actual ELF. The clock
+ID immediate is 1, the resolved target clock_gettime. Result reservation is
+before the first wall call at 0x929b; Data::call enters p1_pipeline and the
+loop moves Results before the second wall call at 0x9329; owner-vector
+destruction is after it. This is not a claim about isolated leaf latency.
+
+All four preflights reported sizeof(Result)=80, 442 checks and the independent
+12 exact K35/139/140 witnesses, in sequence order:
+`[-20,-106,306,338; 301,14,85,-148; 303,11,79,-157]`. Both separately
+issued connected controls completed 68 cases / 111,292 checks, no failures.
+The peeled end-K control completed 792 cases / 196,420 checks, zero failures;
+728 full, 364 width-one, 364 width-two, 40 inapplicable-K observations. The
+timed N=37 cell itself exercises width one, not every tested end-K case.
+
+Thirteen counterfactuals on in-memory copies were rejected by the separate
+derivation: same-kind executable substitution, opposite-kind DSO, substituted
+source context, wrong source path/flag, wrong control object, jointly edited
+preflight receipt/count, wrong end-K tail count, and removed requested DSO
+from the loader output; plus changed non-relocation and PLT displacement bytes
+in one old and one peeled linked leaf. No original was modified. This does
+not authenticate an adversary able to fabricate the entire trusted capture.
+
+**Disposition:** this exact preparation clears the independent artifact,
+correctness and oracle gate for **one** collection, conditional on the root
+operator's remaining prerequisites and quiescent host checks. No timing has
+been inferred from preparation, and no source or runtime policy is qualified.
