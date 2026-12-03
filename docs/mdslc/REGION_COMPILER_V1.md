@@ -1,5 +1,11 @@
 # Experimental C++ region compiler
 
+Direction update (2026-12-03): the [owner pipeline decision](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md)
+permits a separately verified whole-region executable MLIR derivation. The
+untransformed witness and generated C++ orchestration described below are the
+currently qualified route, not a permanent ban on that new pipeline. No new
+pipeline flag or behavior is implemented by this documentation update.
+
 `mdslc-region` compiles an authenticated mathematical region inside ordinary
 C++ into a native host executable with checked CPU or optional staged GPU
 candidates. The current implementation supports dense

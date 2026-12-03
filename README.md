@@ -14,8 +14,17 @@ Start with the compact [current checkpoint](docs/mdslc/CURRENT_STATE.md), then t
 The [foundation evidence](docs/mdslc/CPU_FOUNDATION_CHECKPOINT_V1.md) distinguishes
 what was actually executed from inspection, compatibility and future work.
 
-The new route is opt-in, uses coherent Clang/LLVM/MLIR 21.1.8, and has no frozen
-source API or ABI. Whole-region transformation/fusion, automatic storage reuse,
+The [2026-12-03 owner direction](docs/mdslc/OWNER_COMPILER_PIPELINE_DIRECTION_V1.md)
+keeps mathematical semantics backend-independent and explicitly permits a
+separately derived, verified whole-region MLIR execution pipeline alongside the
+existing native/hybrid route. The immutable original witness remains protected.
+This is the next architectural direction, not a claim that the new pipeline or
+an alternative compiler integration is implemented. Performance is the objective;
+correctness is the acceptance gate.
+
+The currently implemented `mdslc-region` hybrid route is opt-in, uses coherent
+Clang/LLVM/MLIR 21.1.8, and has no frozen source API or ABI. General whole-region
+transformation/fusion, automatic storage reuse,
 device-resident intermediates, NPU/Metal execution and BLAS parity are not
 established. Compiler-issued isolated GEMM primitives traverse MLIR/LLVM;
 region orchestration is statically compiled from authenticated Matcore semantics.

@@ -10,6 +10,12 @@ not an executed correctness qualification or performance result.
 
 ## Current navigation and priority
 
+- The [2026-12-03 owner pipeline decision](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md)
+  is the current architectural direction: backend-independent MDSLC semantics,
+  immutable original witness, and a separately verified executable MLIR route.
+  Pipeline selection is not target selection. The next architectural increment
+  is its bounded two-GEMM experiment, not another general inspection-only phase.
+  Existing native/hybrid routes/defaults and pending qualified repairs remain.
 - [CURRENT_STATE.md](CURRENT_STATE.md) is authoritative for the canonical
   engineering checkpoint, supported envelope and exactly one immediate next
   boundary. The source connection is merged PR #105 at
@@ -46,10 +52,11 @@ through PR #128. P7 / #129, merged through PR #131, qualified one old/peeled 5x3
 comparison: the peeled route had 65.4–66.6% lower whole-call latency in all eight
 contrasts on one 33/35/37 workload/host. Neither defaults nor runtime policy changed.
 See the [P7 integration record](agent-reports/source-pattern-p7-integration-v1.md).
-The private representability guard in #120 is now merged through PR #132, with
-actual Debug and sanitizer coverage. The immediate bounded frontier is #116's
-strict sm89 qualification-checker repair, as recorded in CURRENT_STATE;
-broader timing needs its own gates.
+The private representability guard in #120 merged through PR #132; the #116
+strict sm89 checker repair subsequently merged through PR #133 and #121 install
+layout through PR #135. CURRENT_STATE records the live-audited checkpoint and
+the owner-directed architectural frontier. These repairs are not performance
+claims; broader timing needs its own gates.
 Do not rerun or reinterpret P1/P5, infer speed from code generation, or treat
 sleep-only stopwatch calibration as CPU-work sensitivity evidence.
 Do not infer Vulkan source/runtime execution, GPU timing work or concurrent

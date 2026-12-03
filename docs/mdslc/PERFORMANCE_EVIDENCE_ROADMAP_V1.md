@@ -1,5 +1,12 @@
 # Performance evidence roadmap v1
 
+Owner clarification (2026-12-03): **performance is the objective; correctness is
+the acceptance gate.** The [selectable-pipeline direction](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md)
+adds a bounded two-GEMM executable-MLIR comparison, followed by one measured
+optimization. Existing P1/P5/P6/P7 results remain historical, unchanged evidence;
+they do not qualify or predict the new route. Do not wait for every future
+operation or target before optimizing the selected workload.
+
 Direction update: 2026-11-10; evidence/status updated 2026-12-03.
 The owner explicitly selects performance after the
 chosen correctness boundary. Correctness remains mandatory for each measured
