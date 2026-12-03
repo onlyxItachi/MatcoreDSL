@@ -6,14 +6,12 @@ import sys
 import tempfile
 
 
-def refusal(source, phase, records):
-    output = source.with_suffix(".exe")
-    result = subprocess.run([sys.argv[1], str(source), "--region", "region", "-o", str(output)],
-                            cwd=source.parent, capture_output=True, text=True, check=False)
-    error = result.stderr
-    if (result.returncode != 1 or result.stdout or output.exists() or output.is_symlink()
-            or error.count(phase) != 1):
-        raise AssertionError(f"{source.name}: exit={result.returncode}, {result.stdout=}\n{error}")
+def check_diagnostics(status, stdout, error, phase, records):
+    # Compiler refusal is deliberately exit 1. A sanitizer finding must not
+    # become a successful negative test, even if its runtime also returns 1.
+    if (status != 1 or stdout or error.count(phase) != 1 or
+            re.search(r"AddressSanitizer|LeakSanitizer|UndefinedBehaviorSanitizer|runtime error:", error)):
+        raise AssertionError(f"unexpected refusal: {status=}, {stdout=}\n{error}")
     last = -1
     for record in records:
         at = error.find(record)
@@ -24,6 +22,31 @@ def refusal(source, phase, records):
     # check rendered location prefixes and snippet gutters, not arbitrary text.
     if re.search(r"presumed-\w+:[0-9]+:|^\s*[78][0-9]{3}\s*\|", error, re.MULTILINE):
         raise AssertionError(f"presumed source location in diagnostic:\n{error}")
+
+
+def refusal(source, phase, records):
+    output = source.with_suffix(".exe")
+    result = subprocess.run([sys.argv[1], str(source), "--region", "region", "-o", str(output)],
+                            cwd=source.parent, capture_output=True, text=True, check=False)
+    if output.exists() or output.is_symlink():
+        raise AssertionError(f"failed compilation published {output}\n{result.stderr}")
+    check_diagnostics(result.returncode, result.stdout, result.stderr, phase, records)
+
+
+# Falsify the exact validator without introducing a native memory defect.
+control = "validation failed: /physical.cpp:1:1: error: fixture\n"
+records = ["/physical.cpp:1:1: error: fixture"]
+check_diagnostics(1, "", control, "validation failed:", records)
+for status, suffix in [(86, ""), (1, "ERROR: AddressSanitizer: fixture"),
+                       (1, "ERROR: LeakSanitizer: fixture"),
+                       (1, "SUMMARY: UndefinedBehaviorSanitizer: fixture"),
+                       (1, "/fixture.cpp:2:3: runtime error: fixture")]:
+    try:
+        check_diagnostics(status, "", control + suffix, "validation failed:", records)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("sanitizer result accepted as a compiler refusal")
 
 
 with tempfile.TemporaryDirectory(prefix="mdslc-clang-diagnostics-") as directory:
