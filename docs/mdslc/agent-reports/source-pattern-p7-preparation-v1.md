@@ -103,17 +103,52 @@ multiply/add remain. The old ABI wrapper also contains an inlined body while
 the peeled wrapper calls its leaf. Thus a whole-call contrast does not isolate
 peeling from every downstream LLVM or call-layout consequence. Instruction
 presence is not a speedup measurement.
+Both leaves already carry the same justified fresh-output `noalias`; neither
+input acquires `noalias`, and public descriptors remain MAY-alias. This is not
+a new permission enabling the comparison.
 
-## Remaining pre-data and integration gates
+## Full regression and provenance refresh
 
-A serialized full retained-producer regression is running separately. Its
-build was reconfigured for current canonical test registrations; the original
-receipt-bound CMakeCache and installed SDK hashes remain unchanged and replay
-passed afterward. A dry-run proposed five matcore-bench provenance-refresh
-steps; none was executed. These remain344c-produced binaries, not a new P7
-compiler build. Original producer logs and all prior capsules remain intact.
+The serialized retained-producer run completed348 passes, one failure and zero
+skips out of349 in1290.87s. It is **not** reported as349/349. The only failure was
+`benchmark.cpu.native_blas_parity_runner_contract`: the retained benchmark
+executable was still stamped344c254 while its current runner required exact
+HEAD25fb987. That guard is correct. The test removed its own temporary manifest
+on failure; the diagnosis uses the retained traceback, actual embedded binary
+stamp, generated header, strict comparison in the runner and subsequent
+controlled resolution, not a claim to have read that absent manifest.
 
-Collection still requires completed regressions, a quiet observed host and the
-explicit review gate. The one collection then requires independent raw
-reconstruction and exact-head hosted qualification. No P7 performance result
-exists at this pre-data checkpoint.
+No benchmark/runtime/planner source differed between those revisions. The
+normal five-step provenance build refreshed benchmark.cpp, its static core and
+two benchmark executables to the clean25fb987 stamp. No provenance override,
+test relaxation, source edit, compiler rebuild or SDK installation occurred.
+The exact previously failing test passed1/1 in18.92s, followed by all12 affected
+benchmark/installation tests in85.27s, zero skips. The original full failure and
+separate rerun logs are retained; these are functional harness tests, not BLAS
+parity or P7 performance evidence.
+
+The installed original benchmark remains byte-identical at SHA-256
+`4a3f4e4b99ea2067a440f5cb8d4ff866a9de7383e1f19ccb00bf80528966fd43`.
+The newly refreshed build-only benchmark is
+`83650d17d5d3507c810a36dbf0d633de23dcc4180eaaa62540949eaf8439d201`.
+All source-compilation tools, the actual344c SDK, receipt-bound CMakeCache,
+producer logs and P6/P7 capsules remain unchanged; P7 preparation replay passed
+again after the refresh. Test registration was refreshed from canonical25fb;
+this is not a fresh P7 compiler build. Exact-head hosted qualification is still
+a separate integration requirement.
+
+Additional receipts under `/var/tmp/mdslc-p7-compare.veyht1IL`:
+
+| File | SHA-256 |
+|---|---|
+| ctest-producer-regressions.log | `7ad9dc9ca6b623f72e23739cbf9bbad45b45aeb820cc3b140e62047e4a7c93ea` |
+| ctest-producer-regressions.xml | `34a04d94b449029794bf74c4296908f7058fabbdf9f1f0d90b2848682d71f9c8` |
+| benchmark-provenance-refresh.log | `b658ba30b171edd128e130a9c34548420ce140bc32bc43a9a36792d81f0e3633` |
+| ctest-provenance-refreshed-narrow.log | `b9532d1031229ff23df98c3ead78e784a9bf401e8f90ced5a31e116b8ae838e6` |
+| ctest-provenance-refreshed-narrow.xml | `e690c477644e690cd9e98999c493367ebee61c7eae3bb7c2b4739c5fd658ca78` |
+| ctest-provenance-refreshed-regressions.log | `233660a1345746f0a738de3e8397d51cec5d3bf649f2e0f6e12462a741121d27` |
+| ctest-provenance-refreshed-regressions.xml | `fdbe1cff31ae648c0e71baed5ee5613121b5bf79bcf712150a192207fd27ee5c` |
+
+Collection still requires the final observed-host and explicit review gate.
+The one collection then needs independent raw reconstruction and exact-head
+hosted qualification. No P7 performance result exists at this pre-data checkpoint.
