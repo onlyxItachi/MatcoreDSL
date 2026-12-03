@@ -57,3 +57,38 @@ runtime search environment. The proposed Windows step keeps the original
 ZIP/reports and checks two actually executed custom-layout JUnit cases.
 No product build, install, GPU run or benchmark was launched by this reviewer.
 No remaining source blocker identified for proceeding to those gates.
+
+## Linux package evidence reviewed after execution
+
+**The default and nested Linux packages pass this qualification. Proceed to
+hosted testing; native Windows and final-head regression gates remain open.**
+The producer used `e38c972aefdffb97d7935adae45d28dc5a2d2f91`, tree
+`062285412a41adb278c52454d82548ff4e8d5c0d`. I inspected receipts and
+retained packages, not new executions. All eight SHA-256 digests in the
+external `linux-qualification-plan.md` matched the underlying files. The
+default build finished 9/9 actions; the nested build started with an estimate
+of 15 and finished 11/11. The focused JUnit contains three `run` tests, zero
+failures/disabled/skips: package ownership/layout, vector (388 checks), and
+CPU-only SASS (six tests). The package test's XML stdout is truncated; its
+source contains 32 methods, two explicitly native-Windows-only.
+
+| Actual relocated Linux payload | Default: bin/include/lib/share | Nested: libexec/matcore, sdk/include, vendor/libs, assets/data |
+| --- | --- | --- |
+| Consumer | `run-5czy683z` | `run-348dczfg` |
+| Strict C17 | `run-jp38kgia` | `run-mlp_9qg4` |
+
+The four distinct containers have the expected #110 marker owner, canonical
+container and common producer-build identity. Each has its recorded fresh
+child, a moved prefix with spaces and Unicode, and no remaining staging
+directory. Both consumer caches' actual `MatcoreDSL_DIR` and expected config
+file point to that child's own relocated `lib/cmake/MatcoreDSL` or
+`vendor/libs/cmake/MatcoreDSL`. Both consumer logs reach the final
+rebuild/no-op/semantic-capability PASS; both strict C17 logs reach the final
+compile/link/run PASS with all 15 public exports. Static `readelf -d` on
+**all four** installed planners shows `NEEDED libmatcore_runtime.so.0` and
+only `$ORIGIN/../lib` (default) or `$ORIGIN/../../vendor/libs` (nested) for
+RUNPATH. These are four direct payloads, not four additional JUnit cases or
+a full Linux regression pass. DATADIR was configured/validated; there is no
+Linux prerequisite-JSON payload. The existing two-iteration CLI smoke is not
+comparative performance evidence. None of these checks establishes Windows
+DLL/import-library placement, Windows loader behavior or ZIP contents.
