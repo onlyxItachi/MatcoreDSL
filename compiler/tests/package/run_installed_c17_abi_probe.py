@@ -11,6 +11,7 @@ import sys
 # Keep even rejected invocations read-only with respect to the source checkout.
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from installed_test_layout import InstallLayout, scratch_install_environment, without_runtime_overrides
 from installed_test_scratch import prepare_test_root
 
 
@@ -92,9 +93,10 @@ def main() -> int:
         owner="installed-c17-abi",
         repository=Path(__file__).resolve().parents[3],
     )
+    layout = InstallLayout.read(producer_build)
     is_windows = os.name == "nt"
-    prefix = test_root / "relocated strict C prefix"
-    prefix.mkdir(parents=True)
+    stage = test_root / "install-staging"
+    prefix = test_root / "relocated strict C prefix ünicode"
 
     run(
         [
@@ -102,17 +104,22 @@ def main() -> int:
             "--install",
             str(producer_build),
             "--prefix",
-            str(prefix),
-        ]
+            str(stage),
+        ],
+        environment=scratch_install_environment(),
     )
 
-    header = prefix / "include" / "matcore" / "runtime_c.h"
+    stage.rename(prefix)
+    bindir = prefix / layout.bindir
+    includedir = prefix / layout.includedir
+    libdir = prefix / layout.libdir
+    header = includedir / "matcore" / "runtime_c.h"
     runtime = (
-        prefix / "bin" / "matcore_runtime.dll"
+        bindir / "matcore_runtime.dll"
         if is_windows
-        else prefix / "lib" / "libmatcore_runtime.so"
+        else libdir / "libmatcore_runtime.so"
     )
-    import_library = prefix / "lib" / "matcore_runtime.lib"
+    import_library = libdir / "matcore_runtime.lib"
     if (
         not header.is_file()
         or not runtime.is_file()
@@ -142,7 +149,7 @@ def main() -> int:
                 "/std:c17",
                 "/W4",
                 "/WX",
-                f"/I{prefix / 'include'}",
+                f"/I{includedir}",
                 str(source),
                 str(import_library),
                 f"/Fe{executable}",
@@ -159,15 +166,15 @@ def main() -> int:
                 "-Wextra",
                 "-Werror",
                 "-I",
-                str(prefix / "include"),
+                str(includedir),
                 str(source),
                 "-L",
-                str(prefix / "lib"),
+                str(libdir),
                 "-lmatcore_runtime",
                 "-Xlinker",
                 "-rpath",
                 "-Xlinker",
-                str(prefix / "lib"),
+                str(libdir),
                 "-o",
                 str(executable),
             ]
@@ -180,14 +187,10 @@ def main() -> int:
             f"runtime export: {sorted(missing_dynamic_references)}"
         )
 
-    environment = os.environ.copy()
+    environment = without_runtime_overrides(os.environ.copy())
     if is_windows:
-        environment["PATH"] = str(prefix / "bin") + os.pathsep + environment.get("PATH", "")
-    else:
-        prior_library_path = environment.get("LD_LIBRARY_PATH")
-        environment["LD_LIBRARY_PATH"] = str(prefix / "lib")
-        if prior_library_path:
-            environment["LD_LIBRARY_PATH"] += os.pathsep + prior_library_path
+        environment["PATH"] = os.pathsep.join(filter(None, (str(bindir), environment.get("PATH"))))
+    # The ELF probe already links with the relocated runtime's explicit rpath.
     execution = run([str(executable)], capture=True, environment=environment)
     if execution.stdout.strip() != "installed strict C17 ABI probe: PASS":
         raise RuntimeError(

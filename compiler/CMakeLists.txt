@@ -709,6 +709,13 @@ if(BUILD_TESTING)
   )
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
+    # Both installed tests, including direct invocations, read this exact
+    # producer's effective destinations before running its install rules.
+    file(WRITE "${CMAKE_BINARY_DIR}/mdslc-installed-test-layout.txt"
+      "bindir=${CMAKE_INSTALL_BINDIR}\n"
+      "includedir=${CMAKE_INSTALL_INCLUDEDIR}\n"
+      "libdir=${CMAKE_INSTALL_LIBDIR}\n"
+      "datadir=${CMAKE_INSTALL_DATADIR}\n")
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       # Synthetic receipts and command mocks only: no compiler or timing run.
       add_test(NAME benchmark.source_pattern.runner
