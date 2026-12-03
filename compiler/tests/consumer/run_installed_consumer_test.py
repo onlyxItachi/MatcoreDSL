@@ -14,6 +14,7 @@ import sys
 # it has validated the requested scratch path.
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from installed_test_layout import InstallLayout, scratch_install_environment, without_runtime_overrides
 from installed_test_scratch import prepare_test_root
 
 
@@ -130,7 +131,7 @@ def windows_test_environment(prefix_bin: Path) -> dict[str, str]:
     a missing packaged frontend DLL cannot be satisfied accidentally.
     """
 
-    environment = os.environ.copy()
+    environment = without_runtime_overrides(os.environ.copy())
     llvm_root_text = environment.pop("LLVM_ROOT", "")
     llvm_root = Path(llvm_root_text).resolve() if llvm_root_text else None
 
@@ -332,6 +333,7 @@ def main() -> int:
         repository=repository,
         source_directories=(Path(args.source_dir),),
     )
+    layout = InstallLayout.read(producer_build)
     source = test_root / "source"
     build = test_root / "build"
     staging_prefix = test_root / "install-staging"
@@ -341,6 +343,8 @@ def main() -> int:
     # layer because CMake's compiler-driver rpath encoding cannot represent
     # such a path.
     prefix = test_root / "relocated" / "matcoredsl prefix ünicode"
+    bindir, includedir, libdir, datadir = (prefix / path for path in layout)
+    package_dir = libdir / "cmake" / "MatcoreDSL"
     shutil.copytree(Path(args.source_dir).resolve(), source)
 
     run([
@@ -349,54 +353,53 @@ def main() -> int:
         str(producer_build),
         "--prefix",
         str(staging_prefix),
-    ])
+    ], environment=scratch_install_environment())
     prefix.parent.mkdir(parents=True)
     shutil.move(staging_prefix, prefix)
     expected_install_files = [
-        prefix / "bin" / f"mdslc++{executable_suffix}",
-        prefix / "bin" / f"matcore-extract{executable_suffix}",
-        prefix / "bin" / f"matcore-plan{executable_suffix}",
-        prefix / "bin" / f"matcore-bench{executable_suffix}",
-        prefix / "include" / "matcore" / "mdsl.h",
-        prefix / "include" / "matcore" / "runtime_c.h",
-        prefix / "lib" / "cmake" / "MatcoreDSL" / "MatcoreDSLConfig.cmake",
-        prefix / "lib" / "cmake" / "MatcoreDSL" / "MatcoreDSLConfigVersion.cmake",
-        prefix / "lib" / "cmake" / "MatcoreDSL" / "MatcoreDSLTargets.cmake",
-        prefix / "lib" / "cmake" / "MatcoreDSL" / "MatcoreDSLCompile.cmake",
+        bindir / f"mdslc++{executable_suffix}",
+        bindir / f"matcore-extract{executable_suffix}",
+        bindir / f"matcore-plan{executable_suffix}",
+        bindir / f"matcore-bench{executable_suffix}",
+        includedir / "matcore" / "mdsl.h",
+        includedir / "matcore" / "runtime_c.h",
+        package_dir / "MatcoreDSLConfig.cmake",
+        package_dir / "MatcoreDSLConfigVersion.cmake",
+        package_dir / "MatcoreDSLTargets.cmake",
+        package_dir / "MatcoreDSLCompile.cmake",
     ]
     if matcore_mlir_available:
         expected_install_files.append(
-            prefix / "bin" / f"matcore-mlir{executable_suffix}"
+            bindir / f"matcore-mlir{executable_suffix}"
         )
-    elif (prefix / "bin" / f"matcore-mlir{executable_suffix}").exists():
+    elif (bindir / f"matcore-mlir{executable_suffix}").exists():
         raise RuntimeError(
             "MLIR-disabled package installed an unadvertised matcore-mlir tool"
         )
     if is_windows:
         expected_install_files.extend(
             [
-                prefix / "bin" / "matcore_runtime.dll",
-                prefix / "lib" / "matcore_runtime.lib",
-                prefix
-                / "share"
+                bindir / "matcore_runtime.dll",
+                libdir / "matcore_runtime.lib",
+                datadir
                 / "MatcoreDSL"
                 / "MatcoreDSLWindowsRuntimePrerequisites.json",
             ]
         )
     else:
-        expected_install_files.append(prefix / "lib" / "libmatcore_runtime.so")
+        expected_install_files.append(libdir / "libmatcore_runtime.so")
     missing = [path for path in expected_install_files if not path.exists()]
     if missing:
         raise RuntimeError(f"installed package is incomplete: {missing}")
 
     source_public_header = repository / "compiler" / "include" / "matcore" / "mdsl.h"
-    driver = prefix / "bin" / f"mdslc++{executable_suffix}"
-    extractor = prefix / "bin" / f"matcore-extract{executable_suffix}"
-    planner = prefix / "bin" / f"matcore-plan{executable_suffix}"
-    benchmark = prefix / "bin" / f"matcore-bench{executable_suffix}"
-    mlir_tool = prefix / "bin" / f"matcore-mlir{executable_suffix}"
-    installed_environment = os.environ.copy()
-    build_environment = os.environ.copy()
+    driver = bindir / f"mdslc++{executable_suffix}"
+    extractor = bindir / f"matcore-extract{executable_suffix}"
+    planner = bindir / f"matcore-plan{executable_suffix}"
+    benchmark = bindir / f"matcore-bench{executable_suffix}"
+    mlir_tool = bindir / f"matcore-mlir{executable_suffix}"
+    installed_environment = without_runtime_overrides(os.environ.copy())
+    build_environment = installed_environment.copy()
     # Preserve the caller-visible driver basename.  On Unix, clang++ is often
     # a symlink to the clang binary and Clang selects C++ link semantics from
     # argv[0]; resolving that final symlink turns a valid C++ driver into the C
@@ -411,8 +414,7 @@ def main() -> int:
             )
 
         prerequisite_manifest_path = (
-            prefix
-            / "share"
+            datadir
             / "MatcoreDSL"
             / "MatcoreDSLWindowsRuntimePrerequisites.json"
         )
@@ -441,13 +443,13 @@ def main() -> int:
         # frontend DLL can be borrowed from the compiler or inherited PATH.
         windows_import_report = validate_recursive_windows_imports(
             llvm_readobj,
-            prefix / "bin",
+            bindir,
             [
                 driver,
                 extractor,
                 planner,
                 benchmark,
-                prefix / "bin" / "matcore_runtime.dll",
+                bindir / "matcore_runtime.dll",
             ],
         )
         windows_import_report["declared_runtime_prerequisites"] = (
@@ -456,7 +458,7 @@ def main() -> int:
         test_compiler = stage_windows_compiler(
             Path(args.cxx_compiler).resolve(), llvm_readobj, test_root
         )
-        installed_environment = windows_test_environment(prefix / "bin")
+        installed_environment = windows_test_environment(bindir)
         build_environment = installed_environment.copy()
         build_environment["PATH"] = (
             str(test_compiler.parent)
@@ -627,10 +629,14 @@ def main() -> int:
         "-G",
         "Ninja",
         f"-DCMAKE_PREFIX_PATH={prefix}",
+        f"-DMATCOREDSL_EXPECT_CONFIG:FILEPATH={package_dir / 'MatcoreDSLConfig.cmake'}",
         f"-DCMAKE_CXX_COMPILER={test_compiler}",
         f"-DMATCOREDSL_EXPECT_MATCORE_MLIR_AVAILABLE={args.matcore_mlir_available}",
         f"-DMATCOREDSL_EXPECT_DEFAULT_SEMANTIC_PIPELINE={args.default_semantic_pipeline}",
     ]
+    if layout.libdir != Path("lib"):
+        # A vendor LIBDIR need not be on CMake's prefix-search table.
+        configure_command.append(f"-DMatcoreDSL_DIR:PATH={package_dir}")
     if is_windows:
         # This test validates the redistributable Release package and rejects
         # every Debug CRT import.  Ninja has no portable implicit default
@@ -682,7 +688,7 @@ def main() -> int:
     if is_windows:
         assert windows_import_report is not None
         executable_import_report = validate_recursive_windows_imports(
-            llvm_readobj, prefix / "bin", [executable]
+            llvm_readobj, bindir, [executable]
         )
         windows_import_report["consumer"] = executable_import_report
         report_path = (
@@ -722,7 +728,7 @@ def main() -> int:
     for expected_dependency in (
         source / "consumer.mdsl",
         source / "consumer_value.h",
-        prefix / "include" / "matcore" / "runtime_c.h",
+        includedir / "matcore" / "runtime_c.h",
     ):
         if not depfile_mentions_path(depfile_text, expected_dependency):
             raise RuntimeError(
@@ -822,8 +828,12 @@ def main() -> int:
             f"{header_rebuilt_run.stdout}"
         )
 
-    installed_runtime_header = prefix / "include" / "matcore" / "runtime_c.h"
+    installed_runtime_header = includedir / "matcore" / "runtime_c.h"
     artifact_before_runtime_header = artifacts[0].stat().st_mtime_ns
+    if (not is_beneath(installed_runtime_header, prefix)
+            or installed_runtime_header.is_symlink()
+            or installed_runtime_header.stat().st_nlink != 1):
+        raise RuntimeError(f"installed header is not a private scratch file: {installed_runtime_header}")
     installed_runtime_header.write_text(
         installed_runtime_header.read_text(encoding="utf-8")
         + "\n/* installed depfile rebuild probe */\n",
@@ -911,7 +921,6 @@ def main() -> int:
         str(Path(args.producer_build_dir).resolve()),
         str(staging_prefix),
     }
-    package_dir = prefix / "lib" / "cmake" / "MatcoreDSL"
     for package_file in package_dir.glob("*.cmake"):
         contents = package_file.read_text(encoding="utf-8")
         for path in forbidden:
