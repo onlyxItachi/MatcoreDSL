@@ -86,15 +86,15 @@ missing job was counted. Evidence receipt `pr135-hosted-ci-independent.md` SHA-2
 | Hygiene | [47027302687](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/47027302687) | [47027230813](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/47027230813) |
 
 Actual PR/push scopes: MLIR-off/BLAS-off each 90 passes + one skip /91;
-MLIR-off/BLAS-required 92/92 and 91+1/92. MLIR-on/BLAS-required each359/359;
-vector Release each isolated1/1 + full360/360; Debug each358/358; sanitizer
-selections each236/1/2/44/4; TSan each4/4. Row-contiguous PR338+19/357,
-push357/357; parameterized-output PR355/355, push336+19/355. All three single
-skips are packed AVX-512; the19-skip groups comprise that runtime,13strict-ISA
-and5output-pattern cases. These are skips, not hardware passes. ARM scalar and
-output-tiled each130/130+44/44+4/4, row-contiguous132/132+44/44+4/4. No other
+MLIR-off/BLAS-required 92/92 and 91+1/92. MLIR-on/BLAS-required each 359/359;
+vector Release each isolated 1/1 + full 360/360; Debug each 358/358; sanitizer
+selections each 236/1/2/44/4; TSan each 4/4. Row-contiguous PR 338+19/357,
+push 357/357; parameterized-output PR 355/355, push 336+19/355. All three single
+skips are packed AVX-512; the 19-skip groups comprise that runtime, 13 strict-ISA
+and five output-pattern cases. These are skips, not hardware passes. ARM scalar
+and output-tiled each 130/130+44/44+4/4, row-contiguous 132/132+44/44+4/4. No other
 CTest skips; legacy SM90 subcases were unavailable, not new device evidence.
-All14 Linux full suites executed both installed tests; all ten applicable
+All 14 Linux full suites executed both installed tests; all ten applicable
 region-enabled suites ran SASS. Prebuilt upstream MLIR was not re-instrumented.
 
 Fifteen PR logs checked out `fc3b78dfa8bf768a641a6351fea8c48a11e87896`;
