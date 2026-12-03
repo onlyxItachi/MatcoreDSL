@@ -160,7 +160,7 @@ mdslc_target_enable_debug_optimization(matcore_runtime)
 target_include_directories(matcore_runtime
   PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../include>"
-    "$<INSTALL_INTERFACE:include>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 set_target_properties(matcore_runtime PROPERTIES
   CXX_VISIBILITY_PRESET hidden

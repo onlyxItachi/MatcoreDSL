@@ -13,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path, PureWindowsPath
+import re
 import shutil
 import stat
 import subprocess
@@ -27,6 +28,7 @@ sys.dont_write_bytecode = True
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS))
 import installed_test_scratch as scratch
+from installed_test_layout import InstallLayout, reserved_windows_component, without_runtime_overrides
 
 
 RUNNERS = {
@@ -80,6 +82,9 @@ class InstalledTestRootSafety(unittest.TestCase):
         (self.build / "cmake_install.cmake").write_text(
             f'message(FATAL_ERROR "{INSTALL_BOUNDARY}")\n', encoding="utf-8"
         )
+        self.record = self.build / "mdslc-installed-test-layout.txt"
+        self.record.write_text("bindir=bin\nincludedir=include\nlibdir=lib\ndatadir=share\n",
+                               encoding="utf-8")
 
     def registered(self, owner: str) -> Path:
         return self.build / "tests" / owner
@@ -104,6 +109,7 @@ class InstalledTestRootSafety(unittest.TestCase):
         runner = tests / original.relative_to(TESTS)
         runner.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(TESTS / "installed_test_scratch.py", tests / "installed_test_scratch.py")
+        shutil.copyfile(TESTS / "installed_test_layout.py", tests / "installed_test_layout.py")
         shutil.copyfile(original, runner)
         return runner
 
@@ -149,6 +155,81 @@ class InstalledTestRootSafety(unittest.TestCase):
             if os.name == "nt" and getattr(error, "winerror", None) == 1314:
                 self.skipTest("Windows token cannot create symlinks; junctions tested separately")
             raise
+
+    def test_effective_relative_layout(self) -> None:
+        self.record.write_text("bindir=libexec/matcore\nincludedir=sdk/include\n"
+                               "libdir=vendor/libs\ndatadir=assets/données communes\n",
+                               encoding="utf-8")
+        self.assertEqual(InstallLayout.read(self.build), tuple(map(Path, (
+            "libexec/matcore", "sdk/include", "vendor/libs", "assets/données communes",
+        ))))
+        for owner in RUNNERS:
+            with self.subTest(owner=owner):
+                result = self.cli(owner, self.registered(owner))
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(INSTALL_BOUNDARY, result.stdout)
+
+    def test_unsafe_or_incomplete_layout_refused_before_install(self) -> None:
+        original = self.record.read_text(encoding="utf-8")
+        for field in ("bindir", "includedir", "libdir", "datadir"):
+            for path in ("/absolute", "a/../b", "C:relative", "C:/absolute",
+                         "//server/share", r"\rooted", r"a\..\b"):
+                with self.subTest(field=field, path=path):
+                    self.record.write_text(re.sub(rf"^{field}=.*", lambda _: f"{field}={path}",
+                                                  original, flags=re.MULTILINE), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "unsafe producer install layout"):
+                        InstallLayout.read(self.build)
+        outside = self.root / "external sentinel"
+        outside.write_bytes(b"untouched")
+        for payload in (original.replace("libdir=lib", "libdir=../outside"),
+                        original.replace("datadir=share\n", "")):
+            self.record.write_text(payload, encoding="utf-8")
+            for owner in RUNNERS:
+                with self.subTest(owner=owner):
+                    result = self.cli(owner, self.registered(owner))
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("install layout", result.stdout)
+                    self.assertNotIn(INSTALL_BOUNDARY, result.stdout)
+                    self.assertEqual(outside.read_bytes(), b"untouched")
+
+    def test_reserved_windows_components_on_every_host(self) -> None:
+        for part in ("bin", "libexec", "matcore", "sdk", "include", "vendor", "libs",
+                     "assets", "data", "données communes", "control", "LPT20"):
+            with self.subTest(part=part):
+                self.assertFalse(reserved_windows_component(part))
+        for part in ("CON", "nul.txt", "COM1.log", "LPT³", "a:b", "stream:data",
+                     "ends.", "ends ", "wild*", "a?b", "a\tb"):
+            with self.subTest(part=part):
+                self.assertTrue(reserved_windows_component(part))
+
+    def test_foreign_runtime_is_not_a_loader_fallback(self) -> None:
+        provider, other = self.root / "provider", self.root / "other-sdk"
+        provider.mkdir()
+        other.mkdir()
+        windows = os.name == "nt"
+        key = "PATH" if windows else "LD_LIBRARY_PATH"
+        (other / ("matcore_runtime.dll" if windows else "libmatcore_runtime.so.0")).touch()
+        env = {key: os.pathsep.join(map(str, (other, provider))), "LD_PRELOAD": "foreign"}
+        self.assertEqual(without_runtime_overrides(env), {key: str(provider)})
+
+    def test_scratch_install_does_not_inherit_staging_or_symlink_mode(self) -> None:
+        # Observe the real runners' install-child environments, not just the
+        # helper's returned dict. The script never installs a package.
+        (self.build / "cmake_install.cmake").write_text(
+            'if(DEFINED ENV{DESTDIR} OR DEFINED ENV{CMAKE_INSTALL_MODE} OR '
+            'NOT "$ENV{PKG_CONFIG_PATH}" STREQUAL "synthetic-provider")\n'
+            '  message(FATAL_ERROR "incorrect install-child environment")\nendif()\n'
+            f'message(FATAL_ERROR "{INSTALL_BOUNDARY}")\n', encoding="utf-8"
+        )
+        with mock.patch.dict(os.environ, DESTDIR=str(self.repository),
+                             CMAKE_INSTALL_MODE="ABS_SYMLINK", PKG_CONFIG_PATH="synthetic-provider"):
+            for owner in RUNNERS:
+                with self.subTest(owner=owner):
+                    result = self.cli(owner, self.registered(owner))
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn(INSTALL_BOUNDARY, result.stdout)
+            self.assertEqual(os.environ["DESTDIR"], str(self.repository))
+            self.assertEqual(os.environ["CMAKE_INSTALL_MODE"], "ABS_SYMLINK")
 
     def test_cli_first_and_repeated_runs_registered_and_external(self) -> None:
         for owner in RUNNERS:
