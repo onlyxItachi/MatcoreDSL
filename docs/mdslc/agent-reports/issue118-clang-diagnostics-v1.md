@@ -91,3 +91,27 @@ Independent review receipt: `d660dd681921d1693a1aab1f16e8229165d0f7651d30d56565d
 Broader regression, installed-source behavior, hosted Debug/sanitizer scopes and
 final dependency integration remain required. No new target, source operation,
 runtime behavior, GPU execution or performance claim follows from this repair.
+
+## Completed local broader regression
+
+At clean, frozen `bee0a13b05aa552fa7dff8d274c59ca10dd74998`, root refreshed
+the configure-time source bindings and completed a normal nineteen-action build.
+Release CTest ran serially with DEBUGINFOD_URLS empty for local symbolization:
+**355/355 selected cases passed, zero failures/disabled/skips**, 1283.04 seconds.
+Root parsed all 355 unique JUnit entries and their actual run status. Both
+source-inaccessible package payloads, new diagnostics, native admission and GPU
+issuer tests ran. No source or build mutation occurred during the selection.
+
+The only exclusions were the historical unmarked `consumer.installed` and
+`package.installed_c17_abi` scratch roots. Those directories were not adopted,
+moved or deleted. This is not an unfiltered 357/357 claim or a replacement for
+fresh installed consumer/C17 qualification in the final-head hosted suites.
+Prior #121 direct package results retain their own source identity. P6/P7 SDKs
+and timing evidence remain untouched; benchmark-harness tests are not a new
+comparative measurement campaign.
+
+Full log/XML SHA-256:
+`4bcf8f4dccfcb894ef2f9ca0d3db13feaa16e24e218401cc1c12facc5a4534e7` /
+`03b7325e3a2908ef5273de338a426d2e67dfb7f73a86afb900e5bcf524634adb`.
+Final-head hosted Debug/ASan qualification, dependency integration and independent
+receipt reconciliation remain gates; the Release result does not imply them.
