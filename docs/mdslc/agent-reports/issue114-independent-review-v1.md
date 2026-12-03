@@ -11,3 +11,27 @@ Reviewed `93d88beaa8475081ac77fa81d2db341842d65cb5`, stacked on `f7c483370d3f71b
 **Disposition:** no blocker for full regression and exact-head hosted qualification. No new performance or hardware qualification, public/imported IR authority, new schedule or source-feature claim. Review did not approve/merge a PR. Pre-fix/fixed witness log SHAs: `e8677501fc1486f375236480fb65f16378e317b1350f0b77ca5bc5b3b2d2a6b4` / `1900c1affe77362e86f4ce58cad4a158ea0ab48380fde21d91ca8f1611b79b78`.
 
 Later full-regression status (not a revision of the focused results): the partial 354-selected log records two package tests, `package.experimental_regions.closed_source_inaccessible` and `package.installed_source_inaccessible`, refusing a configure-time source-commit binding to `f7c48337…` rather than actual `93d88bea…` before reaching their payloads. I independently read the original failure strings and corroborated the stale SHA in the producer's `CTestTestfile.cmake`. The run was still in progress. This is an **open local qualification gap**; retain both failures and their eventual precise reconciliation, and do not claim a clean 354/354.
+
+## Second independent review after local resolution
+
+The separate `diagnostics118_design62` lane (`gpt-6.2-astra`, `ultra`) reviewed
+`5a0baf466a70dc7e9f35aacf11c565d3761108f9` without a compiler/device/test rerun
+or repository mutation. This does not substitute for or rewrite the review above.
+It confirmed the same compiler subtree `5f4c121fea1c11a7cb117f761fa4f43855c33332`
+at 93d88be, 3b55c96 and 5a0baf4, with unchanged workflow across those heads.
+All ten receipt hashes printed in the author report, all 28 product hashes and
+all 14 before/after byte comparisons independently matched. The eight old accepts,
+eight new refusals and 61 passing checks match the exact intended obligations.
+
+The completed full XML records 354 cases/three failures/zero skips: two actual
+f7c483-to-93d88be binding refusals, plus the incomplete 60.11-second sanitizer
+diagnostic. Separate refreshed five-test XML includes both actual package
+payloads, with experimental producer 3b55c96, and zero failures/skips; the separate
+vector gate reports 388 checks. Default and offline sanitizer replays are distinct
+results, neither a clean354/354 nor proof of the original timeout's network cause.
+The unchanged harness requires overflow and generated-name substrings, not a
+structural stack-frame parser. Author wording was narrowed accordingly.
+
+**Second-review disposition:** no local blocker to exact integrated-head hosted
+qualification. Debug/ASan issuer-only registration and verbose execution remain
+required; source tree identity alone does not qualify that future head or merge.

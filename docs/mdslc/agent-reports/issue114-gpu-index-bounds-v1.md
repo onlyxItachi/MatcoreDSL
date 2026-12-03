@@ -90,12 +90,13 @@ the normal build updated benchmark provenance but not those registrations.
 Reconfigure the final clean source and rerun both; do not bypass the binding.
 
 The third failure was the unchanged `2_2.asan_full_oob` control: its intended
-heap-overflow diagnostic began but lacked the required generated function frame
+heap-overflow diagnostic began but lacked the required generated-function-name text
 before the existing 60-second timeout. A same-environment traced replay passed
 in 21.26 seconds and showed llvm-symbolizer making external debug-information
 connections. All seven full-tile controls then passed with only DEBUGINFOD_URLS
 emptied (0.75 seconds total, no network connections in the trace), preserving
-the overflow, generated-frame and timeout requirements. The original stall's
+the overflow, generated-name and timeout requirements. These are string checks,
+not a structural stack-frame parser. The original stall's
 network cause is inferred, not directly traced. The original failure remains;
 no sanitizer assertion, product behavior or test harness was weakened. These
 diagnostic runtimes are not kernel performance measurements.
