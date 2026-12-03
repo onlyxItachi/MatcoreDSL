@@ -9,8 +9,10 @@ import tempfile
 def check_diagnostics(status, stdout, error, phase, records):
     # Compiler refusal is deliberately exit 1. A sanitizer finding must not
     # become a successful negative test, even if its runtime also returns 1.
-    if (status != 1 or stdout or error.count(phase) != 1 or
-            re.search(r"AddressSanitizer|LeakSanitizer|UndefinedBehaviorSanitizer|runtime error:", error)):
+    report = (r"(?m)^(?:==[0-9]+==)?[ \t]*(?:(?:ERROR|SUMMARY):[ \t]*)?"
+              r"(?:AddressSanitizer|LeakSanitizer|UndefinedBehaviorSanitizer):"
+              r"|^.*:[0-9]+:[0-9]+: runtime error:")
+    if status != 1 or stdout or error.count(phase) != 1 or re.search(report, error):
         raise AssertionError(f"unexpected refusal: {status=}, {stdout=}\n{error}")
     last = -1
     for record in records:
@@ -37,7 +39,13 @@ def refusal(source, phase, records):
 control = "validation failed: /physical.cpp:1:1: error: fixture\n"
 records = ["/physical.cpp:1:1: error: fixture"]
 check_diagnostics(1, "", control, "validation failed:", records)
+# A real physical path can contain sanitizer names without being a report.
+path_record = "/tmp/AddressSanitizer-build/physical.cpp:1:1: error: fixture"
+check_diagnostics(1, "", "validation failed: " + path_record + "\n",
+                  "validation failed:", [path_record])
 for status, suffix in [(86, ""), (1, "ERROR: AddressSanitizer: fixture"),
+                       (1, "==123==ERROR: AddressSanitizer: fixture"),
+                       (1, "AddressSanitizer:DEADLYSIGNAL"),
                        (1, "ERROR: LeakSanitizer: fixture"),
                        (1, "SUMMARY: UndefinedBehaviorSanitizer: fixture"),
                        (1, "/fixture.cpp:2:3: runtime error: fixture")]:
