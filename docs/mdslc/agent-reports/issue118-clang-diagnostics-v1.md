@@ -33,7 +33,7 @@ See the [independent source review](issue118-independent-review-v1.md) and pinne
 Two real existing-driver invocations separately reproduced missing context:
 an invalid included-template Value addition failed at host Sema, and an undefined
 ordinary-host GNU alias beside a valid public region failed specifically at
-frozen LLVM emission. Each returned1 with empty stdout and absent output; neither
+frozen LLVM emission. Each returned 1 with empty stdout and absent output; neither
 printed the relevant source coordinates/notes. Aggregate error counts did not
 restore them. No target binary ran. The three collector sources matched canonical
 `08be6ad3e71650fd0dd54e930d24ccb1025b53a4` byte-for-byte.
@@ -50,9 +50,9 @@ fresh canonical build or a qualification of the fix.
 Initial author head `04bc79ab48d1fbd1f621c0238164d66273e3754c` retained separate
 test-first and implementation commits. Normal merge `3732986bcc91134df395c99158b56afbadca8381`
 included reviewed #136/#137 dependencies before qualification. At clean
-`d8ca408520348b004825a3a62eb414de0f6467bb`, pinned native Clang/LLVM/MLIR21.1.8
-Release built ten actions with nice10/two jobs. Three focused CTests passed,
-zero skips: **508 admission checks,180 host-context checks and the CLI cases**.
+`d8ca408520348b004825a3a62eb414de0f6467bb`, pinned native Clang/LLVM/MLIR 21.1.8
+Release built ten actions with `nice -n 10`/two jobs. Three focused CTests passed,
+zero skips: **508 admission checks, 180 host-context checks and the CLI cases**.
 
 The tests mechanically distinguish:
 
@@ -65,15 +65,15 @@ The tests mechanically distinguish:
 - absent output after every real CLI failure, not successful target execution.
 
 An independent reviewer found a test-harness false-pass risk: intentional compiler
-refusal and sanitizer failure may both return1. The same validator used for real
+refusal and sanitizer failure may both return 1. The same validator used for real
 children now rejects actual sanitizer report lines, and its dedicated CI gate
-uses scoped ASan/UBSan exitcode86 without changing existing sanitizer groups.
+uses scoped ASan/UBSan `exitcode=86` without changing existing sanitizer groups.
 Two positive/seven negative synthetic controls exercise that exact predicate.
 A first broad spelling check falsely rejected a valid source path containing
 `AddressSanitizer-build`; that review counterexample was executed, retained and
 corrected. At `b0ac1179653f31ea374af49fa2ea22168a1a337c`, the revised real CLI
-CTest passed1/1, and a separate direct invocation using that actual temporary
-path spelling exited0. The product collector did not change in these test fixes.
+CTest passed 1/1, and a separate direct invocation using that actual temporary
+path spelling exited 0. The product collector did not change in these test fixes.
 These synthetic controls do not introduce or prove a native memory defect.
 
 The late-alias CLI test proves no executable publication. Empty returned LLVM IR
