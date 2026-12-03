@@ -149,6 +149,9 @@ Additional receipts under `/var/tmp/mdslc-p7-compare.veyht1IL`:
 | ctest-provenance-refreshed-regressions.log | `233660a1345746f0a738de3e8397d51cec5d3bf649f2e0f6e12462a741121d27` |
 | ctest-provenance-refreshed-regressions.xml | `fdbe1cff31ae648c0e71baed5ee5613121b5bf79bcf712150a192207fd27ee5c` |
 
-Collection still requires the final observed-host and explicit review gate.
-The one collection then needs independent raw reconstruction and exact-head
-hosted qualification. No P7 performance result exists at this pre-data checkpoint.
+At this pre-data checkpoint collection still required the final observed-host
+and explicit review gate. The independent reviewer accepted the regression
+resolution without reclassifying the failed run. The subsequent one-shot
+collection and independent raw audit are in the
+[separate result record](../../performance/cpu/source-pattern-p7-2026-12-03.md).
+Exact-head hosted qualification remains a distinct integration gate.
