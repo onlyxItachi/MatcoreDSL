@@ -4,7 +4,7 @@ import unittest
 import json
 from pathlib import Path
 from copy import deepcopy
-from run import analyze, sha, shell_request
+from run import analyze, sha, shell_request, avx2_fixture, AVX2_SOURCE_SHA, AVX2_MEASURE_SHA
 
 
 def rows(a=2_000_000, c=1_800_000):
@@ -19,8 +19,13 @@ class AnalysisTests(unittest.TestCase):
         # measure.h's implicit successful return is defined only for main.
         # Freeze both original source files; never macro-rename that entry.
         root = Path(__file__).parent
-        self.assertEqual(sha(root/"two_gemm.mdsl"), "858d37621c5912f1dd059b00979f7039309da9447af19d1e6c66e29e43cf6fe1")
-        self.assertEqual(sha(root/"measure.h"), "67f63138d35132aa602415943f2975a3a5d6a059a44c615d2abb1b53aa90598c")
+        self.assertEqual(sha(root/"two_gemm.mdsl"), AVX2_SOURCE_SHA)
+        self.assertEqual(sha(root/"measure.h"), AVX2_MEASURE_SHA)
+        avx2_fixture(sha(root/"two_gemm.mdsl"), sha(root/"measure.h"))
+        for source, measure in (("0"*64, AVX2_MEASURE_SHA), (AVX2_SOURCE_SHA, "0"*64),
+                                (AVX2_MEASURE_SHA, AVX2_SOURCE_SHA)):
+            with self.subTest(source=source, measure=measure), self.assertRaises(ValueError):
+                avx2_fixture(source, measure)
 
     def test_fusion_protocol(self):
         # Independent enumeration: never derive the test oracle from the

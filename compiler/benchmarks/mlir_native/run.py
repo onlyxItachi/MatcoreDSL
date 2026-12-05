@@ -18,6 +18,13 @@ def sha(path):
 
 
 WILLIAMS = ("ABDC", "BCAD", "CDBA", "DACB")
+AVX2_SOURCE_SHA = "858d37621c5912f1dd059b00979f7039309da9447af19d1e6c66e29e43cf6fe1"
+AVX2_MEASURE_SHA = "67f63138d35132aa602415943f2975a3a5d6a059a44c615d2abb1b53aa90598c"
+
+
+def avx2_fixture(source_sha, measure_sha):
+    if (source_sha, measure_sha) != (AVX2_SOURCE_SHA, AVX2_MEASURE_SHA):
+        raise ValueError("AVX2 comparison requires the original observable-C source and measurement/oracle")
 
 
 def shell_request(assembly, reachable, wide):
@@ -230,6 +237,7 @@ def main():
             snapshots.update({str(path): sha(path) for path in (stock_pair_llvm, stock_pair_object)})
             pair_instructions = instructions(stock_pair_object)
         if avx2:
+            avx2_fixture(sha(source), sha(source.with_name("measure.h")))
             # Use the same qualified build tree, not an arbitrary report/probe.
             regions = driver.parents[1] / "lib/regions"
             build_cache = driver.parents[1] / "CMakeCache.txt"
