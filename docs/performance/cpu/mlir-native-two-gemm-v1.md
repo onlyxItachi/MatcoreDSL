@@ -62,4 +62,38 @@ orchestration have different semantic responsibilities, so instruction/function
 size differences are not cycle counts. Changing shim optimization is a separate
 hypothesis, deliberately not mixed into the forwarding experiment.
 
-Factorial results and final qualification remain pending.
+## Four-way comparison after the rewrite
+
+Clean producer source: `c76ed96d931492aa29a667f7bc4775c2ab3e2675`.
+The same hardware, CPU affinity, strict leaf, cells and timing/retention
+contract were used. This run is independent of the baseline, not pooled with
+it. D is native/publication-read-forwarding. All 64 processes completed with
+valid arithmetic, effects, artifacts and affinity. Every aggregate exceeded
+the floor; **both cells failed the global raw-sample stability gate**. Thus
+every comparison remains INCONCLUSIVE, including apparently favorable ratios.
+
+| M/K/N/P | A process-mean range | B process-mean range | C process-mean range | D process-mean range |
+| --- | --- | --- | --- | --- |
+| 2/3/4/2 | 0.672–0.695 us | 0.662–0.702 us | 0.694–0.722 us | 0.671–0.687 us |
+| 33/35/37/31 | 18.904–21.680 us | 18.781–18.912 us | 18.871–19.260 us | 18.793–18.887 us |
+
+Do not treat these process means as stable per-call latency or change the
+predeclared global gate after seeing them. No default/cost threshold follows.
+Raw receipt:
+`/home/hamza-usta/mdslc-work/mlir-native-v1/factorial-c76ed96/evidence.json`,
+SHA-256 `13f6f5359825ffd10f012210530fc02e62629f52855d58d88b6c2a5afe888d3b`.
+
+Separate actual issued-CFG fault instrumentation observed 19 allocation-attempt
+sites for ordinary execution versus 17 for forwarding; the repeated read itself
+changed from 2 to 0. Each realization was fault-swept against its own count and
+allowed observable prefixes. The generated computation object remained byte
+identical. This proves an opt-in snapshot/allocation elimination mechanism in
+the tested contract, **not lower wall time**. Source-derived avoided payload
+copies remain 32/4,884 bytes for the two timed cells; allocation instrumentation
+is deliberately not inside the timed executable.
+
+Final canonical/hosted qualification is recorded in the
+[integration ledger](../../mdslc/agent-reports/mlir-native-integration-20261205.md).
+The next performance hypothesis is the visibly unoptimized private ABI shim
+path, with a separately predeclared measurement experiment; it is not silently
+folded into this forwarding result.

@@ -135,3 +135,16 @@ To free hosted capacity, only six superseded feature-branch runs at `2a865628`
 and `1fd89f7` were cancelled: `47522285284`, `47522285346`, `47522281794`,
 `47521426217`, `47521426155`, `47521368778`. Latest submitted `b957499` runs
 and the #136 recovery were retained. Those cancellations are not passing checks.
+
+The forwarding source at clean `c76ed96` built successfully (15 incremental
+steps). All five focused tests passed in 120.36 s: proposal 8.87 s, actual fault
+sweeps 6.80 s, source execution 85.66 s, relocated SDK 18.98 s, analysis unit
+test 0.05 s. The fault receipt reports ordinary total/read allocation attempts
+19/2 versus forwarded 17/0. The four-way timing receipt completed afterward;
+all timing contrasts are inconclusive under its unchanged stability gate.
+
+Root created `feat/mdslc-mlir-native-forwarding-v1` at that unchanged commit
+in the same isolated worktree, preserving the remote B1 PR #140 head `b957499`
+for independent review/integration. No ref/history was rewritten; the earlier
+local feature ref is ahead of its remote and must not be mistaken for #140's
+submitted head. The optimization will receive a dependent review checkpoint.
