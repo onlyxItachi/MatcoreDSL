@@ -81,6 +81,9 @@ def main():
         shutil.copyfile(original_file, copy)
         frozen[original_file], frozen[copy] = b1.sha(original_file), b1.sha(copy)
         b1.require(frozen[original_file] == frozen[copy], "forwarding consumer source copy differs")
+    pair_source = consumer / "strict_fused_pair.mdsl"
+    shutil.copyfile(args.compiler_source / "tests/closed_driver/strict_fused_pair.mdsl", pair_source)
+    frozen[pair_source] = b1.sha(pair_source)
     sanitized = b1.producer_sanitized(run([driver, "--version"]).stdout)
     report = {"installed_driver": str(driver), "installed_sha256": sdk_hashes,
               "producer_sanitized": sanitized, "products": {}}
@@ -159,6 +162,35 @@ def main():
         evidence.write_text(json.dumps(report, indent=2) + "\n")
     b1.require(report["products"]["hybrid"]["success_and_failure"] ==
                report["products"]["mlir-native"]["success_and_failure"], "installed A/B traces differ")
+    import fused
+    pair_exe = output / "native-fused-pair"
+    pair_flags = [driver, pair_source, "--region", "strict_fused_pipeline", "--pipeline", "mlir-native",
+                  "--candidate", "generated-strict", "--optimization", "strict-fused-pair", "--native-shims", "optimized"]
+    run([*pair_flags, "-o", pair_exe])
+    b1.check_output("strict", 0, run([pair_exe]).stdout)
+    pair_record = fused.check_pair(pair_exe)
+    pair_kit = private / "libmatcore_closed_candidates_source_pair_v1.a"
+    b1.require(pair_record["relink_kit_sha256"] == b1.sha(pair_kit), "relocated pair did not bind its pair-only kit")
+    frozen[pair_kit] = b1.sha(pair_kit)
+    frozen[pair_exe] = b1.sha(pair_exe)
+    for f in Path(str(pair_exe) + ".mdslc-private").iterdir():
+        if f.is_file():
+            frozen[f] = b1.sha(f)
+    parked_pair = root / "temporarily-parked-pair-kit.a"
+    pair_kit.rename(parked_pair)
+    try:
+        refusal = output / "refused-no-pair-kit"
+        failed = run([*pair_flags, "-o", refusal], negative=True)
+        b1.require(str(pair_kit) in failed.stderr and not refusal.exists() and
+                   not Path(str(refusal) + ".mdslc-private").exists(), "missing pair kit did not fail closed")
+        # Removing the pair-only slot must not break independent scalar issuance.
+        scalar = output / "scalar-without-pair-kit"
+        run(compile_args("mlir-native", scalar))
+        b1.check_output("example", 0, run([scalar]).stdout)
+    finally:
+        parked_pair.rename(pair_kit)
+    report["native_pair"] = pair_record
+    report["missing_pair_kit_refused_scalar_preserved"] = True
     # The producer build remains on disk. A moved, scratch-package-only
     # relink kit must be diagnosed, not silently taken from the build tree.
     parked = root / "temporarily-parked-relink-kit.a"

@@ -369,7 +369,7 @@ def main():
             (["--candidate", "automatic"], "requires explicit --candidate generated-strict"),
             (["--candidate", "generated-strict", "-c"], "unavailable with -c"),
             (["--candidate", "generated-strict", "--gemm-output-tiles", "0,8"], "canonical decimal"),
-            (["--candidate", "generated-strict", "--optimization", "strict-fused-pair"], "incompatible")]):
+            (["--candidate", "generated-strict", "--gemm-output-tiles", "4,8", "--optimization", "strict-fused-pair"], "incompatible")]):
         exe = scratch / f"refused-{i}"
         cmd([driver, source, "--region", "pipeline", "--pipeline", "mlir-native", *flags, "-o", exe], refuse=error)
         require(not exe.exists() and not Path(str(exe) + ".mdslc-private").exists(),

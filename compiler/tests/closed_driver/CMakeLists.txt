@@ -97,6 +97,13 @@ if(TARGET mdslc-region)
         --driver "$<TARGET_FILE:mdslc-region>")
     set_tests_properties(driver.mlir_native_shims PROPERTIES TIMEOUT 600
       ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+    add_test(NAME driver.mlir_native_fused
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../mlir_native/fused.py"
+        --driver "$<TARGET_FILE:mdslc-region>"
+        --stock-llvm "${CMAKE_BINARY_DIR}/lib/regions/strict-fused-pair-normal.ll"
+        --stock-object "${CMAKE_BINARY_DIR}/lib/regions/strict-fused-pair-normal.o")
+    set_tests_properties(driver.mlir_native_fused PROPERTIES TIMEOUT 600
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
     add_test(NAME driver.mlir_native_installed_relocated
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../mlir_native/installed.py"
         --cmake "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
