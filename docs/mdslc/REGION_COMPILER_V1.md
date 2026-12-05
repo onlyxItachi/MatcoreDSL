@@ -2,9 +2,12 @@
 
 Direction update (2026-12-03): the [owner pipeline decision](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md)
 permits a separately verified whole-region executable MLIR derivation. The
-untransformed witness and generated C++ orchestration described below are the
-currently qualified route, not a permanent ban on that new pipeline. No new
-pipeline flag or behavior is implemented by this documentation update.
+untransformed witness and generated C++ orchestration below describe
+the retained hybrid route, not a permanent ban on another pipeline. Subsequent
+PR #140/#141 qualified the explicitly selected
+[bounded MLIR-native route](MLIR_NATIVE_REGION_V1.md), including checked
+publication/read forwarding. Its single-TU Linux x64/two-strict-GEMM envelope
+is narrower than this guide's hybrid source surface; hybrid remains the default.
 
 `mdslc-region` compiles an authenticated mathematical region inside ordinary
 C++ into a native host executable with checked CPU or optional staged GPU
@@ -181,12 +184,16 @@ parity. CPU instructions are enabled only for the isolated generated object.
 
 ## Compiler and deployment boundaries
 
-The whole-region Matcore MLIR module is presently an **exact untransformed paired
-witness** of admitted semantics. The compiler emits ordered orchestration from
+The original whole-region Matcore MLIR module remains an **exact untransformed paired
+witness** of admitted semantics. The hybrid compiler emits ordered orchestration from
 the sealed semantic graph; it does not execute an AST/IR interpreter. The strict
 GEMM primitive separately passes through verified Linalg, bufferization and LLVM
 lowering to actual generated machine code. This is not whole-region MLIR
 transformation, fusion, tiling, vectorization or automatic buffer-reuse support.
+The separately derived [MLIR-native representation](MLIR_NATIVE_REGION_V1.md)
+owns executed control flow and structured mathematical islands without changing
+that original witness. It does not establish general tensor-DAG fusion or
+automatic materialization planning.
 
 The original C++ host is compiled without source-text replacement. Its sealed
 region body becomes an ABI-checked call to compiler-owned orchestration. Private

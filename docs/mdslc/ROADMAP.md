@@ -1,6 +1,6 @@
 # MDSLC roadmap
 
-Status date: 2026-12-03. This roadmap is gate-driven and additive to the existing
+Status date: 2026-12-05. This roadmap is gate-driven and additive to the existing
 Python/JIT lineage. **Correctness is the gate; performance is the next objective
 inside the qualified envelope.** The owner's later direction explicitly enters
 the performance-evidence phase after the selected correctness boundary; it does
@@ -13,12 +13,14 @@ not an executed correctness qualification or performance result.
 - The [2026-12-03 owner pipeline decision](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md)
   is the current architectural direction: backend-independent MDSLC semantics,
   immutable original witness, and a separately verified executable MLIR route.
-  Pipeline selection is not target selection. The next architectural increment
-  is its bounded two-GEMM experiment, not another general inspection-only phase.
-  Existing native/hybrid routes/defaults and pending qualified repairs remain.
+  Pipeline selection is not target selection. Its bounded two-GEMM execution
+  experiment and checked MLIR forwarding rewrite qualified through #140/#141;
+  see the [execution contract](MLIR_NATIVE_REGION_V1.md). Existing native/hybrid
+  routes/defaults remain. The measured comparison established no latency win.
 - [CURRENT_STATE.md](CURRENT_STATE.md) is authoritative for the canonical
   engineering checkpoint, supported envelope and exactly one immediate next
-  boundary. The source connection is merged PR #105 at
+  boundary, now the focused private-ABI shim code-generation experiment. The
+  earlier source-time tile connection is merged PR #105 at
   `6d30a204aa6f7224b736c2035de15ce20b0e6b3d`. This re-entry began at PR #94's
   documentation checkpoint `b2597bed52de46604574f76eb33663788a5ab994`.
 - [Performance evidence roadmap v1](PERFORMANCE_EVIDENCE_ROADMAP_V1.md) defines
@@ -38,8 +40,8 @@ not an executed correctness qualification or performance result.
 PR #99 completed Issue #89's closed, parameterized, bounded-static-shape strict
 SPIR-V issuer without source/runtime authority; research PR #84 remains draft and
 unchanged. That independent target-proof boundary does not substitute for broader
-mathematical coverage or CPU timing evidence. The selected follow-up direction is
-performance evidence for the qualified CPU source-time tile route. P1,
+mathematical coverage or CPU timing evidence. Performance evidence for the
+qualified CPU source-time tile route was the preceding campaign. P1,
 tracked by Issue #98 / merged PR #100, retained a bounded negative/inconclusive
 campaign, not a performance win or a completed whole-matrix comparison. The completed
 upstream diagnosis (#101) motivated the private full-N/tail correctness gate

@@ -95,6 +95,12 @@ in `context.md`.
   Refuse helpers/shape control, source-time tile requests, program mode, other
   candidates/targets and imported IR in this bounded route. See
   `docs/mdslc/MLIR_NATIVE_REGION_V1.md` and the current operator checkpoint.
+  Native publication/read forwarding is separately opt-in through the existing
+  optimization selector. The MLIR rewrite consumes the source-bound derived
+  plan and checks actual SSA/dominance plus latest successful publication;
+  every intervening MAY-alias publication invalidates the binding. Preserve
+  the read's descriptor/extent guards, failure frontier and owning observations.
+  Proven allocation-attempt removal is not a latency or default-policy claim.
   The explicitly forced `generated-reassociate` candidate requires the selected
   GEMM's `reassociate_f32` permission plus AVX2/FMA hardware and OS-state legality;
   it is not a strict schedule or an automatic-dispatch policy change. Its serial

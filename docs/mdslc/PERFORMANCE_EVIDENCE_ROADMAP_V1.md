@@ -7,6 +7,13 @@ optimization. Existing P1/P5/P6/P7 results remain historical, unchanged evidence
 they do not qualify or predict the new route. Do not wait for every future
 operation or target before optimizing the selected workload.
 
+Implementation/evidence update (2026-12-05): #140/#141 completed that bounded
+execution and forwarding experiment. Actual allocation attempts were removed;
+the [baseline and four-way measurements](../performance/cpu/mlir-native-two-gemm-v1.md)
+established no latency win. The single next experiment is recorded in
+[CURRENT_STATE](CURRENT_STATE.md); the historical P1/P5/P6/P7 outcomes below are
+unchanged, not prerequisites to repeat or evidence to transfer to the new route.
+
 Direction update: 2026-11-10; evidence/status updated 2026-12-03.
 The owner explicitly selects performance after the
 chosen correctness boundary. Correctness remains mandatory for each measured
