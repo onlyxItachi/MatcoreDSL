@@ -78,6 +78,13 @@ reach the YMM loop. These are static path deductions, not dynamically counted
 instructions. B/A and D/C change schedule, ISA, optimization recipe, unrolling
 and memory access together. They do not isolate the cost/benefit of SIMD alone.
 
+The [reached capability-guard inspection](../../mdslc/agent-reports/mlir-native-avx2-per-gemm-isa-probe-v1.md)
+also finds three CPUIDs and one XGETBV on each successful forced-AVX2 GEMM
+legality path; scalar legality executes neither. This is another static
+mechanism included in the whole-call contrast, not a measured attribution of
+the slowdown. No guard was cached, hoisted or removed. Any later guard-cost
+experiment must preserve CPU/OS-state validity and original failure frontiers.
+
 ## Reproducibility and qualification
 
 Local campaign root: `/home/hamza-usta/mdslc-work/mlir-native-optimization-v1/`.
