@@ -27,6 +27,19 @@ class AnalysisTests(unittest.TestCase):
         self.assertTrue(r["stability_pass"])
         self.assertEqual(r["comparisons"]["C/A"]["verdict"], "lower_latency_within_protocol")
 
+    def test_schedule_protocol_completeness(self):
+        pairs = (("T","U"),("V","W"),("T","V"),("U","W"),("C","U"))
+        observed = [{"label": label, "group": group, "ns_per_call": 2000,
+                     "samples": [{"wall_ns": 2_000_000, "calls": 1000} for _ in range(5)]}
+                    for group in range(20) for label in pairs[(group % 10)//2] for _ in range(2)]
+        result = analyze(observed, ("C","T","U","V","W"))
+        self.assertEqual(len(result["comparisons"]), 5)
+        for comparison in result["comparisons"].values():
+            self.assertEqual(len(comparison["ratios"]), 8)
+            self.assertEqual(comparison["verdict"], "no_demonstrated_directional_separation")
+        with self.assertRaises(ValueError):
+            analyze(observed[:-1], ("C","T","U","V","W"))
+
     def test_higher_latency_is_not_discarded(self):
         self.assertEqual(analyze(rows(c=2_400_000), ("A", "C"))["comparisons"]["C/A"]["verdict"],
                          "higher_latency_within_protocol")
