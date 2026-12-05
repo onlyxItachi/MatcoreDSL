@@ -1,0 +1,61 @@
+#include <matcore/region.h>
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstring>
+
+namespace md = matcore::mdsl;
+MATCORE_REGION md::Result pipeline(md::Storage A, md::Storage B, md::Storage C, md::Storage E,
+                                   md::Shape lhs_rows, md::Shape rhs_rows) noexcept {
+  auto a = md::read(A, 2, 2);
+  auto b = md::read(B, 2, 2);
+  auto c = md::gemm(a, b, md::Numerics::strict_f32);
+  md::publish(c, C);
+  md::observe(C);
+  auto left = md::read(C, lhs_rows, 2);
+  auto right = md::read(C, rhs_rows, 2);
+  auto e = md::gemm(left, right, md::Numerics::strict_f32);
+  md::publish(e, E);
+  md::observe(E);
+  return md::complete();
+}
+
+namespace {
+using Cells = std::array<float, 4>;
+bool run(md::Shape lhs_rows, md::Shape rhs_rows, unsigned failure) {
+  Cells a{1,2,3,4}, b{5,6,7,8}, c{-8,-8,-8,-8}, e{-9,-9,-9,-9};
+  const Cells first{19,22,43,50}, square{1307,1518,2967,3446}, untouched=e;
+  auto result = pipeline({a.data(),2,2,4}, {b.data(),2,2,4},
+                         {c.data(),2,2,4,md::Access::read_write},
+                         {e.data(),2,2,4,md::Access::read_write}, lhs_rows, rhs_rows);
+  if (c != first || e != (failure ? untouched : square) || result.failed_frontier() != failure ||
+      result.completed_frontier() != (failure ? failure-1 : 11) ||
+      result.completed_effect_frontier() != (failure ? 5 : 10) ||
+      result.publication_count() != (failure ? 1U : 2U) ||
+      result.observation_count() != (failure ? 1U : 2U)) return false;
+  if (failure) {
+    const auto loc = result.failure_location();
+    if (result.ok() || result.error() != md::Error::shape_mismatch || !loc.file ||
+        std::strcmp(loc.file,__FILE__) || loc.line != (failure == 6 ? 15U : 16U) || !loc.column) return false;
+  } else if (!result.ok()) return false;
+  c.fill(777); e.fill(888);
+  const auto retained = [&](unsigned i, const Cells &want) {
+    auto value = result.observation(i);
+    return value.valid() && value.rows() == 2 && value.columns() == 2 &&
+           std::equal(want.begin(),want.end(),value.data());
+  };
+  return retained(0, first) && (failure || retained(1, square));
+}
+}
+
+int main() {
+  // A bad second extent fails at f7 after a valid f6. When both fail, f6 wins.
+  for (auto trial : std::array<std::array<unsigned,3>,3>{{{2,2,0}, {2,1,7}, {1,1,6}}}) {
+    if (!run(trial[0], trial[1], trial[2])) {
+      std::fprintf(stderr,"two-read oracle failed: lhs_rows=%u rhs_rows=%u expected_failure=%u\n",
+                   trial[0], trial[1], trial[2]);
+      return 1;
+    }
+  }
+  std::puts("PASS two reads of one publication: square, second failure, first failure");
+}

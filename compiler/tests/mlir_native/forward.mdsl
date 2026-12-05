@@ -1,0 +1,19 @@
+#include <matcore/region.h>
+namespace md = matcore::mdsl;
+constexpr auto fixture_file = __FILE__;
+MATCORE_REGION md::Result pipeline(md::Storage A, md::Storage B, md::Storage C,
+    md::Storage D, md::Storage E, md::Shape requested_rows, md::Shape requested_columns) noexcept {
+  auto a = md::read(A, 2, 2);
+  auto b = md::read(B, 2, 2);
+  auto c = md::gemm(a, b, md::Numerics::strict_f32);
+  md::publish(c, C);
+  md::observe(C);
+  auto late = md::read(C, requested_rows, requested_columns);
+  auto d = md::read(D, 2, 2);
+  auto e = md::gemm(late, d, md::Numerics::strict_f32);
+  md::publish(e, E);
+  md::observe(E);
+  return md::complete();
+}
+constexpr unsigned late_read_line = 11;
+#include "forward_oracle.h"

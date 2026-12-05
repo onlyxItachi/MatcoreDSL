@@ -48,6 +48,19 @@ Session still owns checked allocation, descriptor validation, FP setup and
 restoration, value issuance, publication, observations and sticky failure.
 The generated arithmetic body executes inside those existing scopes.
 
+The separately requested `--optimization publication-read-forwarding` now uses
+an upstream MLIR call-rewrite pattern on this executable graph. Its permission
+comes from the existing source-bound derived plan; actual CFG operands,
+publication success dominance and latest all-MAY-alias resource version are
+independently checked before and after rewriting. The pattern adds the issued
+immutable published Value to the checked read ABI; requested dimensions,
+descriptor validation, frontier, output owner and failure branch remain. Every
+intervening publication invalidates the prior binding, even through a different
+descriptor. Observations remain owning snapshots. This uses upstream
+[walk-based rewriting](https://github.com/llvm/llvm-project/blob/llvmorg-21.1.8/mlir/include/mlir/Transforms/WalkPatternRewriteDriver.h)
+without generic folding/DCE and does not transform the original witness.
+`none` remains the default; strict-pair fusion is not enabled for this pipeline.
+
 This establishes real MLIR control plus schedulable structured mathematical
 islands, **not** a fully exposed whole-region tensor DAG. Generic cross-GEMM
 fusion, storage elision, zero-copy and provider-to-generated equivalence do not
@@ -68,6 +81,9 @@ hosted qualification remain separate gates in the integration record.
 
 Performance protocol:
 [baseline and controlled forwarding comparison](../../compiler/benchmarks/mlir_native/README.md).
-No timing result is claimed by this document. The next dependent work is to
-measure this source path and use the observed costs to select one transformation,
-not to broaden mathematical/target coverage before measuring.
+The [measurements](../performance/cpu/mlir-native-two-gemm-v1.md) retain the
+baseline and four-way negative/inconclusive results. Actual checked execution
+proved the repeated read's allocation attempts fell from 2 to 0, preserving
+tested effect/failure prefixes; **no latency speedup is established**.
+Canonical integration and latest exact-head regression/sanitizer qualification
+remain governed by the integration ledger, not these local receipts.

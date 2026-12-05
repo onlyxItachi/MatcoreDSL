@@ -52,7 +52,8 @@ if(TARGET mdslc-region)
     mdslc_target_match_llvm_rtti(matcore_mlir_native_proposal_test)
     add_test(NAME frontend.mlir_native_proposal
       COMMAND matcore_mlir_native_proposal_test
-        "${CMAKE_CURRENT_SOURCE_DIR}/../../examples/experimental/two_gemm.mdsl")
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../examples/experimental/two_gemm.mdsl"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../mlir_native/forward.mdsl")
     set_tests_properties(frontend.mlir_native_proposal PROPERTIES TIMEOUT 180)
     add_executable(matcore_mlir_native_fault_test ../mlir_native/fault_test.cpp)
     target_link_libraries(matcore_mlir_native_fault_test PRIVATE

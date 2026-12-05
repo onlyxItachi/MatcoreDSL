@@ -41,7 +41,7 @@ auto calls(mlir::ModuleOp module, llvm::StringRef name, unsigned expected) {
   require(found.size() == expected, "wrong number of real calls to " + name.str());
   return found;
 }
-int run(const std::filesystem::path &source) {
+int run(const std::filesystem::path &source, const std::filesystem::path &forwardSource) {
   const auto installation = dr::Installation::pinnedBuildTreeForTesting();
   auto options = installation.options(source, {});
   auto admission = fe::admitExperimentalRegionHost(options, source.parent_path().string(),
@@ -168,13 +168,37 @@ int run(const std::filesystem::path &source) {
   require(bool(reissued), reissued.error);
   refused(*reissued.evidence, inputs, "differs from authenticated source");
   std::cout << "Source witness preserved; five upstream-valid graph mutations and four B1 binding substitutions refused\n";
+  auto selected = fe::admitExperimentalRegionHost(installation.options(forwardSource, {}),
+      forwardSource.parent_path().string(),
+      {installation.public_header.path.string(), installation.storage_header.path.string()}, "pipeline");
+  require(bool(selected), selected.error);
+  constexpr auto optimize = cg::ClosedHostOptimization::PublicationReadForwarding;
+  auto forward = cg::MlirNativeRegion::issue(*selected.evidence, optimize, false, error);
+  require(bool(forward), "forwarding source issuance: " + error);
+  require(cg::verifyMlirNativeRegionProposal(*selected.evidence, optimize, forward->structuredRegion(), error),
+          "original optimized graph rejected: " + error);
+  auto graph = mlir::parseSourceString<mlir::ModuleOp>(forward->structuredRegion(), &context);
+  require(bool(graph), "optimized graph did not parse independently");
+  auto read = calls(*graph, "__mdsl_native_read_forwarded_v1", 1).front();
+  auto publish = calls(*graph, "__mdsl_native_publish_v1", 2).front();
+  auto wrong = calls(*graph, checkedName, 2).front().getOperand(3);
+  require(read.getNumOperands()==7 && read.getOperand(5)==publish.getOperand(2) &&
+          wrong!=read.getOperand(5) && wrong.getType()==read.getOperand(5).getType(),
+          "test requires f4's actual published C owner and a distinct dominating A handle");
+  read->setOperand(5,wrong); // both runtime values are 2x2; extents cannot distinguish them
+  require(mlir::succeeded(mlir::verify(*graph)), "stale-value mutation must be upstream-valid");
+  error.clear();
+  require(!cg::verifyMlirNativeRegionProposal(*selected.evidence, optimize, cr::printModule(*graph), error) &&
+          error == "MLIR-native source frontier verification failed: forwarded read uses a stale or unissued immutable value",
+          "typed verifier failed to reject wrong publication SSA value: " + error);
+  std::cout << "Upstream-valid same-type stale published-value substitution rejected by typed verifier\n";
   return 0;
 }
 } // namespace
 int main(int argc, char **argv) {
   try {
-    require(argc == 2, "expected path to two_gemm.mdsl");
-    return run(std::filesystem::absolute(argv[1]));
+    require(argc == 3, "expected paths to two_gemm.mdsl and forward.mdsl");
+    return run(std::filesystem::absolute(argv[1]),std::filesystem::absolute(argv[2]));
   } catch (const std::exception &e) {
     std::cerr << "MLIR-native proposal test: " << e.what() << '\n';
     return 1;
