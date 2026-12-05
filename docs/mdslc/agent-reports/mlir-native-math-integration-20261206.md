@@ -1,0 +1,59 @@
+# Source-native mathematical visibility: integration ledger
+
+This ledger distinguishes qualified feature heads, actual canonical merges,
+documentation-only composition, frozen local producers and performance evidence.
+An old successful head never qualifies changed production source. Skips are not
+passes; a merge tree reconstructed locally is not a hosted test checkout.
+
+## #145 — actual source-derived strict pair, merged
+
+- Submitted head: `ffb97fa96b069b213b375125cd9608c59151a8fb`.
+- Local clean producer: `387b65cb1e0111def6b6904a31cd09f74c38b38f`, 367/367
+  tests passed without skips. Submitted head changes only documentation from it.
+- All 26 submitted-head hosted checks succeeded across the eight workflow runs.
+  Both direct native sanitizer scopes passed all nine tests without skips.
+  Required-OpenBLAS Release passed 370/370 on both events. Final PR scalar
+  Release registered 371: 352 Passed, 19 explicit AVX-512 skips, zero failures;
+  all nine native tests and benchmark analysis passed. Push scalar Release
+  passed 371/371. Other configured profiles/platforms are regression coverage,
+  not additional native-pipeline target authority.
+- Hosted PR checkout: `6255e5cc00ad228e4fe993c4bd632edf49515023`, root
+  `41cff7bf5fbb5b83e270c9d1811ff60bf7807728`, equal to submitted head's tree.
+- Actual normal merge: `14707859ed98a14cfb0393daeae0d1f7bc5e8d99`,
+  2026-12-05T22:43:47Z. Parents, in order:
+  `e64cf6d33a7608e6a7908fc7ea92e128c19c26a4` and the submitted head.
+  Actual tree: `897df6133793172aa2729525498a392e36e18403`.
+- Root and independent reviewer reconstructed that exact tree before merging
+  and checked it afterward against GitHub and the clean canonical checkout.
+  Only three previously qualified #144 documentation paths differ from the
+  tested head: CURRENT_STATE, MLIR_NATIVE_SCHEDULES_AND_SHIMS_V1 and its hosted
+  qualification report. Every compiler/test/build/workflow/AGENTS path is equal.
+  No claim that CI checked out the later composed root is made.
+- [Premerge review](https://github.com/onlyxItachi/MatcoreDSL/pull/145#issuecomment-7447010735),
+  [actual merge verification](https://github.com/onlyxItachi/MatcoreDSL/pull/145#issuecomment-7447017467),
+  [final scalar job](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/47569641717/job/145829269747).
+
+The [pair experiment](../../performance/cpu/mlir-native-strict-pair-20261205.md)
+qualified a larger-cell slowdown in both pipelines; the small cell was
+inconclusive. Execution qualification does not turn that into a speedup.
+
+## Subsequent candidates — not yet canonical in this ledger
+
+#146 submitted `8376f79b0559b231f8dbdd8cec5a6bf85fac0aea` is the separately
+reviewed private-output fact transport. Its preserved local producer `8af58bd`
+passed 367/367 without skips. The independent [mechanism review](strict-pair-private-output-linked-mechanism-v1.md)
+demonstrates removed running stores, not qualified lower latency.
+
+#147 submitted `1a03c881262821c915862376a39d5ffa9f7a3775` is the separately
+forced source-native AVX2 route. Fresh local focused 5/5 and affected 30/30 passed
+without skips; full regression and final hosted qualification remain separate.
+The [timing receipt and interpretation](../../performance/cpu/mlir-native-forced-avx2-20261206.md)
+retain the small-cell regression and larger-cell instability. Its older b1c27cb
+head failed a shared-parser diagnostic assertion in hosted ARM; that failure
+was corrected without weakening the original test. Its interrupted local
+full-suite run is not a pass and does not qualify the corrected head.
+
+#148 is a draft postbuffer row-contiguous pair experiment. Its reviewed LLVM
+graphs and stage-only tests are not physical execution or latency evidence.
+The source-neutral semantics, original witness, runtime guards/defaults and
+independent GPU/SPIR-V routes remain authoritative throughout the campaign.
