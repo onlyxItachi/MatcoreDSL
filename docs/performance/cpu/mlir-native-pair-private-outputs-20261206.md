@@ -2,8 +2,8 @@
 
 The two existing private writable ranges now carry their proven alias contract
 to LLVM. In the actual linked hybrid and source-native pair, LLVM removes the
-running-accumulator stores from **both** reductions without changing strict K
-order or contracting multiply/add. This is a demonstrated code-generation
+running-accumulator stores from **both** reductions without changing strict
+reduction order or contracting multiply/add. This is a demonstrated code-generation
 improvement, **not a qualified latency improvement**. The small timing cell has
 no demonstrated directional separation; the larger cell is inconclusive under
 the unchanged preregistered stability gate. No favorable rerun was attempted.
@@ -24,7 +24,7 @@ data arguments 22 and 29. Allocated bases, descriptor pointers and all inputs
 remain unannotated. A/B/D may alias; disjoint windows may share an allocation.
 Existing runtime-owned private allocations establish the writable-range facts.
 No new source precondition, numerical permission, schedule, runtime policy,
-machine ISA, CLI option or default was introduced.
+machine ISA, production CLI option or default was introduced.
 
 The fresh four-arm preflight independently verified identical Runtime and pair
 adapter kit bytes, matching build settings, identical host `.text` within each
@@ -39,7 +39,8 @@ files; the original source witness remains unchanged.
 Old linked wrappers kept an XMM accumulator but wrote it after every term.
 New wrappers keep serial scalar sums across their four-term unroll and scalar
 remainder, then write once per completed nonempty dot. Initial fills/seed loads
-remain. Separate `mulss`/`addss`, increasing K and no FMA remain. The observed
+remain. Separate `mulss`/`addss`, increasing K for the producer and increasing N
+for the consumer, and no FMA remain. The observed
 unroll also changes from two to four, wrapper size from `0x5de` to `0x709` bytes
 and stack reservation from `0xb8` to `0xf8`; timing cannot attribute a difference
 solely to store removal. These are static instruction observations, not retired
@@ -99,8 +100,12 @@ Generated evidence stays outside Git; these identities locate the exact records.
 
 Before timing: nine pair leaf/ASan/negative/object/issuer tests and four source
 proposal/fault/execution/benchmark-analysis tests passed (no skips). Full
-regression, installed-package, independent result review and hosted qualification
-are separate gates, not inferred from the timing receipt.
+regression, installed-package and hosted qualification are separate gates, not
+inferred from the timing receipt. The independent
+[raw-result review](../../mdslc/agent-reports/strict-pair-private-output-timing-review-v1.md)
+reconstructed every sample and identity; it did not diagnose the cause of the
+large-cell spread. Its slowest samples had no recorded context switches, and
+thread time followed wall time closely, so long off-CPU gaps do not explain it.
 
 This addresses a concrete missing backend fact using LLVM's existing optimizer,
 not a private machine optimizer. The independent strict AVX2 source connection
