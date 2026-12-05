@@ -62,6 +62,22 @@ int main(int argc, char **argv) {
     check(!candidate::verifyStrictFusedGemmRowContiguousV1(*bad, error) && !error.empty(), label);
   };
   for (bool producer : {true, false}) {
+    auto rejectScalar = [&](auto mutate, const char *label) {
+      rejectRow([&](auto, mlir::linalg::GenericOp a, mlir::linalg::GenericOp b) {
+        (producer ? a : b).walk(mutate);
+      }, std::string(producer ? "producer " : "consumer ") + label);
+    };
+    auto swapOperands = [](mlir::Operation *op) {
+      auto lhs = op->getOperand(0);
+      op->setOperand(0, op->getOperand(1));
+      op->setOperand(1, lhs);
+    };
+    rejectScalar([&](mlir::arith::MulFOp op) { swapOperands(op); }, "swapped f32 product inputs");
+    rejectScalar([&](mlir::arith::AddFOp op) { swapOperands(op); }, "swapped f32 accumulator and product");
+    rejectScalar([](mlir::arith::MulFOp op) { op.setFastmath(mlir::arith::FastMathFlags::contract); },
+                 "f32 product permits contraction");
+    rejectScalar([](mlir::arith::AddFOp op) { op.setFastmath(mlir::arith::FastMathFlags::reassoc); },
+                 "f32 sum permits reassociation");
     rejectRow([&](auto, auto a, auto b) {
       auto g = producer ? a : b;
       auto maps = llvm::to_vector(g.getIndexingMapsAttr().getValue());
@@ -77,6 +93,14 @@ int main(int argc, char **argv) {
       g.setIteratorTypesAttr(mlir::ArrayAttr::get(g.getContext(), it));
     }, "reduction mislabelled parallel");
   }
+  rejectRow([&](mlir::ModuleOp m, auto, auto) {
+    // E and the panel share one f32 +0 constant. Change only its sign:
+    // no new instruction or redirected SSA edge can explain the refusal.
+    m.walk([&](mlir::arith::ConstantOp op) {
+      if (op.getResult().getType().isF32())
+        op.setValueAttr(mlir::FloatAttr::get(mlir::Float32Type::get(&context), -0.0));
+    });
+  }, "postbuffer E and panel fills use negative zero");
   rejectRow([&](mlir::ModuleOp m, auto a, auto) {
     auto fn = *m.getOps<mlir::func::FuncOp>().begin();
     a->setOperand(2, fn.getArgument(3));
