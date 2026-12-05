@@ -94,3 +94,44 @@ one justified optimization and its independent counterexamples; preserve
 negative measurements. Reconcile/requalify canonical integration when the
 external gate recovers. Do not mark CURRENT_STATE as a new canonical engineering
 checkpoint before an actual qualified merge.
+
+## Subsequent local qualification and recovery (same day)
+
+The first complete Release sweep finished in 1262.36 s: 353 passed, six failed,
+no skipped tests. The failure log is retained as `build-release/test-all.log`.
+After committing all edits at `b957499d136c5503d80cb3e1699e6257a5a9719d`,
+clean reconfiguration and the five-step provenance rebuild completed. The
+11-test rerun passed in 357.17 s: all six failures above, proposal/fault/source
+native tests, actual relocated SDK execution/refusal, and analysis-unit tests.
+This establishes the dirty-provenance explanation by rerun, without weakening
+any guard. It is not a single all-tests sweep of future source changes.
+
+The relocated SDK test passed in 11.95 s; native execution in 43.87 s,
+proposal/fault in 7.27/2.64 s. Test source now preserves explicit CI ASan/UBSan
+options and checks expected instrumentation in LLVM, the actual object and
+reachable private DSO. Local results here are uninstrumented Release, not a
+sanitized producer pass. The new four-test sanitizer gate is additive: run all
+existing row-contiguous scopes first, retain that manifest, rebuild scalar, then
+assert and execute all four B1 tests. Review caught and fixed the initial
+schedule mismatch before this gate was pushed.
+
+The matched baseline completed at that exact committed producer, with negative/
+inconclusive results retained in the [performance report](../../performance/cpu/mlir-native-two-gemm-v1.md).
+No speedup was inferred. The dependent forwarding implementation is a distinct
+commit `6dbb8be2be1f0c250a2f90b860d1fb12143c8220`, awaiting its tests and timing.
+
+Supported CI recovery did not alter any PR head or commit. Creating the first
+alias ref `ci/replay-pr136-dfd2773-20261205` at the frozen head triggered only
+hygiene (`47522803324`); it did not qualify native/Windows. Independent review
+then verified the immediate-parent diff matches their path filters. A second
+fresh ref `ci/replay-pr136-ff-20261205` was initialized/read back at existing
+parent `08bdc6643a6506e6cdc4fcfedf96c8a5333e2b3c`, then normally fast-forwarded
+once to the unchanged `dfd2773`. This triggered native run `47523012673`
+(nine real new job IDs), Windows `47523012729`, and hygiene `47523012632`.
+Only successful final-head execution may qualify the missing scope; the old
+stuck run remains unresolved. No forced ref update or history rewrite occurred.
+
+To free hosted capacity, only six superseded feature-branch runs at `2a865628`
+and `1fd89f7` were cancelled: `47522285284`, `47522285346`, `47522281794`,
+`47521426217`, `47521426155`, `47521368778`. Latest submitted `b957499` runs
+and the #136 recovery were retained. Those cancellations are not passing checks.
