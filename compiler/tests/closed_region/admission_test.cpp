@@ -127,6 +127,27 @@ int main() {
            "auto a=read(A,m,k); auto b=read(B,k,n);\n"
            "auto c=gemm(a,b,Numerics::strict_f32); publish(c,C);\n}", 1},
   };
+  // The in-memory fixture has a fixed Clang input; source_identity is not a
+  // physical filename. A warning between errors must not leak its own note.
+  const std::string deprecatedUse =
+      "[[deprecated(\"fixture warning\")]] int obsolete;\nint used = obsolete;\n";
+  auto badSyntax = fe::admitClosedRegionSource(
+      "int x = missing_first;\n" + deprecatedUse + "int y = missing_second;\n",
+      "not-the-input.mdsl");
+  const auto &diagnostics = badSyntax.error;
+  const auto firstError = diagnostics.find(
+      "/__mdsl_private__/input.cpp:1:9: error: use of undeclared identifier 'missing_first'");
+  const auto secondError = diagnostics.find(
+      "/__mdsl_private__/input.cpp:4:9: error: use of undeclared identifier 'missing_second'");
+  check(!badSyntax.syntax_valid && !badSyntax && firstError < secondError &&
+        secondError != std::string::npos && diagnostics.find("not-the-input.mdsl") == std::string::npos &&
+        diagnostics.find("warning:") == std::string::npos &&
+        diagnostics.find("note:") == std::string::npos,
+        "ordered physical errors without an unrelated warning group: " + diagnostics);
+  auto warningOnly = fe::admitClosedRegionSource(deprecatedUse + positive.front().source,
+                                                  "warning-only.mdsl");
+  check(warningOnly.syntax_valid && warningOnly && warningOnly.error.empty(),
+        "warning alone does not prevent admission: " + warningOnly.error);
   for (const auto &item : positive) {
     auto admission = fe::admitClosedRegionSource(item.source, item.name + ".mdsl");
     check(admission.syntax_valid, item.name + " Clang/Sema");
