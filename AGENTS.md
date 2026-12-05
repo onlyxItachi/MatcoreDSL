@@ -87,14 +87,21 @@ in `context.md`.
   derived whole-region pipeline authorized above.
   The separately opt-in `--pipeline mlir-native` is qualified for one single-TU,
   Linux x64, straight-line two-GEMM strict-f32 region with coherent 21.1.8,
-  stock scalar schedule and forced `generated-strict`. Real MLIR control/value
+  stock scalar installation and forced `generated-strict`. Real MLIR control/value
   flow and the actual Tensor/Linalg arithmetic outline reach the private owning
   artifact; the thin C++ ABI shell is not the old whole-region helper. Keep the
   original witness immutable, all required guards/FP/failure frontiers and the
   native/hybrid defaults. This is not a general tensor DAG or fusion authority.
-  Refuse helpers/shape control, source-time tile requests, program mode, other
+  Refuse helpers/shape control, program mode, other
   candidates/targets and imported IR in this bounded route. See
   `docs/mdslc/MLIR_NATIVE_REGION_V1.md` and the current operator checkpoint.
+  Explicit baseline output-tiled/peeled source requests may use the same
+  upstream schedules on the actual transported outline; keep source/request,
+  recipe (including unit-N identity), object and private-DSO binding distinct.
+  `--native-shims optimized` releases only the exact compiler-issued helper
+  definitions for final LLVM optimization, never original-host attributes or
+  frontend arguments. Baseline remains default; no latency claim follows.
+  See `docs/mdslc/MLIR_NATIVE_SCHEDULES_AND_SHIMS_V1.md`.
   Native publication/read forwarding is separately opt-in through the existing
   optimization selector. The MLIR rewrite consumes the source-bound derived
   plan and checks actual SSA/dominance plus latest successful publication;
