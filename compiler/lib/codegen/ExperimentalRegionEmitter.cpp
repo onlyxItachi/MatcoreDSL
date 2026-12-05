@@ -1,4 +1,5 @@
 #include "ExperimentalRegionEmitter.h"
+#include "MlirNativeRegion.h"
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/SHA256.h"
@@ -43,10 +44,16 @@ const char *candidate(ClosedCpuPolicy policy) {
 
 ExperimentalRegionEmissionResult emitExperimentalRegion(
     const frontend::AuthenticatedClosedRegionEvidence &evidence,
-    ClosedCpuPolicy policy, ClosedHostOptimization optimization) {
+    ClosedCpuPolicy policy, ClosedHostOptimization optimization,
+    const MlirNativeRegion *native) {
   ExperimentalRegionEmissionResult result;
   if (!evidence.hasHostContext() || !evidence.entryBinding() || !candidate(policy)) {
     result.error = "experimental implementation requires a sealed named entry and known candidate policy";
+    return result;
+  }
+  if (native && (policy != ClosedCpuPolicy::GeneratedStrict ||
+                 !native->matches(evidence, optimization, result.error))) {
+    if (result.error.empty()) result.error = "MLIR-native shell requires its sealed generated-strict source derivation";
     return result;
   }
   if (optimization == ClosedHostOptimization::StrictFusedPair) {
@@ -95,7 +102,7 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
   const auto identity = emission.contract.semantic_sha256 + ":" +
                         binding.signature_sha256 + ":" + candidate(policy) + ":" +
                         closedHostOptimizationName(optimization) + ":" +
-                        emission.contract.plan_sha256;
+                        emission.contract.plan_sha256 + (native ? ":mlir-native:" + native->identity() : "");
   emission.helper_symbol = "__matcore_region_" + llvm::toHex(
       llvm::SHA256::hash(llvm::arrayRefFromStringRef(identity)), true);
   // Helper removal names are copied from sealed frontend bindings, never
@@ -104,8 +111,14 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
     emission.retired_value_helpers.push_back(helper.mangled_name);
 
   std::ostringstream cpp;
+  if (native) {
+    // Keep the immutable semantic/frontier ledger; do not expose the hybrid
+    // implementation as emitted or reachable code for the selected pipeline.
+    emission.contract.declaration.clear();
+    emission.contract.implementation.clear();
+  }
   cpp << "#include <matcore/region.h>\n"
-      << emission.contract.implementation
+      << (native ? native->shellDeclarations() : emission.contract.implementation)
       // C linkage supplies only the deterministic internal symbol. Both sides
       // use the exact checked C++ return ABI; this is not a public C interface.
       << "#pragma clang diagnostic ignored \"-Wreturn-type-c-linkage\"\n"
@@ -118,21 +131,25 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
   }
   cpp << ") noexcept {\n"
       << "  namespace mch = ::matcore::mdslc::runtime::closed_host_v1;\n"
-      << "  mch::Session session(mch::Options{mch::Candidate::" << candidate(policy) << "});\n"
-      << "  const auto status = ::matcore::mdslc::generated_closed_host_v1::"
-      << emission.contract.symbol << "(session";
-  for (std::size_t index = 0; index < binding.parameters.size(); ++index) {
-    const auto arg = "arg_" + std::to_string(index);
-    cpp << ", ";
-    if (binding.parameters[index].kind == Kind::Shape) {
-      cpp << arg;
-    } else {
-      cpp << "mch::ResourceView{" << arg << ".data, " << arg << ".rows, "
-          << arg << ".columns, " << arg << ".capacity_elements, " << arg << ".access}";
+      << "  mch::Session session(mch::Options{mch::Candidate::" << candidate(policy) << "});\n";
+  if (native) {
+    cpp << native->shellInvocation();
+  } else {
+    cpp << "  const auto status = ::matcore::mdslc::generated_closed_host_v1::"
+        << emission.contract.symbol << "(session";
+    for (std::size_t index = 0; index < binding.parameters.size(); ++index) {
+      const auto arg = "arg_" + std::to_string(index);
+      cpp << ", ";
+      if (binding.parameters[index].kind == Kind::Shape) {
+        cpp << arg;
+      } else {
+        cpp << "mch::ResourceView{" << arg << ".data, " << arg << ".rows, "
+            << arg << ".columns, " << arg << ".capacity_elements, " << arg << ".access}";
+      }
     }
+    cpp << ");\n";
   }
-  cpp << ");\n"
-      << "  ::matcore::mdsl::SourceLocation location{};\n"
+  cpp << "  ::matcore::mdsl::SourceLocation location{};\n"
       << "  switch (status.failed_frontier) {\n";
   const auto source_path = literal(evidence.program().source_identity);
   for (const auto &frontier : emission.contract.frontiers) {

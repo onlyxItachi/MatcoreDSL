@@ -3,6 +3,8 @@
 #include "ClosedHostEmitter.h"
 
 namespace matcore::mdslc::codegen {
+class MlirNativeRegion;
+enum class ExperimentalCompilerPipeline { Hybrid, MlirNative };
 
 // Implementation policy belongs to compilation/dispatch, not mathematical IR
 // or source syntax. Forced unsupported candidates fail rather than fall back.
@@ -34,6 +36,7 @@ struct ExperimentalRegionEmissionResult {
 ExperimentalRegionEmissionResult emitExperimentalRegion(
     const frontend::AuthenticatedClosedRegionEvidence &evidence,
     ClosedCpuPolicy policy = ClosedCpuPolicy::Automatic,
-    ClosedHostOptimization optimization = ClosedHostOptimization::None);
+    ClosedHostOptimization optimization = ClosedHostOptimization::None,
+    const MlirNativeRegion *native = nullptr);
 
 } // namespace matcore::mdslc::codegen

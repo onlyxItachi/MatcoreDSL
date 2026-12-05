@@ -10,6 +10,7 @@
 #include <string>
 
 namespace llvm { class Module; }
+namespace matcore::mdslc::codegen { class MlirNativeRegion; }
 
 namespace matcore::mdslc::cpu_candidate {
 
@@ -103,6 +104,18 @@ struct GemmArtifactV1 {
   explicit operator bool() const { return !llvm_ir.empty(); }
 };
 using StrictGemmArtifactV1 = GemmArtifactV1;
+
+// Only the compiler-owned region outliner can consume the actual structured
+// island it removed from its checked executable derivation. In particular,
+// verifyStrictGemmStructuredV1 is not an importer.
+class RegionStrictOutlineV1 {
+  friend class matcore::mdslc::codegen::MlirNativeRegion;
+  static StrictGemmArtifactV1 lower(mlir::MLIRContext &, StrictGemmStagesV1,
+                                   bool address_sanitizer);
+public:
+  // Built-in structured mathematical payload only; no bufferization or artifact.
+  static StrictGemmStagesV1 seed(mlir::MLIRContext &);
+};
 
 // Closed issuer: only the built-in verified strict primitive, exact 21.1.8
 // schedules, closed baseline Linux target set and fixed x86 MKN ISA

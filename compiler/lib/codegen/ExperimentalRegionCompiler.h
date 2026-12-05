@@ -20,16 +20,19 @@ public:
   bool matches(const frontend::AuthenticatedClosedRegionEvidence &,
       const ExperimentalCompilerInputs &, ClosedCpuPolicy,
       ClosedHostOptimization, std::string &error) const;
+  const std::shared_ptr<const MlirNativeRegion> &nativeRegion() const { return native_; }
 private:
   SourcePatternCompilationBinding(const frontend::AuthenticatedClosedRegionEvidence &,
       std::string candidate_sha256, ClosedCpuPolicy, ClosedHostOptimization,
-      bool requires_worker_threads, bool address_undefined_sanitizers);
+      bool requires_worker_threads, bool address_undefined_sanitizers,
+      std::shared_ptr<const MlirNativeRegion> native = {});
   frontend::AuthenticatedClosedRegionEvidence evidence_;
   std::string candidate_sha256_;
   ClosedCpuPolicy policy_;
   ClosedHostOptimization optimization_;
   bool requires_worker_threads_;
   bool address_undefined_sanitizers_;
+  std::shared_ptr<const MlirNativeRegion> native_;
   friend class matcore::mdslc::driver::SourcePatternInstance;
 };
 
@@ -68,6 +71,7 @@ struct ExperimentalCompilerInputs {
   // until compilation returns. Exactly one canonical runtime is mandatory.
   std::vector<TrustedSymbolArtifact> symbol_artifacts;
   std::shared_ptr<const SourcePatternCompilationBinding> source_pattern_binding = {};
+  ExperimentalCompilerPipeline pipeline = ExperimentalCompilerPipeline::Hybrid;
 };
 
 struct ExperimentalLLVMCompilation {
