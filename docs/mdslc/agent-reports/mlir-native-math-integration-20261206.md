@@ -37,16 +37,38 @@ The [pair experiment](../../performance/cpu/mlir-native-strict-pair-20261205.md)
 qualified a larger-cell slowdown in both pipelines; the small cell was
 inconclusive. Execution qualification does not turn that into a speedup.
 
-## Subsequent candidates — not yet canonical in this ledger
+## #146 — private output fact transport, merged
 
-#146 submitted `8376f79b0559b231f8dbdd8cec5a6bf85fac0aea` is the separately
-reviewed private-output fact transport. Its preserved local producer `8af58bd`
-passed 367/367 without skips. The independent [mechanism review](strict-pair-private-output-linked-mechanism-v1.md)
+- Submitted head: `8376f79b0559b231f8dbdd8cec5a6bf85fac0aea`.
+- Preserved local producer `8af58bd` passed 367/367 without skips.
+- All 26 exact-head checks succeeded. Push scalar readiness 1/1 and full
+  371/371 passed without skips; final PR scalar registered 371, comprising 352
+  passes and 19 explicit AVX-512 skips. Final PR ASan registered 298, comprising
+  279 passes and 19 AVX-512 skips. Both direct native sanitizer scopes passed
+  all nine tests without skips. Required-OpenBLAS Release passed 370/370 on
+  both events. Neither of the two final jobs timed out; both took about 76
+  minutes within their 90-minute limits.
+- Historical PR checkout was `fbd1bb3856d2b88a6e4bf7a8ee2fba9065948acd`;
+  that checkout is not the later composed canonical tree.
+- Actual normal merge `2e1e48f1235dea430d863b1ebf283745210bb0d2`,
+  2026-12-05T23:10:52Z, parents `14707859ed98a14cfb0393daeae0d1f7bc5e8d99`
+  and the submitted head; root `9326a49bd59d814ccf8eb63dc58ab59df8cae1e6`.
+  Root and independent reviewer checked the prospective and actual root.
+  Only the same three already-qualified #144 documents differ from the tested
+  head; all production, tests, builds, workflows and guidance are identical.
+- [Premerge evidence](https://github.com/onlyxItachi/MatcoreDSL/pull/146#issuecomment-7447370669),
+  [actual merge](https://github.com/onlyxItachi/MatcoreDSL/pull/146#issuecomment-7447382495).
+
+The independent [mechanism review](strict-pair-private-output-linked-mechanism-v1.md)
 demonstrates removed running stores, not qualified lower latency.
+
+## Subsequent candidates — not yet canonical in this ledger
 
 #147 submitted `1a03c881262821c915862376a39d5ffa9f7a3775` is the separately
 forced source-native AVX2 route. Fresh local focused 5/5 and affected 30/30 passed
-without skips; full regression and final hosted qualification remain separate.
+without skips; full local 369/369 passed without skips in 1852.64 seconds,
+log SHA-256 `d8a178487d3c2e202358e219da257380d7b583c49895842e4001200124ac7e52`.
+Final hosted qualification remains separate.
 The [timing receipt and interpretation](../../performance/cpu/mlir-native-forced-avx2-20261206.md)
 retain the small-cell regression and larger-cell instability. Its older b1c27cb
 head failed a shared-parser diagnostic assertion in hosted ARM; that failure

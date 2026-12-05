@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: `14707859ed98a14cfb0393daeae0d1f7bc5e8d99`,
-normal merge of [PR #145](https://github.com/onlyxItachi/MatcoreDSL/pull/145).
+Latest canonical engineering checkpoint: `2e1e48f1235dea430d863b1ebf283745210bb0d2`,
+normal merge of [PR #146](https://github.com/onlyxItachi/MatcoreDSL/pull/146).
 It extends the [B1 route](MLIR_NATIVE_REGION_V1.md) and #143's source schedules
 under the [owner direction](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md).
 
@@ -18,7 +18,7 @@ Default hybrid -> compiler-emitted C++ orchestration + qualified candidates.
 Opt-in mlir-native -> real func/cf control and immutable-value handle SSA
   -> actual Tensor/Linalg GEMM outline -> scalar or requested output tile/peel
   -> eligible private lhs-chain pair -> upstream row-panel tile/fuse
-  -> One-Shot/strict LLVM lowering -> source-private math DSO.
+  -> One-Shot/strict LLVM lowering with proven private outputs -> owning math DSO.
 Thin checked ABI shell: baseline by default; optimized private helpers opt-in.
 Both source GEMM sites retain their own guards, FP scopes and failure frontiers.
 Opt-in MLIR forwarding reuses a published Value without dropping read guards.
@@ -30,21 +30,19 @@ Matcore owns meaning/legality; selected compiler infrastructures own lowering.
 
 ## Material change and evidence
 
-Explicit native `--optimization strict-fused-pair` now derives both actual
-source GEMM bodies and their carried tensor SSA into the existing checked
-row-panel realization. It preserves two original guard/FP/failure frontiers;
-only an eligible adjacent pure lhs-chain with no other C use qualifies.
-[Contract](MLIR_NATIVE_STRICT_PAIR_V1.md) and
-[independent graph review](agent-reports/mlir-native-source-pair-graph-v1.md).
+The pair leaf now transports only its already proven private E/panel data
+disjointness to LLVM. Input aliases and descriptor/base-pointer assumptions are
+unchanged. The actual linked body removes redundant running stores, independently
+reviewed in the [mechanism report](agent-reports/strict-pair-private-output-linked-mechanism-v1.md).
+The [comparison](../performance/cpu/mlir-native-pair-private-outputs-20261206.md)
+found no directional separation on the small cell; the larger cell failed
+stability. Store removal is not a qualified latency improvement.
 
-Local producer passed367/367; all26 exact-head hosted checks succeeded and both
-direct sanitizer scopes passed9/9 without skips. The final scalar Release scope
-had352 passes and19 AVX-512 skips, not371 passes.
-[Integration receipt](https://github.com/onlyxItachi/MatcoreDSL/pull/145#issuecomment-7447010735).
-The [controlled pair comparison](../performance/cpu/mlir-native-strict-pair-20261205.md)
-found higher latency on the larger cell in both pipelines; the small cell was
-inconclusive. No default or speedup claim follows. Prior source schedules,
-private shims, forwarding and the bounded P7 result remain unchanged.
+Local producer passed 367/367; all 26 exact-head hosted checks succeeded.
+Both direct native sanitizer scopes passed 9/9 without skips. Final PR scalar
+Release had 352 passes and 19 AVX-512 skips; push scalar passed 371/371.
+[Integration ledger](agent-reports/mlir-native-math-integration-20261206.md)
+preserves exact heads, composed trees and qualified checks. No default change.
 
 ## Unsupported or unproven
 
@@ -58,8 +56,8 @@ Issue #15 remains partial; #20 remains a design proposal.
 
 ## Exactly one next boundary
 
-**Qualify the pair's already proven private-output alias facts in LLVM.**
-The current runtime owns disjoint E/panel allocations, but the pair leaf does
-not yet transport those facts to LLVM. [PR #146](https://github.com/onlyxItachi/MatcoreDSL/pull/146)
-addresses that bounded missed optimization opportunity without adding source
-assumptions. Actual store removal and controlled latency remain separate claims.
+**Qualify source-native selection of the existing strict AVX2 realization.**
+[PR #147](https://github.com/onlyxItachi/MatcoreDSL/pull/147) connects the actual
+source outline to the separately guarded existing recipe, without combining
+pair/tile policies or changing defaults. This tests reuse of qualified HOW
+machinery, not a presumption that SIMD is faster for every region.
