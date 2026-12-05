@@ -3,6 +3,7 @@
 #include "region_driver_identity.h"
 #include "ClosedRegionAdmissionInternal.h"
 #include "MatcoreCpuGemmCandidate.h"
+#include "MatcoreCpuFusedGemmCandidate.h"
 #include "MlirNativeRegion.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Object/Archive.h"
@@ -130,7 +131,14 @@ Exports exportSet(const ElfObject &elf) {
   return result;
 }
 
-void verifyKit(const Artifact &kit) {
+std::set<std::string> leafSymbols(SourcePatternRealizationV1 realization) {
+  if (realization == SourcePatternRealizationV1::StrictFusedPair)
+    return {candidate::kStrictFusedGemmSymbolV1, candidate::kStrictFusedGemmCInterfaceV1};
+  return {candidate::kStrictGemmSymbolV1, candidate::kStrictGemmCInterfaceV1};
+}
+
+void verifyKit(const Artifact &kit, SourcePatternRealizationV1 realization) {
+  const auto leaves = leafSymbols(realization);
   auto archive = llvm::object::Archive::create(llvm::MemoryBufferRef(kit.bytes, "pinned source-pattern relink kit"));
   if (!archive) reject("invalid source-pattern relink archive: " + llvm::toString(archive.takeError()));
   if ((*archive)->isThin()) reject("source-pattern relink kit must contain all member bytes");
@@ -152,9 +160,8 @@ void verifyKit(const Artifact &kit) {
         reject("invalid relink symbol name: " + llvm::toString(name.takeError()));
       }
       const bool defined = !(*flags & llvm::object::SymbolRef::SF_Undefined);
-      if (*name == candidate::kStrictGemmSymbolV1 ||
-          *name == candidate::kStrictGemmCInterfaceV1) {
-        if (defined) reject("source-pattern relink kit already defines the requested baseline leaf");
+      if (leaves.contains(name->str())) {
+        if (defined) reject("source-pattern relink kit already defines the requested leaf");
         ++missing_leaf;
       }
       if (defined && *name == "matcore_closed_host_private_value_abi_v2") ++owner;
@@ -194,7 +201,7 @@ void verifyLeafObject(const Artifact &object, bool sanitized,
                       SourcePatternRealizationV1 realization) {
   auto parsed = nativeObject(object, llvm::ELF::ET_REL);
   const auto &elf = *llvm::cast<ElfObject>(parsed.get());
-  std::set<std::string> required{candidate::kStrictGemmSymbolV1, candidate::kStrictGemmCInterfaceV1};
+  auto required = leafSymbols(realization);
   const std::set<std::string> sanitizer_imports{
       "__asan_init", "__asan_memset", "__asan_register_elf_globals",
       "__asan_report_load4", "__asan_report_load8", "__asan_report_store4",
@@ -209,8 +216,10 @@ void verifyLeafObject(const Artifact &object, bool sanitized,
     }
     if (name->empty()) continue;
     if (*flags & llvm::object::SymbolRef::SF_Undefined) {
-      if (*name != "memset" && *name != "_GLOBAL_OFFSET_TABLE_" &&
-          !(sanitized && sanitizer_imports.contains(name->str())) &&
+      if (*name != "memset" &&
+          !(*name == "_GLOBAL_OFFSET_TABLE_" && realization != SourcePatternRealizationV1::StrictFusedPair) &&
+          !(sanitized && sanitizer_imports.contains(name->str()) &&
+            (realization != SourcePatternRealizationV1::StrictFusedPair || *name != "__asan_report_load_n")) &&
           !peeledSanitizerStoreReport(sanitized, realization, name->str()))
         reject("source-pattern leaf has an unknown external effect/import: " + name->str());
       continue;
@@ -227,7 +236,7 @@ void verifyLeafObject(const Artifact &object, bool sanitized,
 }
 
 void verifyCandidate(const Artifact &issued, const Installation &installation,
-                     const std::string &soname) {
+                     const std::string &soname, SourcePatternRealizationV1 realization) {
   auto parsed = nativeObject(issued, llvm::ELF::ET_DYN);
   auto original = nativeObject(installation.candidates, llvm::ELF::ET_DYN);
   const auto &elf = *llvm::cast<ElfObject>(parsed.get());
@@ -245,7 +254,7 @@ void verifyCandidate(const Artifact &issued, const Installation &installation,
   if (dynamic.needed != allowed || dynamic.needed.contains(stock_dynamic.soname))
     reject("source-pattern DSO dependencies differ from the pinned runtime/adapter closure: expected=" +
         dependencyNames(allowed) + "; observed=" + dependencyNames(dynamic.needed));
-  std::set<std::string> leaves{candidate::kStrictGemmSymbolV1, candidate::kStrictGemmCInterfaceV1};
+  auto leaves = leafSymbols(realization);
   for (const auto &symbol : elf.symbols()) {
     auto name = symbol.getName();
     if (!name) reject("invalid candidate symbol: " + llvm::toString(name.takeError()));
@@ -289,6 +298,7 @@ const char *sourcePatternOption(SourcePatternRealizationV1 realization) {
   case SourcePatternRealizationV1::OutputTiledMKN: return "--gemm-output-tiles";
   case SourcePatternRealizationV1::OutputTiledPeelNMKN: return "--gemm-output-tiles-peel-n";
   case SourcePatternRealizationV1::ScalarMNK: return "--pipeline mlir-native";
+  case SourcePatternRealizationV1::StrictFusedPair: return "--pipeline mlir-native --optimization strict-fused-pair";
   }
   reject("unknown source-pattern realization");
 }
@@ -296,7 +306,7 @@ const char *sourcePatternOption(SourcePatternRealizationV1 realization) {
 
 OutputTileRequest parseOutputTileRequest(const std::string &text,
     SourcePatternRealizationV1 realization) {
-  if (realization == SourcePatternRealizationV1::ScalarMNK)
+  if (realization == SourcePatternRealizationV1::ScalarMNK || realization == SourcePatternRealizationV1::StrictFusedPair)
     reject("scalar schedule does not accept a tile request");
   const std::string option = sourcePatternOption(realization);
   OutputTileRequest result;
@@ -320,13 +330,16 @@ void validateSourcePatternInvocation(codegen::ClosedCpuPolicy policy,
     SourcePatternRealizationV1 realization, codegen::ExperimentalCompilerPipeline pipeline) {
   const std::string option = sourcePatternOption(realization);
   const bool native = pipeline == codegen::ExperimentalCompilerPipeline::MlirNative;
+  const bool pair = realization == SourcePatternRealizationV1::StrictFusedPair;
+  if (pair && (!native || optimization != codegen::ClosedHostOptimization::StrictFusedPair))
+    reject("source pair requires MLIR-native and the source-bound strict-fused-pair optimization");
   if (!native && (pipeline != codegen::ExperimentalCompilerPipeline::Hybrid ||
                   realization == SourcePatternRealizationV1::ScalarMNK))
     reject("invalid compiler pipeline for source-issued schedule");
   if (policy != codegen::ClosedCpuPolicy::GeneratedStrict)
     reject(option + " requires explicit --candidate generated-strict");
   if (compile_only) reject(option + " is unavailable with -c; its private DSO requires complete executable linking");
-  if (optimization != codegen::ClosedHostOptimization::None &&
+  if (!pair && optimization != codegen::ClosedHostOptimization::None &&
       optimization != codegen::ClosedHostOptimization::PublicationReadForwarding)
     reject(option + " is incompatible with strict-fused-pair");
   if (native) {
@@ -405,21 +418,25 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     const SourcePatternTestHooks &hooks)
     : installation_(&installation), bundle_(&bundle),
       host_(frontend::detail::ClosedRegionCompilationAccess::host(evidence)),
-      kit_(Artifact::capture(installation.installed.build_tree ? fs::path(REGION_BUILD_RELINK_KIT) :
-          installation.installed.candidates.parent_path() / REGION_RELINK_KIT_FILENAME, REGION_RELINK_KIT_SHA)),
+      kit_(Artifact::capture(installation.installed.build_tree ? fs::path(
+          tiles.realization == SourcePatternRealizationV1::StrictFusedPair ? REGION_BUILD_PAIR_KIT : REGION_BUILD_RELINK_KIT) :
+          installation.installed.candidates.parent_path() /
+          (tiles.realization == SourcePatternRealizationV1::StrictFusedPair ? REGION_PAIR_KIT_FILENAME : REGION_RELINK_KIT_FILENAME),
+          tiles.realization == SourcePatternRealizationV1::StrictFusedPair ? REGION_PAIR_KIT_SHA : REGION_RELINK_KIT_SHA)),
       exports_(Artifact::capture(installation.installed.build_tree ? fs::path(REGION_BUILD_EXPORTS) :
           installation.installed.candidates.parent_path() / REGION_EXPORTS_FILENAME, REGION_EXPORTS_SHA)) {
   validateSourcePatternInvocation(policy, optimization, false, tiles.realization, tiles.pipeline);
   if (!host_ || !evidence.entryBinding() || evidence.program().regions.size() != 1 ||
       evidence.program().regions.front().name != region)
     reject("source-pattern instance requires its authenticated named source closure");
-  verifyKit(kit_);
+  verifyKit(kit_, tiles.realization);
   unchanged();
   mlir::MLIRContext context;
   const bool peel_n = tiles.realization == SourcePatternRealizationV1::OutputTiledPeelNMKN;
   const bool scalar = tiles.realization == SourcePatternRealizationV1::ScalarMNK;
+  const bool pair = tiles.realization == SourcePatternRealizationV1::StrictFusedPair;
   const bool native = tiles.pipeline == codegen::ExperimentalCompilerPipeline::MlirNative;
-  const auto schedule = scalar ? candidate::StrictGemmScheduleV1::ScalarMNK :
+  const auto schedule = (scalar || pair) ? candidate::StrictGemmScheduleV1::ScalarMNK :
       peel_n ? candidate::StrictGemmScheduleV1::OutputTiledPeelNMKN : candidate::StrictGemmScheduleV1::OutputTiledMKN;
   if (native) {
     std::string error;
@@ -430,6 +447,11 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   auto artifact = native ? mlir_native_->leaf() :
       candidate::issueStrictGemmArtifactV1(context, bool(REGION_SANITIZED), schedule, target,
       candidate::StrictCpuIsaV1::Baseline, {tiles.m, tiles.n});
+  if (pair) {
+    const auto &issued = mlir_native_->fusedPairLeaf();
+    artifact = {issued.llvm_ir, issued.semantic_ir, issued.structured_ir, issued.bufferized_ir,
+                issued.scheduled_ir, issued.transform_ir, issued.manifest, issued.error};
+  }
   if (!artifact) reject(artifact.error);
   std::vector<std::pair<std::string, std::string>> stages{
       {"gemm.ll", artifact.llvm_ir}, {"gemm.ll.manifest", artifact.manifest},
@@ -455,14 +477,18 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   process.argv = {REGION_CLANG, "--no-default-config", "-resource-dir=" REGION_RESOURCE_DIR,
       "-c", "-x", "ir", (bundle.path() / "gemm.ll").string(), "-O2", "-fPIC", "-ffp-contract=off",
       "--target=" + std::string(candidate::cpuTargetTripleV1(target)), "-o", object_path.string()};
-  if (REGION_SANITIZED) process.argv.push_back("-fsanitize=address");
+  if (REGION_SANITIZED) {
+    if (pair) process.argv.insert(process.argv.end(), {"-O1", "-g"});
+    process.argv.push_back("-fsanitize=address");
+  }
   runCompiler(process, "leaf compilation");
   issued_.push_back(Artifact::capture(object_path));
   verifyLeafObject(issued_.back(), bool(REGION_SANITIZED), tiles.realization);
   if (hooks.after_object) hooks.after_object(bundle.path());
   unchanged();
 
-  std::string manifest = native && !scalar ?
+  std::string manifest = pair ?
+      "schema=matcore-source-mlir-native-fused-pair-v1\nsource_authority=authenticated_in_process_source_closure\n" : native && !scalar ?
       "schema=matcore-source-mlir-native-output-schedule-v1\nsource_authority=authenticated_in_process_source_closure\n" : native ?
       "schema=matcore-source-mlir-native-region-v1\nsource_authority=authenticated_in_process_source_closure\n" : peel_n ?
       "schema=matcore-source-output-peel-n-v1\nsource_authority=authenticated_in_process_source_closure\n" :
@@ -477,9 +503,10 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     add("region_structured_sha256", digest(mlir_native_->structuredRegion()));
     add("region_control_llvm_sha256", digest(mlir_native_->controlLLVM()));
   }
-  if (peel_n || (native && !scalar)) add("realization", peel_n ? "output-tiled-peel-n-mkn" : "output-tiled-mkn");
+  if (pair) add("realization", "strict-fused-pair-row-panel-4");
+  else if (peel_n || (native && !scalar)) add("realization", peel_n ? "output-tiled-peel-n-mkn" : "output-tiled-mkn");
   add("optimization", codegen::closedHostOptimizationName(optimization));
-  add("pattern_parameters", scalar ? "none;scalar-mnk" :
+  add("pattern_parameters", pair ? "none;serial-row-panel-4" : scalar ? "none;scalar-mnk" :
       "M:" + std::to_string(tiles.m) + ",N:" + std::to_string(tiles.n) + ",K:untiled");
   add("toolchain", "21.1.8"); add("target", candidate::cpuTargetTripleV1(target));
   add("address_sanitizer", REGION_SANITIZED ? "function_attributes_and_object" : "off");
@@ -498,7 +525,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   add("transform_sha256", digest(artifact.transform_ir)); add("scheduled_sha256", digest(artifact.scheduled_ir));
   add("llvm_sha256", digest(artifact.llvm_ir)); add("object_sha256", issued_.back().sha);
   std::string binding;
-  boundField(binding, native && !scalar ? "matcore-source-mlir-native-output-schedule-binding-v1" :
+  boundField(binding, pair ? "matcore-source-mlir-native-fused-pair-binding-v1" :
+                     native && !scalar ? "matcore-source-mlir-native-output-schedule-binding-v1" :
                      native ? "matcore-source-mlir-native-region-binding-v1" :
                      peel_n ? "matcore-source-output-peel-n-binding-v1" :
                               "matcore-source-output-pattern-binding-v1");
@@ -527,7 +555,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   for (const auto &accelerator : installation.accelerators) process.argv.push_back(accelerator.path.string());
   runCompiler(process, "private candidate link");
   candidates_ = Artifact::capture(dso_path);
-  verifyCandidate(candidates_, installation, soname_);
+  verifyCandidate(candidates_, installation, soname_, tiles.realization);
   if (hooks.after_dso) hooks.after_dso(bundle.path());
   unchanged();
   add("dso_sha256", candidates_.sha);

@@ -43,6 +43,9 @@ target_link_libraries(matcore_experimental_region_compiler PUBLIC
   PRIVATE LLVM matcore_cpu_gemm_candidate MLIRControlFlowDialect
     MLIRControlFlowToLLVM MLIRArithToLLVM MLIRFuncToLLVM
     MLIRLLVMToLLVMIRTranslation)
+if(TARGET matcore_cpu_fused_gemm_candidate)
+  target_link_libraries(matcore_experimental_region_compiler PRIVATE matcore_cpu_fused_gemm_candidate)
+endif()
 mdslc_target_enable_warnings(matcore_experimental_region_compiler WERROR)
 mdslc_target_match_llvm_rtti(matcore_experimental_region_compiler)
 

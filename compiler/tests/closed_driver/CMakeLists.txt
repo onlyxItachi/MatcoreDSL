@@ -55,6 +55,16 @@ if(TARGET mdslc-region)
         "${CMAKE_CURRENT_SOURCE_DIR}/../../examples/experimental/two_gemm.mdsl"
         "${CMAKE_CURRENT_SOURCE_DIR}/../mlir_native/forward.mdsl")
     set_tests_properties(frontend.mlir_native_proposal PROPERTIES TIMEOUT 180)
+    add_executable(matcore_mlir_native_fused_proposal_test ../mlir_native/fused_proposal_test.cpp)
+    target_link_libraries(matcore_mlir_native_fused_proposal_test PRIVATE
+      matcore_region_driver_support matcore_experimental_region_compiler)
+    mdslc_target_enable_warnings(matcore_mlir_native_fused_proposal_test WERROR)
+    mdslc_target_match_llvm_rtti(matcore_mlir_native_fused_proposal_test)
+    add_test(NAME frontend.mlir_native_fused_proposal
+      COMMAND matcore_mlir_native_fused_proposal_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/strict_fused_pair.mdsl"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../examples/experimental/two_gemm.mdsl")
+    set_tests_properties(frontend.mlir_native_fused_proposal PROPERTIES TIMEOUT 180)
     add_executable(matcore_mlir_native_fault_test ../mlir_native/fault_test.cpp)
     target_link_libraries(matcore_mlir_native_fault_test PRIVATE
       matcore_region_driver_support matcore_experimental_region_compiler)
