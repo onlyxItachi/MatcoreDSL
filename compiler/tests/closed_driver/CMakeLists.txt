@@ -84,6 +84,10 @@ if(TARGET mdslc-region)
         --includedir "${CMAKE_INSTALL_INCLUDEDIR}")
     # cmake --install also writes the producer's install manifest.
     set_tests_properties(driver.mlir_native_installed_relocated PROPERTIES RUN_SERIAL TRUE TIMEOUT 360)
+    add_test(NAME benchmark.mlir_native.analysis
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../../benchmarks/mlir_native/tests.py")
+    set_tests_properties(benchmark.mlir_native.analysis PROPERTIES TIMEOUT 30
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
   endif()
   if(MDSLC_CLOSED_CPU_X86)
     foreach(pair_mode IN ITEMS generated-strict program)

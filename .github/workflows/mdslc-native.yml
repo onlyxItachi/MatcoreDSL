@@ -583,6 +583,14 @@ jobs:
           grep -Fx 'Total Tests: 4' build-mdslc-asan-ubsan/source-pattern-peel-test-list.txt
           ctest --test-dir build-mdslc-asan-ubsan --output-on-failure -j1 \
             -R '^driver\.source_pattern_peel\.'
+          # Selectable MLIR-native B1: separate additive gate, not a replacement
+          # or renumbering of the established sanitizer scopes above.
+          native_region_tests='^(frontend\.mlir_native_(proposal|faults)|driver\.mlir_native_(execution|installed_relocated))$'
+          ctest --test-dir build-mdslc-asan-ubsan -N -R "${native_region_tests}" \
+            | tee build-mdslc-asan-ubsan/mlir-native-test-list.txt
+          grep -Fx 'Total Tests: 4' build-mdslc-asan-ubsan/mlir-native-test-list.txt
+          ctest --test-dir build-mdslc-asan-ubsan --output-on-failure -j1 \
+            --no-tests=error -R "${native_region_tests}"
 
   clang-21-tsan-runtime:
     name: Clang 21.1.8 TSan runtime (Matcore MLIR and OpenBLAS disabled)
