@@ -409,6 +409,7 @@ jobs:
             -DMDSLC_ENABLE_MATCORE_MLIR=ON \
             -DMDSLC_ENABLE_EXPERIMENTAL_MLIR_VECTOR_READINESS=ON \
             -DMDSLC_ENABLE_EXPERIMENTAL_REGIONS=ON \
+            -DMDSLC_ENABLE_EXPERIMENTAL_GPU_ISSUER=ON \
             -DMDSLC_ENABLE_EXPERIMENTAL_SPIRV_ISSUER=ON \
             -DMDSLC_EXPERIMENTAL_CPU_GEMM_SCHEDULE=row-contiguous \
             -DMDSLC_DEFAULT_SEMANTIC_PIPELINE=matcore-mlir \
@@ -444,6 +445,11 @@ jobs:
 
       - name: Test exact-MLIR Debug validation
         run: |
+          ctest --test-dir build-mdslc-debug -N -R '^generated_gpu\.issuer$' \
+            | tee build-mdslc-debug/gpu-issuer-test-list.txt
+          grep -Fx 'Total Tests: 1' build-mdslc-debug/gpu-issuer-test-list.txt
+          ctest --test-dir build-mdslc-debug --output-on-failure -V -j1 \
+            -R '^generated_gpu\.issuer$'
           ctest --test-dir build-mdslc-debug -N -R '^mlir\.structured\.gemm-vector-readiness-v1$' \
             | tee build-mdslc-debug/vector-readiness-test-list.txt
           grep -Fx 'Total Tests: 1' build-mdslc-debug/vector-readiness-test-list.txt
@@ -512,6 +518,7 @@ jobs:
             -DMDSLC_ENABLE_MATCORE_MLIR=ON \
             -DMDSLC_ENABLE_EXPERIMENTAL_MLIR_VECTOR_READINESS=ON \
             -DMDSLC_ENABLE_EXPERIMENTAL_REGIONS=ON \
+            -DMDSLC_ENABLE_EXPERIMENTAL_GPU_ISSUER=ON \
             -DMDSLC_ENABLE_EXPERIMENTAL_SPIRV_ISSUER=ON \
             -DMDSLC_EXPERIMENTAL_CPU_GEMM_SCHEDULE=row-contiguous \
             -DMDSLC_DEFAULT_SEMANTIC_PIPELINE=matcore-mlir \
@@ -542,6 +549,18 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:strict_string_checks=1:check_initialization_order=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
+          ctest --test-dir build-mdslc-asan-ubsan -N -R '^generated_gpu\.issuer$' \
+            | tee build-mdslc-asan-ubsan/gpu-issuer-test-list.txt
+          grep -Fx 'Total Tests: 1' build-mdslc-asan-ubsan/gpu-issuer-test-list.txt
+          ctest --test-dir build-mdslc-asan-ubsan --output-on-failure -V -j1 \
+            -R '^generated_gpu\.issuer$'
+          ctest --test-dir build-mdslc-asan-ubsan -N -R '^driver\.closed_clang_diagnostics$' \
+            | tee build-mdslc-asan-ubsan/clang-diagnostics-test-list.txt
+          grep -Fx 'Total Tests: 1' build-mdslc-asan-ubsan/clang-diagnostics-test-list.txt
+          ASAN_OPTIONS="${ASAN_OPTIONS}:exitcode=86" \
+          UBSAN_OPTIONS="${UBSAN_OPTIONS}:exitcode=86" \
+            ctest --test-dir build-mdslc-asan-ubsan --output-on-failure -V -j1 \
+              -R '^driver\.closed_clang_diagnostics$'
           sanitizer_tests='^(package\.experimental_regions\.install_contract|frontend\.experimental_region_admission|frontend\.experimental_region\.ordinary_link_rejected|runtime\.experimental_region\.(owning_result|header_order|mixed_configuration_ownership|independent_retirement|independent_mixed_configuration)|frontend\.closed_region_admission|frontend\.closed_region_host_context|frontend\.closed_source(_generated)?_execution_v1|mlir\.closed_region_semantics|frontend\.native\.two_gemm_region|ir\.v1\.core|mlir\.sanitizer\.allocator-protocol|mlir\.semantic\.(core|map-domain|recovered-gemm|two-gemm-region)|mlir\.cpu\.runtime_dispatch_lowering_v1|platform\.fp_environment\.v1|generated_cpu\..*|closed_candidates\..*|runtime\.closed_host\.((contract|production|independent|allocation|authority)_v1|private_value(_independent|_mixed_configuration|_abi)?_v2)|runtime\.cpu\.(reference_types|packed_avx2|packed_avx512|execution_context\.v1|parallel_packed\.v1|planner_v3_resources|workspace_v1|openblas_adapter|variant_conformance\.v1|gemm_v0)|runtime\.c_abi\.(typed_reference_v1|compatibility_v1|fp_environment_v1|region_guard_oracles_v1|public_context_v1))$'
           region_tests='^(private_runtime\..*|frontend\.(frozen_host_(codegen|independent)|experimental_source_generated_execution|program_input_mutation)|driver\.(program_.*|experimental_region_contract|implementation_ownership|generated_reassociate\..*|storage_conformance(_runner)?|source_library_(repeated_include|escaped_address|escaped_wrapper|template_(specialization|macro_type|macro_body|hidden_effect|escaped_specialization|split_body)))|codegen\.(artifact_symbol_ownership_v1|authenticated_host_thunk_v1|program_call_interface_v1))$'
           region_tests="${region_tests}|^driver\\.publication_read_forwarding\\..*$"

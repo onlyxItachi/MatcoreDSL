@@ -1,6 +1,6 @@
 #include "FrozenHostCodegen.h"
+#include "ClosedClangDiagnostics.h"
 
-#include "clang/Basic/Diagnostic.h"
 #include "clang/CodeGen/CodeGenAction.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Tooling/Tooling.h"
@@ -11,21 +11,6 @@
 
 namespace matcore::mdslc::codegen::detail {
 namespace {
-class Diagnostics final : public clang::DiagnosticConsumer {
-public:
-  bool failed = false;
-  std::string text;
-  void HandleDiagnostic(clang::DiagnosticsEngine::Level level,
-                        const clang::Diagnostic &diagnostic) override {
-    clang::DiagnosticConsumer::HandleDiagnostic(level, diagnostic);
-    if (level < clang::DiagnosticsEngine::Error) return;
-    failed = true;
-    llvm::SmallString<256> rendered;
-    diagnostic.FormatDiagnostic(rendered);
-    text += rendered.str().str() + "\n";
-  }
-};
-
 // ToolInvocation owns/destroys its action. Take the LLVM module before that
 // destruction while keeping the LLVMContext alive in the calling stack.
 class CaptureLLVM final : public clang::EmitLLVMOnlyAction {
@@ -61,7 +46,7 @@ bool compileFrozenHostToLLVM(
   auto files = llvm::makeIntrusiveRefCnt<clang::FileManager>(file_options, replay.filesystem);
   llvm::LLVMContext context;
   std::unique_ptr<llvm::Module> module;
-  Diagnostics diagnostics;
+  frontend::detail::ClosedClangDiagnostics diagnostics;
   auto arguments = snapshot.arguments();
   // Keep the exact language, preprocessor, resource-dir and target context.
   // The explicit action requests unoptimized code generation; no user backend
@@ -71,8 +56,8 @@ bool compileFrozenHostToLLVM(
   invocation.setDiagnosticConsumer(&diagnostics);
   const bool ran = invocation.run();
   if (!replay.ok(error)) return false;
-  if (!ran || diagnostics.failed || !module) {
-    error = "closed host LLVM generation failed: " + diagnostics.text;
+  if (!ran || diagnostics.failed() || !module) {
+    error = "closed host LLVM generation failed: " + diagnostics.text();
     return false;
   }
   std::string verification;

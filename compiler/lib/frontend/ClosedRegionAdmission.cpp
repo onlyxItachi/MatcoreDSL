@@ -1,4 +1,5 @@
 #include "ClosedRegionAdmissionInternal.h"
+#include "ClosedClangDiagnostics.h"
 #include "ExperimentalRegionHeaders.inc"
 
 #define MDSLC_INTERNAL_EMBED_CLOSED_REGION_FIXTURE
@@ -13,13 +14,13 @@
 #include <clang/AST/Mangle.h>
 #include <clang/AST/StmtCXX.h>
 #include <clang/AST/TypeLoc.h>
-#include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/FileManager.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Basic/Version.h>
 #include <clang/Frontend/ASTUnit.h>
 #include <clang/Lex/Lexer.h>
 #include <clang/Tooling/Tooling.h>
+#include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Support/SHA256.h>
 #include <llvm/Support/Path.h>
@@ -62,22 +63,6 @@ bool hasPreprocessing(const std::string &source) {
   } while (!token.is(clang::tok::eof));
   return false;
 }
-
-class Diagnostics final : public clang::DiagnosticConsumer {
-public:
-  bool failed = false;
-  std::string text;
-  void HandleDiagnostic(clang::DiagnosticsEngine::Level level,
-                        const clang::Diagnostic &diagnostic) override {
-    clang::DiagnosticConsumer::HandleDiagnostic(level, diagnostic);
-    if (level < clang::DiagnosticsEngine::Error) return;
-    failed = true;
-    llvm::SmallString<128> message;
-    diagnostic.FormatDiagnostic(message);
-    if (!text.empty()) text += "\n";
-    text += message.str();
-  }
-};
 
 enum class BindingKind { Value, Storage, Shape };
 struct Binding {
@@ -1263,7 +1248,7 @@ ClosedRegionAdmissionResult admitClosedRegionSource(
   }
   auto filesystem = llvm::makeIntrusiveRefCnt<llvm::vfs::InMemoryFileSystem>();
   filesystem->setCurrentWorkingDirectory("/");
-  Diagnostics diagnostics;
+  detail::ClosedClangDiagnostics diagnostics;
   const std::vector<std::string> arguments = {
       "-x", "c++", "-std=c++20", "-fsyntax-only", "-nostdinc", "-nostdinc++",
       "-fno-modules", "-fno-delayed-template-parsing", "-include", header_path};
@@ -1274,8 +1259,8 @@ ClosedRegionAdmissionResult admitClosedRegionSource(
       std::make_shared<clang::PCHContainerOperations>(),
       clang::tooling::getClangStripDependencyFileAdjuster(), files,
       &diagnostics, filesystem);
-  if (!ast || diagnostics.failed || ast->getDiagnostics().hasErrorOccurred()) {
-    result.error = "closed-region Clang syntax/type validation failed: " + diagnostics.text;
+  if (!ast || diagnostics.failed() || ast->getDiagnostics().hasErrorOccurred()) {
+    result.error = "closed-region Clang syntax/type validation failed: " + diagnostics.text();
     return result;
   }
   result.syntax_valid = true;
