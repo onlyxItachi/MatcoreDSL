@@ -88,13 +88,60 @@ int main() {
   if (!first) return 1;
   llvm::LLVMContext llvmContext;
   auto parse = [&]() { llvm::SMDiagnostic diagnostic; return llvm::parseAssemblyString(first.llvm_ir, diagnostic, llvmContext); };
+  for (bool asan : {false, true}) {
+    const auto &artifact = asan ? sanitized : first;
+    llvm::SMDiagnostic diagnostic;
+    auto m = llvm::parseAssemblyString(artifact.llvm_ir, diagnostic, llvmContext);
+    check(m && candidate::verifyStrictFusedGemmLLVMV1(*m, asan, error), "issued LLVM reparses under matching recipe");
+    if (!m) return 1;
+    check(!candidate::verifyStrictFusedGemmLLVMV1(*m, !asan, error), "wrong instrumentation recipe refused");
+    const auto *leaf = m->getFunction(candidate::kStrictFusedGemmSymbolV1);
+    const auto *wrapper = m->getFunction(candidate::kStrictFusedGemmCInterfaceV1);
+    bool exact = leaf && wrapper && leaf->arg_size() == 35 && wrapper->arg_size() == 5;
+    if (exact) {
+      for (unsigned i = 0; i < 35; ++i) {
+        auto attrs = leaf->getAttributes().getParamAttrs(i);
+        exact &= i == 22 || i == 29 ? attrs.getNumAttributes() == 1 && attrs.hasAttribute(llvm::Attribute::NoAlias)
+                                    : !attrs.hasAttributes();
+      }
+      for (unsigned i = 0; i < 5; ++i) exact &= !wrapper->getAttributes().getParamAttrs(i).hasAttributes();
+    }
+    check(exact && artifact.manifest.find("llvm_private_data_recipe=aligned_E22_workspace29_noalias_v1\n") != std::string::npos,
+          "only aligned E/panel data carry the private disjointness recipe");
+  }
   auto llvmReject = [&](auto mutate, const std::string &label) {
     auto bad = parse(); if (!bad) { check(false, "cannot parse issued LLVM"); return; }
     mutate(*bad); check(!candidate::verifyStrictFusedGemmLLVMV1(*bad, false, error) && !error.empty(), label);
   };
   llvmReject([&](llvm::Module &m) { m.getFunction(candidate::kStrictFusedGemmSymbolV1)->setName("foreign"); }, "foreign LLVM leaf");
   llvmReject([&](llvm::Module &m) { m.getFunction(candidate::kStrictFusedGemmSymbolV1)->setLinkage(llvm::GlobalValue::WeakAnyLinkage); }, "replaceable weak LLVM leaf");
-  llvmReject([&](llvm::Module &m) { m.getFunction(candidate::kStrictFusedGemmSymbolV1)->addParamAttr(1, llvm::Attribute::NoAlias); }, "input-input alias contract not fabricated");
+  for (unsigned i : {1U, 8U, 15U, 21U, 28U})
+    llvmReject([&](llvm::Module &m) { m.getFunction(candidate::kStrictFusedGemmSymbolV1)->addParamAttr(i, llvm::Attribute::NoAlias); }, "input or allocated base noalias not permitted");
+  llvmReject([&](llvm::Module &m) {
+    auto *leaf = m.getFunction(candidate::kStrictFusedGemmSymbolV1);
+    leaf->removeParamAttr(22, llvm::Attribute::NoAlias);
+    leaf->removeParamAttr(29, llvm::Attribute::NoAlias);
+  }, "original unattributed baseline is not the final revised recipe");
+  for (unsigned i : {22U, 29U}) {
+    llvmReject([&](llvm::Module &m) { m.getFunction(candidate::kStrictFusedGemmSymbolV1)->removeParamAttr(i, llvm::Attribute::NoAlias); }, "missing private aligned data fact");
+    llvmReject([&](llvm::Module &m) { m.getFunction(candidate::kStrictFusedGemmSymbolV1)->addParamAttr(i, llvm::Attribute::NonNull); }, "no additional pointer facts");
+    llvmReject([&](llvm::Module &m) {
+      for (auto &b : *m.getFunction(candidate::kStrictFusedGemmCInterfaceV1)) for (auto &inst : b)
+        if (auto *c = llvm::dyn_cast<llvm::CallInst>(&inst)) { c->setArgOperand(i, c->getArgOperand(i - 1)); return; }
+    }, "allocated cannot replace aligned even if pointer addresses happen to match");
+  }
+  llvmReject([&](llvm::Module &m) {
+    m.getFunction(candidate::kStrictFusedGemmCInterfaceV1)->addParamAttr(3, llvm::Attribute::NoAlias);
+  }, "no C-interface descriptor disjointness");
+  llvmReject([&](llvm::Module &m) {
+    for (auto &b : *m.getFunction(candidate::kStrictFusedGemmCInterfaceV1)) for (auto &inst : b)
+      if (auto *c = llvm::dyn_cast<llvm::CallInst>(&inst)) { c->addParamAttr(22, llvm::Attribute::NoAlias); return; }
+  }, "disjointness is issued only on the mathematical definition, not the wrapper callsite");
+  llvmReject([&](llvm::Module &m) {
+    auto *leaf = m.getFunction(candidate::kStrictFusedGemmSymbolV1);
+    for (auto &b : *leaf) for (auto &inst : b)
+      if (auto *l = llvm::dyn_cast<llvm::LoadInst>(&inst); l && l->getType()->isIntegerTy(64)) { l->setOperand(0, leaf->getArg(21)); return; }
+  }, "integer metadata cannot secretly access caller storage");
   llvmReject([&](llvm::Module &m) { m.getFunction(candidate::kStrictFusedGemmSymbolV1)->addFnAttr("target-features", "+avx2"); }, "unissued target features");
   llvmReject([&](llvm::Module &m) { m.getFunction(candidate::kStrictFusedGemmSymbolV1)->addFnAttr("no-nans-fp-math", "true"); }, "unsafe non-instruction FP permission");
   llvmReject([&](llvm::Module &m) {

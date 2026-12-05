@@ -87,6 +87,17 @@ from inputs; inputs may alias. Capacities, signed/byte products, offset zero,
 row-major strides, live descriptor objects and source object/race preconditions
 remain mandatory. There is no unchecked MLIR tensor allocation or full C buffer.
 
+The private LLVM recipe `aligned_E22_workspace29_noalias_v1` transfers this
+existing runtime fact only to the aligned E and workspace data arguments (22
+and 29 of the 35-field leaf). A raw caller must keep the bytes accessed via
+each private writable range disjoint from the other range and from all input
+accesses. This does not require different allocation identities for disjoint
+windows. A/B/D may share storage or even the same input descriptor. Neither
+allocated bases nor wrapper descriptor pointers receive an attribute; no
+nonnull, alignment, input noalias or floating-point permissions are added.
+The stock and native source issuers check the same exact unattributed lowered
+body and wrapper field bindings before adding and verifying the two facts.
+
 The adapter skips the leaf when E is empty, after both original logical guards.
 This avoids an overflow/hang from `i+=4` at huge zero-output M. For nonempty E,
 its checked byte extent bounds the row increment. When N=0 the consumer reduction
