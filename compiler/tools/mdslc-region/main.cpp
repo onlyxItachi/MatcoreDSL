@@ -73,7 +73,7 @@ Invocation parse(int argc, char **argv) {
     else reject("unknown or unsupported argument: " + argument);
   }
   if (args.source.empty() || args.output.empty() || args.region.empty())
-    reject(std::string("usage: mdslc-region source.mdsl --region qualified_name [-c] [--pipeline hybrid|mlir-native] [--candidate ") + candidatePolicyUsage() + "] [--optimization " + optimizationUsage() + "] [--gemm-output-tiles M,N | --gemm-output-tiles-peel-n M,N] -o NEW_OUTPUT [-- bounded C++ include/macro options]");
+    reject(std::string("usage: mdslc-region source.mdsl --region qualified_name [-c] [--pipeline hybrid|mlir-native] [--native-shims baseline|optimized] [--candidate ") + candidatePolicyUsage() + "] [--optimization " + optimizationUsage() + "] [--gemm-output-tiles M,N | --gemm-output-tiles-peel-n M,N] -o NEW_OUTPUT [-- bounded C++ include/macro options]");
   if (args.native_shims_seen && !args.mlir_native)
     reject("--native-shims requires --pipeline mlir-native");
   if (args.mlir_native) {
@@ -84,7 +84,7 @@ Invocation parse(int argc, char **argv) {
         codegen::ExperimentalCompilerPipeline::MlirNative);
     if (args.output_tiles) args.output_tiles->pipeline = codegen::ExperimentalCompilerPipeline::MlirNative;
   }
-  if (args.output_tiles) {
+  else if (args.output_tiles) {
     const std::string option = args.output_tiles->realization == SourcePatternRealizationV1::OutputTiledMKN ?
         "--gemm-output-tiles" : "--gemm-output-tiles-peel-n";
     if (args.candidate_count != 1) reject(option + " requires exactly one --candidate generated-strict");
