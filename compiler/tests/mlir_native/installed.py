@@ -26,7 +26,7 @@ def relpath(name):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("cmake", "build", "compiler-source"):
+    for name in ("cmake", "build", "compiler-source", "avx2-probe"):
         parser.add_argument("--" + name, type=Path, required=True)
     for name in ("bindir", "libdir", "includedir"):
         parser.add_argument("--" + name, type=relpath, required=True)
@@ -75,7 +75,7 @@ def main():
     shutil.copyfile(source, fixture)
     frozen = {source: b1.sha(source), fixture: b1.sha(fixture)}
     b1.require(frozen[source] == frozen[fixture], "consumer source copy differs from original")
-    for name in ("forward.mdsl", "forward_oracle.h"):
+    for name in ("forward.mdsl", "forward_oracle.h", "avx2_wide.mdsl", "avx2_case.h"):
         original_file = args.compiler_source / "tests/mlir_native" / name
         copy = consumer / name
         shutil.copyfile(original_file, copy)
@@ -202,6 +202,41 @@ def main():
     report["native_pair"] = pair_record
     report["native_pair_initialized_owners"] = sorted(map(str, pair_owners))
     report["missing_pair_kit_refused_scalar_preserved"] = True
+    import avx2
+    isa_kit = private / "libmatcore_closed_candidates_source_avx2_v1.a"
+    isa_exe = output / "native-avx2"
+    isa_args = [driver, consumer/"avx2_wide.mdsl", "--pipeline", "mlir-native", "--candidate",
+                "generated-strict-avx2", "--region", "avx2_pipeline", "--optimization", "none"]
+    run([*isa_args,"-o",isa_exe])
+    isa_record = avx2.product(isa_exe,"avx2_pipeline",sanitized)
+    for field, digest in sdk_hashes.items():
+        if field not in ("driver","relink_kit_sha256"):
+            b1.require(isa_record[field]==digest,"relocated AVX2 SDK owner differs: "+field)
+    b1.require(isa_kit.resolve(strict=True).is_relative_to(sdk) and
+               isa_record["relink_kit_sha256"]==b1.sha(isa_kit), "relocated AVX2 lost its own kit")
+    capability = "available" if avx2.supported(args.avx2_probe) else "unavailable"
+    isa_trace = run([isa_exe,capability],changes={"LD_DEBUG":"libs"})
+    b1.require(isa_trace.stdout.startswith("AVX2 source "+capability+":"),"wrong installed AVX2 execution outcome")
+    isa_bundle = Path(str(isa_exe)+".mdslc-private")
+    owners = [Path(s).resolve(strict=True) for s in re.findall(
+        r"^\s*\d+:\s+calling init:\s+(/[^\n]+?)\s*$", isa_trace.stderr, re.M)
+        if Path(s).name.startswith(("libmatcore_runtime.so","libmatcore_closed_candidates_","libmdslc-pattern-"))]
+    b1.require(len(owners)==2 and set(owners)=={runtime.resolve(),(isa_bundle/isa_record["candidate_soname"]).resolve()},
+               "installed AVX2 loaded a different runtime/leaf owner")
+    for f in [isa_kit,isa_exe,*isa_bundle.iterdir()]:
+        if f.is_file():
+            frozen[f]=b1.sha(f)
+    parked_isa=root/"parked-avx2-kit.a"
+    isa_kit.rename(parked_isa)
+    try:
+        refused=output/"refused-no-avx2-kit"
+        failed=run([*isa_args,"-o",refused],negative=True)
+        b1.require(str(isa_kit) in failed.stderr and not refused.exists() and
+                   not Path(str(refused)+".mdslc-private").exists(),"missing installed AVX2 kit did not fail closed")
+    finally:
+        parked_isa.rename(isa_kit)
+    report["native_avx2"]={"record":isa_record,"hardware":capability,"loader_initialized":sorted(map(str,owners)),
+                           "missing_kit_refused":True}
     # The producer build remains on disk. A moved, scratch-package-only
     # relink kit must be diagnosed, not silently taken from the build tree.
     parked = root / "temporarily-parked-relink-kit.a"
