@@ -477,6 +477,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   process.argv = {REGION_CLANG, "--no-default-config", "-resource-dir=" REGION_RESOURCE_DIR,
       "-c", "-x", "ir", (bundle.path() / "gemm.ll").string(), "-O2", "-fPIC", "-ffp-contract=off",
       "--target=" + std::string(candidate::cpuTargetTripleV1(target)), "-o", object_path.string()};
+  if (pair) process.argv.push_back("-march=x86-64");
   if (REGION_SANITIZED) {
     if (pair) process.argv.insert(process.argv.end(), {"-O1", "-g"});
     process.argv.push_back("-fsanitize=address");
