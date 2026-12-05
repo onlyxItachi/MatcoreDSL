@@ -452,8 +452,8 @@ mlir::func::FuncOp composePair(mlir::ModuleOp module, mlir::func::FuncOp first,
   module.push_back(fn);
   auto *entry = fn.addEntryBlock();
   b.setInsertionPointToStart(entry);
-  auto zero = mlir::arith::ConstantIndexOp::create(b, loc, 0);
-  auto one = mlir::arith::ConstantIndexOp::create(b, loc, 1);
+  auto zero = b.create<mlir::arith::ConstantIndexOp>(loc, 0);
+  auto one = b.create<mlir::arith::ConstantIndexOp>(loc, 1);
   auto floatZero = [](mlir::func::FuncOp f) { return mlir::dyn_cast<mlir::arith::ConstantOp>(f.front().front()); };
   auto z1 = floatZero(first), z2 = floatZero(second);
   if (!z1 || !z2 || z1.getValue() != z2.getValue()) { error = "pair strict initialization differs"; return {}; }
