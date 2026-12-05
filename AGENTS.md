@@ -92,7 +92,7 @@ in `context.md`.
   artifact; the thin C++ ABI shell is not the old whole-region helper. Keep the
   original witness immutable, all required guards/FP/failure frontiers and the
   native/hybrid defaults. This is not a general tensor DAG or fusion authority.
-  Refuse helpers/shape control, program mode, other
+  Refuse helpers/shape control, program mode, unqualified
   candidates/targets and imported IR in this bounded route. See
   `docs/mdslc/MLIR_NATIVE_REGION_V1.md` and the current operator checkpoint.
   Explicit baseline output-tiled/peeled source requests may use the same
@@ -110,6 +110,14 @@ in `context.md`.
   scalar instance's authority. This remains one eligible adjacent pure lhs
   chain, not general DAG fusion or a combined single-output tile request.
   See `docs/mdslc/MLIR_NATIVE_STRICT_PAIR_V1.md` for scope and qualification.
+  The separate native forced `generated-strict-avx2` connection must move the
+  actual source body through the existing strict row-contiguous schedule and
+  pin the complete stock/source AVX2 LLVM/object identity. Its own relink kit
+  omits only that leaf. Preserve existing CPU/OS checks before allocation and
+  empty shortcuts, isolated ISA attributes and ordered scalar K. Only baseline
+  shims and optimization none are admitted; no combination with source tiles,
+  forwarding or pairs follows. See `docs/mdslc/MLIR_NATIVE_AVX2_V1.md` for the
+  separate source, physical and installed qualification gates.
   Native publication/read forwarding is separately opt-in through the existing
   optimization selector. The MLIR rewrite consumes the source-bound derived
   plan and checks actual SSA/dominance plus latest successful publication;
