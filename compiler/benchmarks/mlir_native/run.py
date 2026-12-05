@@ -88,9 +88,17 @@ def main():
         return result.stdout
 
     try:
+        repository = source.parents[3]
+        report["repository_head"] = run(["git", "-C", repository, "rev-parse", "HEAD"]).strip()
+        report["repository_status"] = run(["git", "-C", repository, "status", "--porcelain"])
+        if report["repository_status"]:
+            raise RuntimeError("performance receipt requires a clean committed source checkout")
+        report["cpu_information"] = json.loads(run(["lscpu", "--json"]))
         labels = ("A", "B", "C") if args.phase == "baseline" else ("A", "B", "C", "D")
         snapshots = {str(driver): report["driver_sha256"], str(source): report["source_sha256"],
-                     str(stock_llvm): sha(stock_llvm), str(stock_object): sha(stock_object)}
+                     str(stock_llvm): sha(stock_llvm), str(stock_object): sha(stock_object),
+                     str(source.with_name("README.md")): report["protocol_sha256"],
+                     str(Path(__file__).resolve()): report["runner_sha256"]}
         if "uninstrumented" not in run([driver, "--version"]):
             raise RuntimeError("performance experiment requires an uninstrumented producer")
         def instructions(path):
@@ -190,6 +198,9 @@ def main():
             report["cells"][str(cell)]["analysis"] = analyze(rows, labels)
         if any(sha(path) != expected for path, expected in snapshots.items()):
             raise RuntimeError("frozen identity changed after measurement")
+        if (run(["git", "-C", repository, "rev-parse", "HEAD"]).strip() != report["repository_head"] or
+                run(["git", "-C", repository, "status", "--porcelain"])):
+            raise RuntimeError("source checkout changed during measurement")
         report["status"] = "complete"
     except Exception as error:
         report["status"] = "INVALID"
