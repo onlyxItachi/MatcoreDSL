@@ -56,16 +56,7 @@ constexpr auto reassociateContract =
 // Change only the independent output traversal. For each (m,n), K remains
 // scalar, increasing and complete. No vector contraction, reduction tiling,
 // padding, arithmetic reassociation or new input/destination alias fact.
-constexpr llvm::StringLiteral rowContiguousTransform = R"mlir(
-module attributes {transform.with_named_sequence} {
-  transform.named_sequence @__transform_main(%root: !transform.any_op {transform.readonly}) {
-    %matmul = transform.structured.match ops{["linalg.matmul"]} in %root : (!transform.any_op) -> !transform.any_op
-    %generic = transform.structured.generalize %matmul : (!transform.any_op) -> !transform.any_op
-    %scheduled = transform.structured.interchange %generic iterator_interchange = [0, 2, 1] : (!transform.any_op) -> !transform.any_op
-    transform.yield
-  }
-}
-)mlir";
+using detail::rowContiguousTransform;
 
 std::string digest(llvm::StringRef value) {
   const auto bytes = llvm::SHA256::hash(llvm::arrayRefFromStringRef(value));

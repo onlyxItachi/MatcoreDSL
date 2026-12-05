@@ -6,6 +6,7 @@ target_link_libraries(matcore_cpu_fused_gemm_candidate_test PRIVATE matcore_cpu_
   MLIRLinalgDialect MLIRSCFDialect MLIRTensorDialect MLIRMemRefDialect MLIRAffineDialect LLVM)
 mdslc_target_match_llvm_rtti(matcore_cpu_fused_gemm_candidate_test)
 add_test(NAME generated_cpu_fused_pair.candidate COMMAND matcore_cpu_fused_gemm_candidate_test)
+add_test(NAME generated_cpu_fused_pair.postbuffer_mkn COMMAND matcore_cpu_fused_gemm_candidate_test --row-contiguous-stage)
 add_test(NAME generated_cpu_fused_pair.cli COMMAND "${CMAKE_COMMAND}"
   "-DISSUER=$<TARGET_FILE:matcore-cpu-fused-gemm-candidate>" -P "${CMAKE_CURRENT_SOURCE_DIR}/cli_contract.cmake")
 foreach(mode IN ITEMS normal asan)

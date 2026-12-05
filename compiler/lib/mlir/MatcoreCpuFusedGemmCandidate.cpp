@@ -1,4 +1,5 @@
 #include "MatcoreCpuFusedGemmCandidate.h"
+#include "MatcoreCpuGemmCandidateInternal.h"
 #include "MatcoreBufferizedGemmHandoff.h"
 #include "MatcoreClosedRegion.h"
 #include "MatcoreContractionModel.h"
@@ -337,6 +338,38 @@ bool verifyStrictFusedGemmBufferizedV1(mlir::ModuleOp module, std::string &error
   auto expected = mlir::parseSourceString<mlir::ModuleOp>(bufferReference, module.getContext());
   return equivalent(module, expected ? *expected : mlir::ModuleOp{}, error);
 }
+bool verifyStrictFusedGemmRowContiguousV1(mlir::ModuleOp module, std::string &error) {
+  error.clear();
+  if (!module || mlir::failed(mlir::verify(module))) return fail(error, "missing/invalid postbuffer pair");
+  auto *ctx = module.getContext();
+  auto expected = mlir::parseSourceString<mlir::ModuleOp>(bufferReference, ctx);
+  if (!expected) return fail(error, "cannot parse exact row-panel buffer reference");
+  // Independent oracle, never an issuance input: change exactly the two
+  // named contractions in the frozen BUFFER reference. Pin maps explicitly;
+  // do not use Transform interchange itself to prove its result. Preserve
+  // the reference scalar bodies, memrefs, fills, subviews and panel barrier.
+  llvm::SmallVector<mlir::linalg::MatmulOp> dots;
+  expected->walk([&](mlir::linalg::MatmulOp dot) { dots.push_back(dot); });
+  if (dots.size() != 2) return fail(error, "buffer reference requires two dots");
+  auto row = mlir::getAffineDimExpr(0, ctx), red = mlir::getAffineDimExpr(1, ctx),
+       col = mlir::getAffineDimExpr(2, ctx);
+  const llvm::SmallVector<mlir::AffineMap> maps{
+      mlir::AffineMap::get(3, 0, {row, red}, ctx), mlir::AffineMap::get(3, 0, {red, col}, ctx),
+      mlir::AffineMap::get(3, 0, {row, col}, ctx)};
+  using It = mlir::utils::IteratorType;
+  const llvm::SmallVector<It> iters{It::parallel, It::reduction, It::parallel};
+  for (auto dot : dots) {
+    mlir::OpBuilder b(dot);
+    auto generic = mlir::linalg::GenericOp::create(b, dot.getLoc(), mlir::TypeRange{}, dot.getInputs(),
+        dot.getOutputs(), maps, iters);
+    generic.getRegion().takeBody(dot.getRegion());
+    dot.erase();
+  }
+  if (mlir::failed(mlir::verify(*expected)) ||
+      !mlir::OperationEquivalence::isEquivalentTo(module, *expected, mlir::OperationEquivalence::IgnoreLocations))
+    return fail(error, "postbuffer pair changed row/reduction/column maps, strict bodies, panel/E bindings or completion order");
+  return true;
+}
 static StrictFusedGemmStagesV1 buildPairStages(mlir::MLIRContext &context,
     std::optional<mlir::OwningOpRef<mlir::ModuleOp>> outline) {
   StrictFusedGemmStagesV1 result;
@@ -367,6 +400,25 @@ static StrictFusedGemmStagesV1 buildPairStages(mlir::MLIRContext &context,
   if (!mapWorkspace(*result.bufferized, result.error)) result.bufferized = nullptr;
   return result;
 }
+mlir::OwningOpRef<mlir::ModuleOp> deriveStrictFusedGemmRowContiguousV1(
+    mlir::ModuleOp bufferized, std::string &error) {
+  if (!verifyStrictFusedGemmBufferizedV1(bufferized, error)) return {};
+  auto &context = *bufferized.getContext();
+  // The original pair Transform and One-Shot must finish before matching:
+  // this clone has precisely the two matmuls on verified, disjoint writes.
+  auto inner = mlir::parseSourceString<mlir::ModuleOp>(detail::rowContiguousTransform, &context);
+  if (!inner) { fail(error, "cannot parse shared postbuffer MKN transform"); return {}; }
+  auto innerEntry = inner->lookupSymbol<mlir::transform::NamedSequenceOp>(mlir::transform::TransformDialect::kTransformEntryPointSymbolName);
+  mlir::OwningOpRef<mlir::ModuleOp> scheduled = bufferized.clone();
+  if (!innerEntry || mlir::failed(mlir::transform::applyTransformNamedSequence(
+          scheduled->getOperation(), innerEntry.getOperation(), *inner,
+          mlir::transform::TransformOptions().enableExpensiveChecks(true))) ||
+      !verifyStrictFusedGemmRowContiguousV1(*scheduled, error)) {
+    if (error.empty()) fail(error, "shared postbuffer MKN transform did not complete both contractions");
+    return {};
+  }
+  return scheduled;
+}
 
 StrictFusedGemmStagesV1 buildStrictFusedGemmStagesV1(mlir::MLIRContext &context) {
   return buildPairStages(context, std::nullopt);
@@ -375,7 +427,7 @@ StrictFusedGemmStagesV1 buildStrictFusedGemmStagesV1(mlir::MLIRContext &context)
 // Aligned data fields, not allocated bases or C-interface descriptor pointers.
 static constexpr unsigned eData = 3 * 7 + 1, panelData = 4 * 7 + 1;
 static bool verifyPairLLVM(const llvm::Module &module, bool address_sanitizer,
-                           bool privateDataFacts, std::string &error) {
+                           bool privateDataFacts, std::string &error, std::string *rawReview = nullptr) {
   error.clear();
   auto *leaf = module.getFunction(kStrictFusedGemmSymbolV1), *wrapper = module.getFunction(kStrictFusedGemmCInterfaceV1);
   if (llvm::verifyModule(module) || !module.global_empty() || !module.alias_empty() ||
@@ -475,7 +527,7 @@ static bool verifyPairLLVM(const llvm::Module &module, bool address_sanitizer,
   if (definitions != 2 || declarations != 1 || multiplies != 2 || adds != 2 || floatsLoaded != 6 ||
       floatsStored != 4 || wrapperCalls != 1 || minCalls != 1)
     return fail(error, "exact LLVM arithmetic/storage/call footprint changed");
-  // This exact coherent-21.1.8 recipe has a pinned complete preoptimization
+  // This exact coherent-21.1.8 recipe requires a pinned complete preoptimization
   // graph. The independent checks above explain its numerical/ABI boundaries;
   // this fingerprint additionally closes integer IV/bounds, GEP expressions,
   // control flow, metadata and any unexamined opcode/attribute. Ignore only
@@ -485,13 +537,22 @@ static bool verifyPairLLVM(const llvm::Module &module, bool address_sanitizer,
   llvm::raw_string_ostream stream(graph);
   module.print(stream, nullptr); stream.flush();
   if (llvm::StringRef(graph).starts_with("; ModuleID = ")) graph.erase(0, graph.find('\n') + 1);
-  const auto raw = address_sanitizer ?
-      "f59028c30e1908a464095f8767369f63a4068fbea1454e502fab1b78a7fb432e" :
-      "5e90b9e7c2724035aae97402455d0bc66ecca70b21f757a53e80102310cabcbe";
-  const auto issued = address_sanitizer ?
-      "6ad2078a8ae161becf79d3fad06c99111adc0fe04aa134fcd6903f79f5b94781" :
-      "6a265fdd4a35861116a13befda154503ec98400792dfb4c5b089488703aa22e9";
-  return digest(graph) == (privateDataFacts ? issued : raw) ? true : fail(error, "pinned complete LLVM schedule graph changed");
+  if (rawReview) {
+    // Builtin-only test inspection. This path NEVER authorizes attaching
+    // attributes, returning artifact.llvm_ir, or publishing a manifest.
+    *rawReview = graph;
+    return fail(error, "raw MKN inspection only; not an issued artifact");
+  }
+  // Research fence. Populate only from independently reviewed actual
+  // coherent-21.1.8 MKN lowering. Do not accept a hash supplied by callers.
+  static constexpr llvm::StringLiteral rawNormal = "", rawAsan = "", issuedNormal = "", issuedAsan = "";
+  llvm::StringRef expected = privateDataFacts ? (address_sanitizer ? issuedAsan : issuedNormal)
+                                              : (address_sanitizer ? rawAsan : rawNormal);
+  const auto observed = digest(graph);
+  if (expected.empty())
+    return fail(error, std::string("unqualified pair MKN ") + (address_sanitizer ? "asan" : "normal") +
+        (privateDataFacts ? " issued" : " raw") + " graph sha256=" + observed + "; no executable artifact");
+  return observed == expected ? true : fail(error, "pinned complete MKN LLVM schedule graph changed");
 }
 
 bool verifyStrictFusedGemmLLVMV1(const llvm::Module &module, bool address_sanitizer, std::string &error) {
@@ -499,11 +560,21 @@ bool verifyStrictFusedGemmLLVMV1(const llvm::Module &module, bool address_saniti
 }
 
 static StrictFusedGemmArtifactV1 lowerPairStages(mlir::MLIRContext &context,
-    StrictFusedGemmStagesV1 stages, bool address_sanitizer) {
+    StrictFusedGemmStagesV1 stages, bool address_sanitizer, std::string *rawReview = nullptr) {
   StrictFusedGemmArtifactV1 result;
   if (!stages) { result.error = stages.error; return result; }
   result.semantic_ir = print(*stages.semantic); result.structured_ir = print(*stages.structured);
-  result.scheduled_ir = print(*stages.scheduled); result.bufferized_ir = print(*stages.bufferized); result.transform_ir = transformRecipe.str();
+  result.scheduled_ir = print(*stages.scheduled);
+  // This CPU-only follow-on is deliberately outside buildPairStages: the GPU
+  // issuer also consumes those stages and keeps its original recipe.
+  const auto beforeInner = digest(print(*stages.bufferized));
+  auto row = deriveStrictFusedGemmRowContiguousV1(*stages.bufferized, result.error);
+  if (!row) return result;
+  stages.bufferized = std::move(row);
+  result.bufferized_ir = print(*stages.bufferized);
+  // Inspection-only bundle of the two actual, separately applied programs.
+  // The verified One-Shot/workspace binding occurs BETWEEN these modules.
+  result.transform_ir = "module {\n" + transformRecipe.str() + detail::rowContiguousTransform.str() + "}\n";
   auto fn = *stages.bufferized->getOps<mlir::func::FuncOp>().begin(); mlir::OpBuilder b(&context);
   fn->setAttr("llvm.emit_c_interface", b.getUnitAttr()); stages.bufferized->getOperation()->setAttr("llvm.target_triple", b.getStringAttr("x86_64-pc-linux-gnu"));
   mlir::PassManager passes(&context);
@@ -522,7 +593,7 @@ static StrictFusedGemmArtifactV1 lowerPairStages(mlir::MLIRContext &context,
   // First prove the actual descriptor expansion, accesses and complete raw
   // graph. The private caller already guarantees disjoint writable E/panel
   // ranges; only their aligned data pointers transport this fact to LLVM.
-  if (!verifyPairLLVM(*lowered, address_sanitizer, /*privateDataFacts=*/false, result.error)) return result;
+  if (!verifyPairLLVM(*lowered, address_sanitizer, /*privateDataFacts=*/false, result.error, rawReview)) return result;
   auto *leaf = lowered->getFunction(kStrictFusedGemmSymbolV1);
   leaf->addParamAttr(eData, llvm::Attribute::NoAlias);
   leaf->addParamAttr(panelData, llvm::Attribute::NoAlias);
@@ -532,6 +603,7 @@ static StrictFusedGemmArtifactV1 lowerPairStages(mlir::MLIRContext &context,
       "toolchain=21.1.8\ntarget=x86_64-pc-linux-gnu\nisa=x86-64-baseline\nprofile=strict_f32_both\n"
       "chain=C=A*B;E=C*D\nreduction_order=increasing_K_then_increasing_N\nintermediate_round=f32\n"
       "schedule=serial-row-panel-4\nC_workspace_elements=min(4,M)*N\nlogical_C_extent_check=M*N_retained_caller_obligation\n"
+      "inner_schedule_recipe=both_postbuffer_generalize_mkn_v1\n"
       "caller_guards=not_discharged\nsource_frontiers=not_implemented_by_leaf\npublication=none\n"
       "leaf_precondition=E_nonempty_after_both_original_guard_frontiers\n"
       "tensor_allocations=0\ncopies=0\ninput_input_alias=permitted\n"
@@ -540,9 +612,20 @@ static StrictFusedGemmArtifactV1 lowerPairStages(mlir::MLIRContext &context,
       "llvm_calls=smin_i64_and_ciface_to_leaf_only\nbackend_imports=trusted_conforming_memset_possible\n"
       "address_sanitizer=" + std::string(address_sanitizer ? "function_attributes" : "off") + "\n"
       "semantic_sha256=" + digest(result.semantic_ir) + "\nstructured_sha256=" + digest(result.structured_ir) +
+      "\nouter_tensor_transform_sha256=" + digest(transformRecipe) +
+      "\npre_inner_bufferized_sha256=" + beforeInner +
+      "\npostbuffer_inner_transform_sha256=" + digest(detail::rowContiguousTransform) +
       "\ntransform_sha256=" + digest(result.transform_ir) + "\nscheduled_sha256=" + digest(result.scheduled_ir) +
       "\nbufferized_sha256=" + digest(result.bufferized_ir) + "\nllvm_sha256=" + digest(result.llvm_ir) + "\n";
   return result;
+}
+
+std::string inspectBuiltinPairMknRawLLVMV1(mlir::MLIRContext &context, bool address_sanitizer, std::string &error) {
+  std::string inspection;
+  auto refused = lowerPairStages(context, buildStrictFusedGemmStagesV1(context), address_sanitizer, &inspection);
+  if (refused || !refused.manifest.empty()) { fail(error, "review path unexpectedly issued an artifact"); return {}; }
+  error = std::move(refused.error);
+  return inspection;
 }
 
 StrictFusedGemmArtifactV1 issueStrictFusedGemmArtifactV1(mlir::MLIRContext &context, bool address_sanitizer) {
