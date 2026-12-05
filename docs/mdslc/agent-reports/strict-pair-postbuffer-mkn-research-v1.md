@@ -10,6 +10,8 @@ The intended distinct issuer-manifest identity is `inner_schedule_recipe=both_po
 
 ## Qualification handoff
 
+CI discovery follow-up: the configured test list contains ten `generated_cpu_fused_pair.*` entries; `postbuffer_mkn` is the sole new registration against the PR base. The Release pair count therefore rises from 9 to 10 and the ASan focused selector from 236 to 237. The separate direct native selector still has nine tests. At the 23:07 UTC snapshot of PR #148 on December 5 (head `fe406e12`), 25 checks were queued and one was running; no hosted check had completed. This registration evidence is not a hosted test result.
+
 Independent source review added nine unexecuted postbuffer negatives: each generic separately swaps multiply or add operands, permits contraction or reassociation, and a separate sign-only mutation changes the shared E/panel fill seed to f32 −0. Each test requires generic MLIR validity before checking pair-specific rejection. No verifier or LLVM pin changed.
 
 1. In an isolated build with the existing pinned 21.1.8 Release profile, build only `matcore_cpu_fused_gemm_candidate_test` and `matcore-cpu-fused-gemm-candidate` first; full object generation is intentionally refused without pins. Run `generated_cpu_fused_pair.postbuffer_mkn`. Its well-formed mutation cases cover both maps/iterator sets, wrong panel/E dataflow, an extra generic, early consumer reads and consumer interleaving between panel writes. The valid pre-transform payload must remain accepted by the old buffer verifier and the transformed pair refused by the single verifier.
