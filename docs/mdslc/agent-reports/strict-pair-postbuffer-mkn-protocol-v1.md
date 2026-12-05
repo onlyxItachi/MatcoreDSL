@@ -1,0 +1,7 @@
+# Pair-MKN comparison: measurement admission only
+
+The [registered phase](../../../compiler/benchmarks/mlir_native/README.md#both-contractions-row-contiguous-in-the-private-pair-preregistered) extends the existing two-producer runner on `a21ba456`. It reuses its ELF/loader, host text, raw-sample and Williams checks. It does not change the compiler, issue new LLVM pins, authorize a target or report a performance result.
+
+The preserved `8af58bd` stock normal LLVM/object/DSO and both driver/kit identities were checked against the actual old artifacts; its earlier D-arm manifest and five MLIR files matched the stock sidecars byte-for-byte. Only the new inner schedule and derived artifacts are allowed to differ from this old producer. The LLVM check accepted an in-memory *prediction* made from the captured diagnostic graph plus its two unchanged aligned-pointer attributes; this was not issuance or physical qualification.
+
+Validation: `PYTHONDONTWRITEBYTECODE=1 python3 compiler/benchmarks/mlir_native/tests.py -v` passed 13/13, including phase separation, wrong or missing private facts, changed raw graph, wrong transform order, incomplete contractions, stale manifests and raw timing falsifiers. No build, production preflight, physical execution or timing was run for this change. The future exact producer still needs independent qualification and artifact/loop review before a fresh preflight and separately authorized measurement.

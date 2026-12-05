@@ -181,3 +181,54 @@ B/A and D/C are the new/old producer contrasts within hybrid and native;
 C/A and D/B compare pipelines at fixed producer. Retain higher latency,
 no separation and inconclusive outcomes; no reruns, per-cell tuning, dispatch
 recommendation or claim about other inputs/hardware.
+
+## Both contractions row-contiguous in the private pair (preregistered)
+
+`--phase pair-mkn --old-driver OLD/bin/mdslc-region --new-driver NEW/bin/mdslc-region
+--new-revision FULL_QUALIFIED_HEAD --new-driver-sha256 QUALIFIED_DIGEST --cpu CPU --output NEW_DIRECTORY`.
+Use `--preflight-only` first. The old producer is exactly `8af58bda4695914ec1e55222348a649843750216`:
+aligned E/workspace noalias already present, row-panel-4, original two MNK contractions.
+The new producer must separately qualify the `a21ba456` inner Transform on **both**
+bufferized contractions, with the same baseline x86-64, compiler/flags, noalias facts,
+strict f32 arithmetic, row panel, five-descriptor ABI and runtime. A diagnostic graph,
+checkout or hash of an unqualified binary is not executable qualification.
+
+| Arm | Pipeline | Pair producer |
+| --- | --- | --- |
+| A / B | hybrid | old MNK / new MKN |
+| C / D | MLIR-native | old MNK / new MKN |
+
+All four arms force `generated-strict`, `strict-fused-pair`, baseline shims and no
+single-output tile request. Use only the original `pure_pair.mdsl` and `measure.h`
+digests. Prefix A and final E are published, observed and checked, never C. No
+observations from private-outputs, fusion, AVX2, or an earlier preflight are imported.
+
+Preflight pins the old driver/LLVM/object/DSO/kit/issuer manifest and oracle.
+Both producers must use byte-identical Runtime and pair-hole kit. Each native
+product must match **its own producer's** stock LLVM, full object and all six
+issuer/stage sidecars. The new flattened leaf retains exactly `noalias` on the two
+private aligned data formals (22/29). Removing only those annotations and the
+diagnostic ModuleID must recover the independently captured normal raw MKN hash
+`45055f7f360422645d203fac6a5f19622a235a3a93b7cc364c431dacd5866fec`.
+Across producers retain semantic/structured/outer-scheduled tensor bytes and region
+control. The new Transform bundle must comprise the exact old program plus the
+registered inner program, with the old buffer hash bound as its input and two actual
+postbuffer generics. Only the new inner-recipe fields, transform/postbuffer/LLVM,
+object and corresponding derived identities may differ. Do not require identical
+postbuffer loops; do not relax the independent `private-outputs` phase.
+
+Require the original loaded Runtime/stock or sealed private DSO, two original checked
+frontiers, equal host `.text` old/new within pipeline and matching reached linked pair
+instructions stock/private within producer. No changed reached math means no timing.
+Separately inspect the reached producer and consumer loops before interpreting any
+mechanism (packed instructions are not required); the experiment changes both loop
+orders, potentially affecting memory traffic and scalar/codegen behavior as well.
+
+Only after independent source/physical qualification and successful preflight, launch
+once into a new directory: M/K/N/P = 2/3/4/2 (8192 calls) and 33/35/37/31 (256).
+Use the original two Williams blocks per cell, unique launch tokens, one warmup and five
+timed aggregates/process: 64 new processes and 320 timed aggregates total. Keep every
+sample; floor 1 ms and all-arm max/min ≤1.20 for the cell, then all eight within-row
+ratios ≤0.95 or ≥1/0.95 for direction. B/A and D/C compare pair recipes; C/A and D/B
+compare pipelines at fixed recipe. Retain regressions and inconclusive cells; no
+favorable rerun, tuning, default-policy, isolated SIMD or general-speed claim.

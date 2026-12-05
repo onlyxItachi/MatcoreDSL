@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Falsify timing interpretation without executing or measuring a compiler."""
 import unittest
+from unittest.mock import patch
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
@@ -17,6 +18,58 @@ def rows(a=2_000_000, c=1_800_000):
 
 
 class AnalysisTests(unittest.TestCase):
+    def test_mkn_separate_producer_and_exact_raw_graph(self):
+        digest, revision = "f"*64, "a"*40
+        po.producer_contrast(po.MKN_OLD_DRIVER, digest, digest, revision, mkn=True)
+        for args in ((po.OLD_DRIVER, digest, digest, revision), (po.MKN_OLD_DRIVER, digest, "b"*64, revision),
+                     (po.MKN_OLD_DRIVER, digest, digest, po.MKN_BASE)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                po.producer_contrast(*args, mkn=True)
+        with self.assertRaises(ValueError):
+            po.producer_contrast(po.MKN_OLD_DRIVER, digest, digest, revision)
+        head = f"define void @{po.LEAF}(ptr %1, ptr noalias %22, ptr noalias %29) {{\n".encode()
+        raw = head + b"  ; new loop bounds\n  ret void\n}\n"
+        new = b"; ModuleID = 'M'\n" + raw
+        old = new.replace(b"new loop bounds",b"old loop bounds")
+        # Only this tiny synthetic raw graph is pinned in the unit test.
+        with patch.object(po, "MKN_RAW", sha256(raw.replace(b"ptr noalias ",b"ptr ")).hexdigest()):
+            po.mkn_llvm(old,new)
+            for bad in (old, new.replace(b"new loop",b"wrong loop"), new.replace(b"ptr %1,",b"ptr noalias %1,"),
+                        new.replace(b"ptr noalias %29", b"ptr %29"), new+b"; noalias", new+b"; changed metadata"):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    po.mkn_llvm(old,bad)
+
+    def test_mkn_stages_keep_outer_schedule_and_private_facts(self):
+        outer, inner = b"old outer program\n", b"new inner program\n"
+        post = b"linalg.generic producer\nlinalg.generic consumer\n"
+        h = lambda b: sha256(b).hexdigest()
+        with TemporaryDirectory() as tmp, patch.object(po, "MKN_INNER", h(inner)):
+            old,new = Path(tmp)/"old",Path(tmp)/"new"
+            old.mkdir(); new.mkdir()
+            (old/"gemm.ll.transform.mlir").write_bytes(outer)
+            programs = b"module {\n" + outer + inner + b"}\n"
+            (new/"gemm.ll.transform.mlir").write_bytes(programs)
+            (new/"gemm.ll.bufferized.mlir").write_bytes(post)
+            left = {"llvm_private_data_recipe":po.RECIPE, "scheduled_sha256":"same-tensor-panel",
+                    "transform_sha256":h(outer), "bufferized_sha256":"original-buffer", "llvm_sha256":"old-math"}
+            right = left | {"inner_schedule_recipe":"both_postbuffer_generalize_mkn_v1",
+                    "outer_tensor_transform_sha256":h(outer), "pre_inner_bufferized_sha256":"original-buffer",
+                    "postbuffer_inner_transform_sha256":h(inner), "transform_sha256":h(programs),
+                    "bufferized_sha256":h(post), "llvm_sha256":"new-math"}
+            po.mkn_stages(old,new,left,right)
+            for key in ("llvm_private_data_recipe","inner_schedule_recipe","outer_tensor_transform_sha256",
+                        "pre_inner_bufferized_sha256","postbuffer_inner_transform_sha256","scheduled_sha256","foreign"):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    po.mkn_stages(old,new,left,right | {key:"wrong"})
+            for wrong in (inner+outer, b"module {\n"+outer+outer+b"}\n", programs+b"trailing"):
+                (new/"gemm.ll.transform.mlir").write_bytes(wrong)
+                with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                    po.mkn_stages(old,new,left,right)
+            (new/"gemm.ll.transform.mlir").write_bytes(programs)
+            (new/"gemm.ll.bufferized.mlir").write_bytes(b"linalg.generic\nlinalg.matmul\n")
+            with self.assertRaises(ValueError):
+                po.mkn_stages(old,new,left,right)
+
     def test_private_producer_and_ir_contrast(self):
         new, revision = "a"*64, "b"*40
         po.producer_contrast(po.OLD_DRIVER, new, new, revision)
