@@ -12,8 +12,16 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
+#include "llvm/AsmParser/Parser.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
+#include "llvm/Support/SourceMgr.h"
+#include "llvm/Support/raw_ostream.h"
+#include <algorithm>
 #include <filesystem>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -41,8 +49,118 @@ auto calls(mlir::ModuleOp module, llvm::StringRef name, unsigned expected) {
   require(found.size() == expected, "wrong number of real calls to " + name.str());
   return found;
 }
+
+void shimIsolation(const dr::Installation &installation) {
+  std::string error;
+  auto dir = dr::support::create_temp_directory_v1("mdslc-shim-isolation", error);
+  require(bool(dir), error);
+  for (auto name : {"input", "base", "fast", "cross"})
+    std::filesystem::create_directory(dir->path() / name);
+  const auto source = dir->path() / "input/collision.mdsl";
+  dr::write(source, R"cpp(#include <matcore/region.h>
+#ifdef __OPTIMIZE__
+#error frozen frontend optimization macros changed
+#endif
+namespace m = matcore::mdsl;
+MATCORE_REGION m::Result pipeline(m::Storage A, m::Storage C) noexcept {
+  auto a = m::read(A, 2, 2);
+  auto b = m::gemm(a, a, m::Numerics::strict_f32);
+  m::publish(b, C);
+  m::observe(C);
+  auto rows = m::rows(b);
+  auto cols = m::cols(b);
+  auto c = m::read(C, rows, cols);
+  auto d = m::gemm(a, c, m::Numerics::strict_f32);
+  m::publish(d, C);
+  return m::complete();
+}
+// Ordinary host definitions with real uses. LLVM must localize the helper's
+// copies before merging it with either of these symbol spellings.
+extern "C" __attribute__((noinline)) int __mdsl_native_read_v1(int v) { return 73+v; }
+extern "C" bool ordinary_host(matcore::mdslc::runtime::closed_host_v1::Status s) {
+  return __mdsl_native_read_v1(2)==75 && static_cast<bool>(s);
+}
+)cpp");
+  dr::SourcePatternBundle tiled(dir->path()/"tile"), peeled(dir->path()/"peel");
+  auto admitted = fe::admitExperimentalRegionHost(installation.options(source, {}), source.parent_path().string(),
+      {installation.public_header.path.string(), installation.storage_header.path.string()}, "pipeline");
+  require(bool(admitted), admitted.error);
+  const auto &e = *admitted.evidence;
+  constexpr auto policy = cg::ClosedCpuPolicy::GeneratedStrict;
+  constexpr auto forward = cg::ClosedHostOptimization::PublicationReadForwarding;
+  constexpr auto native = cg::ExperimentalCompilerPipeline::MlirNative;
+  auto sourceA = dr::SourcePatternInstance::issue(installation, tiled, e, "pipeline", policy, forward,
+      {5, 1, dr::SourcePatternRealizationV1::OutputTiledMKN, native});
+  auto sourceB = dr::SourcePatternInstance::issue(installation, peeled, e, "pipeline", policy, forward,
+      {5, 1, dr::SourcePatternRealizationV1::OutputTiledPeelNMKN, native});
+  auto baseInput = sourceA.compilerInputs(dir->path()/"base", e);
+  auto fastInput = sourceA.compilerInputs(dir->path()/"fast", e);
+  fastInput.optimize_native_shims = true;
+  auto base = cg::compileExperimentalRegionToLLVM(e, baseInput, policy, forward);
+  auto fast = cg::compileExperimentalRegionToLLVM(e, fastInput, policy, forward);
+  require(bool(base) && bool(fast), base.error + fast.error);
+  sourceA.verifyCompilation(*base.compilation);
+  sourceA.verifyCompilation(*fast.compilation);
+  auto crossed = sourceB.compilerInputs(dir->path()/"cross", e);
+  require(!fast.compilation->source_pattern_compilation->matches(*fast.compilation, crossed.source_pattern_binding, error),
+          "same-arithmetic unit-N peel borrowed native tile compilation");
+  crossed.symbol_artifacts = baseInput.symbol_artifacts;
+  auto swapped = cg::compileExperimentalRegionToLLVM(e, crossed, policy, forward);
+  require(!swapped && swapped.error.find("artifact bytes differ") != std::string::npos,
+          "same-arithmetic unit-N tile DSO borrowed native peel request: " + swapped.error);
+  auto hybrid = installation.compilerInputs(dir->path()/"cross");
+  hybrid.optimize_native_shims = true;
+  auto denied = cg::compileExperimentalRegionToLLVM(e, hybrid, policy, forward);
+  require(!denied && denied.error.find("requires the source-issued MLIR-native") != std::string::npos,
+          "unsupported hybrid optimization did not fail at compiler entry: " + denied.error);
+  auto changed = *fast.compilation;
+  changed.llvm_ir = base.compilation->llvm_ir;
+  require(!changed.source_pattern_compilation->matches(changed, fastInput.source_pattern_binding, error),
+          "optimized publication accepted substituted baseline LLVM");
+
+  // Separate contexts keep textual identified types/attribute sets comparable.
+  llvm::LLVMContext ctxA, ctxB;
+  llvm::SMDiagnostic diag;
+  auto a = llvm::parseAssemblyString(base.compilation->llvm_ir, diag, ctxA);
+  auto b = llvm::parseAssemblyString(fast.compilation->llvm_ir, diag, ctxB);
+  require(a && b && !a->getNamedMetadata("mdsl.native_shims") && b->getNamedMetadata("mdsl.native_shims"),
+          "expected profile-marked, genuine pre-final linked LLVM");
+  b->eraseNamedMetadata(b->getNamedMetadata("mdsl.native_shims"));
+  std::set<std::string> allowed{"__mdsl_native_read_v1", "__mdsl_native_read_forwarded_v1", "__mdsl_native_gemm_v1",
+      "__mdsl_native_observe_v1", "__mdsl_native_publish_v1", "__mdsl_native_complete_v1", "__mdsl_native_rows_v1",
+      "__mdsl_native_columns_v1", "_ZNK7matcore5mdslc7runtime14closed_host_v16StatuscvbEv"};
+  auto unchangedHost = [&](const char *name) {
+    auto *f = b->getFunction(name);
+    require(f && !f->isDeclaration() && !f->hasLocalLinkage() && f->hasFnAttribute(llvm::Attribute::OptimizeNone) &&
+            f->hasFnAttribute(llvm::Attribute::NoInline), std::string("ordinary host attributes lost: ") + name);
+  };
+  unchangedHost("ordinary_host"); unchangedHost("__mdsl_native_read_v1");
+  unchangedHost("_ZNK7matcore5mdslc7runtime14closed_host_v16StatuscvbEv");
+  require(a->size() == b->size(), "profile changed LLVM function population");
+  for (auto &f : *a) {
+    auto *g = b->getFunction(f.getName());
+    require(g != nullptr, "profile changed function identity: " + f.getName().str());
+    if (!g->hasLocalLinkage() || g->isDeclaration()) continue;
+    auto it = std::find_if(allowed.begin(), allowed.end(), [&](auto &name) {
+      return g->getName() == name || g->getName().starts_with(name + ".");
+    });
+    if (it == allowed.end()) continue;
+    for (auto attr : {llvm::Attribute::OptimizeNone, llvm::Attribute::NoInline}) {
+      require(f.hasFnAttribute(attr) && !g->hasFnAttribute(attr), "unexpected shim attribute transition: " + *it);
+      g->addFnAttr(attr);
+    }
+    allowed.erase(it);
+  }
+  require(allowed.empty(), "did not inspect all nine isolated helper definitions");
+  auto print = [](const llvm::Function &f) { std::string s; llvm::raw_string_ostream os(s); f.print(os); return s; };
+  // After restoring ONLY those attributes, all host and helper functions
+  // (not just names, counts or metadata) must have their original definition.
+  for (const auto &f : *a)
+    require(print(f) == print(*b->getFunction(f.getName())), "profile changed LLVM definition: " + f.getName().str());
+}
 int run(const std::filesystem::path &source, const std::filesystem::path &forwardSource) {
   const auto installation = dr::Installation::pinnedBuildTreeForTesting();
+  shimIsolation(installation);
   auto options = installation.options(source, {});
   auto admission = fe::admitExperimentalRegionHost(options, source.parent_path().string(),
       {installation.public_header.path.string(), installation.storage_header.path.string()}, "pipeline");
@@ -147,7 +265,7 @@ int run(const std::filesystem::path &source, const std::filesystem::path &forwar
   dr::SourcePatternBundle bundle(tmp->path() / "product");
   constexpr auto strict = cg::ClosedCpuPolicy::GeneratedStrict;
   auto instance = dr::SourcePatternInstance::issue(installation, bundle, evidence, "pipeline", strict,
-      none, {0, 0, dr::SourcePatternRealizationV1::MlirNativeScalar});
+      none, {0, 0, dr::SourcePatternRealizationV1::ScalarMNK, cg::ExperimentalCompilerPipeline::MlirNative});
   auto inputs = instance.compilerInputs(tmp->path(), evidence);
   auto refused = [&](const fe::AuthenticatedClosedRegionEvidence &e, auto changed, const char *diagnostic) {
     auto result = cg::compileExperimentalRegionToLLVM(e, changed, strict, none);

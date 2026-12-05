@@ -77,6 +77,16 @@ if(TARGET mdslc-region)
         --stock-llvm "${CMAKE_BINARY_DIR}/lib/regions/strict-normal.ll"
         --stock-object "${CMAKE_BINARY_DIR}/lib/regions/strict-normal.o")
     set_tests_properties(driver.mlir_native_execution PROPERTIES TIMEOUT 600)
+    add_test(NAME driver.mlir_native_schedules
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../mlir_native/schedules.py"
+        --driver "$<TARGET_FILE:mdslc-region>")
+    set_tests_properties(driver.mlir_native_schedules PROPERTIES TIMEOUT 600
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+    add_test(NAME driver.mlir_native_shims
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../mlir_native/shims.py"
+        --driver "$<TARGET_FILE:mdslc-region>")
+    set_tests_properties(driver.mlir_native_shims PROPERTIES TIMEOUT 600
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
     add_test(NAME driver.mlir_native_installed_relocated
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../mlir_native/installed.py"
         --cmake "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"

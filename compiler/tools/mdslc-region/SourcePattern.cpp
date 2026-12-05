@@ -288,7 +288,7 @@ const char *sourcePatternOption(SourcePatternRealizationV1 realization) {
   switch (realization) {
   case SourcePatternRealizationV1::OutputTiledMKN: return "--gemm-output-tiles";
   case SourcePatternRealizationV1::OutputTiledPeelNMKN: return "--gemm-output-tiles-peel-n";
-  case SourcePatternRealizationV1::MlirNativeScalar: return "--pipeline mlir-native";
+  case SourcePatternRealizationV1::ScalarMNK: return "--pipeline mlir-native";
   }
   reject("unknown source-pattern realization");
 }
@@ -296,8 +296,8 @@ const char *sourcePatternOption(SourcePatternRealizationV1 realization) {
 
 OutputTileRequest parseOutputTileRequest(const std::string &text,
     SourcePatternRealizationV1 realization) {
-  if (realization == SourcePatternRealizationV1::MlirNativeScalar)
-    reject("MLIR-native pipeline does not accept a tile request");
+  if (realization == SourcePatternRealizationV1::ScalarMNK)
+    reject("scalar schedule does not accept a tile request");
   const std::string option = sourcePatternOption(realization);
   OutputTileRequest result;
   result.realization = realization;
@@ -317,15 +317,19 @@ OutputTileRequest parseOutputTileRequest(const std::string &text,
 }
 void validateSourcePatternInvocation(codegen::ClosedCpuPolicy policy,
     codegen::ClosedHostOptimization optimization, bool compile_only,
-    SourcePatternRealizationV1 realization) {
+    SourcePatternRealizationV1 realization, codegen::ExperimentalCompilerPipeline pipeline) {
   const std::string option = sourcePatternOption(realization);
+  const bool native = pipeline == codegen::ExperimentalCompilerPipeline::MlirNative;
+  if (!native && (pipeline != codegen::ExperimentalCompilerPipeline::Hybrid ||
+                  realization == SourcePatternRealizationV1::ScalarMNK))
+    reject("invalid compiler pipeline for source-issued schedule");
   if (policy != codegen::ClosedCpuPolicy::GeneratedStrict)
     reject(option + " requires explicit --candidate generated-strict");
   if (compile_only) reject(option + " is unavailable with -c; its private DSO requires complete executable linking");
   if (optimization != codegen::ClosedHostOptimization::None &&
       optimization != codegen::ClosedHostOptimization::PublicationReadForwarding)
     reject(option + " is incompatible with strict-fused-pair");
-  if (realization == SourcePatternRealizationV1::MlirNativeScalar) {
+  if (native) {
 #if !defined(__linux__) || !defined(__x86_64__)
     reject("MLIR-native pipeline is qualified only for native Linux x64");
 #endif
@@ -405,7 +409,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
           installation.installed.candidates.parent_path() / REGION_RELINK_KIT_FILENAME, REGION_RELINK_KIT_SHA)),
       exports_(Artifact::capture(installation.installed.build_tree ? fs::path(REGION_BUILD_EXPORTS) :
           installation.installed.candidates.parent_path() / REGION_EXPORTS_FILENAME, REGION_EXPORTS_SHA)) {
-  validateSourcePatternInvocation(policy, optimization, false, tiles.realization);
+  validateSourcePatternInvocation(policy, optimization, false, tiles.realization, tiles.pipeline);
   if (!host_ || !evidence.entryBinding() || evidence.program().regions.size() != 1 ||
       evidence.program().regions.front().name != region)
     reject("source-pattern instance requires its authenticated named source closure");
@@ -413,19 +417,18 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   unchanged();
   mlir::MLIRContext context;
   const bool peel_n = tiles.realization == SourcePatternRealizationV1::OutputTiledPeelNMKN;
-  const bool native = tiles.realization == SourcePatternRealizationV1::MlirNativeScalar;
+  const bool scalar = tiles.realization == SourcePatternRealizationV1::ScalarMNK;
+  const bool native = tiles.pipeline == codegen::ExperimentalCompilerPipeline::MlirNative;
+  const auto schedule = scalar ? candidate::StrictGemmScheduleV1::ScalarMNK :
+      peel_n ? candidate::StrictGemmScheduleV1::OutputTiledPeelNMKN : candidate::StrictGemmScheduleV1::OutputTiledMKN;
   if (native) {
-    if (tiles.m != 0 || tiles.n != 0)
-      reject("MLIR-native scalar pipeline cannot inherit tiled-pattern parameters");
     std::string error;
     mlir_native_ = codegen::MlirNativeRegion::issue(evidence, optimization,
-        bool(REGION_SANITIZED), error);
+        bool(REGION_SANITIZED), error, schedule, {tiles.m, tiles.n});
     if (!mlir_native_) reject(error);
   }
   auto artifact = native ? mlir_native_->leaf() :
-      candidate::issueStrictGemmArtifactV1(context, bool(REGION_SANITIZED),
-      peel_n ? candidate::StrictGemmScheduleV1::OutputTiledPeelNMKN :
-               candidate::StrictGemmScheduleV1::OutputTiledMKN, target,
+      candidate::issueStrictGemmArtifactV1(context, bool(REGION_SANITIZED), schedule, target,
       candidate::StrictCpuIsaV1::Baseline, {tiles.m, tiles.n});
   if (!artifact) reject(artifact.error);
   std::vector<std::pair<std::string, std::string>> stages{
@@ -459,7 +462,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (hooks.after_object) hooks.after_object(bundle.path());
   unchanged();
 
-  std::string manifest = native ?
+  std::string manifest = native && !scalar ?
+      "schema=matcore-source-mlir-native-output-schedule-v1\nsource_authority=authenticated_in_process_source_closure\n" : native ?
       "schema=matcore-source-mlir-native-region-v1\nsource_authority=authenticated_in_process_source_closure\n" : peel_n ?
       "schema=matcore-source-output-peel-n-v1\nsource_authority=authenticated_in_process_source_closure\n" :
       "schema=matcore-source-output-pattern-v1\nsource_authority=authenticated_in_process_source_closure\n";
@@ -473,9 +477,9 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     add("region_structured_sha256", digest(mlir_native_->structuredRegion()));
     add("region_control_llvm_sha256", digest(mlir_native_->controlLLVM()));
   }
-  if (peel_n) add("realization", "output-tiled-peel-n-mkn");
+  if (peel_n || (native && !scalar)) add("realization", peel_n ? "output-tiled-peel-n-mkn" : "output-tiled-mkn");
   add("optimization", codegen::closedHostOptimizationName(optimization));
-  add("pattern_parameters", native ? "none;scalar-mnk" :
+  add("pattern_parameters", scalar ? "none;scalar-mnk" :
       "M:" + std::to_string(tiles.m) + ",N:" + std::to_string(tiles.n) + ",K:untiled");
   add("toolchain", "21.1.8"); add("target", candidate::cpuTargetTripleV1(target));
   add("address_sanitizer", REGION_SANITIZED ? "function_attributes_and_object" : "off");
@@ -494,7 +498,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   add("transform_sha256", digest(artifact.transform_ir)); add("scheduled_sha256", digest(artifact.scheduled_ir));
   add("llvm_sha256", digest(artifact.llvm_ir)); add("object_sha256", issued_.back().sha);
   std::string binding;
-  boundField(binding, native ? "matcore-source-mlir-native-region-binding-v1" :
+  boundField(binding, native && !scalar ? "matcore-source-mlir-native-output-schedule-binding-v1" :
+                     native ? "matcore-source-mlir-native-region-binding-v1" :
                      peel_n ? "matcore-source-output-peel-n-binding-v1" :
                               "matcore-source-output-pattern-binding-v1");
   boundField(binding, manifest);

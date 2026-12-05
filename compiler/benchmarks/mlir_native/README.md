@@ -55,3 +55,43 @@ latency result; consistently >=1/0.95 supports higher latency. Mixed categories
 or ratios crossing 1 -> no demonstrated directional separation, not equivalence.
 No confidence interval or broader performance policy follows. Negative results
 remain valid engineering evidence. These thresholds precede measurement.
+
+## Private ABI shim experiment (separate, preregistered)
+
+`--phase shims` compares C (MLIR-native, optimization none, default shim codegen)
+against E (same, explicit `--native-shims optimized`). It changes only the
+compiler-owned bridge/status accessor's eligibility for existing final LLVM
+optimization. Original-host frontend arguments, source, source-derived control,
+scalar math, candidate DSO bytes, numerical scopes, checks and effects stay fixed.
+Require all private-bundle hashes to match, including the DSO. Before timing,
+inspect the real read bridge: C calls the status accessor and `memcpy`; E still
+calls checked Session::read but neither redundant call. If LLVM inlines the
+bridge, inspect its actual control body instead of requiring a redundant symbol.
+Required by-value ABI
+copies may remain. This code difference does not itself prove saved cycles.
+
+Use the same two cells, samples, retention, pinning, floor, stability and 5%
+direction rules above; two blocks of `C E E C`, `E C C E` (16 processes per cell,
+eight per variant, eight paired E/C ratios). Incomplete rows invalidate analysis.
+Do not pool with earlier experiments, retry until favorable, or change thresholds
+after observing results. Neutral/inconclusive results do not block connecting
+the existing qualified tiled/peeled schedules in a separate comparison.
+
+## Connecting the existing schedules (separate, preregistered)
+
+`--phase schedules` keeps all shim profiles at baseline and semantic optimization
+at none. C is native scalar; T/U are hybrid/native output-tiled 5x3; V/W are
+hybrid/native output-tiled-peel-n 5x3. Five-by-three is a previously exercised
+boundary/tail configuration, not a tuned or recommended optimum. Match the
+actual leaf LLVM, Transform program, scheduled payload and object instructions
+within T/U and V/W. Keep the same source, publication/read/owning observations,
+CPU, workload cells, numerical contract and measurement rules above.
+
+For each cell run two blocks, each with ABBA then BAAB for these pairs in order:
+T/U, V/W, T/V, U/W, C/U. Report U/T and W/V as matched-schedule pipeline effects;
+V/T and W/U as peeling effects; U/C as native tiled-versus-scalar realization.
+The latter changes iteration order across independent outputs, not scalar K
+order, and is not an isolated peeling comparison. Require all five variants to
+pass the same stability/floor gates, retaining every sample. There are 80
+processes per cell, with eight ratios per listed comparison. No schedule
+selection policy, optimality, BLAS parity or wider hardware claim follows.

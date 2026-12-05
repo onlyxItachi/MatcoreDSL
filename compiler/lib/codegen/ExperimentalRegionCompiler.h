@@ -72,6 +72,9 @@ struct ExperimentalCompilerInputs {
   std::vector<TrustedSymbolArtifact> symbol_artifacts;
   std::shared_ptr<const SourcePatternCompilationBinding> source_pattern_binding = {};
   ExperimentalCompilerPipeline pipeline = ExperimentalCompilerPipeline::Hybrid;
+  // Experimental shell codegen only. Never changes host capture, semantic
+  // optimization, math issuance, target selection or installed defaults.
+  bool optimize_native_shims = false;
 };
 
 struct ExperimentalLLVMCompilation {

@@ -90,19 +90,36 @@ def main():
         return [driver, consumer_source, "--region", "pipeline", "--pipeline", pipeline, "--candidate",
                 "generated-strict", "--optimization", opt, "-o", exe]
 
-    for label, pipeline, consumer_source, opt in [
-            ("hybrid","hybrid",fixture,"none"), ("mlir-native","mlir-native",fixture,"none"),
-            ("mlir-native-forward","mlir-native",consumer / "forward.mdsl","publication-read-forwarding")]:
+    for label, pipeline, consumer_source, opt, flags, schedule in [
+            ("hybrid","hybrid",fixture,"none",[],"scalar-mnk"),
+            ("mlir-native","mlir-native",fixture,"none",[],"scalar-mnk"),
+            ("mlir-native-forward","mlir-native",consumer / "forward.mdsl","publication-read-forwarding",[],"scalar-mnk"),
+            ("native-tiled-shims","mlir-native",fixture,"none",
+             ["--native-shims","optimized","--gemm-output-tiles","5,3"],"output-tiled-mkn"),
+            ("native-peeled-forward-shims","mlir-native",consumer / "forward.mdsl","publication-read-forwarding",
+             ["--native-shims","optimized","--gemm-output-tiles-peel-n","5,3"],"output-tiled-peel-n-mkn")]:
         exe = output / label
-        run(compile_args(pipeline, exe, consumer_source, opt))
+        run([*compile_args(pipeline, exe, consumer_source, opt), *flags])
         bundle = Path(str(exe) + ".mdslc-private")
         if pipeline == "hybrid":
             b1.require(not bundle.exists() and b1.needed(exe).count(b1.STOCK) == 1 and not any(
                        n.startswith("libmdslc-pattern-") for n in b1.needed(exe)), "hybrid linked foreign instance")
             candidate = stock
         else:
-            result = b1.manifest_and_code(exe, "pipeline", None, None, sanitized, optimization=opt,
-                                          guards=9 if opt == "none" else 10)
+            matched_llvm = matched_object = None
+            if schedule != "scalar-mnk":
+                control = output / (label + "-hybrid-control")
+                run([*compile_args("hybrid", control, consumer_source, opt), *flags[2:]])
+                b1.require(run([control]).stdout == run([exe]).stdout,
+                           "relocated scheduled hybrid/native independent oracles differ")
+                control_bundle = Path(str(control) + ".mdslc-private")
+                matched_llvm, matched_object = control_bundle / "gemm.ll", control_bundle / "gemm.o"
+                frozen[control] = b1.sha(control)
+                for f in control_bundle.iterdir():
+                    if f.is_file():
+                        frozen[f] = b1.sha(f)
+            result = b1.manifest_and_code(exe, "pipeline", matched_llvm, matched_object, sanitized, optimization=opt,
+                                          guards=9 if opt == "none" else 10, schedule=schedule)
             if opt != "none":
                 b1.require((bundle / "region.control.ll").read_text().count(
                     "call ptr @__mdsl_native_read_forwarded_v1(") == 1, "installed forward was not selected")
