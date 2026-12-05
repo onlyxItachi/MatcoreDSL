@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ClosedHostDerivedPlan.h"
+#include "ExperimentalRegionEmitter.h"
 #include "../mlir/MatcoreCpuGemmCandidate.h"
 #include "../mlir/MatcoreCpuFusedGemmCandidate.h"
 
@@ -13,7 +14,8 @@ public:
       const frontend::AuthenticatedClosedRegionEvidence &, ClosedHostOptimization,
       bool address_sanitizer, std::string &error,
       cpu_candidate::StrictGemmScheduleV1 schedule = cpu_candidate::StrictGemmScheduleV1::ScalarMNK,
-      gemm_pattern::OutputTilePatternV1 tiles = {});
+      gemm_pattern::OutputTilePatternV1 tiles = {},
+      ClosedCpuPolicy policy = ClosedCpuPolicy::GeneratedStrict);
   const cpu_candidate::StrictGemmArtifactV1 &leaf() const { return leaf_; }
   bool isFusedPair() const { return optimization_ == ClosedHostOptimization::StrictFusedPair; }
   const cpu_candidate::StrictFusedGemmArtifactV1 &fusedPairLeaf() const { return fused_leaf_; }
@@ -21,10 +23,12 @@ public:
   const std::string &controlLLVM() const { return llvm_; }
   const std::string &identity() const { return identity_; }
   bool matches(const frontend::AuthenticatedClosedRegionEvidence &,
-               ClosedHostOptimization, bool address_sanitizer, std::string &error) const;
+               ClosedHostOptimization, bool address_sanitizer, std::string &error,
+               ClosedCpuPolicy policy = ClosedCpuPolicy::GeneratedStrict) const;
   bool matches(const frontend::AuthenticatedClosedRegionEvidence &e,
-               ClosedHostOptimization optimization, std::string &error) const {
-    return matches(e, optimization, sanitized_, error);
+               ClosedHostOptimization optimization, std::string &error,
+               ClosedCpuPolicy policy = ClosedCpuPolicy::GeneratedStrict) const {
+    return matches(e, optimization, sanitized_, error, policy);
   }
   // Fragments of the source-bound RAII/ABI shell. No per-operation sequencing
   // appears in the shell: the only control entry is defined by controlLLVM().
@@ -36,6 +40,7 @@ private:
   frontend::AuthenticatedClosedRegionEvidence evidence_;
   ClosedHostOptimization optimization_ = ClosedHostOptimization::None;
   bool sanitized_ = false;
+  ClosedCpuPolicy policy_ = ClosedCpuPolicy::GeneratedStrict;
   cpu_candidate::StrictGemmArtifactV1 leaf_;
   cpu_candidate::StrictFusedGemmArtifactV1 fused_leaf_;
   std::string structured_, llvm_, identity_, plan_, declarations_, invocation_;

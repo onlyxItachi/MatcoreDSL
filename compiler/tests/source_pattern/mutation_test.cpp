@@ -314,6 +314,16 @@ int main(int argc, char **argv) {
     }
     check(unknown_parse_refused, "tile parser refuses an unknown typed realization instead of selecting the old route");
     check(unknown_invocation_refused, "source invocation refuses an unknown typed realization before issuance");
+    const auto rejects_known_non_tile = [](dr::SourcePatternRealizationV1 kind) {
+      try { (void)dr::parseOutputTileRequest("3,5", kind); }
+      catch (const std::exception &failure) {
+        return std::string(failure.what()) == "scalar schedule does not accept a tile request";
+      }
+      return false;
+    };
+    check(rejects_known_non_tile(dr::SourcePatternRealizationV1::ScalarMNK), "scalar schedule refuses tile request");
+    check(rejects_known_non_tile(dr::SourcePatternRealizationV1::StrictFusedPair), "strict pair refuses tile request");
+    check(rejects_known_non_tile(dr::SourcePatternRealizationV1::StrictAvx2), "strict AVX2 refuses tile request");
     // Synthetic refusal-classifier controls are separate from the real issue
     // mutations below. A partial hook or path-prefix coincidence cannot pass.
     MutationTrace classifier;
