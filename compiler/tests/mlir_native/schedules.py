@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 
@@ -41,8 +42,9 @@ def pair(driver, scratch, source, region, tiles, peeled, forwarded, sanitized):
             record = (peel.manifest if peeled else peel.legacy.manifest)(text)
         else:
             other = products["hybrid"][0]
-            record = native.manifest_and_code(exe, region, other / "gemm.ll", other / "gemm.o", sanitized,
-                                              optimization=opt, guards=10 if forwarded else 9, schedule=sched)["record"]
+            instance = native.manifest_and_code(exe, region, other / "gemm.ll", other / "gemm.o", sanitized,
+                                                optimization=opt, guards=10 if forwarded else 9, schedule=sched)
+            record = instance["record"]
             native.require(record["realization"] == sched, "native source binding lost requested schedule")
             native.require((bundle / "region.control.ll").read_text().count(
                 "call ptr @__mdsl_native_read_forwarded_v1(") == int(forwarded), "wrong checked forwarding use")
@@ -65,8 +67,24 @@ def pair(driver, scratch, source, region, tiles, peeled, forwarded, sanitized):
     # new ISA, vector-width or performance claim follows from the request name.
     code = native.objdump(nb / "gemm.o")
     native.require(not re.search(r"\bv?f(?:madd|msub|nmadd|nmsub)\w*\b", code), "contracted FP arithmetic")
-    return {"native": n, "hybrid": h, "source_output": no,
-            "observed_packed_opcodes": sorted(set(re.findall(r"\bv?(?:mul|add)ps\b", code)))}
+    result = {"native": n, "hybrid": h, "source_output": no,
+              "observed_packed_opcodes": sorted(set(re.findall(r"\bv?(?:mul|add)ps\b", code)))}
+    if sanitized:
+        # Positive source/full-tail execution with the actual instrumented native
+        # DSO. This is not a negative memory-fault test for the native artifact.
+        traced = subprocess.run([exe], env={**native.ENV, "LD_DEBUG": "libs"},
+                                capture_output=True, text=True, timeout=120)
+        native.sanitizer_clean(traced.stderr)
+        loaded = [Path(path).resolve(strict=True) for path in re.findall(
+            r"^\s*\d+:\s+calling init:\s+(/[^\n]+?)\s*$", traced.stderr, re.M)
+            if Path(path).name.startswith(("libmdslc-pattern-", "libmatcore_closed_candidates_"))]
+        native.require(traced.returncode == 0 and traced.stdout == no and
+                       loaded == [(nb / n["candidate_soname"]).resolve(strict=True)],
+                       "positive ASan fixture did not run with its native scheduled DSO")
+        result["scheduled_asan"] = {"initialized_candidate": str(loaded[0]),
+                                    "reachable": instance["scheduled_reachable_asan"],
+                                    "native_negative_probe": "not_run"}
+    return result
 
 
 def main():

@@ -155,16 +155,37 @@ def manifest_and_code(exe, region, stock_llvm, stock_object, sanitized, *, optim
         require(all(g in attrs for g in groups), "unknown function attribute group")
         flags = " ".join([function[1], *(attrs[g] for g in groups)]).split()
         require(("sanitize_address" in flags) == sanitized, symbol + ": incorrect per-function ASan intent")
-    # These two owned f32 arithmetic entrypoints access both inputs and their
-    # private output. A sanitized surrounding adapter is not a sanitized leaf.
+    # Scalar's qualified object has separate f32 read/write reporters. An
+    # output-tiled loop can check a read before the subsequent write to the
+    # same address, or use a packed access/bulk fill. Compare that realization
+    # with its independently issued hybrid object, not with scalar mnemonics.
     reports = {"__asan_report_load4", "__asan_report_store4"}
-    imports = {line.split()[0] for line in cmd(["nm", "-u", "--format=posix", bundle / "gemm.o"]).splitlines()
-               if line.strip()}
-    require(reports <= imports if sanitized else not any(i.startswith("__asan_") for i in imports),
-            "emitted object ASan load/store imports differ from producer")
+    def undefined(path):
+        return {line.split()[0] for line in cmd(["nm", "-u", "--format=posix", path]).splitlines() if line.strip()}
+    imports = undefined(bundle / "gemm.o")
+    scheduled_asan = sanitized and schedule != "scalar-mnk"
+    data_load_reports = {"__asan_report_load4", "__asan_report_load_n"}
+    hybrid_graph = None
+    if scheduled_asan:
+        require(stock_object and stock_object != bundle / "gemm.o",
+                "scheduled ASan evidence requires the separately issued matching hybrid object")
+        hybrid = fields(stock_object.parent / "source-pattern.manifest")
+        hybrid_schema = {"output-tiled-mkn": "matcore-source-output-pattern-v1",
+                         "output-tiled-peel-n-mkn": "matcore-source-output-peel-n-v1"}[schedule]
+        require(hybrid["schema"] == hybrid_schema and hybrid["object_sha256"] == sha(stock_object) and
+                all(hybrid[key] == record[key] for key in ("pattern_parameters", "source_context_sha256",
+                    "issuer_manifest_sha256", "llvm_sha256", "address_sanitizer")) and
+                imports == undefined(stock_object) and bool(imports & data_load_reports),
+                "scheduled ASan object differs from its matched instrumented hybrid realization")
+        hybrid_dso = stock_object.parent / hybrid["candidate_soname"]
+        require(sha(hybrid_dso) == hybrid["dso_sha256"], "matched hybrid ASan DSO bytes differ")
+        hybrid_graph = calls(objdump(hybrid_dso))
+    else:
+        require(reports <= imports if sanitized else not any(i.startswith("__asan_") for i in imports),
+                "emitted object ASan load/store imports differ from producer")
     if stock_llvm:
         require((bundle / "gemm.ll").read_bytes() == stock_llvm.read_bytes(),
-                "A and B did not use byte-identical issued scalar LLVM")
+                "matched realizations did not use byte-identical issued LLVM")
     if stock_object:
         # Includes instruction bytes and relocations, not ELF paths/provenance or debug labels.
         def text_section(path):
@@ -194,11 +215,20 @@ def manifest_and_code(exe, region, stock_llvm, stock_object, sanitized, *, optim
     native = calls(objdump(dso))
     require(WRAPPER in reachable(native, [adapters[0].removesuffix("@plt")]),
             "the actual owning Session GEMM does not reach this DSO's local strict wrapper")
+    reachable_asan = {}
     for entry in (LEAF, WRAPPER):
         names = {n.removesuffix("@plt") for n in reachable(native, [entry])}
-        require(reports <= names if sanitized else reports.isdisjoint(names),
-                "wrong reachable ASan instrumentation in final private DSO from " + entry)
-    return {"executable": sha(exe), "record": record, "public_entry": public[0], "adapter": adapters[0]}
+        if scheduled_asan:
+            actual = {n for n in names if n.startswith("__asan_")}
+            expected = {n.removesuffix("@plt") for n in reachable(hybrid_graph, [entry]) if n.startswith("__asan_")}
+            require(actual & data_load_reports and actual == expected,
+                    "scheduled ASan calls reachable from " + entry + " differ from matched hybrid DSO")
+            reachable_asan[entry] = sorted(actual)
+        else:
+            require(reports <= names if sanitized else reports.isdisjoint(names),
+                    "wrong reachable ASan instrumentation in final private DSO from " + entry)
+    return {"executable": sha(exe), "record": record, "public_entry": public[0], "adapter": adapters[0],
+            "scheduled_reachable_asan": reachable_asan}
 
 
 def check_output(name, index, text):
