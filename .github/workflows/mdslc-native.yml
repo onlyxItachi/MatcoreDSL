@@ -585,6 +585,16 @@ jobs:
             -R '^driver\.source_pattern_peel\.'
           # Selectable MLIR-native B1: separate additive gate, not a replacement
           # or renumbering of the established sanitizer scopes above.
+          # Those scopes qualified row-contiguous. B1 explicitly requires the
+          # scalar recipe: change schedule only AFTER all old checks finish,
+          # retain their manifest, and rebuild every affected install artifact.
+          cp build-mdslc-asan-ubsan/lib/regions/strict-normal.ll.manifest \
+            build-mdslc-asan-ubsan/qualified-row-contiguous.manifest
+          cmake -S compiler -B build-mdslc-asan-ubsan \
+            -DMDSLC_EXPERIMENTAL_CPU_GEMM_SCHEDULE=scalar
+          cmake --build build-mdslc-asan-ubsan -- -j2
+          grep -Fx 'schedule=scalar-mnk' \
+            build-mdslc-asan-ubsan/lib/regions/strict-normal.ll.manifest
           native_region_tests='^(frontend\.mlir_native_(proposal|faults)|driver\.mlir_native_(execution|installed_relocated))$'
           ctest --test-dir build-mdslc-asan-ubsan -N -R "${native_region_tests}" \
             | tee build-mdslc-asan-ubsan/mlir-native-test-list.txt
