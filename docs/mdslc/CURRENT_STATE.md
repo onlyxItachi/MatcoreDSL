@@ -1,12 +1,11 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: `457148fbc7813fa3f89f9add203e96c4cbca3f27`,
-normal merge of [PR #135](https://github.com/onlyxItachi/MatcoreDSL/pull/135),
-live-verified on 2026-12-03. This documentation reconciliation does not merge
-new execution behavior. See the [owner pipeline direction](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md)
-and [P7 checkpoint](agent-reports/source-pattern-p7-integration-v1.md).
-The latest source feature remains [PR #105](https://github.com/onlyxItachi/MatcoreDSL/pull/105);
-P5's executed producer/SDK remains frozen at `1ad7fe56b5fcb10efe37e523206228e9ef303f6a`.
+Latest canonical engineering checkpoint: `4970bde07a210d79dd818bb5ce2d4aa72c3e59bc`,
+normal merge of [PR #138](https://github.com/onlyxItachi/MatcoreDSL/pull/138),
+live-verified on 2026-12-05. It follows #136 and #137 in normal dependency order.
+See the [diagnostic repair](agent-reports/issue118-clang-diagnostics-v1.md),
+[GPU bound repair](agent-reports/issue114-gpu-index-bounds-v1.md),
+and [owner pipeline direction](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md).
 
 ## Architecture
 
@@ -35,28 +34,29 @@ Native/provider/hybrid and separate legacy/platform lanes remain intact.
 
 ## Material change and evidence
 
-Since the PR #132 checkpoint, [#133](https://github.com/onlyxItachi/MatcoreDSL/pull/133)
-hardened strict NVIDIA instruction checking and #135 repaired installed layout
-handling. The owner now explicitly permits a separately verified whole-region
-MLIR execution pipeline; the original witness stays immutable. Performance is
-the objective, not a reward postponed until every future correctness topic ends.
-This is a direction update, not evidence that the new pipeline runs.
+The GPU issuer now rejects recipe-external explicit block-index bounds (#114);
+closed-region diagnostics preserve Clang physical source locations and related
+notes through admission and frozen emission (#118). Both repairs had independent
+review and 26/26 successful hosted checks; normal merges preserved their tested
+source trees. These are legality/diagnostic repairs, not new arithmetic or target
+authority. Earlier [install-layout](agent-reports/issue121-integration-v1.md)
+and [strict NVIDIA instruction](agent-reports/issue116-integration-v1.md) repairs
+remain qualified.
 
-At reconciliation, #136's documentation retry is still queued; #137 GPU-bound
-admission and #138 Clang diagnostics remain open despite their green exact-head
-checks. Preserve their integration gates and evidence; do not assume them merged
-or use their old next-task pointers to overrule the new architectural direction.
+The owner permits separately verified whole-region MLIR execution while keeping
+the original witness immutable. B1 and forwarding are implemented in review
+[PR #140](https://github.com/onlyxItachi/MatcoreDSL/pull/140) and dependent #141,
+not yet canonical here. #136's missing hosted scope was independently replayed
+at its exact head; the original stuck run remains unresolved, not passed.
 
-The preceding [P7 result](../performance/cpu/source-pattern-p7-2026-12-03.md)
+The [P7 result](../performance/cpu/source-pattern-p7-2026-12-03.md)
 qualified 65.4–66.6% lower whole-call latency for peeled versus old 5x3 on one
 strict 33/35/37 workload/host. It is not isolated peeling causality or a general
 ranking. Its measured SDK remains `344c254e98ab4b36744c262320c68857b2d5041f`.
 
-[P5](../performance/cpu/source-pattern-p5-2026-11-10.md) is complete but
-`INCONCLUSIVE_TIMING`: all 18 ratios null, 78/270 measured aggregates rejected
-solely for nonzero involuntary switches, 0/15 pairs qualified. No win/loss ratio
-or clock defect follows. P1 remains globally inconclusive with its one bounded
-2.45145x old-5x3 loss unchanged; neither campaign is reclassified or repeated.
+[P5](../performance/cpu/source-pattern-p5-2026-11-10.md) and P1 remain globally
+inconclusive; their negative results, source identities and raw evidence are
+unchanged. No parity, default-dispatch or general performance policy follows.
 
 ## Unsupported or unproven
 
@@ -70,14 +70,17 @@ No new GPU/Vulkan source mapping, residency/asynchrony, general rank-N/views,
 Metal/NPU, generated-region Windows, universal interchange or performance policy.
 Existing GPU work/failure/sanitizer limits and private SPIR-V authority limits stay.
 Experimental API/ABI is not frozen. Issue #15 remains partial/open; #20 design-only/open.
-Selectable whole-region MLIR execution and alternative compiler integrations
-are proposed, not implemented; changing an authority marker cannot enable them.
+Canonical execution is still native/hybrid. The MLIR-native review branches
+are not yet integrated/qualified against this checkpoint; alternative compiler
+integrations remain proposed. Changing a witness authority marker enables none.
 
 ## Exactly one next boundary
 
-**The [bounded selectable two-GEMM MLIR-native execution experiment](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md#minimal-experiment-and-falsifiers).**
-It tests the observed orchestration/structured-payload gap with the same source,
-numerics, effects and target recipe. MLIR must own real control/value flow and
-both executed mathematical bodies, not wrap the old helper. Include a controlled
-whole-call comparison; no performance win, default switch or broader target
-authority is presumed. Pending repair integration remains separately gated.
+**Reconcile, qualify and integrate the bounded MLIR-native B1 route in
+[PR #140](https://github.com/onlyxItachi/MatcoreDSL/pull/140).**
+It implements the [approved experiment](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md#minimal-experiment-and-falsifiers):
+real MLIR control/value flow and both executed structured GEMMs, preserving
+source/effect/failure and artifact contracts. Requalify the combined source,
+retain controlled latency evidence, and keep native/hybrid defaults unchanged.
+The forwarding PR is dependent work, not a second canonical boundary or a
+speedup claim.

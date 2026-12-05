@@ -219,6 +219,12 @@ bool verifyStrictGpuGemmOutlinedV1(mlir::ModuleOp module, std::string &error) {
     return reject(error, "expected one host function and exactly two GPU modules");
   bool unsupportedAttribute = false;
   module.walk([&](Operation *op) {
+    // This recipe issues no explicit per-op block-index bound. It is an
+    // inherent GPU property, so the discardable-attribute sweep cannot see it.
+    if (auto block = dyn_cast<gpu::BlockIdOp>(op); block && block.getUpperBoundAttr()) {
+      error += "unsupported explicit block_id upper bound; ";
+      unsupportedAttribute = true;
+    }
     for (auto attribute : op->getDiscardableAttrs()) {
       const auto name = attribute.getName().strref();
       if ((op == module.getOperation() && name == "gpu.container_module") ||
