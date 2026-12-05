@@ -18,7 +18,10 @@ strict-f32 GEMMs, native Linux x64, the coherent 21.1.8 tuple and stock scalar
 schedule. Dynamic shapes, lhs/rhs carry, ordered publication/owning observation,
 alias-sensitive late reads and checked failures retain their current meanings.
 No automatic fallback is allowed. Shape control, source helpers, other numerical
-profiles, source tile requests, program mode and `-c` are deliberately refused.
+profiles, program mode and `-c` are deliberately refused. The additive
+[schedule/shim connection](MLIR_NATIVE_SCHEDULES_AND_SHIMS_V1.md) admits explicit
+baseline output-tiled/peeled requests from that scalar installation; it does
+not change the original scalar default or its historical qualification.
 This is not a public API/ABI stability commitment.
 
 ## Actual execution path
