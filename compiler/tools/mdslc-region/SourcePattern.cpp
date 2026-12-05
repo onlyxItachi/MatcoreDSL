@@ -320,9 +320,9 @@ Artifact captureKit(const Installation &install, SourcePatternRealizationV1 real
 
 OutputTileRequest parseOutputTileRequest(const std::string &text,
     SourcePatternRealizationV1 realization) {
+  const std::string option = sourcePatternOption(realization);
   if (realization != SourcePatternRealizationV1::OutputTiledMKN && realization != SourcePatternRealizationV1::OutputTiledPeelNMKN)
     reject("scalar schedule does not accept a tile request");
-  const std::string option = sourcePatternOption(realization);
   OutputTileRequest result;
   result.realization = realization;
   const auto comma = text.find(',');
