@@ -102,6 +102,14 @@ in `context.md`.
   definitions for final LLVM optimization, never original-host attributes or
   frontend arguments. Baseline remains default; no latency claim follows.
   See `docs/mdslc/MLIR_NATIVE_SCHEDULES_AND_SHIMS_V1.md`.
+  The separately requested native strict pair must consume the two actual
+  source-bound structured bodies through the existing row-panel Transform and
+  bufferization recipe. Preserve both source guard/FP frontiers, private C
+  elimination, successful E issuance and the original effect prefix. Its
+  separate pair-slot relink kit must not substitute the stock pair or borrow a
+  scalar instance's authority. This remains one eligible adjacent pure lhs
+  chain, not general DAG fusion or a combined single-output tile request.
+  See `docs/mdslc/MLIR_NATIVE_STRICT_PAIR_V1.md` for scope and qualification.
   Native publication/read forwarding is separately opt-in through the existing
   optimization selector. The MLIR rewrite consumes the source-bound derived
   plan and checks actual SSA/dominance plus latest successful publication;

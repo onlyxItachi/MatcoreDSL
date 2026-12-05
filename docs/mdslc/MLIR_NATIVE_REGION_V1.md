@@ -63,7 +63,11 @@ intervening publication invalidates the prior binding, even through a different
 descriptor. Observations remain owning snapshots. This uses upstream
 [walk-based rewriting](https://github.com/llvm/llvm-project/blob/llvmorg-21.1.8/mlir/include/mlir/Transforms/WalkPatternRewriteDriver.h)
 without generic folding/DCE and does not transform the original witness.
-`none` remains the default; strict-pair fusion is not enabled for this pipeline.
+`none` remains the default. The separately requested
+[source-derived strict pair](MLIR_NATIVE_STRICT_PAIR_V1.md) connects the existing
+bounded pair law and upstream row-panel recipe to the actual two structured
+bodies. That document records its separate qualification status; no general
+fusion or transformed-witness authority follows.
 
 This establishes real MLIR control plus schedulable structured mathematical
 islands, **not** a fully exposed whole-region tensor DAG. Generic cross-GEMM
