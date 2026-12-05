@@ -1,9 +1,11 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: `457148fbc7813fa3f89f9add203e96c4cbca3f27`,
-normal merge of [PR #135](https://github.com/onlyxItachi/MatcoreDSL/pull/135).
-See the [install-layout integration record](agent-reports/issue121-integration-v1.md)
-and preceding [SASS-gate checkpoint](agent-reports/issue116-integration-v1.md).
+Latest canonical engineering checkpoint: `4970bde07a210d79dd818bb5ce2d4aa72c3e59bc`,
+normal merge of [PR #138](https://github.com/onlyxItachi/MatcoreDSL/pull/138),
+live-verified on 2026-12-05. It follows #136 and #137 in normal dependency order.
+See the [diagnostic repair](agent-reports/issue118-clang-diagnostics-v1.md),
+[GPU bound repair](agent-reports/issue114-gpu-index-bounds-v1.md),
+and [owner pipeline direction](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md).
 
 ## Architecture
 
@@ -11,9 +13,11 @@ and preceding [SASS-gate checkpoint](agent-reports/issue116-integration-v1.md).
 Ordinary C++ host + explicit closed mathematical regions
   -> Clang/Sema and frozen source/header/toolchain closure
   -> immutable Values, all-MAY-alias Storage and per-operation numerics
-  -> ordered checks/effects and exact original Matcore MLIR witness
-Sealed Program -> orchestration; private plans -> replay/consumption proofs
-Optional forwarding retains guards and invalidates MAY-alias bindings.
+  -> backend-independent semantic Program and authenticated source evidence
+Current hybrid: exact original MLIR witness; emitted C++ orchestration
+Proposed MLIR pipeline: separate verified executable region; witness unchanged
+Compiler pipeline selection is distinct from hardware/candidate selection.
+Private plans -> replay proofs; optional forwarding retains guards/alias invalidation.
 Existing 2–8 TU program path remains separate from source-time tile requests.
 Original host -> sealed ABI thunk + intrinsically isolated helper LLVM
 Built-in GEMM -> Linalg/One-Shot -> CPU schedules or GPU outlining
@@ -21,22 +25,29 @@ Explicit old/peeled source tiles -> pinned PIC kit + local DSO/no-clobber bundle
 Source/entry/request/profile + actual artifacts -> typed final publication
 Strict full/tail tiles retain increasing scalar K and separate f32 mul/add.
 LLVM targets retain x64 ISA/AArch64 and bounded NVVM/ROCDL realizations.
-Reassociate permission -> separate x64 AVX2/FMA realization
 Opt-in strict lhs pair -> qualified CPU / NVVM / ROCDL routes
 Private static SPIR-V -> checked shader bytes; no source/runtime candidate
 Guarded execution -> ordered publication, owning observations, sticky failure
-Matcore owns meaning/legality; upstream MLIR/LLVM own lowering.
-Legacy mutating GEMM and separate platform/Python lanes remain intact.
+Matcore owns meaning/legality; selected compiler infrastructures own lowering.
+Native/provider/hybrid and separate legacy/platform lanes remain intact.
 ```
 
 ## Material change and evidence
 
-[#121](https://github.com/onlyxItachi/MatcoreDSL/issues/121) is fixed: installed
-Runtime include paths and the planner's relative loader path now follow actual
-GNU install directories. Default/nested relocated consumer and C17 packages ran
-on Linux and Windows. Independent source review and all 26 final-head hosted
-jobs passed; Windows' custom test did not replace the frozen default ZIP.
-This is packaging qualification, not new execution authority or an ABI change.
+The GPU issuer now rejects recipe-external explicit block-index bounds (#114);
+closed-region diagnostics preserve Clang physical source locations and related
+notes through admission and frozen emission (#118). Both repairs had independent
+review and 26/26 successful hosted checks; normal merges preserved their tested
+source trees. These are legality/diagnostic repairs, not new arithmetic or target
+authority. Earlier [install-layout](agent-reports/issue121-integration-v1.md)
+and [strict NVIDIA instruction](agent-reports/issue116-integration-v1.md) repairs
+remain qualified.
+
+The owner permits separately verified whole-region MLIR execution while keeping
+the original witness immutable. B1 and forwarding are implemented in review
+[PR #140](https://github.com/onlyxItachi/MatcoreDSL/pull/140) and dependent #141,
+not yet canonical here. #136's missing hosted scope was independently replayed
+at its exact head; the original stuck run remains unresolved, not passed.
 
 The [P7 result](../performance/cpu/source-pattern-p7-2026-12-03.md)
 qualified 65.4–66.6% lower whole-call latency for peeled versus old 5x3 on one
@@ -59,11 +70,17 @@ No new GPU/Vulkan source mapping, residency/asynchrony, general rank-N/views,
 Metal/NPU, generated-region Windows, universal interchange or performance policy.
 Existing GPU work/failure/sanitizer limits and private SPIR-V authority limits stay.
 Experimental API/ABI is not frozen. Issue #15 remains partial/open; #20 design-only/open.
+Canonical execution is still native/hybrid. The MLIR-native review branches
+are not yet integrated/qualified against this checkpoint; alternative compiler
+integrations remain proposed. Changing a witness authority marker enables none.
 
 ## Exactly one next boundary
 
-**[Issue #114: explicit GPU block-index bounds](https://github.com/onlyxItachi/MatcoreDSL/issues/114).**
-Qualify rejection of recipe-external inherent bounds in the exact outlined GEMM
-classifier. Generic MLIR verification and a discardable-attribute sweep do not
-establish that contract. Preserve issued products; no kernel, target, schedule,
-numerical permission or runtime-authority change.
+**Reconcile, qualify and integrate the bounded MLIR-native B1 route in
+[PR #140](https://github.com/onlyxItachi/MatcoreDSL/pull/140).**
+It implements the [approved experiment](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md#minimal-experiment-and-falsifiers):
+real MLIR control/value flow and both executed structured GEMMs, preserving
+source/effect/failure and artifact contracts. Requalify the combined source,
+retain controlled latency evidence, and keep native/hybrid defaults unchanged.
+The forwarding PR is dependent work, not a second canonical boundary or a
+speedup claim.

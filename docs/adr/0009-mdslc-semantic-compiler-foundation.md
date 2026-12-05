@@ -1,5 +1,12 @@
 # ADR-0009: MDSLC semantic compiler foundation
 
+Scope clarification, 2026-12-03: retain this historical decision and its original
+qualification gates. The [current owner pipeline direction](../mdslc/OWNER_COMPILER_PIPELINE_DIRECTION_V1.md)
+places MLIR optimization within a selectable pipeline, not above backend-independent
+MDSLC semantics. It permits separately derived whole-region executable MLIR and
+supersedes any permanent inspection-only or all-correctness-work-before-performance
+interpretation; no old result or current executable behavior is reclassified.
+
 - Status: Accepted for the internal semantic-compiler architecture after
   independent Milestone A review; implementation proceeds only through the
   declared gates and public API/ABI/backend contracts remain unfrozen

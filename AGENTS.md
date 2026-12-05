@@ -6,6 +6,27 @@ in `context.md`.
 
 ## Architecture boundary
 
+- **Owner clarification, 2026-12-03:** read
+  `docs/mdslc/OWNER_COMPILER_PIPELINE_DIRECTION_V1.md` before architectural work.
+  MDSLC owns backend-independent mathematical/value/resource/effect/numerical
+  semantics. Compiler-pipeline selection is distinct from hardware-target
+  selection. MLIR/LLVM is the current implementation infrastructure, not the
+  universal semantic authority or the only permitted future pipeline.
+- Preserve the immutable authenticated original witness. A separately derived,
+  verified executable whole-region MLIR representation is explicitly permitted
+  after its applicable legality, artifact and execution qualification gates.
+  Exact original-witness pairing is not a structural-identity requirement for
+  transformed execution IR. Do not weaken that verifier or simply change its
+  `inspection_only_no_execution` marker; do not accept arbitrary imported IR.
+  Older inspection-only instructions describe their specimens/checkpoints,
+  not a permanent prohibition on a new compiler-issued execution derivation.
+- Performance is the objective; correctness is the acceptance gate. Use upstream
+  MLIR/LLVM mechanisms extensively within that pipeline, with real interfaces
+  and legality rules rather than presumed meanings of metadata. Preserve the
+  existing native/hybrid paths and defaults. The owner clarification authorizes
+  the direction, not claims that the proposed pipeline already works. Historical
+  reports and cached handoffs must not overrule this newer direction; platform
+  instructions and later explicit owner instructions retain precedence.
 - Every `.mdsl` translation unit is valid C++ source. `mdslc++` must pass it to
   Clang with `-x c++`; do not introduce a second C++ parser or a C++-like
   language.
@@ -33,8 +54,9 @@ in `context.md`.
   schema, verifier, or code generator. JSON remains a versioned inspection
   boundary, not the permanent optimizer architecture.
 - Matcore IR v1 remains the deterministic capture/provenance DTO for the
-  explicit GEMM surface. The compositional optimizer representation is the
-  internal `mdsl` MLIR dialect. Bridge v1 into that dialect through one
+  explicit GEMM surface. Within the existing MLIR pipeline, the compositional
+  optimizer representation is the internal `mdsl` MLIR dialect; this does not
+  make it the universal semantic authority. Bridge v1 into that dialect through one
   documented, verified conversion boundary; do not mutate v1 in place or add
   another overlapping JSON optimizer schema.
 - The opt-in two-GEMM region inspection route uses sealed native declaration
@@ -57,9 +79,12 @@ in `context.md`.
   descriptor. Read, publication, owning observation and checked completion have
   ordered failure frontiers. Existing mutating GEMM keeps its own semantics.
   See `docs/mdslc/REGION_COMPILER_V1.md` and the frontend/resource contracts it
-  links. The whole-region MLIR module is an exact untransformed paired witness;
-  orchestration is compiled from the sealed frontend-neutral Program. Only the
-  compiler-issued isolated GEMM primitives traverse the generated MLIR/LLVM path.
+  links. In the currently qualified hybrid route, the original whole-region
+  MLIR module is an exact untransformed paired witness; orchestration is compiled
+  from the sealed frontend-neutral Program. Compiler-issued GEMM primitives
+  (including separately qualified pairs) traverse the generated MLIR/LLVM path.
+  This is the current mechanism, not a permanent restriction on the separately
+  derived whole-region pipeline authorized above.
   The explicitly forced `generated-reassociate` candidate requires the selected
   GEMM's `reassociate_f32` permission plus AVX2/FMA hardware and OS-state legality;
   it is not a strict schedule or an automatic-dispatch policy change. Its serial

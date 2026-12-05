@@ -1,5 +1,11 @@
 # Bounded CPU compiler foundation checkpoint
 
+Historical checkpoint; qualification statements below retain their original
+scope. The [2026-12-03 owner decision](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md)
+now explicitly selects a separately verified whole-region MLIR execution route
+as a development direction. Preserve the original witness; do not read this
+checkpoint's untransformed-witness mechanism as a permanent execution ban.
+
 2026-09-08. **PROVEN WITHIN A BOUNDED CONTRACT:** MDSLC has a real, installed,
 synchronous Linux x86-64 source-to-generated-executable compiler with explicit
 mathematical values, host resources, numerical permissions and observable/failure
