@@ -32,14 +32,17 @@ file(READ "${region_compiler_dir}/lib/runtime/closed_host_v1.h" MDSLC_PRIVATE_RE
 configure_file(../codegen/ExperimentalRegionRuntimeHeader.inc.in
   "ExperimentalRegionRuntimeHeader.inc" @ONLY)
 add_library(matcore_experimental_region_compiler STATIC
-  ../codegen/ExperimentalRegionEmitter.cpp ../codegen/ExperimentalRegionCompiler.cpp)
+  ../codegen/ExperimentalRegionEmitter.cpp ../codegen/ExperimentalRegionCompiler.cpp
+  ../codegen/MlirNativeRegion.cpp)
 target_compile_features(matcore_experimental_region_compiler PUBLIC cxx_std_20)
 target_include_directories(matcore_experimental_region_compiler PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(matcore_experimental_region_compiler SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS})
 target_link_libraries(matcore_experimental_region_compiler PUBLIC
   matcore_frozen_host_codegen matcore_closed_host_emitter matcore_authenticated_host_thunk
   matcore_artifact_symbol_ownership
-  PRIVATE LLVM)
+  PRIVATE LLVM matcore_cpu_gemm_candidate MLIRControlFlowDialect
+    MLIRControlFlowToLLVM MLIRArithToLLVM MLIRFuncToLLVM
+    MLIRLLVMToLLVMIRTranslation)
 mdslc_target_enable_warnings(matcore_experimental_region_compiler WERROR)
 mdslc_target_match_llvm_rtti(matcore_experimental_region_compiler)
 

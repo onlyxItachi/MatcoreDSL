@@ -5,9 +5,15 @@
 #include <cstdint>
 #include <memory>
 
+namespace matcore::mdslc::codegen { class MlirNativeRegion; }
 namespace matcore::mdslc::driver {
 // Closed source-request choice, not a runtime policy or an imported schedule.
-enum class SourcePatternRealizationV1 { OutputTiledMKN, OutputTiledPeelNMKN };
+enum class SourcePatternRealizationV1 {
+  OutputTiledMKN, OutputTiledPeelNMKN,
+  // Compiler pipeline selection, not a user tile request. Reuses only the
+  // checked source-to-private-artifact lifecycle, not tiled-pattern semantics.
+  MlirNativeScalar
+};
 struct OutputTileRequest {
   std::int64_t m = 0, n = 0;
   SourcePatternRealizationV1 realization = SourcePatternRealizationV1::OutputTiledMKN;
@@ -72,6 +78,7 @@ private:
   std::vector<Artifact> issued_;
   std::string soname_;
   std::shared_ptr<const codegen::SourcePatternCompilationBinding> compilation_binding_;
+  std::shared_ptr<const codegen::MlirNativeRegion> mlir_native_;
   friend void compileSourcePatternAndPublish(const Installation &, const Staging &,
       const fs::path &, const codegen::ExperimentalLLVMCompilation &,
       const SourcePatternInstance &);

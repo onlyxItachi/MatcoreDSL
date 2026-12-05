@@ -1,0 +1,43 @@
+#pragma once
+
+#include "ClosedHostDerivedPlan.h"
+#include "../mlir/MatcoreCpuGemmCandidate.h"
+
+namespace matcore::mdslc::codegen {
+// Immutable in-process issuance. There is no from-IR or from-manifest
+// constructor. The DSO binder consumes leaf() from this very same object.
+class MlirNativeRegion final {
+public:
+  static std::shared_ptr<const MlirNativeRegion> issue(
+      const frontend::AuthenticatedClosedRegionEvidence &, ClosedHostOptimization,
+      bool address_sanitizer, std::string &error);
+  const cpu_candidate::StrictGemmArtifactV1 &leaf() const { return leaf_; }
+  const std::string &structuredRegion() const { return structured_; }
+  const std::string &controlLLVM() const { return llvm_; }
+  const std::string &identity() const { return identity_; }
+  bool matches(const frontend::AuthenticatedClosedRegionEvidence &,
+               ClosedHostOptimization, bool address_sanitizer, std::string &error) const;
+  bool matches(const frontend::AuthenticatedClosedRegionEvidence &e,
+               ClosedHostOptimization optimization, std::string &error) const {
+    return matches(e, optimization, sanitized_, error);
+  }
+  // Fragments of the source-bound RAII/ABI shell. No per-operation sequencing
+  // appears in the shell: the only control entry is defined by controlLLVM().
+  const std::string &shellDeclarations() const { return declarations_; }
+  const std::string &shellInvocation() const { return invocation_; }
+private:
+  explicit MlirNativeRegion(frontend::AuthenticatedClosedRegionEvidence);
+  MlirNativeRegion(const MlirNativeRegion &) = delete;
+  frontend::AuthenticatedClosedRegionEvidence evidence_;
+  ClosedHostOptimization optimization_ = ClosedHostOptimization::None;
+  bool sanitized_ = false;
+  cpu_candidate::StrictGemmArtifactV1 leaf_;
+  std::string structured_, llvm_, identity_, plan_, declarations_, invocation_;
+};
+
+// Diagnostic only. A valid but reordered, rewired or re-attributed graph is
+// not a derivation. The proposal never reaches an artifact issuer or linker.
+bool verifyMlirNativeRegionProposal(const frontend::AuthenticatedClosedRegionEvidence &,
+                                    ClosedHostOptimization, const std::string &proposal,
+                                    std::string &error);
+} // namespace matcore::mdslc::codegen

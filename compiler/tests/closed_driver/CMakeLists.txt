@@ -44,6 +44,51 @@ add_test(NAME frontend.experimental_source_generated_execution
 set_tests_properties(frontend.experimental_source_generated_execution PROPERTIES TIMEOUT 180)
 
 if(TARGET mdslc-region)
+  if(MDSLC_CLOSED_CPU_X86 AND MDSLC_EXPERIMENTAL_CPU_GEMM_SCHEDULE STREQUAL "scalar")
+    add_executable(matcore_mlir_native_proposal_test ../mlir_native/proposal_test.cpp)
+    target_link_libraries(matcore_mlir_native_proposal_test PRIVATE
+      matcore_region_driver_support matcore_experimental_region_compiler)
+    mdslc_target_enable_warnings(matcore_mlir_native_proposal_test WERROR)
+    mdslc_target_match_llvm_rtti(matcore_mlir_native_proposal_test)
+    add_test(NAME frontend.mlir_native_proposal
+      COMMAND matcore_mlir_native_proposal_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../examples/experimental/two_gemm.mdsl")
+    set_tests_properties(frontend.mlir_native_proposal PROPERTIES TIMEOUT 180)
+    add_executable(matcore_mlir_native_fault_test ../mlir_native/fault_test.cpp)
+    target_link_libraries(matcore_mlir_native_fault_test PRIVATE
+      matcore_region_driver_support matcore_experimental_region_compiler)
+    add_dependencies(matcore_mlir_native_fault_test matcore_closed_candidates_testing_v1)
+    mdslc_target_enable_warnings(matcore_mlir_native_fault_test WERROR)
+    mdslc_target_match_llvm_rtti(matcore_mlir_native_fault_test)
+    set(mlir_native_fault_flags)
+    if(MDSLC_CLOSED_REGION_CXX_FLAGS MATCHES "fsanitize=.*address")
+      list(APPEND mlir_native_fault_flags --sanitized)
+    endif()
+    add_test(NAME frontend.mlir_native_faults
+      COMMAND matcore_mlir_native_fault_test "${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        "$<TARGET_FILE:matcore_closed_candidates_testing_v1>" ${mlir_native_fault_flags})
+    set_tests_properties(frontend.mlir_native_faults PROPERTIES TIMEOUT 240)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME driver.mlir_native_execution
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../mlir_native/run.py"
+        --driver "$<TARGET_FILE:mdslc-region>"
+        --compiler-source "${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        --stock-llvm "${CMAKE_BINARY_DIR}/lib/regions/strict-normal.ll"
+        --stock-object "${CMAKE_BINARY_DIR}/lib/regions/strict-normal.o")
+    set_tests_properties(driver.mlir_native_execution PROPERTIES TIMEOUT 600)
+    add_test(NAME driver.mlir_native_installed_relocated
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../mlir_native/installed.py"
+        --cmake "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
+        --compiler-source "${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        --bindir "${CMAKE_INSTALL_BINDIR}" --libdir "${CMAKE_INSTALL_LIBDIR}"
+        --includedir "${CMAKE_INSTALL_INCLUDEDIR}")
+    # cmake --install also writes the producer's install manifest.
+    set_tests_properties(driver.mlir_native_installed_relocated PROPERTIES RUN_SERIAL TRUE TIMEOUT 360)
+    add_test(NAME benchmark.mlir_native.analysis
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../../benchmarks/mlir_native/tests.py")
+    set_tests_properties(benchmark.mlir_native.analysis PROPERTIES TIMEOUT 30
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  endif()
   if(MDSLC_CLOSED_CPU_X86)
     foreach(pair_mode IN ITEMS generated-strict program)
       set(program OFF)

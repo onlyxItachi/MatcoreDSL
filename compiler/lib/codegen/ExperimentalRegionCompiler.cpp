@@ -1,12 +1,15 @@
 #include "ExperimentalRegionCompiler.h"
 #include "AuthenticatedHostThunk.h"
 #include "FrozenHostCodegen.h"
+#include "MlirNativeRegion.h"
 #include "../frontend/ClosedRegionAdmissionInternal.h"
 
 #include "clang/Frontend/FrontendActions.h"
 #include "clang/Tooling/Tooling.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Verifier.h"
+#include "llvm/Linker/Linker.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SHA256.h"
@@ -35,15 +38,25 @@ SourcePatternCompilationBinding::SourcePatternCompilationBinding(
     const frontend::AuthenticatedClosedRegionEvidence &evidence,
     std::string candidate_sha256, ClosedCpuPolicy policy,
     ClosedHostOptimization optimization, bool requires_worker_threads,
-    bool address_undefined_sanitizers)
+    bool address_undefined_sanitizers, std::shared_ptr<const MlirNativeRegion> native)
     : evidence_(evidence), candidate_sha256_(std::move(candidate_sha256)),
       policy_(policy), optimization_(optimization), requires_worker_threads_(requires_worker_threads),
-      address_undefined_sanitizers_(address_undefined_sanitizers) {}
+      address_undefined_sanitizers_(address_undefined_sanitizers), native_(std::move(native)) {}
 
 bool SourcePatternCompilationBinding::matches(
     const frontend::AuthenticatedClosedRegionEvidence &evidence,
     const ExperimentalCompilerInputs &inputs, ClosedCpuPolicy policy,
     ClosedHostOptimization optimization, std::string &error) const {
+  if ((native_ ? ExperimentalCompilerPipeline::MlirNative : ExperimentalCompilerPipeline::Hybrid)
+          != inputs.pipeline) {
+    error = "source-issued private candidate does not match the selected compiler pipeline";
+    return false;
+  }
+  if (native_ && (policy != ClosedCpuPolicy::GeneratedStrict ||
+      !native_->matches(evidence, optimization, inputs.address_undefined_sanitizers, error))) {
+    if (error.empty()) error = "MLIR-native v1 requires forced generated-strict";
+    return false;
+  }
   auto expected = frontend::detail::ClosedRegionCompilationAccess::host(evidence_);
   auto actual = frontend::detail::ClosedRegionCompilationAccess::host(evidence);
   if (!expected || !actual || !expected->unchanged(error) || !actual->unchanged(error))
@@ -107,6 +120,11 @@ static ExperimentalLLVMCompilationResult compileRegion(
     const std::function<void()> &after_staging,
     ClosedHostOptimization optimization) {
   ExperimentalLLVMCompilationResult result;
+  if (inputs.pipeline != ExperimentalCompilerPipeline::Hybrid &&
+      (inputs.pipeline != ExperimentalCompilerPipeline::MlirNative || !inputs.source_pattern_binding)) {
+    result.error = "MLIR-native compilation requires its source-issued control and isolated candidate binding";
+    return result;
+  }
   if (inputs.source_pattern_binding &&
       !inputs.source_pattern_binding->matches(evidence, inputs, policy, optimization, result.error))
     return result;
@@ -115,7 +133,8 @@ static ExperimentalLLVMCompilationResult compileRegion(
     result.error = "region execution compilation requires its isolated private candidate DSO";
     return result;
   }
-  auto emitted = emitExperimentalRegion(evidence, policy, optimization);
+  const auto *native = inputs.source_pattern_binding ? inputs.source_pattern_binding->nativeRegion().get() : nullptr;
+  auto emitted = emitExperimentalRegion(evidence, policy, optimization, native);
   if (!emitted) { result.error = emitted.error; return result; }
   auto original = frontend::detail::ClosedRegionCompilationAccess::host(evidence);
   if (!original || !original->unchanged(result.error)) return result;
@@ -196,6 +215,37 @@ static ExperimentalLLVMCompilationResult compileRegion(
     llvm::raw_string_ostream output(result.error);
     diagnostic.print("mdslc-region", output);
     return result;
+  }
+  if (native) {
+    auto control = llvm::parseAssemblyString(native->controlLLVM(), diagnostic, context);
+    if (!control || control->getTargetTriple() != implementation->getTargetTriple() ||
+        !implementation->getTargetTriple().isX86() || !implementation->getTargetTriple().isArch64Bit() ||
+        !implementation->getTargetTriple().isOSLinux() || llvm::verifyModule(*control)) {
+      result.error = "MLIR-native control target/module differs from authenticated shell"; return result;
+    }
+    // The control graph has only default-address-space pointers and i32/i64.
+    // Set the verified target shell layout before linking; no record layout,
+    // byte offsets or aggregate ABI were manufactured by the MLIR lowering.
+    if (!implementation->getDataLayout().isLittleEndian() ||
+        implementation->getDataLayout().getPointerSizeInBits() != 64) {
+      result.error = "MLIR-native v1 requires the native little-endian 64-bit host"; return result;
+    }
+    control->setDataLayout(implementation->getDataLayout());
+    unsigned entry_count = 0;
+    for (const auto &fn : *control) {
+      auto *peer = implementation->getFunction(fn.getName());
+      const bool entry = fn.getName() == "__mdsl_native_control_v1";
+      if (!peer || fn.isDeclaration() == entry || peer->isDeclaration() != entry ||
+          fn.getFunctionType() != peer->getFunctionType() || fn.getCallingConv() != peer->getCallingConv() ||
+          fn.isVarArg() || !fn.getName().starts_with("__mdsl_native_")) {
+        result.error = "MLIR-native control and compiler-owned bridge ABI/definitions differ"; return result;
+      }
+      entry_count += entry;
+    }
+    if (entry_count != 1 || llvm::Linker::linkModules(*implementation, std::move(control)) ||
+        llvm::verifyModule(*implementation)) {
+      result.error = "MLIR-native control did not link into its checked private shell"; return result;
+    }
   }
   ArtifactSymbolOwnershipReport ownership;
   if (!verifyHostArtifactSymbolOwnership(*original_module, inputs.symbol_artifacts,

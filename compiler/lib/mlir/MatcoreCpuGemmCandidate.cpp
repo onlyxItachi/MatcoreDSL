@@ -446,24 +446,8 @@ deriveStrictGemmRowContiguousV1(mlir::ModuleOp bufferized, std::string &error) {
 }
 
 namespace {
-GemmStagesV1 buildGemmStages(mlir::MLIRContext &context, bool reassociate,
-                            const StaticGemmShapeV1 *staticShape = nullptr) {
-  GemmStagesV1 result;
-  if (llvm::StringRef(LLVM_VERSION_STRING) != "21.1.8") {
-    fail(result.error, "requires exact LLVM/MLIR 21.1.8");
-    return result;
-  }
-  mlir_bridge::registerBufferizedGemmHandoffDialectsV1(context);
-  auto witness = closed_region::buildModule(primitive(reassociate, staticShape), context);
-  if (!witness) {
-    result.error = witness.error;
-    return result;
-  }
-  result.semantic = std::move(witness.module);
-  result.structured = structuredFromPrimitive(*result.semantic, result.error, reassociate, staticShape);
-  if (!result.structured ||
-      !verifyStage(*result.structured, false, result.error, false, reassociate, staticShape))
-    return result;
+void bufferizeIssuedBody(GemmStagesV1 &result, bool reassociate,
+                        const StaticGemmShapeV1 *staticShape) {
   result.bufferized = result.structured->clone();
   mlir::bufferization::OneShotBufferizationOptions options;
   options.allowUnknownOps = false;
@@ -483,6 +467,26 @@ GemmStagesV1 buildGemmStages(mlir::MLIRContext &context, bool reassociate,
                          "without tensor allocation/copy");
     result.bufferized = nullptr;
   }
+}
+GemmStagesV1 buildGemmStages(mlir::MLIRContext &context, bool reassociate,
+                            const StaticGemmShapeV1 *staticShape = nullptr, bool bufferize = true) {
+  GemmStagesV1 result;
+  if (llvm::StringRef(LLVM_VERSION_STRING) != "21.1.8") {
+    fail(result.error, "requires exact LLVM/MLIR 21.1.8");
+    return result;
+  }
+  mlir_bridge::registerBufferizedGemmHandoffDialectsV1(context);
+  auto witness = closed_region::buildModule(primitive(reassociate, staticShape), context);
+  if (!witness) {
+    result.error = witness.error;
+    return result;
+  }
+  result.semantic = std::move(witness.module);
+  result.structured = structuredFromPrimitive(*result.semantic, result.error, reassociate, staticShape);
+  if (!result.structured ||
+      !verifyStage(*result.structured, false, result.error, false, reassociate, staticShape))
+    return result;
+  if (bufferize) bufferizeIssuedBody(result, reassociate, staticShape);
   return result;
 }
 } // namespace
@@ -506,9 +510,10 @@ bool verifyReassociateGemmBufferizedV1(mlir::ModuleOp module, std::string &error
   return verifyStage(module, true, error, false, true);
 }
 
-StrictGemmArtifactV1 issueStrictGemmArtifactV1(mlir::MLIRContext &context,
+static StrictGemmArtifactV1 issueStrictGemm(mlir::MLIRContext &context,
     bool address_sanitizer, StrictGemmScheduleV1 schedule, CpuTargetV1 target,
-    StrictCpuIsaV1 isa, gemm_pattern::OutputTilePatternV1 tiles) {
+    StrictCpuIsaV1 isa, gemm_pattern::OutputTilePatternV1 tiles,
+    GemmStagesV1 *outlined = nullptr) {
   StrictGemmArtifactV1 result;
   const char *targetTriple = cpuTargetTripleV1(target);
   if (!targetTriple) {
@@ -542,7 +547,7 @@ StrictGemmArtifactV1 issueStrictGemmArtifactV1(mlir::MLIRContext &context,
     fail(result.error, "strict ISA candidates require a closed x86 MKN realization");
     return result;
   }
-  auto stages = buildStrictGemmStagesV1(context);
+  auto stages = outlined ? std::move(*outlined) : buildStrictGemmStagesV1(context);
   if (!stages) {
     result.error = stages.error;
     return result;
@@ -743,5 +748,28 @@ StrictGemmArtifactV1 issueStrictGemmArtifactV1(mlir::MLIRContext &context,
         "\nprefer_vector_width=" + strictCpuVectorWidthV1(isa) +
         "\narithmetic_fma_permission=none\n";
   return result;
+}
+StrictGemmArtifactV1 issueStrictGemmArtifactV1(mlir::MLIRContext &context,
+    bool address_sanitizer, StrictGemmScheduleV1 schedule, CpuTargetV1 target,
+    StrictCpuIsaV1 isa, gemm_pattern::OutputTilePatternV1 tiles) {
+  return issueStrictGemm(context, address_sanitizer, schedule, target, isa, tiles);
+}
+
+StrictGemmArtifactV1 RegionStrictOutlineV1::lower(mlir::MLIRContext &context,
+    StrictGemmStagesV1 stages, bool address_sanitizer) {
+  // Discard any earlier buffer result; lower precisely the function transported
+  // from the verified region. No sidecar or separately rebuilt primitive.
+  stages.bufferized = nullptr;
+  if (!stages.structured || !verifyStrictGemmStructuredV1(*stages.structured, stages.error)) {
+    StrictGemmArtifactV1 rejected;
+    rejected.error = "invalid outlined strict body: " + stages.error;
+    return rejected;
+  }
+  bufferizeIssuedBody(stages, false, nullptr);
+  return issueStrictGemm(context, address_sanitizer, StrictGemmScheduleV1::ScalarMNK,
+      CpuTargetV1::LinuxX86_64, StrictCpuIsaV1::Baseline, {}, &stages);
+}
+StrictGemmStagesV1 RegionStrictOutlineV1::seed(mlir::MLIRContext &context) {
+  return buildGemmStages(context, false, nullptr, false);
 }
 } // namespace matcore::mdslc::cpu_candidate
