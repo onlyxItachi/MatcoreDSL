@@ -1,11 +1,9 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: `be27ee044c3e1cfa8114a422bffd04cde19d9e70`,
-normal merge of [PR #132](https://github.com/onlyxItachi/MatcoreDSL/pull/132).
-See the [vector-admission integration record](agent-reports/vector-element-count-integration-v1.md)
-and preceding [P7 checkpoint](agent-reports/source-pattern-p7-integration-v1.md).
-The latest source feature remains [PR #105](https://github.com/onlyxItachi/MatcoreDSL/pull/105);
-P5's executed producer/SDK remains frozen at `1ad7fe56b5fcb10efe37e523206228e9ef303f6a`.
+Latest canonical engineering checkpoint: `457148fbc7813fa3f89f9add203e96c4cbca3f27`,
+normal merge of [PR #135](https://github.com/onlyxItachi/MatcoreDSL/pull/135).
+See the [install-layout integration record](agent-reports/issue121-integration-v1.md)
+and preceding [SASS-gate checkpoint](agent-reports/issue116-integration-v1.md).
 
 ## Architecture
 
@@ -33,25 +31,21 @@ Legacy mutating GEMM and separate platform/Python lanes remain intact.
 
 ## Material change and evidence
 
-[#120](https://github.com/onlyxItachi/MatcoreDSL/issues/120) is fixed: the optional
-whole-static vector inspection recipe bounds the transient M*N*K count before
-upstream Transform, which also bounds all three rank-two vector counts.
-This is signed-count admission,
-not a mathematical shape limit, hardware vector width or execution change.
-Independent review and all 26 exact-head hosted jobs passed; new Debug and
-ASan+UBSan gates actually ran. Local scratch refusals and hosted skips remain
-explicit in the detailed record rather than being relabelled passes.
+[#121](https://github.com/onlyxItachi/MatcoreDSL/issues/121) is fixed: installed
+Runtime include paths and the planner's relative loader path now follow actual
+GNU install directories. Default/nested relocated consumer and C17 packages ran
+on Linux and Windows. Independent source review and all 26 final-head hosted
+jobs passed; Windows' custom test did not replace the frozen default ZIP.
+This is packaging qualification, not new execution authority or an ABI change.
 
-The preceding [P7 result](../performance/cpu/source-pattern-p7-2026-12-03.md)
+The [P7 result](../performance/cpu/source-pattern-p7-2026-12-03.md)
 qualified 65.4–66.6% lower whole-call latency for peeled versus old 5x3 on one
 strict 33/35/37 workload/host. It is not isolated peeling causality or a general
 ranking. Its measured SDK remains `344c254e98ab4b36744c262320c68857b2d5041f`.
 
-[P5](../performance/cpu/source-pattern-p5-2026-11-10.md) is complete but
-`INCONCLUSIVE_TIMING`: all 18 ratios null, 78/270 measured aggregates rejected
-solely for nonzero involuntary switches, 0/15 pairs qualified. No win/loss ratio
-or clock defect follows. P1 remains globally inconclusive with its one bounded
-2.45145x old-5x3 loss unchanged; neither campaign is reclassified or repeated.
+[P5](../performance/cpu/source-pattern-p5-2026-11-10.md) and P1 remain globally
+inconclusive; their negative results, source identities and raw evidence are
+unchanged. No parity, default-dispatch or general performance policy follows.
 
 ## Unsupported or unproven
 
@@ -68,8 +62,8 @@ Experimental API/ABI is not frozen. Issue #15 remains partial/open; #20 design-o
 
 ## Exactly one next boundary
 
-**[Issue #116: strict sm89 object-checker immediate-FMA coverage](https://github.com/onlyxItachi/MatcoreDSL/issues/116).**
-The single-GEMM test gate misses documented FFMA32I/HFMA2_32I instructions.
-Check actual opcode/modifier fields with hardware-independent falsifiers and
-retained artifact compatibility. This repairs qualification evidence, not a
-known wrong generated result; no kernel, runtime or numerical policy changes.
+**[Issue #114: explicit GPU block-index bounds](https://github.com/onlyxItachi/MatcoreDSL/issues/114).**
+Qualify rejection of recipe-external inherent bounds in the exact outlined GEMM
+classifier. Generic MLIR verification and a discardable-attribute sweep do not
+establish that contract. Preserve issued products; no kernel, target, schedule,
+numerical permission or runtime-authority change.
