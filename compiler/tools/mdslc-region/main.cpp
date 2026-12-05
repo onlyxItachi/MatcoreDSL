@@ -78,13 +78,16 @@ Invocation parse(int argc, char **argv) {
     reject("--native-shims requires --pipeline mlir-native");
   if (args.mlir_native) {
     if (args.candidate_count != 1)
-      reject("--pipeline mlir-native requires exactly one --candidate generated-strict");
-    validateSourcePatternInvocation(args.policy, args.optimization, args.compile_only,
-        args.output_tiles ? args.output_tiles->realization :
+      reject("--pipeline mlir-native requires exactly one --candidate generated-strict or generated-strict-avx2");
+    const bool avx2 = args.policy == codegen::ClosedCpuPolicy::GeneratedStrictAvx2;
+    if (avx2 && args.optimize_native_shims) reject("MLIR-native forced AVX2 requires baseline shims");
+    if (!args.output_tiles)
+      args.output_tiles = OutputTileRequest{0, 0, avx2 ? SourcePatternRealizationV1::StrictAvx2 :
           args.optimization == codegen::ClosedHostOptimization::StrictFusedPair ?
-            SourcePatternRealizationV1::StrictFusedPair : SourcePatternRealizationV1::ScalarMNK,
+              SourcePatternRealizationV1::StrictFusedPair : SourcePatternRealizationV1::ScalarMNK};
+    validateSourcePatternInvocation(args.policy, args.optimization, args.compile_only, args.output_tiles->realization,
         codegen::ExperimentalCompilerPipeline::MlirNative);
-    if (args.output_tiles) args.output_tiles->pipeline = codegen::ExperimentalCompilerPipeline::MlirNative;
+    args.output_tiles->pipeline = codegen::ExperimentalCompilerPipeline::MlirNative;
   }
   else if (args.output_tiles) {
     const std::string option = args.output_tiles->realization == SourcePatternRealizationV1::OutputTiledMKN ?
@@ -114,7 +117,7 @@ int run(int argc, char **argv) {
   args.output = fs::absolute(args.output);
   validateNewOutput(args.output);
   std::optional<SourcePatternBundle> bundle;
-  if (args.output_tiles || args.mlir_native) bundle.emplace(args.output); // Before host directory capture.
+  if (args.output_tiles) bundle.emplace(args.output); // Before host directory capture.
   Staging staging(args.output.parent_path()); // Before any host directory capture.
   write(staging.path / "host.ll", ""); write(staging.path / "result", "");
   const Installation installation;
@@ -123,13 +126,10 @@ int run(int argc, char **argv) {
       {installation.public_header.path.string(), installation.storage_header.path.string()}, args.region);
   if (!admitted) reject(admitted.error);
   std::optional<SourcePatternInstance> source_pattern;
-  if (args.output_tiles || args.mlir_native)
+  if (args.output_tiles)
     source_pattern.emplace(SourcePatternInstance::issue(installation, *bundle,
         *admitted.evidence, args.region, args.policy, args.optimization,
-        args.output_tiles.value_or(OutputTileRequest{0, 0,
-          args.optimization == codegen::ClosedHostOptimization::StrictFusedPair ?
-            SourcePatternRealizationV1::StrictFusedPair : SourcePatternRealizationV1::ScalarMNK,
-          codegen::ExperimentalCompilerPipeline::MlirNative})));
+        *args.output_tiles));
   auto compiler_inputs = source_pattern ? source_pattern->compilerInputs(staging.path / "helper", *admitted.evidence)
                                        : installation.compilerInputs(staging.path / "helper");
   compiler_inputs.optimize_native_shims = args.optimize_native_shims;

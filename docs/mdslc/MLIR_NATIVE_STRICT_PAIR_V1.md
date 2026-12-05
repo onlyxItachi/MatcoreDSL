@@ -1,7 +1,8 @@
 # Source-derived MLIR-native strict pair
 
-Status: implementation candidate, not yet qualified or merged. Local execution,
-independent final review and exact-head hosted qualification remain gates.
+Status: locally qualified implementation candidate; not merged. Independent
+source and measured-artifact reviews are complete. Exact-head hosted qualification
+remains a gate; this document does not promote the route into canonical main.
 
 This increment connects the already qualified [strict pair law](STRICT_FUSED_PAIR_SOURCE_V1.md)
 and row-panel Transform recipe to the actual executable
@@ -108,3 +109,55 @@ comparison. C cannot be observed in the fused fixture; retain a different explic
 prefix publication/owning observation and final publication/observation in all
 four variants. Do not pool with earlier observable-C forwarding/shim experiments.
 Recipe use, less intermediate storage and passing tests are not latency claims.
+
+## Retained local checkpoint
+
+Clean producer `387b65cb1e0111def6b6904a31cd09f74c38b38f`, coherent 21.1.8
+Release on Linux x64, OpenBLAS disabled: focused candidate/proposal/fault/public
+driver tests passed 4/4 (53.42 s), then the complete standalone suite passed
+**367/367, no skips** (1896.31 s). The full suite includes installed/relocated
+source execution, baseline native schedules/shims, existing pair and runtime
+oracles, raw-leaf ASan controls, and frontend/package/ABI regressions. This is
+not a local fully instrumented compiler build or new GPU execution claim.
+
+Logs retained under the campaign's `build-fusion` directory:
+
+- `qualification-first-pair.log`: SHA-256
+  `4632dbf1e3289dedd1fe83e6761c0c9ad966aa956d5335500a2f3f12bb59dc49`.
+- `qualification-387b65c-all.log`: SHA-256
+  `2fd6d4db5e0429b80f84641fc05d9effadbc5c387d357c47aa7aad52a61a86a8`.
+
+The first build exposed a pinned-MLIR builder API mismatch; replacing the unsupported
+static constructor with `OpBuilder::create<ConstantIndexOp>` produced this clean
+checkpoint. No acceptance assertion was weakened. Later documentation and canonical
+merge reconciliation do not change the qualified compiler/test/workflow sources.
+The original build and measured artifacts are retained, not rebuilt in place.
+
+The [controlled four-way comparison](../performance/cpu/mlir-native-strict-pair-20261205.md)
+found **higher fused whole-region latency** for the larger shape in both pipelines;
+the smaller shape was inconclusive. Independent [pre-build source review](agent-reports/mlir-native-pair-prebuild-review-v1.md)
+and [receipt/binary reconstruction](agent-reports/mlir-native-pair-timing-independent-review-v1.md)
+describe their exact scopes. Exposing the existing private-buffer disjointness to
+LLVM is a separate subsequent experiment, not a result or implementation in this
+checkpoint. Defaults and automatic selection remain unchanged.
+
+## Subsequent private-output fact candidate
+
+The follow-up issuer verifies the complete raw LLVM graph first, then transfers
+the existing private E/workspace disjoint-range contract to **only** their
+aligned data arguments 22/29 as LLVM `noalias`. It verifies the resulting graph
+again and binds `aligned_E22_workspace29_noalias_v1` into the issuer manifest.
+Both builtin and source-derived pairs use this same path. Input-input aliases,
+shared allocated bases for disjoint windows and nullable unused empty data stay
+legal; descriptor identity is not a storage proof. No argument receives inferred
+nonnull, alignment, dereferenceability or descriptor-level disjointness.
+
+Adversarial tests reject stale raw graphs, wrong fields/attributes, wrapper-call
+attributes and escaped metadata accesses. Normal and ASan execution exercise
+shared input descriptors and one backing allocation with disjoint writable
+windows and canaries. The private runtime contract and guards are unchanged.
+See [independent contract review](agent-reports/strict-pair-private-output-alias-review-v1.md)
+and [controlled result](../performance/cpu/mlir-native-pair-private-outputs-20261206.md):
+both actual linked reductions lose their per-term stores, but no latency win
+qualified. This subsequent candidate has its own regression and hosted gates;
+the earlier checkpoint's green results do not qualify its modified issuer.

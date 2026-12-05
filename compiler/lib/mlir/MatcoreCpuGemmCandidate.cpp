@@ -748,7 +748,7 @@ StrictGemmArtifactV1 issueStrictGemmArtifactV1(mlir::MLIRContext &context,
 
 StrictGemmArtifactV1 RegionStrictOutlineV1::lower(mlir::MLIRContext &context,
     StrictGemmStagesV1 stages, bool address_sanitizer, StrictGemmScheduleV1 schedule,
-    gemm_pattern::OutputTilePatternV1 tiles) {
+    gemm_pattern::OutputTilePatternV1 tiles, StrictCpuIsaV1 isa) {
   // Discard any earlier buffer result; lower precisely the function transported
   // from the verified region. No sidecar or separately rebuilt primitive.
   stages.bufferized = nullptr;
@@ -759,7 +759,7 @@ StrictGemmArtifactV1 RegionStrictOutlineV1::lower(mlir::MLIRContext &context,
   }
   bufferizeIssuedBody(stages, false, nullptr);
   return issueStrictGemm(context, address_sanitizer, schedule,
-      CpuTargetV1::LinuxX86_64, StrictCpuIsaV1::Baseline, tiles, &stages);
+      CpuTargetV1::LinuxX86_64, isa, tiles, &stages);
 }
 StrictGemmStagesV1 RegionStrictOutlineV1::seed(mlir::MLIRContext &context) {
   return buildGemmStages(context, false, nullptr, false);

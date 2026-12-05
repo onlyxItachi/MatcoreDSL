@@ -22,6 +22,10 @@ profiles, program mode and `-c` are deliberately refused. The additive
 [schedule/shim connection](MLIR_NATIVE_SCHEDULES_AND_SHIMS_V1.md) admits explicit
 baseline output-tiled/peeled requests from that scalar installation; it does
 not change the original scalar default or its historical qualification.
+The separate [forced AVX2 connection](MLIR_NATIVE_AVX2_V1.md) transports that
+same authenticated body through the existing strict row-contiguous candidate
+recipe. It has its own qualification and hardware gates; pipeline selection
+does not itself enable an ISA or change numerical permissions.
 This is not a public API/ABI stability commitment.
 
 ## Actual execution path

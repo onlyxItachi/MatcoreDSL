@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Falsify timing interpretation without executing or measuring a compiler."""
 import unittest
+import json
+from pathlib import Path
 from unittest.mock import patch
 from copy import deepcopy
 from hashlib import sha256
-from pathlib import Path
 from tempfile import TemporaryDirectory
 import private_outputs as po
-from run import analyze, sha
+from run import analyze, sha, shell_request, avx2_fixture, AVX2_SOURCE_SHA, AVX2_MEASURE_SHA
 
 
 def rows(a=2_000_000, c=1_800_000):
@@ -102,6 +103,18 @@ class AnalysisTests(unittest.TestCase):
             (new/"gemm.ll.bufferized.mlir").write_bytes(b"linalg.generic\nlinalg.matmul\n")
             with self.assertRaises(ValueError):
                 po.mkn_stages(old,new,left,right)
+
+    def test_observable_c_fixture_uses_original_main(self):
+        # measure.h's implicit successful return is defined only for main.
+        # Freeze both original source files; never macro-rename that entry.
+        root = Path(__file__).parent
+        self.assertEqual(sha(root/"two_gemm.mdsl"), AVX2_SOURCE_SHA)
+        self.assertEqual(sha(root/"measure.h"), AVX2_MEASURE_SHA)
+        avx2_fixture(sha(root/"two_gemm.mdsl"), sha(root/"measure.h"))
+        for source, measure in (("0"*64, AVX2_MEASURE_SHA), (AVX2_SOURCE_SHA, "0"*64),
+                                (AVX2_MEASURE_SHA, AVX2_SOURCE_SHA)):
+            with self.subTest(source=source, measure=measure), self.assertRaises(ValueError):
+                avx2_fixture(source, measure)
 
     def test_private_producer_and_ir_contrast(self):
         new, revision = "a"*64, "b"*40
@@ -201,6 +214,33 @@ class AnalysisTests(unittest.TestCase):
         def result(rows):
             return analyze(rows, ("A", "B", "C", "D"), fusion=True)
         ratios = result(observed)["comparisons"]
+        # Original observable-C main takes only cell/CPU. Validate its actual
+        # captured argv, order, return code and stdout, not a child nonce.
+        avx = deepcopy(observed)
+        commands, out = [], Path("/fresh")
+        for row in avx:
+            del row["launch_token"]
+            records = [row["warmup"], *row["samples"]]
+            for r in records:
+                del r["launch_token"]
+            row["command_index"] = len(commands)
+            commands.append({"argv":["taskset","-c","2",str(out/row["label"]),"0","2"],
+                             "returncode":0, "stdout":"\n".join(map(json.dumps, records))+"\n"})
+        def score(items, captures=commands):
+            return analyze(items, ("A","B","C","D"), avx2=True, commands=captures, output=out, cell=0, pinned_cpu=2)
+        self.assertEqual(score(avx)["comparisons"], ratios)
+        with self.assertRaises(ValueError):
+            analyze(avx, ("A","B","C","D"), avx2=True, commands=commands, output=out, cell=1, pinned_cpu=2)
+        for fault in ("partial", "wrong-order", "replayed-stdout", "spliced-sample", "failed", "wrong-cell", "reused-index"):
+            bad, captures = deepcopy(avx), deepcopy(commands)
+            if fault == "partial": bad.pop()
+            elif fault == "wrong-order": bad[0], bad[1] = bad[1], bad[0]
+            elif fault == "replayed-stdout": captures[0]["stdout"] = captures[1]["stdout"]
+            elif fault == "spliced-sample": bad[0]["samples"][0]["wall_ns"] += 1
+            elif fault == "failed": captures[0]["returncode"] = 1
+            elif fault == "wrong-cell": captures[0]["argv"][4] = "1"
+            else: bad[1]["command_index"] = bad[0]["command_index"]
+            with self.subTest(fault=fault), self.assertRaises(ValueError): score(bad, captures)
         for comparison in ("C/A", "D/B", "B/A", "D/C"):
             a,b = comparison.split("/")
             self.assertEqual(ratios[comparison]["ratios"], [latencies[a]/latencies[b]] * 8)
@@ -228,6 +268,19 @@ class AnalysisTests(unittest.TestCase):
                 broken[0]["ns_per_call"] += 1
             with self.subTest(change=change), self.assertRaises(ValueError):
                 result(broken)
+
+    def test_forced_policy_in_reachable_shell(self):
+        scalar = ("00000000000043e0 <shell>:\n 4415: movb $0x2,-0x29(%rbp)\n"
+                  " 4419: movzbl -0x29(%rbp),%esi\n 441d: lea -0x2f0(%rbp),%rdi\n"
+                  " 4424: call 4980 <_ZN7matcore5mdslc7runtime14closed_host_v112SessionAbiV2C2ENS2_7OptionsE>")
+        wide = scalar.replace("$0x2,", "$0x7,")
+        self.assertEqual(shell_request(scalar, {"shell"}, False), "shell")
+        self.assertEqual(shell_request(wide, {"shell"}, True), "shell")
+        for bad in (scalar, wide.replace("movzbl -0x29", "movzbl -0x28"),
+                    wide.replace("%esi","%edi"), wide.replace("<shell>", "<dead>"),
+                    wide.replace("OptionsE","OtherE"), wide+"\n\n"+wide):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                shell_request(bad, {"shell"}, True)
 
     def test_shim_protocol_completeness(self):
         observed = [{"label": label, "group": group, "ns_per_call": 1800 if label == "E" else 2000,
