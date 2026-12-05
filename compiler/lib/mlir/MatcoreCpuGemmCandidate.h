@@ -111,7 +111,8 @@ using StrictGemmArtifactV1 = GemmArtifactV1;
 class RegionStrictOutlineV1 {
   friend class matcore::mdslc::codegen::MlirNativeRegion;
   static StrictGemmArtifactV1 lower(mlir::MLIRContext &, StrictGemmStagesV1,
-                                   bool address_sanitizer);
+                                   bool address_sanitizer, StrictGemmScheduleV1,
+                                   gemm_pattern::OutputTilePatternV1);
 public:
   // Built-in structured mathematical payload only; no bufferization or artifact.
   static StrictGemmStagesV1 seed(mlir::MLIRContext &);

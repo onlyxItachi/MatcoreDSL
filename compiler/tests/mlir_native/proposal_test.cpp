@@ -147,7 +147,7 @@ int run(const std::filesystem::path &source, const std::filesystem::path &forwar
   dr::SourcePatternBundle bundle(tmp->path() / "product");
   constexpr auto strict = cg::ClosedCpuPolicy::GeneratedStrict;
   auto instance = dr::SourcePatternInstance::issue(installation, bundle, evidence, "pipeline", strict,
-      none, {0, 0, dr::SourcePatternRealizationV1::MlirNativeScalar});
+      none, {0, 0, dr::SourcePatternRealizationV1::ScalarMNK, cg::ExperimentalCompilerPipeline::MlirNative});
   auto inputs = instance.compilerInputs(tmp->path(), evidence);
   auto refused = [&](const fe::AuthenticatedClosedRegionEvidence &e, auto changed, const char *diagnostic) {
     auto result = cg::compileExperimentalRegionToLLVM(e, changed, strict, none);

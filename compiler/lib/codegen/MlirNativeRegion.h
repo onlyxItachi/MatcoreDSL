@@ -10,7 +10,9 @@ class MlirNativeRegion final {
 public:
   static std::shared_ptr<const MlirNativeRegion> issue(
       const frontend::AuthenticatedClosedRegionEvidence &, ClosedHostOptimization,
-      bool address_sanitizer, std::string &error);
+      bool address_sanitizer, std::string &error,
+      cpu_candidate::StrictGemmScheduleV1 schedule = cpu_candidate::StrictGemmScheduleV1::ScalarMNK,
+      gemm_pattern::OutputTilePatternV1 tiles = {});
   const cpu_candidate::StrictGemmArtifactV1 &leaf() const { return leaf_; }
   const std::string &structuredRegion() const { return structured_; }
   const std::string &controlLLVM() const { return llvm_; }

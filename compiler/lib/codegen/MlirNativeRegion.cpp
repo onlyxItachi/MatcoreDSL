@@ -427,11 +427,17 @@ MlirNativeRegion::MlirNativeRegion(frontend::AuthenticatedClosedRegionEvidence e
 
 std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
     const frontend::AuthenticatedClosedRegionEvidence &evidence, ClosedHostOptimization optimization,
-    bool sanitized, std::string &error) {
+    bool sanitized, std::string &error, cpu::StrictGemmScheduleV1 schedule,
+    gemm_pattern::OutputTilePatternV1 tiles) {
   error.clear();
 #if !defined(__linux__) || !defined(__x86_64__)
   error = "MLIR-native v1 requires native Linux x64"; return {};
 #endif
+  if (schedule != cpu::StrictGemmScheduleV1::ScalarMNK &&
+      schedule != cpu::StrictGemmScheduleV1::OutputTiledMKN &&
+      schedule != cpu::StrictGemmScheduleV1::OutputTiledPeelNMKN) {
+    error = "MLIR-native strict outline requires a supported baseline schedule"; return {};
+  }
   auto plan = deriveClosedHostPlan(evidence, optimization);
   if (!plan) { error = plan.error; return {}; }
   mlir::MLIRContext context;
@@ -472,7 +478,8 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   // Move, not rebuild: this exact reachable function becomes the checked
   // leaf in the source-private DSO selected by the authenticated driver.
   body->moveBefore(graph.math.structured->getBody(), graph.math.structured->getBody()->end());
-  result->leaf_ = cpu::RegionStrictOutlineV1::lower(context, std::move(graph.math), sanitized);
+  result->leaf_ = cpu::RegionStrictOutlineV1::lower(context, std::move(graph.math), sanitized,
+      schedule, tiles);
   if (!result->leaf_) { error = result->leaf_.error; return {}; }
   (*graph.module)->setAttr("llvm.target_triple", b.getStringAttr(cpu::kCpuTargetV1));
   mlir::PassManager pm(&context);
@@ -487,7 +494,12 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   auto llvm = mlir::translateModuleToLLVMIR(*graph.module, llvmContext);
   if (!llvm || llvm::verifyModule(*llvm)) { error = "invalid MLIR-native translated control LLVM"; return {}; }
   { llvm::raw_string_ostream out(result->llvm_); llvm->print(out, nullptr); }
-  const auto binding = "mdsl-native-scalar-v1:" + result->plan_ + ":" + evidence.entryBinding()->signature_sha256
+  // Unit-N tiling and peeling can produce identical code. A scheduled
+  // derivation therefore binds the issuer's exact recipe/parameters as well
+  // as the moved body; leave the original scalar domain unchanged.
+  const auto domain = schedule == cpu::StrictGemmScheduleV1::ScalarMNK ? std::string("mdsl-native-scalar-v1:") :
+      "mdsl-native-output-schedule-v1:" + result->leaf_.manifest + ":";
+  const auto binding = domain + result->plan_ + ":" + evidence.entryBinding()->signature_sha256
       + ":" + result->structured_ + ":" + result->llvm_ + ":" + result->leaf_.llvm_ir;
   result->identity_ = llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(binding)), true);
   return result;

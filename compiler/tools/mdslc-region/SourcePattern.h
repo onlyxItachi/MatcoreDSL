@@ -7,22 +7,21 @@
 
 namespace matcore::mdslc::codegen { class MlirNativeRegion; }
 namespace matcore::mdslc::driver {
-// Closed source-request choice, not a runtime policy or an imported schedule.
+// Closed arithmetic recipe. Compiler pipeline selection is independent.
 enum class SourcePatternRealizationV1 {
-  OutputTiledMKN, OutputTiledPeelNMKN,
-  // Compiler pipeline selection, not a user tile request. Reuses only the
-  // checked source-to-private-artifact lifecycle, not tiled-pattern semantics.
-  MlirNativeScalar
+  OutputTiledMKN, OutputTiledPeelNMKN, ScalarMNK
 };
 struct OutputTileRequest {
   std::int64_t m = 0, n = 0;
   SourcePatternRealizationV1 realization = SourcePatternRealizationV1::OutputTiledMKN;
+  codegen::ExperimentalCompilerPipeline pipeline = codegen::ExperimentalCompilerPipeline::Hybrid;
 };
 OutputTileRequest parseOutputTileRequest(const std::string &,
     SourcePatternRealizationV1 = SourcePatternRealizationV1::OutputTiledMKN);
 void validateSourcePatternInvocation(codegen::ClosedCpuPolicy,
     codegen::ClosedHostOptimization, bool compile_only,
-    SourcePatternRealizationV1 = SourcePatternRealizationV1::OutputTiledMKN);
+    SourcePatternRealizationV1 = SourcePatternRealizationV1::OutputTiledMKN,
+    codegen::ExperimentalCompilerPipeline = codegen::ExperimentalCompilerPipeline::Hybrid);
 
 class SourcePatternBundle {
 public:
