@@ -15,7 +15,7 @@ LEAF = "__matcore_strict_fused_gemm_f32_v1"
 WRAPPER = "_mlir_ciface_" + LEAF
 RECIPE = "aligned_E22_workspace29_noalias_v1"
 MKN_BASE = "8af58bda4695914ec1e55222348a649843750216"
-MKN_STAGE_REV = "a21ba45629723d15e63f49881479e984b734dd57"
+MKN_PIN_REV = "39971fd26edb5c66f65ac85113e9a693ee123ca4"
 MKN_OLD_DRIVER = "7c58504e07ae718791f24d8de558f284fa69040b09a96079a88d35e878ecfdc6"
 MKN_OLD_STOCK = ("85b145347f2b3e1713ff00288f2293c86fd36af82952b327a4e73da0186682e6",
                  "06f9a47fd581341628bc41b9e8c1a1093d96fc0ca5628ccc42171aed5a7e970f",
@@ -23,7 +23,7 @@ MKN_OLD_STOCK = ("85b145347f2b3e1713ff00288f2293c86fd36af82952b327a4e73da0186682
 MKN_OLD_KIT = "8e0fec62df7635555adba214a903f82d285f654feef71e137dcb5d78a3a030e7"
 MKN_OLD_MANIFEST = "7cd03eb8f3c0584b8b41c00d82bafaa69b2290561765b24306a0aa0ea8a85e55"
 MKN_INNER = "ed133bffd85e9854cd2c53ea9b969054afa58f824b10a59c4173b2a5d40610c5"
-# Diagnostic-only normal graph at MKN_STAGE_REV; never a qualification receipt.
+# Diagnostic-only normal graph at a21ba456; never a qualification receipt.
 MKN_RAW = "45055f7f360422645d203fac6a5f19622a235a3a93b7cc364c431dacd5866fec"
 
 
@@ -56,17 +56,13 @@ def build_config(driver, run, snapshots, sha, revision=None, *, mkn=False):
     baseline = MKN_BASE if mkn else OLD_REV
     if mkn and not revision:
         require(head == baseline, "row-MKN requires the exact preserved 8af58bd checkout")
-    run(["git", "-C", repo, "merge-base", "--is-ancestor", MKN_STAGE_REV if mkn and revision else baseline, head])
-    files = set(run(["git", "-C", repo, "diff", "--name-only", baseline, head, "--",
+    comparison = MKN_PIN_REV if mkn and revision else baseline
+    run(["git", "-C", repo, "merge-base", "--is-ancestor", comparison, head])
+    files = set(run(["git", "-C", repo, "diff", "--name-only", comparison, head, "--",
                      "compiler", ":(exclude)compiler/tests", ":(exclude)compiler/benchmarks"]).splitlines())
-    expected = {"compiler/lib/mlir/MatcoreCpuFusedGemmCandidate." + ext for ext in ("cpp", "h")}
-    if mkn:
-        expected.update({"compiler/lib/mlir/MatcoreCpuGemmCandidate.cpp", "compiler/lib/mlir/MatcoreCpuGemmCandidateInternal.h"})
-        if revision:
-            run(["git", "-C", repo, "diff", "--exit-code", MKN_STAGE_REV, head, "--", "compiler",
-                 ":(exclude)compiler/tests", ":(exclude)compiler/benchmarks",
-                 ":(exclude)compiler/lib/mlir/MatcoreCpuFusedGemmCandidate.cpp"])
-    require(files == (expected if revision else set()), "unrelated compiler/build/runtime source changes")
+    expected = ({"compiler/lib/mlir/MatcoreCpuFusedGemmCandidate." + ext for ext in ("cpp", "h")}
+                if revision and not mkn else set())
+    require(files == expected, "unrelated compiler/build/runtime source changes")
     config = {k: v for k,v in entries.items() if k.startswith(("MDSLC_", "MATCORE_", "CMAKE_CXX_",
               "CMAKE_C_", "CMAKE_EXE_LINKER_FLAGS", "CMAKE_SHARED_LINKER_FLAGS", "CMAKE_INTERPROCEDURAL_")) or k in
               ("CMAKE_GENERATOR", "CMAKE_BUILD_TYPE", "CMAKE_TOOLCHAIN_FILE", "CMAKE_SYSROOT",

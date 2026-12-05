@@ -192,6 +192,9 @@ The new producer must separately qualify the `a21ba456` inner Transform on **bot
 bufferized contractions, with the same baseline x86-64, compiler/flags, noalias facts,
 strict f32 arithmetic, row panel, five-descriptor ABI and runtime. A diagnostic graph,
 checkout or hash of an unqualified binary is not executable qualification.
+The new producer must descend from the reviewed LLVM pin commit `39971fd26edb5c66f65ac85113e9a693ee123ca4`
+and match its entire production `compiler/` tree (exclude only tests and benchmarks).
+Documentation or benchmark changes need not change that tree; there is no issuer exception.
 
 | Arm | Pipeline | Pair producer |
 | --- | --- | --- |

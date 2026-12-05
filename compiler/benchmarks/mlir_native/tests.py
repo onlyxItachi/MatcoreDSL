@@ -18,6 +18,39 @@ def rows(a=2_000_000, c=1_800_000):
 
 
 class AnalysisTests(unittest.TestCase):
+    def test_mkn_checkouts_match_pinned_production_tree(self):
+        revision = "a"*40
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/"compiler").mkdir()
+            (root/"CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={root}/compiler\nCMAKE_BUILD_TYPE:STRING=Release\n")
+            driver = root/"bin"/"mdslc-region"
+            def check(paths, ancestor=True):
+                def git(argv):
+                    self.assertEqual(argv[:3], ["git","-C",root])
+                    sub = argv[3:]
+                    if sub == ["rev-parse","HEAD"]:
+                        return revision
+                    if sub == ["status","--porcelain"]:
+                        return ""
+                    if sub[:2] == ["merge-base","--is-ancestor"]:
+                        self.assertEqual(sub[2:], [po.MKN_PIN_REV,revision])
+                        if not ancestor:
+                            raise RuntimeError("not descended from the reviewed pins")
+                        return ""
+                    self.assertEqual(sub, ["diff","--name-only",po.MKN_PIN_REV,revision,"--","compiler",
+                                           ":(exclude)compiler/tests",":(exclude)compiler/benchmarks"])
+                    return "\n".join(p for p in paths if p.startswith("compiler/") and
+                                     not p.startswith(("compiler/tests/","compiler/benchmarks/")))
+                return po.build_config(driver, git, {}, sha, revision, mkn=True)
+            controls = ["docs/record.md", "compiler/benchmarks/mlir_native/run.py", "compiler/tests/oracle.cpp"]
+            self.assertEqual(check(controls)["head"], revision)
+            for path in ("compiler/lib/mlir/MatcoreCpuFusedGemmCandidate.cpp", "compiler/CMakeLists.txt"):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "source changes"):
+                    check(controls + [path])
+            with self.assertRaisesRegex(RuntimeError, "not descended"):
+                check(controls, ancestor=False)
+
     def test_mkn_separate_producer_and_exact_raw_graph(self):
         digest, revision = "f"*64, "a"*40
         po.producer_contrast(po.MKN_OLD_DRIVER, digest, digest, revision, mkn=True)
