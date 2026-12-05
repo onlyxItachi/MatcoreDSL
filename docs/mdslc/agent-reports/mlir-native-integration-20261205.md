@@ -1,0 +1,96 @@
+# MLIR-native integration and measurement ledger — 2026-12-05
+
+Status: **engineering in progress; not canonical qualification or a speed claim.**
+
+## Starting state and hosted integration
+
+Canonical `main` was independently read at
+`457148fbc7813fa3f89f9add203e96c4cbca3f27` (PR #135). The local canonical
+checkout was clean. Pending PRs remained draft/open:
+
+| PR | Frozen head | Existing qualification |
+| --- | --- | --- |
+| #136 | `dfd2773ac80df14bf8b1fc352740409e9b34608f` | Six successful workflows; native push run `47037493122` blocked |
+| #137 | `c5efb5eb92d51510a3c795dad41c9b85404de1b3` | Eight successful workflows, 26 successful jobs |
+| #138 | `1ead2ff3dd6554b2607985caa386132c5bb665c6` | Eight successful workflows, 26 successful jobs |
+| #139 | `b427d799d76dd3b2c386670519e6151126d9c13b` | Seven successful workflows, 23 successful jobs, old base |
+
+Independent CI review checked actual original merge-checkout parents/trees.
+#139 is **not stacked** on the repairs: its CURRENT_STATE has three three-way
+conflict blocks against #138. Its eventual reconciliation needs new review and
+qualification. No downstream green result substitutes for #136's gate.
+
+The original #136 job `144017254964` cancelled while provisioning LLVM; build
+and tests never ran. On December 5 the normal cancel API first succeeded at
+12:24:20 UTC. One job-only rerun was accepted (HTTP 201) at 12:25:01 UTC;
+request ID `2948:9174B:AD4A4B2:F6B849B:6B14029D`. It returned to queued,
+attempt 1, without a replacement job. Subsequent normal and force-cancel
+requests returned HTTP 409, "Cannot cancel a workflow re-run that has not yet
+queued." This is not execution evidence. No repeated rerun, force push, gate
+waiver, or Support ticket was issued. GitHub's
+[troubleshooting guidance](https://docs.github.com/en/actions/how-tos/troubleshoot-workflows#canceling-workflows)
+describes this abnormal queued/no-jobs condition and possible Support recovery;
+the actual scheduler root cause is unknown.
+
+## Independent engineering branch
+
+Branch `feat/mdslc-mlir-native-region-v1`,
+[draft PR #140](https://github.com/onlyxItachi/MatcoreDSL/pull/140), is explicitly
+based on #139's `b427d799`, not represented as canonical or repair-inclusive.
+Worktree: `/home/hamza-usta/mdslc-work/mlir-native-v1/integration`.
+Build: adjacent `build-release`; coherent LLVM/Clang/MLIR 21.1.8,
+Release, OpenBLAS OFF, GPU construction issuer/vector-readiness ON,
+physical NVVM/ROCDL OFF, stock scalar strict schedule. Serial tests and at most
+two low-priority compilation jobs; no parallel physical benchmark lane.
+
+The issuer and independent-review lanes used explicitly selected
+`gpt-6.2-astra`, `ultra`, at most two active subagents. Root owned driver,
+artifact and measurement integration. See [implementation contract](../MLIR_NATIVE_REGION_V1.md),
+[issuer report](mlir-native-b1-issuer-v1.md), and
+[independent review](mlir-native-b1-independent-v1.md).
+
+## Validation receipts and failures
+
+- Initial focused Release run: 3/3 passed (proposal 7.67 s, injected faults
+  2.53 s, public source execution 44.51 s). A final test-only FP-fault assertion
+  was tightened afterward, so that receipt alone does not qualify it.
+- Subsequent full-suite run independently passed the final proposal/fault/
+  source execution tests in 7.51/2.50/52.30 s. The run is still incomplete at
+  this ledger checkpoint.
+- The full run exposed six failures: installed consumer, two source-inaccessible
+  package tests, benchmark CLI, deep-audit runner and parity runner. Four logs
+  explicitly reject dirty configure/build provenance. The latter two runner
+  failures are consistent with that shared guard but their temporary evidence
+  was already retired by their harness; do not claim their cause as reproduced
+  until clean reconfiguration/rebuild and rerun. Preserve the original failure
+  log; never weaken provenance checks.
+- Relocated SDK test committed as `c1b0f90da8d41254b029ee43ea3cdc999f6bc67d`:
+  syntax/diff checks only so far. Execution pending.
+- Benchmark analysis unit tests: 5/5 passed; these test interpretation logic,
+  not compiler execution or performance.
+
+## Performance protocol
+
+The [protocol](../../../compiler/benchmarks/mlir_native/README.md) and independent
+review preceded measurement. A/B/C baseline compares hybrid off/on and native
+off with identical actual scalar leaf LLVM/object instructions. A later
+four-cell comparison adds native forwarding, only after an observed opportunity.
+All raw samples, ordering, correctness and identity failures are retained;
+predeclared floor/spread checks can make results inconclusive. No measurements
+have been recorded at this ledger checkpoint.
+
+The structural candidate is one repeated publication/read snapshot: 32 bytes
+for the small cell, 4,884 bytes for the larger cell, plus two allocation-attempt
+sites on each successful call. These are source/runtime-derived mechanism
+counts, not measured memory bandwidth, cycles or speedup. Owning observations,
+publication, original descriptor checks and failure frontiers must remain.
+
+## Remaining gates
+
+Finish the serial regression; reconfigure/rebuild from a clean committed tree
+and rerun provenance-sensitive failures; execute relocated SDK qualification;
+obtain exact-head Debug/sanitizer/platform CI; run the controlled baseline,
+one justified optimization and its independent counterexamples; preserve
+negative measurements. Reconcile/requalify canonical integration when the
+external gate recovers. Do not mark CURRENT_STATE as a new canonical engineering
+checkpoint before an actual qualified merge.
