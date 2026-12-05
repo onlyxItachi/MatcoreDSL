@@ -1,7 +1,7 @@
 # Executable MLIR-native schedules and private ABI shims
 
-Status: implementation and local qualification in progress, based on canonical
-`078095d0132c0413a8425472167cf00015cb1f5a` (PR #142). No default changes.
+Status: merged in [PR #143](https://github.com/onlyxItachi/MatcoreDSL/pull/143)
+at `54fafd8c049aea7e41827d9a2bb7d6795b53ac39`. No default changes.
 
 Two independent HOW controls extend the existing source-issued two-GEMM path:
 
@@ -55,7 +55,8 @@ identity, not a kernel manifest, distinguishes shell codegen.
   forwarding, actual loader ownership and missing-kit refusal. Hosted sanitizer
   selection explicitly includes both new tests rather than silently skipping them.
 
-Full/hosted results belong in the qualification report when available.
+The [qualification record](agent-reports/mlir-native-schedules-shims-hosted-20261206.md)
+separates exact-head hosted results, hardware skips and the local provenance repair.
 [Recorded timing](../performance/cpu/mlir-native-schedules-shims-20261205.md)
 does not establish a speedup. Baseline/hybrid defaults, native/provider/GPU
 routes, single-TU/two-GEMM admission, immutable witness and no-import contract
