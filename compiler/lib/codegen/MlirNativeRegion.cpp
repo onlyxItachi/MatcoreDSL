@@ -4,8 +4,11 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Dominance.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
@@ -32,6 +35,8 @@ using mlir::Type;
 constexpr char entryName[] = "__mdsl_native_control_v1";
 constexpr char checkedName[] = "__mdsl_native_checked_apply_v1";
 constexpr char gemmName[] = "__mdsl_native_gemm_v1";
+constexpr char checkedPairName[] = "__mdsl_native_checked_fused_pair_v1";
+constexpr char pairName[] = "__mdsl_native_fused_pair_v1";
 constexpr char forwardedName[] = "__mdsl_native_read_forwarded_v1";
 
 // A pointer returned by a checked Read/GEMM denotes an immutable Value only
@@ -72,6 +77,14 @@ extern "C" void *__mdsl_native_read_forwarded_v1(mch::Session *s, std::uint64_t 
 }
 )cpp";
 
+constexpr char pairShim[] = R"cpp(
+extern "C" void *__mdsl_native_fused_pair_v1(mch::Session *s, std::uint64_t f1, std::uint64_t f2,
+    const mch::Value *a, const mch::Value *b, const mch::Value *d, mch::Value *out) noexcept {
+  return s->gemmStrictFusedPair(f1, f2, *a, *b, *d, mch::Numeric::strict_f32,
+                               mch::Numeric::strict_f32, *out) ? out : nullptr;
+}
+)cpp";
+
 struct RegionGraph {
   mlir::OwningOpRef<mlir::ModuleOp> module;
   cpu::StrictGemmStagesV1 math;
@@ -80,10 +93,12 @@ struct RegionGraph {
 
 bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedRegionEvidence &e,
                 const ClosedHostDerivedPlan &plan, RegionGraph &out, std::string &error) {
+  const bool fused = plan.optimization() == ClosedHostOptimization::StrictFusedPair;
   if (!e.entryBinding() || e.program().regions.size() != 1 ||
       (plan.optimization() != ClosedHostOptimization::None &&
-       plan.optimization() != ClosedHostOptimization::PublicationReadForwarding)) {
-    error = "MLIR-native v1 requires one named region and optimization none or publication-read-forwarding";
+       plan.optimization() != ClosedHostOptimization::PublicationReadForwarding &&
+       !(fused && plan.strictFusedPairs().size() == 1))) {
+    error = "MLIR-native v1 requires one named region and a supported source-derived plan";
     return false;
   }
   const auto &region = e.program().regions.front();
@@ -114,6 +129,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   std::ostringstream proto, setup, args;
   proto << shims;
   if (!plan.forwardedReads().empty()) proto << forwardingShim;
+  if (fused) proto << pairShim;
   proto << "extern \"C\" void " << entryName << "(mch::Session*";
   args << entryName << "(&session";
   using Param = frontend::ClosedRegionParameterBinding;
@@ -134,7 +150,11 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   std::map<cr::Id, unsigned> slotIndices;
   for (const auto &op : region.body) if (op.kind == Kind::Read || op.kind == Kind::Gemm) {
     slotIndices.emplace(op.result, argTypes.size());
-    argTypes.push_back(ptr); proto << ", mch::Value*";
+    argTypes.push_back(ptr);
+    // The initial checked graph still has C; the derived pair removes its
+    // private slot. Only the final control ABI is declared in the C++ shell.
+    if (fused && op.result == plan.strictFusedPairs().front().intermediate) continue;
+    proto << ", mch::Value*";
     setup << "  mch::Value slot_" << op.result << ";\n";
     args << ", &slot_" << op.result;
   }
@@ -231,13 +251,14 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
 using ReadBindings = llvm::DenseMap<mlir::Operation *, Value>;
 bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
                      llvm::ArrayRef<ClosedHostForwardedRead> permissions,
-                     std::string &error, ReadBindings *collectForRewrite = nullptr) {
+                     std::string &error, ReadBindings *collectForRewrite = nullptr,
+                     const ClosedHostStrictFusedPair *pair = nullptr) {
   auto reject = [&](llvm::StringRef reason) {
     error = "MLIR-native source frontier verification failed: " + reason.str();
     return false;
   };
   auto control = module.lookupSymbol<mlir::func::FuncOp>(entryName);
-  if (!control || control.isDeclaration() || control.getBody().getBlocks().size() != region.body.size()+2)
+  if (!control || control.isDeclaration() || control.getBody().getBlocks().size() != region.body.size()+2-bool(pair))
     return reject("CFG size/entry");
   auto *entry = &control.front(), *block = entry, *exit = &control.back();
   auto returnOnly = [](mlir::Block &b) {
@@ -248,7 +269,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
   const auto valueCount = llvm::count_if(region.body, [](const cr::Operation &op) {
     return op.kind == Kind::Read || op.kind == Kind::Gemm;
   });
-  if (control.getNumArguments() != slot + valueCount || control.getNumResults() != 0)
+  if (control.getNumArguments() != slot + valueCount - bool(pair) || control.getNumResults() != 0)
     return reject("shell parameter/output-slot ABI");
   std::map<cr::Id, Value> resources, shapes, issued;
   // Every successful Publish replaces this single version, even to a
@@ -275,8 +296,13 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
                                                                           "__mdsl_native_columns_v1");
   };
   std::uint64_t frontier = 0;
+  bool consumedPair = false;
   for (const auto &op : region.body) {
     ++frontier;
+    // The compound adapter retires f1's guards first and only issues E on
+    // f2 success. There must be no external Value/block/slot for C.
+    if (pair && consumedPair && frontier == pair->second_frontier) continue;
+    const bool atPair = pair && frontier == pair->first_frontier;
     auto branch = mlir::dyn_cast<mlir::cf::CondBranchOp>(block->getTerminator());
     if (!branch || branch.getFalseDest() != exit || !branch.getFalseDestOperands().empty() ||
         branch.getTrueDest() != block->getNextNode() || branch.getTrueDest() == exit)
@@ -331,7 +357,23 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
       }
     } else if (op.kind == Kind::Gemm) {
       auto ref = operation.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
-      if (operation.getCallee() != checkedName || args.size() != 3 || !ref || !ref->hasOneUse() ||
+      if (atPair) {
+        auto readAt = [&](std::uint64_t f, cr::Id id) {
+          return f && f < frontier && region.body[f-1].kind == Kind::Read && region.body[f-1].result == id &&
+              issued.contains(id) && dominance.dominates(issued.at(id), operation);
+        };
+        if (frontier >= region.body.size() || pair->second_frontier != frontier+1 ||
+            op.lhs != pair->a || op.rhs != pair->b || op.result != pair->intermediate ||
+            region.body[frontier].kind != Kind::Gemm || region.body[frontier].lhs != op.result ||
+            region.body[frontier].rhs != pair->d || region.body[frontier].result != pair->result ||
+            !readAt(pair->a_read_frontier,pair->a) || !readAt(pair->b_read_frontier,pair->b) ||
+            !readAt(pair->d_read_frontier,pair->d) || operation.getCallee() != checkedPairName ||
+            args.size() != 5 || !literal(args[0],pair->second_frontier) ||
+            !ref || !ref->hasOneUse() || ref.getValue() != cpu::kStrictFusedGemmSymbolV1 ||
+            args[1] != issued.at(pair->a) || args[2] != issued.at(pair->b) || args[3] != issued.at(pair->d))
+          return reject("compound pair source frontiers, checked inputs or mathematical outline");
+        consumedPair = true;
+      } else if (operation.getCallee() != checkedName || args.size() != 3 || !ref || !ref->hasOneUse() ||
           ref.getValue() != cpu::kStrictGemmSymbolV1 || args[0] != issued.at(op.lhs) || args[1] != issued.at(op.rhs))
         return reject("mathematical operands/outline");
     } else if (op.kind == Kind::Publish) {
@@ -352,7 +394,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
           condition.getLhs() != operation.getResult(0) || !condition.getRhs().getDefiningOp<mlir::LLVM::ZeroOp>() ||
           branch.getNumTrueOperands() != 1 || branch.getTrueOperand(0) != operation.getResult(0))
         return reject("checked Value success edge/output ownership");
-      issued.emplace(op.result, branch.getTrueDest()->getArgument(0));
+      issued.emplace(atPair ? pair->result : op.result, branch.getTrueDest()->getArgument(0));
     } else {
       auto condition = branch.getCondition().getDefiningOp<mlir::arith::CmpIOp>();
       if (!condition || condition.getPredicate() != mlir::arith::CmpIPredicate::ne ||
@@ -363,6 +405,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
   }
   auto calls = block->getOps<mlir::func::CallOp>();
   if (!permissions.empty()) return reject("incomplete planned forwarded reads");
+  if (pair && !consumedPair) return reject("missing planned compound pair");
   if (block->getOperations().size() != 3 || !llvm::hasSingleElement(calls) ||
       !mlir::isa<mlir::arith::ConstantOp>(block->front()) ||
       !mlir::isa<mlir::func::ReturnOp>(block->getTerminator()))
@@ -396,6 +439,102 @@ private:
   mlir::func::FuncOp shim_;
 };
 
+// Consume the two verified mathematical references at their real source
+// applications. Only introduce the private tensor.empty for C; both fills,
+// both scalar reduction regions, and their dataflow come from those bodies.
+mlir::func::FuncOp composePair(mlir::ModuleOp module, mlir::func::FuncOp first,
+                              mlir::func::FuncOp second, std::string &error) {
+  mlir::OpBuilder b(module.getContext());
+  auto loc = first.getLoc();
+  auto type = first.getResultTypes()[0];
+  auto fn = mlir::func::FuncOp::create(loc, cpu::kStrictFusedGemmSymbolV1,
+      b.getFunctionType({type,type,type,type},{type}));
+  module.push_back(fn);
+  auto *entry = fn.addEntryBlock();
+  b.setInsertionPointToStart(entry);
+  auto zero = mlir::arith::ConstantIndexOp::create(b, loc, 0);
+  auto one = mlir::arith::ConstantIndexOp::create(b, loc, 1);
+  auto floatZero = [](mlir::func::FuncOp f) { return mlir::dyn_cast<mlir::arith::ConstantOp>(f.front().front()); };
+  auto z1 = floatZero(first), z2 = floatZero(second);
+  if (!z1 || !z2 || z1.getValue() != z2.getValue()) { error = "pair strict initialization differs"; return {}; }
+  auto z = b.clone(*z1)->getResult(0);
+  auto m = mlir::tensor::DimOp::create(b, loc, entry->getArgument(0), zero);
+  auto n = mlir::tensor::DimOp::create(b, loc, entry->getArgument(1), one);
+  auto empty = mlir::tensor::EmptyOp::create(b, loc,
+      llvm::ArrayRef<std::int64_t>{mlir::ShapedType::kDynamic,mlir::ShapedType::kDynamic}, b.getF32Type(), mlir::ValueRange{m,n});
+  auto cloneProduct = [&](mlir::func::FuncOp source, Value lhs, Value rhs, Value dest, bool producer) -> Value {
+    auto &block = source.front();
+    auto fills = block.getOps<mlir::linalg::FillOp>();
+    auto products = block.getOps<mlir::linalg::MatmulOp>();
+    auto ret = mlir::dyn_cast<mlir::func::ReturnOp>(block.getTerminator());
+    if (block.getNumArguments() != 3 || !llvm::hasSingleElement(fills) || !llvm::hasSingleElement(products) ||
+        !ret || ret.getNumOperands() != 1) return {};
+    auto fill = *fills.begin(); auto product = *products.begin();
+    if (ret.getOperand(0) != product.getResult(0) || fill.getOperand(0) != floatZero(source).getResult() ||
+        fill.getOperand(1) != block.getArgument(2) || product.getOperand(0) != block.getArgument(0) ||
+        product.getOperand(1) != block.getArgument(1) || product.getOperand(2) != fill.getResult(0)) return {};
+    mlir::IRMapping mapping;
+    mapping.map(block.getArgument(0),lhs); mapping.map(block.getArgument(1),rhs);
+    mapping.map(block.getArgument(2),dest); mapping.map(floatZero(source).getResult(),z);
+    auto *init = b.clone(*fill, mapping);
+    if (producer) init->setAttr("matcore.pair.fill", b.getUnitAttr());
+    auto *cloned = b.clone(*product, mapping);
+    cloned->setAttr(producer ? "matcore.pair.producer" : "matcore.pair.consumer", b.getUnitAttr());
+    return cloned->getResult(0);
+  };
+  auto c = cloneProduct(first, entry->getArgument(0), entry->getArgument(1), empty, true);
+  auto e = c ? cloneProduct(second, c, entry->getArgument(2), entry->getArgument(3), false) : Value{};
+  if (!e) { error = "pair did not consume original strict fills/recurrences"; return {}; }
+  mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{e});
+  return fn;
+}
+
+bool fuseCheckedSites(RegionGraph &graph, std::string &error) {
+  auto module = *graph.module;
+  auto control = module.lookupSymbol<mlir::func::FuncOp>(entryName);
+  llvm::SmallVector<mlir::func::CallOp> sites;
+  control.walk([&](mlir::func::CallOp call) { if (call.getCallee() == checkedName) sites.push_back(call); });
+  if (sites.size() != 2) { error = "missing original checked pair sites"; return false; }
+  auto first = sites[0], second = sites[1];
+  auto aRef = first.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+  auto bRef = second.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+  auto scalar = module.lookupSymbol<mlir::func::FuncOp>(cpu::kStrictGemmSymbolV1);
+  auto *f1 = first->getBlock(), *f2 = second->getBlock();
+  auto branch = mlir::cast<mlir::cf::CondBranchOp>(f1->getTerminator());
+  auto middleSlot = mlir::dyn_cast<mlir::BlockArgument>(first.getOperand(5));
+  mlir::DominanceInfo dominance(control);
+  if (!aRef || !bRef || !scalar || aRef.getValue() != scalar.getName() || bRef.getValue() != scalar.getName() ||
+      aRef.getResult().getType() != scalar.getFunctionType() || bRef.getResult().getType() != scalar.getFunctionType() ||
+      !aRef->hasOneUse() || !bRef->hasOneUse() || branch.getTrueDest() != f2 ||
+      f2->getSinglePredecessor() != f1 || f2->getNumArguments() != 1 || !f2->getArgument(0).hasOneUse() ||
+      second.getOperand(3) != f2->getArgument(0) || !dominance.dominates(second.getOperand(4),first) ||
+      !middleSlot || middleSlot.getOwner() != &control.front() || !middleSlot.hasOneUse()) {
+    error = "original checked pair is not a private adjacent source-ordered lhs chain"; return false;
+  }
+  auto paired = composePair(module, module.lookupSymbol<mlir::func::FuncOp>(aRef.getValue()),
+                            module.lookupSymbol<mlir::func::FuncOp>(bRef.getValue()), error);
+  if (!paired) return false;
+  mlir::IRRewriter b(module.getContext());
+  b.setInsertionPoint(second);
+  auto ref = mlir::func::ConstantOp::create(b, second.getLoc(), paired.getFunctionType(), paired.getName());
+  llvm::SmallVector<Value> args{ref, first.getOperand(1), first.getOperand(2), second.getOperand(2),
+      first.getOperand(3),first.getOperand(4),second.getOperand(4),second.getOperand(5)};
+  auto checked = mlir::func::FuncOp::create(second.getLoc(), checkedPairName,
+      b.getFunctionType(mlir::ValueRange(args).getTypes(), second.getResultTypes()));
+  checked.setPrivate(); module.push_back(checked);
+  b.replaceOpWithNewOp<mlir::func::CallOp>(second, checked, args);
+  b.eraseOp(bRef);
+  auto ok = branch.getCondition().getDefiningOp<mlir::LLVM::ICmpOp>();
+  auto null = ok.getRhs().getDefiningOp<mlir::LLVM::ZeroOp>();
+  b.eraseOp(branch); b.eraseOp(ok); b.eraseOp(null);
+  b.eraseOp(first); b.eraseOp(aRef);
+  f2->eraseArgument(0);
+  b.mergeBlocks(f2, f1); // Retain E's original checked success/failure branch.
+  if (mlir::failed(control.eraseArgument(middleSlot.getArgNumber()))) { error = "cannot retire private C slot"; return false; }
+  module.lookupSymbol<mlir::func::FuncOp>(checkedName).erase(); scalar.erase();
+  return true;
+}
+
 bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedRegionEvidence &e,
                           const ClosedHostDerivedPlan &plan, RegionGraph &graph, std::string &error) {
   if (!buildGraph(context, e, plan, graph, error)) return false;
@@ -403,6 +542,11 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
   const auto &region = e.program().regions.front();
   const auto &permissions = plan.forwardedReads();
   if (!sourceFrontiers(*graph.module, region, permissions, error, &bindings)) return false;
+  if (plan.optimization() == ClosedHostOptimization::StrictFusedPair) {
+    if (!fuseCheckedSites(graph, error)) return false;
+    if (mlir::failed(mlir::verify(*graph.module))) { error = "invalid fused execution graph"; return false; }
+    return sourceFrontiers(*graph.module, region, {}, error, nullptr, &plan.strictFusedPairs().front());
+  }
   if (bindings.empty()) return true;
   mlir::OpBuilder b(&context);
   auto nativeRead = graph.module->lookupSymbol<mlir::func::FuncOp>("__mdsl_native_read_v1");
@@ -438,6 +582,10 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
       schedule != cpu::StrictGemmScheduleV1::OutputTiledPeelNMKN) {
     error = "MLIR-native strict outline requires a supported baseline schedule"; return {};
   }
+  const bool fused = optimization == ClosedHostOptimization::StrictFusedPair;
+  if (fused && (schedule != cpu::StrictGemmScheduleV1::ScalarMNK || tiles.tile_m || tiles.tile_n)) {
+    error = "MLIR-native strict-fused-pair cannot combine with a single-GEMM schedule request"; return {};
+  }
   auto plan = deriveClosedHostPlan(evidence, optimization);
   if (!plan) { error = plan.error; return {}; }
   mlir::MLIRContext context;
@@ -451,16 +599,17 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   result->declarations_ = std::move(graph.declarations);
   result->invocation_ = std::move(graph.invocation);
 
-  auto body = graph.module->lookupSymbol<mlir::func::FuncOp>(cpu::kStrictGemmSymbolV1);
-  auto apply = graph.module->lookupSymbol<mlir::func::FuncOp>(checkedName);
+  const auto *checked = fused ? checkedPairName : checkedName;
+  auto body = graph.module->lookupSymbol<mlir::func::FuncOp>(fused ? cpu::kStrictFusedGemmSymbolV1 : cpu::kStrictGemmSymbolV1);
+  auto apply = graph.module->lookupSymbol<mlir::func::FuncOp>(checked);
   llvm::SmallVector<mlir::func::CallOp> sites;
-  graph.module->walk([&](mlir::func::CallOp op) { if (op.getCallee() == checkedName) sites.push_back(op); });
-  if (sites.size() != 2 || !body || !apply || !apply.isDeclaration()) {
+  graph.module->walk([&](mlir::func::CallOp op) { if (op.getCallee() == checked) sites.push_back(op); });
+  if (sites.size() != (fused ? 1U : 2U) || !body || !apply || !apply.isDeclaration()) {
     error = "MLIR-native checked strict applications/outline missing"; return {};
   }
   mlir::OpBuilder b(&context);
   llvm::SmallVector<Type> abiTypes(apply.getArgumentTypes().drop_front());
-  auto bridge = mlir::func::FuncOp::create(apply.getLoc(), gemmName,
+  auto bridge = mlir::func::FuncOp::create(apply.getLoc(), fused ? pairName : gemmName,
       b.getFunctionType(abiTypes, apply.getResultTypes()));
   bridge.setPrivate(); graph.module->push_back(bridge);
   for (auto site : sites) {
@@ -478,9 +627,17 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   // Move, not rebuild: this exact reachable function becomes the checked
   // leaf in the source-private DSO selected by the authenticated driver.
   body->moveBefore(graph.math.structured->getBody(), graph.math.structured->getBody()->end());
-  result->leaf_ = cpu::RegionStrictOutlineV1::lower(context, std::move(graph.math), sanitized,
-      schedule, tiles);
-  if (!result->leaf_) { error = result->leaf_.error; return {}; }
+  if (fused) {
+#if defined(__linux__) && defined(__x86_64__)
+    result->fused_leaf_ = cpu::RegionStrictFusedOutlineV1::lower(context, std::move(graph.math.structured), sanitized);
+    if (!result->fused_leaf_) { error = result->fused_leaf_.error; return {}; }
+#else
+    error = "MLIR-native strict-fused-pair requires native Linux x64"; return {};
+#endif
+  } else {
+    result->leaf_ = cpu::RegionStrictOutlineV1::lower(context, std::move(graph.math), sanitized, schedule, tiles);
+    if (!result->leaf_) { error = result->leaf_.error; return {}; }
+  }
   (*graph.module)->setAttr("llvm.target_triple", b.getStringAttr(cpu::kCpuTargetV1));
   mlir::PassManager pm(&context);
   pm.addPass(mlir::createArithToLLVMConversionPass());
@@ -497,10 +654,11 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   // Unit-N tiling and peeling can produce identical code. A scheduled
   // derivation therefore binds the issuer's exact recipe/parameters as well
   // as the moved body; leave the original scalar domain unchanged.
-  const auto domain = schedule == cpu::StrictGemmScheduleV1::ScalarMNK ? std::string("mdsl-native-scalar-v1:") :
+  const auto domain = fused ? "mdsl-native-strict-fused-pair-v1:" + result->fused_leaf_.manifest + ":" :
+      schedule == cpu::StrictGemmScheduleV1::ScalarMNK ? std::string("mdsl-native-scalar-v1:") :
       "mdsl-native-output-schedule-v1:" + result->leaf_.manifest + ":";
   const auto binding = domain + result->plan_ + ":" + evidence.entryBinding()->signature_sha256
-      + ":" + result->structured_ + ":" + result->llvm_ + ":" + result->leaf_.llvm_ir;
+      + ":" + result->structured_ + ":" + result->llvm_ + ":" + (fused ? result->fused_leaf_.llvm_ir : result->leaf_.llvm_ir);
   result->identity_ = llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(binding)), true);
   return result;
 }
@@ -529,7 +687,9 @@ bool verifyMlirNativeRegionProposal(const frontend::AuthenticatedClosedRegionEvi
   if (!supplied || mlir::failed(mlir::verify(*supplied))) {
     error = "invalid MLIR-native proposal"; return false;
   }
-  if (!sourceFrontiers(*supplied, e.program().regions.front(), plan.plan->forwardedReads(), error)) return false;
+  const auto &pairs = plan.plan->strictFusedPairs();
+  if (!sourceFrontiers(*supplied, e.program().regions.front(), plan.plan->forwardedReads(), error,
+                       nullptr, pairs.empty() ? nullptr : &pairs.front())) return false;
   if (cr::printModule(*supplied) != cr::printModule(*expected.module)) {
     error = "proposal differs from source-bound checked operations, branches, operands or strict payload";
     return false;
