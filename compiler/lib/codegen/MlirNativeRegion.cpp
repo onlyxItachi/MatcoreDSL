@@ -5,6 +5,8 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/Dominance.h"
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
@@ -12,6 +14,8 @@
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Export.h"
 #include "mlir/Transforms/Passes.h"
+#include "mlir/Transforms/WalkPatternRewriteDriver.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/SHA256.h"
@@ -28,6 +32,7 @@ using mlir::Type;
 constexpr char entryName[] = "__mdsl_native_control_v1";
 constexpr char checkedName[] = "__mdsl_native_checked_apply_v1";
 constexpr char gemmName[] = "__mdsl_native_gemm_v1";
+constexpr char forwardedName[] = "__mdsl_native_read_forwarded_v1";
 
 // A pointer returned by a checked Read/GEMM denotes an immutable Value only
 // on success. It is *not* a tensor data pointer. Its C++ owner is a stack slot
@@ -59,6 +64,14 @@ std::uint64_t __mdsl_native_columns_v1(const mch::Value *v) noexcept { return v-
 }
 )cpp";
 
+constexpr char forwardingShim[] = R"cpp(
+extern "C" void *__mdsl_native_read_forwarded_v1(mch::Session *s, std::uint64_t f,
+    const mch::ResourceView *r, std::uint64_t m, std::uint64_t n,
+    const mch::Value *published, mch::Value *out) noexcept {
+  return s->readForwarded(f, *r, m, n, *published, *out) ? out : nullptr;
+}
+)cpp";
+
 struct RegionGraph {
   mlir::OwningOpRef<mlir::ModuleOp> module;
   cpu::StrictGemmStagesV1 math;
@@ -68,8 +81,10 @@ struct RegionGraph {
 bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedRegionEvidence &e,
                 const ClosedHostDerivedPlan &plan, RegionGraph &out, std::string &error) {
   if (!e.entryBinding() || e.program().regions.size() != 1 ||
-      plan.optimization() != ClosedHostOptimization::None) {
-    error = "MLIR-native v1 requires one named region and optimization none"; return false;
+      (plan.optimization() != ClosedHostOptimization::None &&
+       plan.optimization() != ClosedHostOptimization::PublicationReadForwarding)) {
+    error = "MLIR-native v1 requires one named region and optimization none or publication-read-forwarding";
+    return false;
   }
   const auto &region = e.program().regions.front();
   if (!e.entryBinding()->value_helpers.empty()) {
@@ -97,7 +112,9 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   auto i64 = b.getI64Type(), i32 = b.getI32Type();
   llvm::SmallVector<Type> argTypes{ptr};
   std::ostringstream proto, setup, args;
-  proto << shims << "extern \"C\" void " << entryName << "(mch::Session*";
+  proto << shims;
+  if (!plan.forwardedReads().empty()) proto << forwardingShim;
+  proto << "extern \"C\" void " << entryName << "(mch::Session*";
   args << entryName << "(&session";
   using Param = frontend::ClosedRegionParameterBinding;
   const auto &params = e.entryBinding()->parameters;
@@ -211,7 +228,10 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
 // This walks the SSA/CFG itself, not its printed spelling, plan hash or a list
 // of operations saved by the builder. Generic verify() checks dominance/types;
 // it does not check these source-specific failure and resource dependencies.
-bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, std::string &error) {
+using ReadBindings = llvm::DenseMap<mlir::Operation *, Value>;
+bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
+                     llvm::ArrayRef<ClosedHostForwardedRead> permissions,
+                     std::string &error, ReadBindings *collectForRewrite = nullptr) {
   auto reject = [&](llvm::StringRef reason) {
     error = "MLIR-native source frontier verification failed: " + reason.str();
     return false;
@@ -231,6 +251,13 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, std::strin
   if (control.getNumArguments() != slot + valueCount || control.getNumResults() != 0)
     return reject("shell parameter/output-slot ABI");
   std::map<cr::Id, Value> resources, shapes, issued;
+  // Every successful Publish replaces this single version, even to a
+  // differently named resource: distinct descriptors may overlap. These
+  // facts are recovered from the CFG, not read from a callee attribute.
+  std::uint64_t latestPublication = 0;
+  Value publishedValue, publishedResource;
+  mlir::Block *publicationSucceeded = nullptr;
+  mlir::DominanceInfo dominance(control);
   for (const auto &r : region.resources) resources.emplace(r.id, entry->getArgument(1+r.parameter_index));
   for (const auto &s : region.shape_parameters) shapes.emplace(s.id, entry->getArgument(1+s.parameter_index));
   auto literal = [](Value v, std::uint64_t expected, unsigned width = 64) {
@@ -283,9 +310,25 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, std::strin
     const unsigned allowedGetters = op.kind == Kind::Read ? isGetter(op.rows)+isGetter(op.columns) : 0;
     if (getters != allowedGetters) return reject("extra or missing checked value dimension");
     if (op.kind == Kind::Read) {
-      if (operation.getCallee() != "__mdsl_native_read_v1" || args.size() != 4 ||
+      const bool selected = !permissions.empty() && permissions.front().read_frontier == frontier;
+      const bool rewritten = selected && !collectForRewrite;
+      if (operation.getCallee() != (rewritten ? forwardedName : "__mdsl_native_read_v1") ||
+          args.size() != (rewritten ? 5U : 4U) ||
           args[0] != resources.at(op.resource) || !dimension(args[1], op.rows) || !dimension(args[2], op.columns))
         return reject("ordered read identity/dimensions");
+      if (selected) {
+        const auto &permission = permissions.front();
+        if (!publicationSucceeded || permission.publication_frontier != latestPublication ||
+            permission.resource != op.resource || publishedResource != args[0] ||
+            issued.find(permission.value) == issued.end() || issued.at(permission.value) != publishedValue ||
+            !dominance.dominates(publicationSucceeded, block) || !dominance.dominates(publishedValue, operation))
+          return reject("forwarded read lacks its current dominating publication/value");
+        if (collectForRewrite)
+          collectForRewrite->try_emplace(operation.getOperation(), publishedValue);
+        else if (args[3] != publishedValue)
+          return reject("forwarded read uses a stale or unissued immutable value");
+        permissions = permissions.drop_front();
+      }
     } else if (op.kind == Kind::Gemm) {
       auto ref = operation.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
       if (operation.getCallee() != checkedName || args.size() != 3 || !ref || !ref->hasOneUse() ||
@@ -294,6 +337,10 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, std::strin
     } else if (op.kind == Kind::Publish) {
       if (operation.getCallee() != "__mdsl_native_publish_v1" || args.size() != 2 ||
           args[0] != issued.at(op.lhs) || args[1] != resources.at(op.resource)) return reject("publication");
+      latestPublication = frontier;
+      publishedValue = args[0];
+      publishedResource = args[1];
+      publicationSucceeded = branch.getTrueDest();
     } else if (op.kind == Kind::Observe) {
       if (operation.getCallee() != "__mdsl_native_observe_v1" || args.size() != 1 ||
           args[0] != resources.at(op.resource)) return reject("observation");
@@ -315,6 +362,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, std::strin
     block = branch.getTrueDest();
   }
   auto calls = block->getOps<mlir::func::CallOp>();
+  if (!permissions.empty()) return reject("incomplete planned forwarded reads");
   if (block->getOperations().size() != 3 || !llvm::hasSingleElement(calls) ||
       !mlir::isa<mlir::arith::ConstantOp>(block->front()) ||
       !mlir::isa<mlir::func::ReturnOp>(block->getTerminator()))
@@ -324,6 +372,53 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, std::strin
       complete.getOperand(0) != entry->getArgument(0) || !literal(complete.getOperand(1), frontier+1))
     return reject("checked completion invocation");
   return true;
+}
+
+class ForwardCheckedRead final : public mlir::OpRewritePattern<mlir::func::CallOp> {
+public:
+  ForwardCheckedRead(mlir::MLIRContext *context, const ReadBindings &bindings, mlir::func::FuncOp shim)
+      : OpRewritePattern(context), bindings_(bindings), shim_(shim) {}
+  mlir::LogicalResult matchAndRewrite(mlir::func::CallOp read, mlir::PatternRewriter &rewriter) const override {
+    auto selected = bindings_.find(read.getOperation());
+    if (selected == bindings_.end() || read.getCallee() != "__mdsl_native_read_v1")
+      return mlir::failure();
+    // Preserve the original requested extent, descriptor, frontier, out slot
+    // and all result uses (including the original success/failure branch).
+    // Only the immutable source of the successful read bytes changes.
+    llvm::SmallVector<Value> args(read.getOperands().drop_back());
+    args.push_back(selected->second);
+    args.push_back(read.getOperands().back());
+    rewriter.replaceOpWithNewOp<mlir::func::CallOp>(read, shim_, args);
+    return mlir::success();
+  }
+private:
+  const ReadBindings &bindings_;
+  mlir::func::FuncOp shim_;
+};
+
+bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedRegionEvidence &e,
+                          const ClosedHostDerivedPlan &plan, RegionGraph &graph, std::string &error) {
+  if (!buildGraph(context, e, plan, graph, error)) return false;
+  ReadBindings bindings;
+  const auto &region = e.program().regions.front();
+  const auto &permissions = plan.forwardedReads();
+  if (!sourceFrontiers(*graph.module, region, permissions, error, &bindings)) return false;
+  if (bindings.empty()) return true;
+  mlir::OpBuilder b(&context);
+  auto nativeRead = graph.module->lookupSymbol<mlir::func::FuncOp>("__mdsl_native_read_v1");
+  auto types = llvm::to_vector(nativeRead.getArgumentTypes());
+  types.insert(types.end()-1, mlir::LLVM::LLVMPointerType::get(&context));
+  auto shim = mlir::func::FuncOp::create(nativeRead.getLoc(), forwardedName,
+                                        b.getFunctionType(types, nativeRead.getResultTypes()));
+  shim.setPrivate(); graph.module->push_back(shim);
+  mlir::RewritePatternSet patterns(&context);
+  patterns.add<ForwardCheckedRead>(&context, bindings, shim);
+  mlir::FrozenRewritePatternSet frozen(std::move(patterns));
+  // Walk only the control definition; the math body is neither visited nor
+  // optimized. No generic folding, dead-effect deletion or fixpoint iteration.
+  mlir::walkAndApplyPatterns(graph.module->lookupSymbol<mlir::func::FuncOp>(entryName), frozen);
+  if (mlir::failed(mlir::verify(*graph.module))) { error = "invalid forwarded execution graph"; return false; }
+  return sourceFrontiers(*graph.module, region, permissions, error);
 }
 } // namespace
 
@@ -341,8 +436,7 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   if (!plan) { error = plan.error; return {}; }
   mlir::MLIRContext context;
   RegionGraph graph;
-  if (!buildGraph(context, evidence, *plan.plan, graph, error) ||
-      !sourceFrontiers(*graph.module, evidence.program().regions.front(), error)) return {};
+  if (!deriveExecutionGraph(context, evidence, *plan.plan, graph, error)) return {};
   auto result = std::shared_ptr<MlirNativeRegion>(new MlirNativeRegion(evidence));
   result->optimization_ = optimization;
   result->sanitized_ = sanitized;
@@ -418,12 +512,12 @@ bool verifyMlirNativeRegionProposal(const frontend::AuthenticatedClosedRegionEvi
   if (!plan) { error = plan.error; return false; }
   mlir::MLIRContext context;
   RegionGraph expected;
-  if (!buildGraph(context, e, *plan.plan, expected, error)) return false;
+  if (!deriveExecutionGraph(context, e, *plan.plan, expected, error)) return false;
   auto supplied = mlir::parseSourceString<mlir::ModuleOp>(proposal, &context);
   if (!supplied || mlir::failed(mlir::verify(*supplied))) {
     error = "invalid MLIR-native proposal"; return false;
   }
-  if (!sourceFrontiers(*supplied, e.program().regions.front(), error)) return false;
+  if (!sourceFrontiers(*supplied, e.program().regions.front(), plan.plan->forwardedReads(), error)) return false;
   if (cr::printModule(*supplied) != cr::printModule(*expected.module)) {
     error = "proposal differs from source-bound checked operations, branches, operands or strict payload";
     return false;
