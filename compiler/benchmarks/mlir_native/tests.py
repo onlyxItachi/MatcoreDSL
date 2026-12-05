@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Falsify timing interpretation without executing or measuring a compiler."""
 import unittest
+from copy import deepcopy
 from run import analyze
 
 
@@ -12,6 +13,52 @@ def rows(a=2_000_000, c=1_800_000):
 
 
 class AnalysisTests(unittest.TestCase):
+    def test_fusion_protocol(self):
+        # Independent enumeration: never derive the test oracle from the
+        # runner's launch table or fabricate a completed second block.
+        observed = []
+        latencies = {"A": 2100, "B": 1450, "C": 2000, "D": 1500}
+        for block in range(2):
+            for i, order in enumerate(("ABDC", "BCAD", "CDBA", "DACB")):
+                for label in order:
+                    ns, token = latencies[label], f"{len(observed):032x}"
+                    records = [{"launch_token": token, "sample": j, "warmup": j == 0,
+                                "calls": 8192, "verified_calls": 8192, "cpu": 2,
+                                "wall_ns": ns * 8192} for j in range(6)]
+                    observed.append({"label": label, "block": block, "group": 4*block+i,
+                                     "launch_token": token, "samples": records[1:],
+                                     "warmup": records[0], "ns_per_call": ns})
+        def result(rows):
+            return analyze(rows, ("A", "B", "C", "D"), fusion=True)
+        ratios = result(observed)["comparisons"]
+        for comparison in ("C/A", "D/B", "B/A", "D/C"):
+            a,b = comparison.split("/")
+            self.assertEqual(ratios[comparison]["ratios"], [latencies[a]/latencies[b]] * 8)
+        self.assertEqual(ratios["B/A"]["verdict"], "lower_latency_within_protocol")
+        self.assertEqual(ratios["D/B"]["verdict"], "no_demonstrated_directional_separation")
+        for broken in (observed[:-1], observed[:16]*2, [observed[1],observed[0],*observed[2:]]):
+            with self.assertRaises(ValueError):
+                result(broken)
+        for change in ("duplicate_process", "replayed_sample", "duplicate_sample", "missing_sample",
+                       "wrong_cell", "unverified", "summary"):
+            broken = deepcopy(observed)
+            if change == "duplicate_process":
+                broken[1] = {**broken[0], "label": broken[1]["label"]}
+            elif change == "replayed_sample":
+                broken[1]["samples"][2] = broken[0]["samples"][2]
+            elif change == "duplicate_sample":
+                broken[0]["samples"][2] = broken[0]["samples"][1]
+            elif change == "missing_sample":
+                broken[0]["samples"].pop()
+            elif change == "wrong_cell":
+                broken[0]["samples"][0]["calls"] = 256
+            elif change == "unverified":
+                broken[0]["samples"][0]["verified_calls"] -= 1
+            else:
+                broken[0]["ns_per_call"] += 1
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                result(broken)
+
     def test_shim_protocol_completeness(self):
         observed = [{"label": label, "group": group, "ns_per_call": 1800 if label == "E" else 2000,
                      "samples": [{"wall_ns": 1_800_000 if label == "E" else 2_000_000, "calls": 1000} for _ in range(5)]}
