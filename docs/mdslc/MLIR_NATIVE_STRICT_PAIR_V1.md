@@ -1,8 +1,12 @@
 # Source-derived MLIR-native strict pair
 
-Status: locally qualified implementation candidate; not merged. Independent
-source and measured-artifact reviews are complete. Exact-head hosted qualification
-remains a gate; this document does not promote the route into canonical main.
+Status: source-derived pair qualified and merged in [PR #145](https://github.com/onlyxItachi/MatcoreDSL/pull/145)
+at `14707859ed98a14cfb0393daeae0d1f7bc5e8d99`; private-output facts subsequently
+qualified in [PR #146](https://github.com/onlyxItachi/MatcoreDSL/pull/146) at
+`2e1e48f1235dea430d863b1ebf283745210bb0d2`.
+The [integration ledger](agent-reports/mlir-native-math-integration-20261206.md)
+records exact heads, hosted checks and merge compositions. Retained local
+checkpoints below describe their original producers, not newer qualification.
 
 This increment connects the already qualified [strict pair law](STRICT_FUSED_PAIR_SOURCE_V1.md)
 and row-panel Transform recipe to the actual executable
@@ -141,7 +145,7 @@ describe their exact scopes. Exposing the existing private-buffer disjointness t
 LLVM is a separate subsequent experiment, not a result or implementation in this
 checkpoint. Defaults and automatic selection remain unchanged.
 
-## Subsequent private-output fact candidate
+## Subsequently qualified private-output facts
 
 The follow-up issuer verifies the complete raw LLVM graph first, then transfers
 the existing private E/workspace disjoint-range contract to **only** their
@@ -159,5 +163,5 @@ windows and canaries. The private runtime contract and guards are unchanged.
 See [independent contract review](agent-reports/strict-pair-private-output-alias-review-v1.md)
 and [controlled result](../performance/cpu/mlir-native-pair-private-outputs-20261206.md):
 both actual linked reductions lose their per-term stores, but no latency win
-qualified. This subsequent candidate has its own regression and hosted gates;
-the earlier checkpoint's green results do not qualify its modified issuer.
+qualified. This follow-up passed its own regression and hosted gates in #146;
+the earlier checkpoint's green results were not substituted for its modified issuer.
