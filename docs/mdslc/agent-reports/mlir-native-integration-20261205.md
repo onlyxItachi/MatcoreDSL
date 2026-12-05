@@ -1,6 +1,9 @@
 # MLIR-native integration and measurement ledger — 2026-12-05
 
-Status: **engineering in progress; not canonical qualification or a speed claim.**
+Status: **B1 and checked forwarding qualified and normally merged.** See
+[final qualification](#final-qualification-and-canonical-checkpoints) below.
+Earlier sections preserve the chronological in-progress snapshots and failures;
+they are not current blockers. No latency improvement is established.
 
 ## Starting state and hosted integration
 
@@ -202,3 +205,99 @@ The forwarding branch now incorporates that B1 revision. All combined-source
 local/hosted qualification remains pending at this record; neither PR #140 nor
 #141 is yet canonical. Their base branches must be changed to `main` after
 dependencies integrate and before their respective normal merges.
+
+## Final qualification and canonical checkpoints
+
+Clean reconciled forwarding source `e17c015a3e49c21844067488079352c5acacbc24`
+reconfigured and rebuilt all 31 affected targets with the recorded coherent
+21.1.8 Release tuple. Focused **10/10** tests passed in 159.39 s, followed by
+the complete **362/362** in 1483.25 s, with zero skips/failures. This includes
+the actual source/native/forwarded/installed paths and canonical diagnostic/GPU
+issuer repairs, not physical GPU execution. The working tree stayed clean.
+
+Local logs under the existing `build-release` directory:
+
+- `test-reconciled-e17c015-all.log`, SHA-256
+  `543660e3f5a021b03228a278e3a6a9314cf60cc77c5b9d8d0a1a95ddb8773fba`.
+- `test-reconciled-e17c015-focused.log`, SHA-256
+  `9b298c2db78bae20c9db3b0b4e1d494f810b54f77fbcc849f3fccb4e0c017f93`.
+
+Final hosted qualification was independently audited from actual job IDs,
+raw checkout logs and source trees; see the
+[durable hosted record](mlir-native-hosted-qualification-20261205.md).
+
+| PR | Frozen qualified head | Successful checks | Actual normal canonical merge |
+| --- | --- | --- | --- |
+| #139 | `35e44ff241fe7e6861a7327e6b5324bedfebb9f3` | 23/23 | `303309b082b37a7c049f8bdc4e9a42da884f7285` |
+| #140 | `1fb8238372290659139c25878e25761ce2e53bdc` | 26/26 | `65b6d35770ad90c105b8502710cc27351093377d` |
+| #141 | `e17c015a3e49c21844067488079352c5acacbc24` | 26/26 | `4b349ca636582e5cce81a1f163c199a576da1c0a` |
+
+For each engineering PR, four scalar Linux x64 Release jobs actually ran the
+five native rows (including the analysis-unit test, not a performance run).
+Both assertion-enabled Debug+ASan/UBSan jobs ran the four native proposal,
+fault, source execution and relocated SDK tests after all original row-schedule
+and additive GPU/diagnostic scopes. Plain unsanitized Debug, Windows and ARM
+were regression coverage, **not direct B1 execution**. Hosted AVX-512-dependent
+skips remain explicit in the independent record; green jobs do not mean every
+test ran. Physical GPU/ARM/Windows B1 qualification is not claimed.
+
+#140 and #141 were explicitly retargeted to `main`. The older `gh pr edit`
+failed on a deprecated GraphQL Projects field before mutation; readback and
+supported REST base updates were used. GitHub retained their original synthetic
+merge refs, with their original parents. We did not relabel those checkouts.
+Independent full-tree/common-ancestor proof established that each new canonical
+base was byte-identical to the old base and the normal merge would equal the
+qualified head. Exact-head guarded normal merges were then verified against
+their actual two parents, complete tree and remote main/PR state. No forced
+update, admin bypass, squash or unqualified content was involved.
+
+Superseded post-merge main native runs `47535747758` (old #139 merge) and
+`47537903763` (old #140 merge) were cancelled after their successors existed.
+They are not passing evidence; the exact-head pre-merge qualification above
+and current canonical runs remain separate.
+
+The baseline and four-way timing receipts remain at their original `b957499`
+and `c76ed96` producers. Their gates and negative/inconclusive results were
+not changed or pooled. Actual allocation-attempt removal is established;
+**no latency speedup, faster default or BLAS-parity conclusion follows**.
+
+The next bounded performance experiment is private ABI shim code generation,
+not another operation/target campaign: actual binaries contain descriptor
+copies and status-conversion calls in both hybrid and native routes. Some
+copies are required by the by-value ABI; neither a removable-byte count nor
+cycle cost is proved by disassembly. Restrict an experiment to explicitly
+compiler-issued shim definitions, preserve original host/ABI/FP boundaries,
+leaf and candidate DSO bytes, and predeclare an order-balanced comparison on
+the same two cells. Do not globally strip attributes, optimize arbitrary named
+functions, alter host macro semantics, inline across the isolated arithmetic
+boundary, or change the scalar schedule in that comparison. No implementation
+of this follow-up was started during the completed B1/forwarding experiment.
+
+## Checkpoint follow-up: enclosing sanitizer job budget
+
+The initial documentation-only #142 head
+`d49fa45bcfc3e3aedd59eeb106cfadcab44bcc98` did **not** complete its full hosted
+gate. Push sanitizer [job 145735917888](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/47540008629/job/145735917888)
+was cancelled at the enclosing 60-minute limit. GitHub's annotation states
+`The job has exceeded the maximum execution time of 1h0m0s`. Its raw log
+SHA-256 is `adb69ed913cb3c3e31c7c98638d903104562dc446ca9d9ba4005384f793b4bcb`.
+All original groups completed (the 236 selection had 217 passes and 19
+AVX-512 skips), followed by the scalar rebuild and the proposal/fault tests.
+Native source execution had only run about 149 s when cancelled, below its
+unchanged 600 s per-test limit; installed/relocated had not started.
+Neither missing outcome is a pass, nor is a sanitizer defect established.
+
+The same-tree [PR sanitizer job](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/47540014627/job/145735937294)
+completed all four native cases: execution took 218.20 s and installed/relocated
+39.66 s. The cancelled job's earlier 236 selection took 2238.30 s versus the
+PR job's 1520.65 s. These are observed durations, not a diagnosis of physical
+runner contention or proof that the interrupted case would have passed.
+
+After independent review, #142 includes a focused enclosing ASan job allowance
+change from 60 to 90 minutes, matching the existing Release/Debug budgets.
+Every selector, assertion, per-test/subprocess timeout, sanitizer option and
+two-job build/serial-test limit remains unchanged. This is a checkpoint plus
+CI-budget correction, not documentation-only or a compiler/runtime change.
+The revised head requires fresh complete push and PR qualification; the
+cancelled attempt remains historical and grants no missing test credit. The
+final exact-head receipt belongs on [PR #142](https://github.com/onlyxItachi/MatcoreDSL/pull/142).

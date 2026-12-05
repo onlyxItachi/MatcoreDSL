@@ -1,6 +1,7 @@
 # Selectable MLIR-native region experiment v1
 
-Status: implementation candidate, not a canonical merge or performance claim.
+Status: qualified bounded implementation, merged through PR #140 and PR #141
+at `4b349ca636582e5cce81a1f163c199a576da1c0a`; no demonstrated latency win.
 Implements the bounded B1 experiment from the
 [owner direction](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md). Existing default
 `hybrid` execution, native/provider/GPU candidates, original witness and runtime
@@ -76,8 +77,14 @@ strict arithmetic/FP cases, generated-code reachability and byte-identical stock
 versus source-issued scalar LLVM/object computation. Independent inspection:
 [issuer](agent-reports/mlir-native-b1-issuer-v1.md),
 [adversarial review](agent-reports/mlir-native-b1-independent-v1.md).
-These are bounded local results; complete regression, sanitizer, installed and
-hosted qualification remain separate gates in the integration record.
+Those initial focused results are historical, not the final qualification.
+The reconciled forwarding producer `e17c015` subsequently passed the complete
+local Release suite, 362/362 with no skips, including relocated SDK execution.
+Both final engineering heads passed 26/26 hosted checks. Direct native execution
+ran in scalar Linux x64 Release and assertion-enabled Debug+ASan/UBSan; plain
+Debug, Windows and ARM are regression scopes, not native-route execution.
+See the [hosted qualification](agent-reports/mlir-native-hosted-qualification-20261205.md)
+for exact heads/checkouts, normal merge trees and hardware-dependent skips.
 
 Performance protocol:
 [baseline and controlled forwarding comparison](../../compiler/benchmarks/mlir_native/README.md).
@@ -85,5 +92,7 @@ The [measurements](../performance/cpu/mlir-native-two-gemm-v1.md) retain the
 baseline and four-way negative/inconclusive results. Actual checked execution
 proved the repeated read's allocation attempts fell from 2 to 0, preserving
 tested effect/failure prefixes; **no latency speedup is established**.
-Canonical integration and latest exact-head regression/sanitizer qualification
-remain governed by the integration ledger, not these local receipts.
+The [integration ledger](agent-reports/mlir-native-integration-20261205.md) retains
+the earlier failures/in-progress records and final qualification separately.
+Historical measurements keep their original producers; merging their source
+does not create new performance receipts for a later checkpoint.

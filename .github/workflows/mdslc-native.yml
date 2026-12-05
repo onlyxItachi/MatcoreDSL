@@ -461,10 +461,11 @@ jobs:
   clang-21-asan-ubsan-mlir:
     name: Clang 21.1.8 ASan+UBSan (Matcore MLIR enabled, OpenBLAS disabled)
     runs-on: ubuntu-24.04
-    # The complete 236-test scope reached its final mutation controls when the
-    # old 45-minute job budget expired. Preserve every test, allowing build and
-    # sanitizer execution to finish on the hosted runner.
-    timeout-minutes: 60
+    # The additive scalar B1 gate reached source execution when #142's push
+    # exhausted 60 minutes; the earlier 236-test scope had also taken longer.
+    # Match Release/Debug's finite allowance without changing any test timeout,
+    # sanitizer setting, retained scope or build/test parallelism limit.
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@v4

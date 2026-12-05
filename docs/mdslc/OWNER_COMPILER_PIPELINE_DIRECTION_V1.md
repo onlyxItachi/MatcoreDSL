@@ -265,3 +265,16 @@ Acceptance and falsification:
 See [persistent-context inventory and validation](agent-reports/owner-pipeline-reconciliation-20261203.md).
 No compiler source, emitted artifact, execution authority, default behavior,
 toolchain, performance result, Issue #15/#20 status or SPIR-V track changed here.
+
+## Subsequent implementation status
+
+The paragraphs above preserve the December 3 decision and reconciliation, not
+a permanent description of implementation progress. The bounded B1 experiment
+subsequently qualified in [PR #140](https://github.com/onlyxItachi/MatcoreDSL/pull/140),
+followed by the checked forwarding rewrite and controlled measurement in
+[PR #141](https://github.com/onlyxItachi/MatcoreDSL/pull/141). The latter establishes
+allocation-attempt removal, not a latency win.
+Read [CURRENT_STATE](CURRENT_STATE.md) and [the execution contract](MLIR_NATIVE_REGION_V1.md)
+for current canonical capabilities, restrictions and the next engineering boundary.
+That execution derivation does not relabel the original witness or authorize
+arbitrary imported MLIR; the owner direction and retained contracts still apply.

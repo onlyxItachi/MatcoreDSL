@@ -18,11 +18,17 @@ The [2026-12-03 owner direction](docs/mdslc/OWNER_COMPILER_PIPELINE_DIRECTION_V1
 keeps mathematical semantics backend-independent and explicitly permits a
 separately derived, verified whole-region MLIR execution pipeline alongside the
 existing native/hybrid route. The immutable original witness remains protected.
-This is the next architectural direction, not a claim that the new pipeline or
-an alternative compiler integration is implemented. Performance is the objective;
-correctness is the acceptance gate.
+The bounded [MLIR-native route](docs/mdslc/MLIR_NATIVE_REGION_V1.md) now executes
+exactly two strict GEMMs on Linux x64 through real MLIR control and structured
+arithmetic. It is explicitly selected with
+`--pipeline mlir-native --candidate generated-strict`; hybrid remains the
+default. Separately requesting `--optimization publication-read-forwarding`
+removes allocation attempts, but the controlled timing experiment established
+no latency win.
+Alternative compiler integrations remain future work. Performance is the
+objective; correctness is the acceptance gate.
 
-The currently implemented `mdslc-region` hybrid route is opt-in, uses coherent
+The experimental `mdslc-region` compiler defaults to hybrid execution, uses coherent
 Clang/LLVM/MLIR 21.1.8, and has no frozen source API or ABI. General whole-region
 transformation/fusion, automatic storage reuse,
 device-resident intermediates, NPU/Metal execution and BLAS parity are not

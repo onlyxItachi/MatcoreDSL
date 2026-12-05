@@ -85,6 +85,22 @@ in `context.md`.
   (including separately qualified pairs) traverse the generated MLIR/LLVM path.
   This is the current mechanism, not a permanent restriction on the separately
   derived whole-region pipeline authorized above.
+  The separately opt-in `--pipeline mlir-native` is qualified for one single-TU,
+  Linux x64, straight-line two-GEMM strict-f32 region with coherent 21.1.8,
+  stock scalar schedule and forced `generated-strict`. Real MLIR control/value
+  flow and the actual Tensor/Linalg arithmetic outline reach the private owning
+  artifact; the thin C++ ABI shell is not the old whole-region helper. Keep the
+  original witness immutable, all required guards/FP/failure frontiers and the
+  native/hybrid defaults. This is not a general tensor DAG or fusion authority.
+  Refuse helpers/shape control, source-time tile requests, program mode, other
+  candidates/targets and imported IR in this bounded route. See
+  `docs/mdslc/MLIR_NATIVE_REGION_V1.md` and the current operator checkpoint.
+  Native publication/read forwarding is separately opt-in through the existing
+  optimization selector. The MLIR rewrite consumes the source-bound derived
+  plan and checks actual SSA/dominance plus latest successful publication;
+  every intervening MAY-alias publication invalidates the binding. Preserve
+  the read's descriptor/extent guards, failure frontier and owning observations.
+  Proven allocation-attempt removal is not a latency or default-policy claim.
   The explicitly forced `generated-reassociate` candidate requires the selected
   GEMM's `reassociate_f32` permission plus AVX2/FMA hardware and OS-state legality;
   it is not a strict schedule or an automatic-dispatch policy change. Its serial
