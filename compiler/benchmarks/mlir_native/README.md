@@ -159,12 +159,9 @@ fresh directory and the same qualified producer; a capability skip is not a pass
 
 All four compile the same `two_gemm.mdsl`: observe published C, read C
 back and then read D, compute/publish/observe E, and complete. Optimization
-is none, shims baseline, no output tiles. The admitted region and `measure.h`
-are unchanged. Only the fixture's ordinary host entry adds an optional token
-around the six original stdout records, outside the timer. Record the new fixture
-hash. Do not pool earlier
-two-GEMM, pure-pair or private-output receipts; the latter's pinned
-`pure_pair.mdsl` and `measure.h` bytes have not changed.
+is none, shims baseline, no output tiles. The entire original `two_gemm.mdsl`
+and `measure.h` are byte-identical, including the host `main`, timer and oracle.
+Do not pool earlier two-GEMM, pure-pair or private-output receipts.
 
 Before timing, require exact scalar and AVX2 stock/source LLVM and whole
 object bytes within each respective recipe, unchanged native control/structured
@@ -182,8 +179,12 @@ instrumented; neither an implementation report from a timed call nor per-shape
 dynamic vector instruction counts are claimed.
 
 Use exactly the two original shapes, 8192/256 calls, one warmup and five timed
-aggregates per process. Two Williams blocks per cell, fresh process tokens,
-32 launches per cell; retain every sample. Verify every owning Result, both
+aggregates per process. Two Williams blocks, 32 fresh launches per cell. The
+original observable-C main does not echo a process token. Check every launch
+against the recorder's consecutive command indices, executable, cell, CPU,
+successful exit and all six raw stdout records; this does not authenticate
+an arbitrary imported log. The separate pure-pair phase retains its tokens.
+Retain every sample. Verify every owning Result, both
 observations and final published buffers after timing. An aggregate must take
 at least 1 ms; all-arm raw spread must be ≤1.20; all eight within-row contrasts
 must cross the existing 5% threshold for a direction. B/A and D/C compare

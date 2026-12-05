@@ -16,15 +16,17 @@ wrapper in their owning DSO and verify every result; their calls are not
 individually instrumented. No debugger, tracing privilege or new emitted
 artifact is required.
 
-The unchanged `measure.h` contains the admitted workload's timer and oracle.
-Only `two_gemm.mdsl`'s host entry adds an optional per-process token envelope
-around its output. New fixture SHA-256:
-`1c61b64e8644446b00f795ef5cf2830432fdb901ccd9444aa5467389e52fb8b8`.
+The original observable-C fixture and measurement main are byte-identical.
+Fixture SHA-256: `858d37621c5912f1dd059b00979f7039309da9447af19d1e6c66e29e43cf6fe1`.
+Review rejected renaming the measurement main: its implicit successful return
+would be undefined in an ordinary non-void function. A regression pins both
+original files. Each fresh AVX2 launch instead checks the recorded command
+index, argv, cell/CPU, exit and raw stdout. No child nonce is claimed.
 The prior pure-pair/measure header digests remain
 `a2d17eb97ffe5f63d121203394d3d5397982984c2ccb8eff3a725ffd839095c5` /
 `67f63138d35132aa602415943f2975a3a5d6a059a44c615d2abb1b53aa90598c`.
 
-Lightweight Python tests: **9/9 passed**, including stale or spliced AVX2
+Lightweight Python tests: **10/10 passed**, including stale or spliced AVX2
 records, launch order/completeness and malformed or unreachable policy setup.
 As an independent parser sanity check, the four retained 387b65c benchmark
 host disassemblies all yielded the expected scalar request, without executing

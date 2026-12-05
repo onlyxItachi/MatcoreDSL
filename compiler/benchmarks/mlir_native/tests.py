@@ -2,8 +2,9 @@
 """Falsify timing interpretation without executing or measuring a compiler."""
 import unittest
 import json
+from pathlib import Path
 from copy import deepcopy
-from run import analyze, avx2_records, shell_request
+from run import analyze, sha, shell_request
 
 
 def rows(a=2_000_000, c=1_800_000):
@@ -14,6 +15,13 @@ def rows(a=2_000_000, c=1_800_000):
 
 
 class AnalysisTests(unittest.TestCase):
+    def test_observable_c_fixture_uses_original_main(self):
+        # measure.h's implicit successful return is defined only for main.
+        # Freeze both original source files; never macro-rename that entry.
+        root = Path(__file__).parent
+        self.assertEqual(sha(root/"two_gemm.mdsl"), "858d37621c5912f1dd059b00979f7039309da9447af19d1e6c66e29e43cf6fe1")
+        self.assertEqual(sha(root/"measure.h"), "67f63138d35132aa602415943f2975a3a5d6a059a44c615d2abb1b53aa90598c")
+
     def test_fusion_protocol(self):
         # Independent enumeration: never derive the test oracle from the
         # runner's launch table or fabricate a completed second block.
@@ -32,31 +40,33 @@ class AnalysisTests(unittest.TestCase):
         def result(rows):
             return analyze(rows, ("A", "B", "C", "D"), fusion=True)
         ratios = result(observed)["comparisons"]
-        # AVX2 wraps each original observable-C process's unmodified six
-        # raw records in a token emitted by that same executable's host main.
+        # Original observable-C main takes only cell/CPU. Validate its actual
+        # captured argv, order, return code and stdout, not a child nonce.
         avx = deepcopy(observed)
+        commands, out = [], Path("/fresh")
         for row in avx:
-            token = row["launch_token"]
+            del row["launch_token"]
             records = [row["warmup"], *row["samples"]]
             for r in records:
                 del r["launch_token"]
-            row["launch_stdout"] = "\n".join(["begin "+token, *(json.dumps(r) for r in records), "end "+token])+"\n"
-            self.assertEqual(avx2_records(row["launch_stdout"], token), records)
-        def score(items):
-            return analyze(items, ("A","B","C","D"), avx2=True)
+            row["command_index"] = len(commands)
+            commands.append({"argv":["taskset","-c","2",str(out/row["label"]),"0","2"],
+                             "returncode":0, "stdout":"\n".join(map(json.dumps, records))+"\n"})
+        def score(items, captures=commands):
+            return analyze(items, ("A","B","C","D"), avx2=True, commands=captures, output=out, cell=0, pinned_cpu=2)
         self.assertEqual(score(avx)["comparisons"], ratios)
-        for fault in ("partial", "wrong-order", "replayed-stdout", "spliced-sample", "no-trailer", "reused-token"):
-            bad = deepcopy(avx)
+        with self.assertRaises(ValueError):
+            analyze(avx, ("A","B","C","D"), avx2=True, commands=commands, output=out, cell=1, pinned_cpu=2)
+        for fault in ("partial", "wrong-order", "replayed-stdout", "spliced-sample", "failed", "wrong-cell", "reused-index"):
+            bad, captures = deepcopy(avx), deepcopy(commands)
             if fault == "partial": bad.pop()
             elif fault == "wrong-order": bad[0], bad[1] = bad[1], bad[0]
-            elif fault == "replayed-stdout": bad[0]["launch_stdout"] = bad[1]["launch_stdout"]
+            elif fault == "replayed-stdout": captures[0]["stdout"] = captures[1]["stdout"]
             elif fault == "spliced-sample": bad[0]["samples"][0]["wall_ns"] += 1
-            elif fault == "no-trailer": bad[0]["launch_stdout"] = "\n".join(bad[0]["launch_stdout"].splitlines()[:-1])
-            else:
-                saved = bad[1]["launch_token"]
-                bad[1]["launch_token"] = bad[0]["launch_token"]
-                bad[1]["launch_stdout"] = bad[1]["launch_stdout"].replace(saved, bad[0]["launch_token"])
-            with self.subTest(fault=fault), self.assertRaises(ValueError): score(bad)
+            elif fault == "failed": captures[0]["returncode"] = 1
+            elif fault == "wrong-cell": captures[0]["argv"][4] = "1"
+            else: bad[1]["command_index"] = bad[0]["command_index"]
+            with self.subTest(fault=fault), self.assertRaises(ValueError): score(bad, captures)
         for comparison in ("C/A", "D/B", "B/A", "D/C"):
             a,b = comparison.split("/")
             self.assertEqual(ratios[comparison]["ratios"], [latencies[a]/latencies[b]] * 8)

@@ -20,13 +20,6 @@ def sha(path):
 WILLIAMS = ("ABDC", "BCAD", "CDBA", "DACB")
 
 
-def avx2_records(stdout, token):
-    lines = stdout.splitlines()
-    if len(lines) != 8 or lines[0] != "begin "+token or lines[-1] != "end "+token:
-        raise ValueError("missing or stale AVX2 launch envelope")
-    return [json.loads(line) for line in lines[1:-1]]
-
-
 def shell_request(assembly, reachable, wide):
     # The pinned baseline shell passes one byte (Options::candidate) in ESI,
     # not a runtime report. Match the actual call and stack slot, not a stray
@@ -50,7 +43,7 @@ def shell_request(assembly, reachable, wide):
     return owners[0]
 
 
-def analyze(rows, labels, *, fusion=False, avx2=False):
+def analyze(rows, labels, *, fusion=False, avx2=False, commands=None, output=None, cell=None, pinned_cpu=None):
     if fusion or avx2:
         expected = [(block, 4*block + group, label) for block in range(2)
                     for group, order in enumerate(WILLIAMS) for label in order]
@@ -60,17 +53,31 @@ def analyze(rows, labels, *, fusion=False, avx2=False):
         calls, cpu = rows[0]["warmup"]["calls"], rows[0]["warmup"]["cpu"]
         if calls not in (256, 8192) or cpu < 0:
             raise ValueError("invalid Williams workload cell")
+        if avx2 and (cell not in (0,1) or cpu != pinned_cpu or calls != (256 if cell else 8192)):
+            raise ValueError("AVX2 process belongs to a different cell or CPU")
         tokens = set()
-        for row in rows:
-            token = row["launch_token"]
+        for offset, row in enumerate(rows):
             records = [row["warmup"], *row["samples"]]
-            if (not re.fullmatch("[0-9a-f]{32}", token) or token in tokens or len(records) != 6 or
-                    (avx2 and avx2_records(row["launch_stdout"], token) != records) or
-                    any((not avx2 and s["launch_token"] != token) or s["sample"] != i or s["warmup"] != (i == 0)
+            if avx2:
+                index = row["command_index"]
+                if (not commands or not output or index != rows[0]["command_index"] + offset or
+                        index < 0 or index >= len(commands)):
+                    raise ValueError("missing or reordered AVX2 process capture")
+                captured = commands[index]
+                argv = ["taskset","-c",str(cpu),str(output/row["label"]),str(cell),str(cpu)]
+                if (captured["argv"] != argv or captured["returncode"] != 0 or
+                        [json.loads(line) for line in captured["stdout"].splitlines()] != records):
+                    raise ValueError("AVX2 samples do not match the actual launch command/stdout")
+            else:
+                token = row["launch_token"]
+                if (not re.fullmatch("[0-9a-f]{32}",token) or token in tokens or
+                        any(s["launch_token"] != token for s in records)):
+                    raise ValueError("stale fusion process token")
+                tokens.add(token)
+            if (len(records) != 6 or any(s["sample"] != i or s["warmup"] != (i == 0)
                         or s["cpu"] != cpu or s["calls"] != calls or s["verified_calls"] != calls or s["wall_ns"] <= 0
                         for i, s in enumerate(records))):
                 raise ValueError("replayed or incomplete Williams process")
-            tokens.add(token)
     if labels == ("C", "E"):
         # The shim protocol has four complete CEEC/ECCE rows, not a partial
         # zip or a vacuous all([]) comparison.
@@ -480,9 +487,9 @@ def main():
                     for label in order:
                         if any(sha(path) != expected for path, expected in snapshots.items()):
                             raise RuntimeError("frozen source/producer/artifact changed")
-                        token = secrets.token_hex(16) if fusion or avx2 else None
+                        token = secrets.token_hex(16) if fusion else None
                         stdout = run(["taskset", "-c", args.cpu, output / label, cell, args.cpu, *([token] if token else [])])
-                        records = avx2_records(stdout, token) if avx2 else [json.loads(line) for line in stdout.splitlines()]
+                        records = [json.loads(line) for line in stdout.splitlines()]
                         calls = 256 if cell else 8192
                         if len(records) != 6 or any(r["sample"] != i or r["warmup"] != (i == 0)
                                 or r["calls"] != calls or r["verified_calls"] != calls
@@ -491,11 +498,12 @@ def main():
                             raise RuntimeError("missing or invalid measured samples")
                         samples = records[1:]
                         rows.append({"label": label, "block": block,
-                            **({"launch_token": token} if token else {}), **({"launch_stdout":stdout} if avx2 else {}),
+                            **({"launch_token": token} if token else {}), **({"command_index":len(report["commands"])-1} if avx2 else {}),
                             "group": block * len(orders) + group, "warmup": records[0],
                             "samples": samples, "ns_per_call": sum(r["wall_ns"] for r in samples)/(5*calls)})
                         save()
-            report["cells"][str(cell)]["analysis"] = analyze(rows, labels, fusion=fusion, avx2=avx2)
+            report["cells"][str(cell)]["analysis"] = analyze(rows, labels, fusion=fusion, avx2=avx2,
+                commands=report["commands"], output=output, cell=cell, pinned_cpu=args.cpu)
         if any(sha(path) != expected for path, expected in snapshots.items()):
             raise RuntimeError("frozen identity changed after measurement")
         if avx2:

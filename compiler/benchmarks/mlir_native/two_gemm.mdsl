@@ -27,16 +27,4 @@ MATCORE_REGION md::Result pipeline(md::Storage A, md::Storage B, md::Storage C,
   return md::complete();
 }
 
-#define main mdslc_benchmark_measure
 #include "measure.h"
-#undef main
-
-int main(int argc, char **argv) {
-  if (argc != 4) return mdslc_benchmark_measure(argc, argv);
-  const std::string mode(argv[3]);
-  if (mode.size()!=32 || mode.find_first_not_of("0123456789abcdef")!=mode.npos) return 1;
-  std::printf("begin %s\n",argv[3]);
-  const int status=mdslc_benchmark_measure(3,argv);
-  if (!status) std::printf("end %s\n",argv[3]);
-  return status;
-}
