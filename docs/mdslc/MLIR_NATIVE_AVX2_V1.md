@@ -52,8 +52,7 @@ are bound in the existing issuer lifecycle. The distinct source manifest is
   Session calls prove requested/actual AVX2 selection, frontiers, one thread and
   value issuance. This is not instrumentation of each public executable.
 - `driver.mlir_native_installed_relocated`: source compilation from a moved SDK,
-  actual initialized library owners, and missing AVX2-kit refusal without
-  disabling independent scalar issuance.
+  actual initialized library owners, and missing AVX2-kit refusal.
 - Existing strict-ISA, runtime, source-authentication, ABI/package and failure
   regressions remain. Hosted direct native sanitizer discovery requires all
   eleven named tests, including the two new AVX2 tests. Discovery is not a pass;
