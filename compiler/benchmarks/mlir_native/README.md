@@ -191,3 +191,48 @@ must cross the existing 5% threshold for a direction. B/A and D/C compare
 forced recipes (both schedule **and** ISA/codegen change); C/A and D/B compare
 pipelines at fixed recipe. No isolated ISA, BLAS parity, dispatch-policy,
 equivalence or other-machine claim. No favorable reruns.
+
+## Private aligned outputs on the already fused pair (fresh comparison)
+
+`--phase private-outputs --old-driver OLD/bin/mdslc-region --new-driver
+NEW/bin/mdslc-region --new-revision FULL_NEW_HEAD --new-driver-sha256
+QUALIFIED_NEW_DRIVER_DIGEST --cpu CPU --output NEW_DIRECTORY` requires two
+clean Release build trees. Do not pass stock paths: both sets are derived from
+the specified drivers. Use `--preflight-only` to issue and inspect without
+running any benchmark process. If authorized to time, use a fresh directory
+and the same pinned producers; no preflight measurement exists to reuse.
+
+All four arms use strict-fused-pair, generated-strict, baseline shims, no tiles.
+A/B are hybrid old/new; C/D are MLIR-native old/new. They compile the same
+absolute `pure_pair.mdsl` and verify the same prefix A and final E, never C.
+Old compiler, stock pair LLVM/object/DSO, Runtime, source and oracle must match
+the 387b65c receipt. Pin the new driver's digest from its separate qualification;
+a matching checkout alone does not attest a binary build. Require matching CMake
+compiler/profile settings and no production compiler-tree changes outside the
+pair issuer implementation/header. This is for these two producers, not a
+general comparison of releases or an installed-package benchmark.
+
+Before timing require: byte-identical Runtime and pair-hole adapter kit;
+exact two new LLVM `noalias` attributes at aligned writable formals 22 and 29
+and no other changed IR bytes; matched stock/source LLVM and **complete object**
+within each producer; same region/control and all five math stages; only the
+declared recipe and its derived identities change. The full source-closure
+and derivation hashes are recorded, not required to coincide across build
+locations. Require identical executable host `.text` old/new within each
+pipeline; a different RUNPATH or SONAME is not a host code change. Check
+actual loader owners and static public-entry-to-adapter-to-local-wrapper
+reachability. Compare linked wrapper instructions (including the raw leaf
+only when reachable from the wrapper); discard alignment NOPs, canonicalize
+symbolic link addresses and local branch destinations by instruction index,
+retain instruction order and data operands. Match stock/private
+instructions within each producer. An unchanged reached body is recorded as
+`NO_MACHINE_CODE_CONTRAST` with no samples, even if an unused leaf changed.
+These are static checks, not dynamic instruction counts or proof of a speedup.
+
+Start both cells from zero new observations; never pool the earlier fusion
+timings. Use exactly the two Williams blocks, fresh tokens, pinning, 5 samples,
+1 ms floor, all-arm raw spread ≤1.20 and all-eight 5% direction rules above.
+B/A and D/C are the new/old producer contrasts within hybrid and native;
+C/A and D/B compare pipelines at fixed producer. Retain higher latency,
+no separation and inconclusive outcomes; no reruns, per-cell tuning, dispatch
+recommendation or claim about other inputs/hardware.

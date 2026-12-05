@@ -36,7 +36,7 @@ def check_pair(exe, stock_llvm=None, stock_object=None):
              "semantic_sha256": "gemm.ll.semantic.mlir", "structured_sha256": "gemm.ll.structured.mlir",
              "transform_sha256": "gemm.ll.transform.mlir", "scheduled_sha256": "gemm.ll.scheduled.mlir",
              "bufferized_sha256": "gemm.ll.bufferized.mlir", "llvm_sha256": "gemm.ll",
-             "object_sha256": "gemm.o", "dso_sha256": soname}
+             "issuer_manifest_sha256": "gemm.ll.manifest", "object_sha256": "gemm.o", "dso_sha256": soname}
     for key, name in files.items():
         native.require(native.sha(bundle / name) == record[key], "changed pair artifact " + key)
     graph = (bundle / "region.executable.mlir").read_text()
@@ -58,6 +58,12 @@ def check_pair(exe, stock_llvm=None, stock_object=None):
                    "transform.structured.tile_using_for" in transform, "upstream fusion recipe missing")
     math = (bundle / "gemm.ll").read_text()
     native.require(not re.search(r"\b(?:fast|reassoc|contract|llvm\.fma)\b", math), "relaxed pair arithmetic")
+    issuer = native.fields(bundle / "gemm.ll.manifest")
+    leaf = re.search(r"^define void @" + LEAF + r"\(([^)]*)\)", math, re.M)
+    native.require(issuer.get("llvm_private_data_recipe") == "aligned_E22_workspace29_noalias_v1" and
+                   leaf and [arg for arg in leaf[1].split(", ") if "noalias" in arg] ==
+                   ["ptr noalias %22", "ptr noalias %29"] and math.count("noalias") == 2,
+                   "private disjointness fact not confined to issued E and workspace data")
     if stock_llvm:
         native.require((bundle / "gemm.ll").read_bytes() == stock_llvm.read_bytes(), "pair LLVM differs from stock")
     def text(path):
