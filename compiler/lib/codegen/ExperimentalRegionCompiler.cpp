@@ -134,6 +134,10 @@ static ExperimentalLLVMCompilationResult compileRegion(
     return result;
   }
   const auto *native = inputs.source_pattern_binding ? inputs.source_pattern_binding->nativeRegion().get() : nullptr;
+  if (inputs.optimize_native_shims && !native) {
+    result.error = "native shim optimization requires the source-issued MLIR-native pipeline";
+    return result;
+  }
   auto emitted = emitExperimentalRegion(evidence, policy, optimization, native);
   if (!emitted) { result.error = emitted.error; return result; }
   auto original = frontend::detail::ClosedRegionCompilationAccess::host(evidence);
@@ -217,6 +221,37 @@ static ExperimentalLLVMCompilationResult compileRegion(
     return result;
   }
   if (native) {
+    if (inputs.optimize_native_shims) {
+      // Clang deliberately emitted both frozen translation units without
+      // passes. Permit the ordinary final LLVM optimizer to optimize only
+      // these compiler-issued bridge definitions in the isolated helper TU.
+      // In particular, never strip attributes from user/host definitions or
+      // change the frontend argv (which would change __OPTIMIZE__ semantics).
+      for (const auto *name : {"__mdsl_native_read_v1", "__mdsl_native_gemm_v1",
+           "__mdsl_native_publish_v1", "__mdsl_native_observe_v1",
+           "__mdsl_native_complete_v1", "__mdsl_native_rows_v1", "__mdsl_native_columns_v1",
+           "_ZNK7matcore5mdslc7runtime14closed_host_v16StatuscvbEv"}) {
+        auto *function = implementation->getFunction(name);
+        if (!function || function->isDeclaration()) {
+          result.error = "compiler-owned native shim definition is missing: " + std::string(name);
+          return result;
+        }
+        function->removeFnAttr(llvm::Attribute::OptimizeNone);
+        function->removeFnAttr(llvm::Attribute::NoInline);
+      }
+      if (auto *function = implementation->getFunction("__mdsl_native_read_forwarded_v1")) {
+        if (function->isDeclaration()) {
+          result.error = "compiler-owned forwarding shim definition is missing";
+          return result;
+        }
+        function->removeFnAttr(llvm::Attribute::OptimizeNone);
+        function->removeFnAttr(llvm::Attribute::NoInline);
+      }
+      // Inspection provenance is covered by the existing final-LLVM pairing;
+      // it is not an import certificate or part of the unchanged math DSO.
+      implementation->getOrInsertNamedMetadata("mdsl.native_shims")->addOperand(
+          llvm::MDNode::get(context, llvm::MDString::get(context, "optimized-v1")));
+    }
     auto control = llvm::parseAssemblyString(native->controlLLVM(), diagnostic, context);
     if (!control || control->getTargetTriple() != implementation->getTargetTriple() ||
         !implementation->getTargetTriple().isX86() || !implementation->getTargetTriple().isArch64Bit() ||

@@ -101,17 +101,20 @@ def needed(path):
     return re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", cmd(["readelf", "-d", path]))
 
 
-def manifest_and_code(exe, region, stock_llvm, stock_object, sanitized, *, optimization="none", guards=9):
+def manifest_and_code(exe, region, stock_llvm, stock_object, sanitized, *, optimization="none", guards=9,
+                      schedule="scalar-mnk"):
     bundle = Path(str(exe) + ".mdslc-private")
     record = fields(bundle / "source-pattern.manifest")
-    require(record["schema"] == "matcore-source-mlir-native-region-v1" and
+    schema = "matcore-source-mlir-native-region-v1" if schedule == "scalar-mnk" else "matcore-source-mlir-native-output-schedule-v1"
+    domain = b"matcore-source-mlir-native-region-binding-v1" if schedule == "scalar-mnk" else b"matcore-source-mlir-native-output-schedule-binding-v1"
+    require(record["schema"] == schema and
             record["compiler_pipeline"] == "mlir-native-v1" and record["candidate"] == "generated-strict" and
             record["optimization"] == optimization and record["target"] == "x86_64-pc-linux-gnu" and
             bytes.fromhex(record["region_name_hex"]).decode() == region and
             record["manifest_authority"] == "inspection_only_never_imported", "wrong B1 manifest identity")
     raw = (bundle / "source-pattern.manifest").read_text()
     prefix, marker, _ = raw.partition("\nbinding_sha256=")
-    parts = (b"matcore-source-mlir-native-region-binding-v1", (prefix + "\n").encode())
+    parts = (domain, (prefix + "\n").encode())
     binding = hashlib.sha256(b"".join(str(len(p)).encode() + b":" + p for p in parts)).hexdigest()
     soname = "libmdslc-pattern-" + binding + ".so"
     require(marker and record["binding_sha256"] == binding and record["candidate_soname"] == soname,
@@ -140,7 +143,7 @@ def manifest_and_code(exe, region, stock_llvm, stock_object, sanitized, *, optim
     require(re.search(r"\bfmul float\b", math) and re.search(r"\bfadd float\b", math) and
             not re.search(r"\b(?:fast|reassoc|contract|llvm\.fma)\b", math), "wrong strict LLVM arithmetic")
     leaf_manifest = fields(bundle / "gemm.ll.manifest")
-    require(leaf_manifest["schedule"] == "scalar-mnk", "wrong issued leaf recipe")
+    require(leaf_manifest["schedule"] == schedule, "wrong issued leaf recipe")
     require(leaf_manifest["address_sanitizer"] == ("function_attributes" if sanitized else "off") and
             record["address_sanitizer"] == ("function_attributes_and_object" if sanitized else "off"),
             "source-instance or leaf instrumentation recipe differs from the producer")
@@ -335,7 +338,7 @@ def main():
             ([], "requires exactly one --candidate generated-strict"),
             (["--candidate", "automatic"], "requires explicit --candidate generated-strict"),
             (["--candidate", "generated-strict", "-c"], "unavailable with -c"),
-            (["--candidate", "generated-strict", "--gemm-output-tiles", "4,8"], "cannot be combined"),
+            (["--candidate", "generated-strict", "--gemm-output-tiles", "0,8"], "canonical decimal"),
             (["--candidate", "generated-strict", "--optimization", "strict-fused-pair"], "incompatible")]):
         exe = scratch / f"refused-{i}"
         cmd([driver, source, "--region", "pipeline", "--pipeline", "mlir-native", *flags, "-o", exe], refuse=error)

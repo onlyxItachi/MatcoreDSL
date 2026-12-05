@@ -16,6 +16,8 @@ struct Invocation {
   bool optimization_seen = false;
   bool pipeline_seen = false;
   bool mlir_native = false;
+  bool native_shims_seen = false;
+  bool optimize_native_shims = false;
   unsigned candidate_count = 0;
   std::optional<OutputTileRequest> output_tiles;
 };
@@ -37,6 +39,14 @@ Invocation parse(int argc, char **argv) {
       if (pipeline != "hybrid" && pipeline != "mlir-native")
         reject("unknown compiler pipeline; expected hybrid or mlir-native");
       args.mlir_native = pipeline == "mlir-native";
+    }
+    else if (argument == "--native-shims") {
+      if (args.native_shims_seen) reject("duplicate --native-shims");
+      args.native_shims_seen = true;
+      const auto profile = value();
+      if (profile != "baseline" && profile != "optimized")
+        reject("unknown native shim profile; expected baseline or optimized");
+      args.optimize_native_shims = profile == "optimized";
     }
     else if (argument == "--candidate") {
       ++args.candidate_count;
@@ -64,12 +74,15 @@ Invocation parse(int argc, char **argv) {
   }
   if (args.source.empty() || args.output.empty() || args.region.empty())
     reject(std::string("usage: mdslc-region source.mdsl --region qualified_name [-c] [--pipeline hybrid|mlir-native] [--candidate ") + candidatePolicyUsage() + "] [--optimization " + optimizationUsage() + "] [--gemm-output-tiles M,N | --gemm-output-tiles-peel-n M,N] -o NEW_OUTPUT [-- bounded C++ include/macro options]");
+  if (args.native_shims_seen && !args.mlir_native)
+    reject("--native-shims requires --pipeline mlir-native");
   if (args.mlir_native) {
-    if (args.output_tiles) reject("MLIR-native pipeline cannot be combined with source-time output tiles");
     if (args.candidate_count != 1)
       reject("--pipeline mlir-native requires exactly one --candidate generated-strict");
     validateSourcePatternInvocation(args.policy, args.optimization, args.compile_only,
-        SourcePatternRealizationV1::MlirNativeScalar);
+        args.output_tiles ? args.output_tiles->realization : SourcePatternRealizationV1::ScalarMNK,
+        codegen::ExperimentalCompilerPipeline::MlirNative);
+    if (args.output_tiles) args.output_tiles->pipeline = codegen::ExperimentalCompilerPipeline::MlirNative;
   }
   if (args.output_tiles) {
     const std::string option = args.output_tiles->realization == SourcePatternRealizationV1::OutputTiledMKN ?
@@ -111,11 +124,13 @@ int run(int argc, char **argv) {
   if (args.output_tiles || args.mlir_native)
     source_pattern.emplace(SourcePatternInstance::issue(installation, *bundle,
         *admitted.evidence, args.region, args.policy, args.optimization,
-        args.output_tiles.value_or(OutputTileRequest{0, 0, SourcePatternRealizationV1::MlirNativeScalar})));
+        args.output_tiles.value_or(OutputTileRequest{0, 0, SourcePatternRealizationV1::ScalarMNK,
+          codegen::ExperimentalCompilerPipeline::MlirNative})));
+  auto compiler_inputs = source_pattern ? source_pattern->compilerInputs(staging.path / "helper", *admitted.evidence)
+                                       : installation.compilerInputs(staging.path / "helper");
+  compiler_inputs.optimize_native_shims = args.optimize_native_shims;
   auto compilation = codegen::compileExperimentalRegionToLLVM(*admitted.evidence,
-      source_pattern ? source_pattern->compilerInputs(staging.path / "helper", *admitted.evidence)
-                     : installation.compilerInputs(staging.path / "helper"),
-      args.policy, args.optimization);
+      compiler_inputs, args.policy, args.optimization);
   if (!compilation) reject(compilation.error);
   auto unchanged = [&] {
     std::string error;

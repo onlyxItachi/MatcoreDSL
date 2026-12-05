@@ -16,6 +16,13 @@ def sha(path):
 
 
 def analyze(rows, labels):
+    if labels == ("C", "E"):
+        # The shim protocol has four complete CEEC/ECCE rows, not a partial
+        # zip or a vacuous all([]) comparison.
+        if len(rows) != 16 or {r["group"] for r in rows} != set(range(4)) or any(
+                sum(r["group"] == group and r["label"] == label for r in rows) != 2
+                for group in range(4) for label in labels):
+            raise ValueError("incomplete shim comparison")
     by_label = {label: [r["ns_per_call"] for r in rows if r["label"] == label]
                 for label in labels}
     raw = {label: [s["wall_ns"]/s["calls"] for r in rows if r["label"] == label
@@ -23,7 +30,7 @@ def analyze(rows, labels):
     stable = all(values and max(values) / min(values) <= 1.20 for values in raw.values())
     floor = all(s["wall_ns"] >= 1_000_000 for r in rows for s in r["samples"])
     ratios = {}
-    for numerator, denominator in (("C", "A"), ("D", "B"), ("B", "A"), ("D", "C")):
+    for numerator, denominator in (("C", "A"), ("D", "B"), ("B", "A"), ("D", "C"), ("E", "C")):
         if numerator not in labels or denominator not in labels:
             continue
         pairs = []
@@ -43,7 +50,7 @@ def analyze(rows, labels):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--driver", type=Path, required=True)
-    p.add_argument("--phase", choices=("baseline", "factorial"), default="baseline")
+    p.add_argument("--phase", choices=("baseline", "factorial", "shims"), default="baseline")
     p.add_argument("--stock-llvm", type=Path, required=True)
     p.add_argument("--stock-object", type=Path, required=True)
     p.add_argument("--output", type=Path)
@@ -94,7 +101,8 @@ def main():
         if report["repository_status"]:
             raise RuntimeError("performance receipt requires a clean committed source checkout")
         report["cpu_information"] = json.loads(run(["lscpu", "--json"]))
-        labels = ("A", "B", "C") if args.phase == "baseline" else ("A", "B", "C", "D")
+        labels = (("C", "E") if args.phase == "shims" else
+                  ("A", "B", "C") if args.phase == "baseline" else ("A", "B", "C", "D"))
         snapshots = {str(driver): report["driver_sha256"], str(source): report["source_sha256"],
                      str(stock_llvm): sha(stock_llvm), str(stock_object): sha(stock_object),
                      str(source.with_name("README.md")): report["protocol_sha256"],
@@ -109,11 +117,13 @@ def main():
         stock_instructions = instructions(stock_object)
         for label in labels:
             pipeline = "hybrid" if label in "AB" else "mlir-native"
-            optimization = "none" if label in "AC" else "publication-read-forwarding"
+            optimization = "publication-read-forwarding" if label in "BD" else "none"
+            shim_flags = ["--native-shims", "optimized"] if label == "E" else []
             exe = output / label
             run([driver, source, "--region", "pipeline", "--pipeline", pipeline,
-                 "--candidate", "generated-strict", "--optimization", optimization, "-o", exe])
+                 "--candidate", "generated-strict", "--optimization", optimization, *shim_flags, "-o", exe])
             product = {"pipeline": pipeline, "optimization": optimization,
+                       "native_shims": "optimized" if label == "E" else "baseline",
                        "executable_sha256": sha(exe), "needed": run(["readelf", "-d", exe])}
             instructions_exe = run(["objdump", "-d", "-C", "--no-show-raw-insn", exe])
             forwarded_calls = len(re.findall(r"\b(?:callq?|jmpq?)\s+[0-9a-f]+ <[^>]*SessionAbiV2::readForwarded\(", instructions_exe))
@@ -169,11 +179,28 @@ def main():
             elif needed.count(stock_name) != 1 or any(n.startswith("libmdslc-pattern-") for n in needed):
                 raise RuntimeError("hybrid control did not retain exactly the stock candidate")
             report["products"][label] = product
+        if args.phase == "shims":
+            c, e = (report["products"][label] for label in labels)
+            if c["bundle_sha256"] != e["bundle_sha256"]:
+                raise RuntimeError("shim comparison changed mathematical/control/artifact issuance")
+            # RUNPATH differences already distinguish executable hashes. Check
+            # the actual mechanism in the read bridge, not a hash difference.
+            for label in labels:
+                assembly = run(["objdump", "-d", "--no-show-raw-insn", output / label])
+                body = re.search(r"^[0-9a-f]+ <__mdsl_native_read_v1>:\n(.*?)(?=\n\n)", assembly, re.M | re.S)
+                if not body or "SessionAbiV24readE" not in body[1]:
+                    raise RuntimeError("missing actual checked read bridge")
+                status_call = "StatuscvbEv" in body[1]
+                memcpy_call = "memcpy@plt" in body[1]
+                if (status_call, memcpy_call) != ((True, True) if label == "C" else (False, False)):
+                    raise RuntimeError("shim mechanism did not change as preregistered")
+                report["products"][label]["read_bridge"] = body[1]
         report["frozen_files"] = snapshots
         for cell in (0, 1):
             rows = []
             report["cells"][str(cell)] = {"processes": rows}
-            orders = (("A", "C", "C", "A"), ("C", "A", "A", "C"),
+            orders = (("C", "E", "E", "C"), ("E", "C", "C", "E")) if args.phase == "shims" else (
+                     ("A", "C", "C", "A"), ("C", "A", "A", "C"),
                       ("A", "B", "B", "A"), ("B", "A", "A", "B")) if args.phase == "baseline" else (
                 ("A", "B", "D", "C"), ("B", "C", "A", "D"),
                 ("C", "D", "B", "A"), ("D", "A", "C", "B"))

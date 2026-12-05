@@ -12,6 +12,16 @@ def rows(a=2_000_000, c=1_800_000):
 
 
 class AnalysisTests(unittest.TestCase):
+    def test_shim_protocol_completeness(self):
+        observed = [{**r, "label": "E" if r["label"] == "C" else "C"}
+                    for r in rows() for _ in range(2)]
+        r = analyze(observed, ("C", "E"))
+        self.assertEqual(len(r["comparisons"]["E/C"]["ratios"]), 8)
+        self.assertEqual(r["comparisons"]["E/C"]["verdict"], "lower_latency_within_protocol")
+        for partial in ([], observed[:-1], [r for r in observed if r["label"] == "C"]):
+            with self.assertRaises(ValueError):
+                analyze(partial, ("C", "E"))
+
     def test_consistent_lower_latency(self):
         r = analyze(rows(), ("A", "C"))
         self.assertTrue(r["stability_pass"])
