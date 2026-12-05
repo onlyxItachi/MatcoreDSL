@@ -134,6 +134,10 @@ Exports exportSet(const ElfObject &elf) {
 std::set<std::string> leafSymbols(SourcePatternRealizationV1 realization) {
   if (realization == SourcePatternRealizationV1::StrictFusedPair)
     return {candidate::kStrictFusedGemmSymbolV1, candidate::kStrictFusedGemmCInterfaceV1};
+  if (realization == SourcePatternRealizationV1::StrictAvx2) {
+    const std::string symbol = candidate::strictCpuLeafSymbolV1(candidate::StrictCpuIsaV1::AVX2);
+    return {symbol, "_mlir_ciface_" + symbol};
+  }
   return {candidate::kStrictGemmSymbolV1, candidate::kStrictGemmCInterfaceV1};
 }
 
@@ -299,14 +303,24 @@ const char *sourcePatternOption(SourcePatternRealizationV1 realization) {
   case SourcePatternRealizationV1::OutputTiledPeelNMKN: return "--gemm-output-tiles-peel-n";
   case SourcePatternRealizationV1::ScalarMNK: return "--pipeline mlir-native";
   case SourcePatternRealizationV1::StrictFusedPair: return "--pipeline mlir-native --optimization strict-fused-pair";
+  case SourcePatternRealizationV1::StrictAvx2: return "--pipeline mlir-native --candidate generated-strict-avx2";
   }
   reject("unknown source-pattern realization");
+}
+Artifact captureKit(const Installation &install, SourcePatternRealizationV1 realization) {
+  const bool pair = realization == SourcePatternRealizationV1::StrictFusedPair;
+  const bool avx2 = realization == SourcePatternRealizationV1::StrictAvx2;
+  const auto path = install.installed.build_tree ? fs::path(
+      avx2 ? REGION_BUILD_AVX2_KIT : pair ? REGION_BUILD_PAIR_KIT : REGION_BUILD_RELINK_KIT) :
+      install.installed.candidates.parent_path() /
+      (avx2 ? REGION_AVX2_KIT_FILENAME : pair ? REGION_PAIR_KIT_FILENAME : REGION_RELINK_KIT_FILENAME);
+  return Artifact::capture(path, avx2 ? REGION_AVX2_KIT_SHA : pair ? REGION_PAIR_KIT_SHA : REGION_RELINK_KIT_SHA);
 }
 } // namespace
 
 OutputTileRequest parseOutputTileRequest(const std::string &text,
     SourcePatternRealizationV1 realization) {
-  if (realization == SourcePatternRealizationV1::ScalarMNK || realization == SourcePatternRealizationV1::StrictFusedPair)
+  if (realization != SourcePatternRealizationV1::OutputTiledMKN && realization != SourcePatternRealizationV1::OutputTiledPeelNMKN)
     reject("scalar schedule does not accept a tile request");
   const std::string option = sourcePatternOption(realization);
   OutputTileRequest result;
@@ -331,12 +345,16 @@ void validateSourcePatternInvocation(codegen::ClosedCpuPolicy policy,
   const std::string option = sourcePatternOption(realization);
   const bool native = pipeline == codegen::ExperimentalCompilerPipeline::MlirNative;
   const bool pair = realization == SourcePatternRealizationV1::StrictFusedPair;
+  const bool avx2 = realization == SourcePatternRealizationV1::StrictAvx2;
+  if (avx2 && (!native || policy != codegen::ClosedCpuPolicy::GeneratedStrictAvx2 ||
+               optimization != codegen::ClosedHostOptimization::None))
+    reject("MLIR-native forced AVX2 requires its exact candidate and optimization none");
   if (pair && (!native || optimization != codegen::ClosedHostOptimization::StrictFusedPair))
     reject("source pair requires MLIR-native and the source-bound strict-fused-pair optimization");
   if (!native && (pipeline != codegen::ExperimentalCompilerPipeline::Hybrid ||
                   realization == SourcePatternRealizationV1::ScalarMNK))
     reject("invalid compiler pipeline for source-issued schedule");
-  if (policy != codegen::ClosedCpuPolicy::GeneratedStrict)
+  if (!avx2 && policy != codegen::ClosedCpuPolicy::GeneratedStrict)
     reject(option + " requires explicit --candidate generated-strict");
   if (compile_only) reject(option + " is unavailable with -c; its private DSO requires complete executable linking");
   if (!pair && optimization != codegen::ClosedHostOptimization::None &&
@@ -418,11 +436,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     const SourcePatternTestHooks &hooks)
     : installation_(&installation), bundle_(&bundle),
       host_(frontend::detail::ClosedRegionCompilationAccess::host(evidence)),
-      kit_(Artifact::capture(installation.installed.build_tree ? fs::path(
-          tiles.realization == SourcePatternRealizationV1::StrictFusedPair ? REGION_BUILD_PAIR_KIT : REGION_BUILD_RELINK_KIT) :
-          installation.installed.candidates.parent_path() /
-          (tiles.realization == SourcePatternRealizationV1::StrictFusedPair ? REGION_PAIR_KIT_FILENAME : REGION_RELINK_KIT_FILENAME),
-          tiles.realization == SourcePatternRealizationV1::StrictFusedPair ? REGION_PAIR_KIT_SHA : REGION_RELINK_KIT_SHA)),
+      kit_(captureKit(installation, tiles.realization)),
       exports_(Artifact::capture(installation.installed.build_tree ? fs::path(REGION_BUILD_EXPORTS) :
           installation.installed.candidates.parent_path() / REGION_EXPORTS_FILENAME, REGION_EXPORTS_SHA)) {
   validateSourcePatternInvocation(policy, optimization, false, tiles.realization, tiles.pipeline);
@@ -435,13 +449,15 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   const bool peel_n = tiles.realization == SourcePatternRealizationV1::OutputTiledPeelNMKN;
   const bool scalar = tiles.realization == SourcePatternRealizationV1::ScalarMNK;
   const bool pair = tiles.realization == SourcePatternRealizationV1::StrictFusedPair;
+  const bool avx2 = tiles.realization == SourcePatternRealizationV1::StrictAvx2;
   const bool native = tiles.pipeline == codegen::ExperimentalCompilerPipeline::MlirNative;
-  const auto schedule = (scalar || pair) ? candidate::StrictGemmScheduleV1::ScalarMNK :
+  const auto schedule = avx2 ? candidate::StrictGemmScheduleV1::RowContiguousMKN :
+      (scalar || pair) ? candidate::StrictGemmScheduleV1::ScalarMNK :
       peel_n ? candidate::StrictGemmScheduleV1::OutputTiledPeelNMKN : candidate::StrictGemmScheduleV1::OutputTiledMKN;
   if (native) {
     std::string error;
     mlir_native_ = codegen::MlirNativeRegion::issue(evidence, optimization,
-        bool(REGION_SANITIZED), error, schedule, {tiles.m, tiles.n});
+        bool(REGION_SANITIZED), error, schedule, {tiles.m, tiles.n}, policy);
     if (!mlir_native_) reject(error);
   }
   auto artifact = native ? mlir_native_->leaf() :
@@ -453,6 +469,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
                 issued.scheduled_ir, issued.transform_ir, issued.manifest, issued.error};
   }
   if (!artifact) reject(artifact.error);
+  if (avx2 && digest(artifact.llvm_ir) != REGION_AVX2_IR_SHA)
+    reject("issued AVX2 LLVM differs from the target-qualified strict recipe");
   std::vector<std::pair<std::string, std::string>> stages{
       {"gemm.ll", artifact.llvm_ir}, {"gemm.ll.manifest", artifact.manifest},
       {"gemm.ll.semantic.mlir", artifact.semantic_ir}, {"gemm.ll.structured.mlir", artifact.structured_ir},
@@ -478,17 +496,23 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
       "-c", "-x", "ir", (bundle.path() / "gemm.ll").string(), "-O2", "-fPIC", "-ffp-contract=off",
       "--target=" + std::string(candidate::cpuTargetTripleV1(target)), "-o", object_path.string()};
   if (pair) process.argv.push_back("-march=x86-64");
+  // AVX2 already links into the stock DSO without a PIC override. Use that
+  // exact object recipe, including ASan flags, then require the qualified bytes.
+  if (avx2) process.argv = {REGION_CLANG, "--no-default-config", "-resource-dir=" REGION_RESOURCE_DIR,
+      "-c", "-x", "ir", (bundle.path() / "gemm.ll").string(), "-O3", "-ffp-contract=off", "-o", object_path.string()};
   if (REGION_SANITIZED) {
     if (pair) process.argv.insert(process.argv.end(), {"-O1", "-g"});
+    if (avx2) process.argv.push_back("-g");
     process.argv.push_back("-fsanitize=address");
   }
   runCompiler(process, "leaf compilation");
-  issued_.push_back(Artifact::capture(object_path));
+  issued_.push_back(avx2 ? Artifact::capture(object_path, REGION_AVX2_OBJECT_SHA) : Artifact::capture(object_path));
   verifyLeafObject(issued_.back(), bool(REGION_SANITIZED), tiles.realization);
   if (hooks.after_object) hooks.after_object(bundle.path());
   unchanged();
 
-  std::string manifest = pair ?
+  std::string manifest = avx2 ?
+      "schema=matcore-source-mlir-native-strict-avx2-v1\nsource_authority=authenticated_in_process_source_closure\n" : pair ?
       "schema=matcore-source-mlir-native-fused-pair-v1\nsource_authority=authenticated_in_process_source_closure\n" : native && !scalar ?
       "schema=matcore-source-mlir-native-output-schedule-v1\nsource_authority=authenticated_in_process_source_closure\n" : native ?
       "schema=matcore-source-mlir-native-region-v1\nsource_authority=authenticated_in_process_source_closure\n" : peel_n ?
@@ -497,17 +521,18 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   auto add = [&](const std::string &key, const std::string &value) { manifest += key + "=" + value + "\n"; };
   add("source_context_sha256", host_->identity());
   add("region_name_hex", llvm::toHex(llvm::arrayRefFromStringRef(region), true));
-  add("candidate", "generated-strict");
+  add("candidate", avx2 ? "generated-strict-avx2" : "generated-strict");
   if (native) {
     add("compiler_pipeline", "mlir-native-v1");
     add("region_derivation_sha256", mlir_native_->identity());
     add("region_structured_sha256", digest(mlir_native_->structuredRegion()));
     add("region_control_llvm_sha256", digest(mlir_native_->controlLLVM()));
   }
-  if (pair) add("realization", "strict-fused-pair-row-panel-4");
+  if (avx2) add("realization", "strict-avx2-row-contiguous-mkn");
+  else if (pair) add("realization", "strict-fused-pair-row-panel-4");
   else if (peel_n || (native && !scalar)) add("realization", peel_n ? "output-tiled-peel-n-mkn" : "output-tiled-mkn");
   add("optimization", codegen::closedHostOptimizationName(optimization));
-  add("pattern_parameters", pair ? "none;serial-row-panel-4" : scalar ? "none;scalar-mnk" :
+  add("pattern_parameters", avx2 ? "none;row-contiguous-mkn" : pair ? "none;serial-row-panel-4" : scalar ? "none;scalar-mnk" :
       "M:" + std::to_string(tiles.m) + ",N:" + std::to_string(tiles.n) + ",K:untiled");
   add("toolchain", "21.1.8"); add("target", candidate::cpuTargetTripleV1(target));
   add("address_sanitizer", REGION_SANITIZED ? "function_attributes_and_object" : "off");
@@ -526,7 +551,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   add("transform_sha256", digest(artifact.transform_ir)); add("scheduled_sha256", digest(artifact.scheduled_ir));
   add("llvm_sha256", digest(artifact.llvm_ir)); add("object_sha256", issued_.back().sha);
   std::string binding;
-  boundField(binding, pair ? "matcore-source-mlir-native-fused-pair-binding-v1" :
+  boundField(binding, avx2 ? "matcore-source-mlir-native-strict-avx2-binding-v1" :
+                     pair ? "matcore-source-mlir-native-fused-pair-binding-v1" :
                      native && !scalar ? "matcore-source-mlir-native-output-schedule-binding-v1" :
                      native ? "matcore-source-mlir-native-region-binding-v1" :
                      peel_n ? "matcore-source-output-peel-n-binding-v1" :
@@ -591,7 +617,7 @@ codegen::ExperimentalCompilerInputs SourcePatternInstance::compilerInputs(const 
   if (mlir_native_) inputs.pipeline = codegen::ExperimentalCompilerPipeline::MlirNative;
   std::string error;
   if (!compilation_binding_ || !compilation_binding_->matches(evidence, inputs,
-          codegen::ClosedCpuPolicy::GeneratedStrict,
+          compilation_binding_->policy_,
           // The immutable binding independently rejects a later compiler call
           // with another optimization. Here it checks the actual source seal.
           compilation_binding_->optimization_, error))
