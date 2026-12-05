@@ -1,4 +1,5 @@
 #include "ClosedRegionAdmissionInternal.h"
+#include "ClosedHostInspection.h"
 #include "MatcoreCpuRuntimeLowering.h"
 #include "host_adversarial_sources.h"
 #include "../../lib/support/platform_support.h"
@@ -78,6 +79,22 @@ int main(int argc, char **argv) {
   if (argc != 3) return 2;
   const std::string clang = argv[1], resource = argv[2];
   try {
+    // At this internal boundary the Clang driver can diagnose before it
+    // begins processing any source. Do not invent coordinates in that case.
+    {
+      auto filesystem = llvm::makeIntrusiveRefCnt<llvm::vfs::InMemoryFileSystem>();
+      filesystem->setCurrentWorkingDirectory("/");
+      bool visited = false;
+      std::string identity, error;
+      const bool accepted = fe::detail::inspectClosedHost(
+          {clang, "--no-default-config", "-x", "c++", "-fsyntax-only"}, "/", filesystem,
+          "", "/not-an-input.cpp",
+          [&](auto &&...) { visited = true; return true; }, identity, error);
+      check(!accepted && !visited &&
+            error.find("validation failed: error: no input files") != std::string::npos &&
+            error.find("/not-an-input.cpp") == std::string::npos,
+            "locationless driver error keeps its severity: " + error);
+    }
     for (const auto &item : matcore::mdslc::test::closedRegionHostSources()) {
       Fixture fixture(clang, resource, item.source);
       for (const auto &[name, bytes] : item.headers) write(fixture.path() / name, bytes);

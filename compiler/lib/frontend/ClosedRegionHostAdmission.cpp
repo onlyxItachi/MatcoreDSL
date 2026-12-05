@@ -1,10 +1,10 @@
 #include "ClosedRegionAdmissionInternal.h"
+#include "ClosedClangDiagnostics.h"
 #include "ClosedHostInspection.h"
 
 #include <clang/AST/ASTConsumer.h>
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Decl.h>
-#include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/FileManager.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Basic/Version.h>
@@ -15,7 +15,6 @@
 #include <clang/Lex/Preprocessor.h>
 #include <clang/Lex/MacroInfo.h>
 #include <clang/Tooling/Tooling.h>
-#include <llvm/ADT/SmallString.h>
 #include <cstdint>
 #include <map>
 
@@ -36,22 +35,6 @@ struct ParseState {
   std::optional<ExperimentalRegionHeaders> public_headers;
   ClosedRegionEntryBinding entry;
   detail::ClosedHostInspector inspector;
-};
-
-class Diagnostics final : public clang::DiagnosticConsumer {
-public:
-  bool failed = false;
-  std::string text;
-  void HandleDiagnostic(clang::DiagnosticsEngine::Level level,
-                        const clang::Diagnostic &diagnostic) override {
-    clang::DiagnosticConsumer::HandleDiagnostic(level, diagnostic);
-    if (level < clang::DiagnosticsEngine::Error) return;
-    failed = true;
-    llvm::SmallString<128> message;
-    diagnostic.FormatDiagnostic(message);
-    if (!text.empty()) text += "\n";
-    text += message.str();
-  }
 };
 
 // Clang owns preprocessing. These observations only fence the source ranges
@@ -266,14 +249,14 @@ bool parse(const std::vector<std::string> &arguments,
   // authenticated full driver arguments. FileManager and all driver lookups
   // share the recording/replay filesystem, including failed queries.
   auto files = llvm::makeIntrusiveRefCnt<clang::FileManager>(file_options, filesystem);
-  Diagnostics diagnostics;
+  detail::ClosedClangDiagnostics diagnostics;
   clang::tooling::ToolInvocation invocation(
       arguments, std::make_unique<Action>(state), files.get());
   invocation.setDiagnosticConsumer(&diagnostics);
   const bool ran = invocation.run();
-  syntax_valid = ran && state.visited && !diagnostics.failed;
+  syntax_valid = ran && state.visited && !diagnostics.failed();
   if (!syntax_valid) {
-    state.error = "closed host Clang syntax/type validation failed: " + diagnostics.text;
+    state.error = "closed host Clang syntax/type validation failed: " + diagnostics.text();
     return false;
   }
   return state.admitted;

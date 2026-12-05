@@ -148,3 +148,57 @@ in the same isolated worktree, preserving the remote B1 PR #140 head `b957499`
 for independent review/integration. No ref/history was rewritten; the earlier
 local feature ref is ahead of its remote and must not be mistaken for #140's
 submitted head. The optimization will receive a dependent review checkpoint.
+
+## Completed pre-reconciliation qualification and canonical repair integration
+
+The final clean forwarding producer `92ff94dc425885e3fc825455f727bc03a871adba`
+passed the complete local Release suite: **361/361, no skips**, 1457.08 s.
+`build-release/test-final-all.log` SHA-256:
+`f537db3c1db50c385a1ab54cee735aec47a7a02e1dfaae7e6c6adbf785fa4cf7`.
+This includes the additional two-forwarded-read `C*C` case and all four actual
+pipeline/optimization controls. It does not qualify subsequently merged source.
+
+Independent raw-log review confirmed the native four-test sanitizer gate on
+both push and PR checkouts: B1 `b957499` jobs `145683361612` / `145683374789`,
+forwarding `92ff94d` jobs `145689609780` / `145689778932`. Each passed the old
+row scopes 236/1/2/44/4 first, rebuilt scalar, and passed proposal, injected
+faults, source execution and relocated-install tests without skips. PR merge
+checkouts had the identical complete trees of their respective heads. Successful
+hosted tests enforce allocation/forwarding assertions; the directly printed
+19/2 versus 17/0 counts are separately retained in the local test log.
+
+The #136 exact-head replay completed successfully: native `47523012673` (nine
+jobs), Windows `47523012729`, hygiene `47523012632`. Independent review read all
+eleven actual checkouts as `dfd2773`. Row job `145683293683` passed 357/357 with
+zero skips and production build/install qualification. Scalar/vector job
+`145683293717` passed its focused vector gate, then **341 passed plus 19
+AVX-512 hardware skips** of 360 selected, and its production build. No other
+fresh replay job had CTest skips. The original `47037493122` remains queued;
+it was never relabelled successful. Final vector log SHA-256:
+`e2ef2c846aa76d61247d644b9a009355c7fe21277725b29492e5203c098dcd0f`.
+
+Normal, non-squash canonical merges, verified by parents and full trees:
+
+| PR | Preserved reviewed head | Actual canonical merge |
+| --- | --- | --- |
+| #136 | `dfd2773ac80df14bf8b1fc352740409e9b34608f` | `a05ee5a7179610d85dae9d404e3b8a086c754508` |
+| #137 | `c5efb5eb92d51510a3c795dad41c9b85404de1b3` | `15b1b86ee7861a7d1b6c766098fcae11f2029ef1` |
+| #138 | `1ead2ff3dd6554b2607985caa386132c5bb665c6` | `4970bde07a210d79dd818bb5ce2d4aa72c3e59bc` |
+
+#137 and #138 retained 26/26 successful hosted checks. Each refreshed test
+merge and actual canonical merge equalled its frozen qualified source tree.
+After the later canonical revision existed, redundant superseded main push
+native/Windows runs `47529440765`, `47529440797`, `47529563194`, `47529563233`
+were cancelled to release capacity. They are not passes; retained pre-merge
+qualification and the current canonical/reconciliation runs are separate.
+
+#139 reconciled its three operator-checkpoint conflicts in normal merge
+`35e44ff241fe7e6861a7327e6b5324bedfebb9f3`. Independent review confirmed only
+documentation/guidance differs from canonical and the December 3 owner decision
+and history are unchanged. B1 normally incorporated it in
+`1fb8238372290659139c25878e25761ce2e53bdc`; another independent review verified
+both parents' changes and additive GPU/diagnostic/native sanitizer gates.
+The forwarding branch now incorporates that B1 revision. All combined-source
+local/hosted qualification remains pending at this record; neither PR #140 nor
+#141 is yet canonical. Their base branches must be changed to `main` after
+dependencies integrate and before their respective normal merges.

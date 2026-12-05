@@ -4,10 +4,14 @@
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 #include <functional>
+#include <limits>
 #include <string>
 
 int main(int argc, char **argv) {
@@ -100,6 +104,78 @@ int main(int argc, char **argv) {
   if (!attack("forged input noalias", [&](ModuleOp module) {
     module.walk([&](gpu::GPUFuncOp op) { op.setArgAttr(0, "llvm.noalias", UnitAttr::get(&context)); });
   })) return 1;
+
+  // Each dynamic fill/GEMM x/y site is a separate proof obligation. For
+  // admitted M=N=2, upper_bound=1 makes block index 1 undefined. A very wide
+  // bound need not be unsafe; it is still outside this exact unbounded issuer
+  // contract. These are generic-valid properties, not discardable attributes.
+  const auto text = [](ModuleOp module) {
+    std::string result;
+    llvm::raw_string_ostream stream(result);
+    module.print(stream, OpPrintingFlags().useLocalScope());
+    return result;
+  };
+  const auto countOperations = [](ModuleOp module) {
+    unsigned count = 0;
+    module.walk([&](Operation *) { ++count; });
+    return count;
+  };
+  bool boundChecks = true;
+  for (bool fill : {true, false}) {
+    for (auto axis : {gpu::Dimension::x, gpu::Dimension::y}) {
+      for (int64_t bound : {int64_t{1}, std::numeric_limits<int64_t>::max()}) {
+        const std::string name = std::string(fill ? "fill " : "GEMM ") +
+            (axis == gpu::Dimension::x ? "x" : "y") + " upper_bound=" +
+            std::to_string(bound);
+        auto changed = parse();
+        error.clear();
+        if (!require(changed && succeeded(verify(*changed)) &&
+                         candidate::verifyStrictGpuGemmOutlinedV1(*changed, error),
+                     name + " original control")) return 1;
+        const auto originalText = text(*changed);
+        const auto originalCount = countOperations(*changed);
+        auto gpuModule = changed->lookupSymbol<gpu::GPUModuleOp>(
+            std::string(candidate::kGemmKernelV1) + (fill ? "" : "_0"));
+        gpu::BlockIdOp index;
+        unsigned matches = 0;
+        if (gpuModule) gpuModule.walk([&](gpu::BlockIdOp op) {
+          if (op.getDimension() == axis) { index = op; ++matches; }
+        });
+        if (!require(matches == 1 && !index.getUpperBoundAttr(),
+                     name + " exact original site")) return 1;
+        index.setUpperBoundAttr(Builder(&context).getIndexAttr(bound));
+        if (!require(index.getUpperBoundAttr().getInt() == bound &&
+                         !index->getDiscardableAttr("upper_bound") &&
+                         countOperations(*changed) == originalCount &&
+                         succeeded(verify(*changed)),
+                     name + " inherent property, same inventory, generic valid")) return 1;
+        error.clear();
+        const bool accepted = candidate::verifyStrictGpuGemmOutlinedV1(*changed, error);
+        llvm::outs() << name << ": generic-valid=1 closed-accepted=" << accepted << '\n';
+        boundChecks &= require(!accepted && error.find("block_id upper bound") != std::string::npos,
+                               name + " bound-specific closed refusal");
+        index.removeUpperBoundAttr();
+        error.clear();
+        boundChecks &= require(text(*changed) == originalText &&
+                                   candidate::verifyStrictGpuGemmOutlinedV1(*changed, error),
+                               name + " removal restores exact accepted control");
+      }
+    }
+  }
+  // Keep malformed generic IR distinct from the eight valid-IR counterexamples.
+  auto malformed = parse();
+  gpu::BlockIdOp malformedIndex;
+  malformed->walk([&](gpu::BlockIdOp op) { if (!malformedIndex) malformedIndex = op; });
+  if (!require(bool(malformedIndex), "malformed-bound control site")) return 1;
+  malformedIndex.setUpperBoundAttr(Builder(&context).getI32IntegerAttr(1));
+  {
+    ScopedDiagnosticHandler expected(&context, [](Diagnostic &) { return success(); });
+    boundChecks &= require(failed(verify(*malformed)), "wrong bound type is generic-invalid");
+    error.clear();
+    boundChecks &= require(!candidate::verifyStrictGpuGemmOutlinedV1(*malformed, error),
+                           "generic-invalid bound cannot enter closed contract");
+  }
+  if (!boundChecks) return 1;
   if (argc == 2) {
     const auto save = [&](std::string name, const std::string &text) {
       std::error_code ec;

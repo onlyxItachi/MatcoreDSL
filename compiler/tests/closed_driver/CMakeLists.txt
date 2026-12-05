@@ -180,6 +180,11 @@ if(TARGET mdslc-region)
       -P "${CMAKE_CURRENT_SOURCE_DIR}/implementation_ownership.cmake")
   set_tests_properties(driver.implementation_ownership PROPERTIES TIMEOUT 240)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME driver.closed_clang_diagnostics
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/clang_diagnostics.py"
+      "$<TARGET_FILE:mdslc-region>")
+  set_tests_properties(driver.closed_clang_diagnostics PROPERTIES TIMEOUT 120
+    ENVIRONMENT "TMPDIR=${CMAKE_CURRENT_BINARY_DIR}")
   set(storage_conformance_flags)
   if(experimental_compiler_test_flags)
     list(APPEND storage_conformance_flags --sanitized)
