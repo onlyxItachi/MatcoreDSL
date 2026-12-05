@@ -46,6 +46,8 @@
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
 #include <iterator>
+#include <optional>
+#include <utility>
 
 namespace matcore::mdslc::cpu_candidate {
 namespace {
@@ -335,7 +337,8 @@ bool verifyStrictFusedGemmBufferizedV1(mlir::ModuleOp module, std::string &error
   auto expected = mlir::parseSourceString<mlir::ModuleOp>(bufferReference, module.getContext());
   return equivalent(module, expected ? *expected : mlir::ModuleOp{}, error);
 }
-StrictFusedGemmStagesV1 buildStrictFusedGemmStagesV1(mlir::MLIRContext &context) {
+static StrictFusedGemmStagesV1 buildPairStages(mlir::MLIRContext &context,
+    std::optional<mlir::OwningOpRef<mlir::ModuleOp>> outline) {
   StrictFusedGemmStagesV1 result;
   if (llvm::StringRef(LLVM_VERSION_STRING) != "21.1.8") { fail(result.error, "requires coherent LLVM/MLIR 21.1.8"); return result; }
   registerDialects(context);
@@ -344,7 +347,13 @@ StrictFusedGemmStagesV1 buildStrictFusedGemmStagesV1(mlir::MLIRContext &context)
     if (result.error.empty()) result.error = semantic.error; return result;
   }
   result.semantic = std::move(semantic.module);
-  result.structured = structured(context);
+  // The semantic fixture above describes the private arithmetic recipe, not
+  // the user's original witness. For a region, transform only the supplied
+  // owned body; an empty transfer must not silently reconstruct the primitive.
+  result.structured = outline ? std::move(*outline) : structured(context);
+  if (!result.structured || result.structured->getContext() != &context) {
+    fail(result.error, "missing structured pair or mismatched MLIR context"); return result;
+  }
   if (!verifyStrictFusedGemmStructuredV1(*result.structured, result.error)) return result;
   auto transform = mlir::parseSourceString<mlir::ModuleOp>(transformRecipe, &context);
   if (!transform) { fail(result.error, "cannot parse built-in Transform recipe"); return result; }
@@ -357,6 +366,10 @@ StrictFusedGemmStagesV1 buildStrictFusedGemmStagesV1(mlir::MLIRContext &context)
   result.bufferized = result.scheduled->clone();
   if (!mapWorkspace(*result.bufferized, result.error)) result.bufferized = nullptr;
   return result;
+}
+
+StrictFusedGemmStagesV1 buildStrictFusedGemmStagesV1(mlir::MLIRContext &context) {
+  return buildPairStages(context, std::nullopt);
 }
 
 bool verifyStrictFusedGemmLLVMV1(const llvm::Module &module, bool address_sanitizer, std::string &error) {
@@ -466,8 +479,9 @@ bool verifyStrictFusedGemmLLVMV1(const llvm::Module &module, bool address_saniti
   return digest(graph) == expected ? true : fail(error, "pinned complete LLVM schedule graph changed");
 }
 
-StrictFusedGemmArtifactV1 issueStrictFusedGemmArtifactV1(mlir::MLIRContext &context, bool address_sanitizer) {
-  StrictFusedGemmArtifactV1 result; auto stages = buildStrictFusedGemmStagesV1(context);
+static StrictFusedGemmArtifactV1 lowerPairStages(mlir::MLIRContext &context,
+    StrictFusedGemmStagesV1 stages, bool address_sanitizer) {
+  StrictFusedGemmArtifactV1 result;
   if (!stages) { result.error = stages.error; return result; }
   result.semantic_ir = print(*stages.semantic); result.structured_ir = print(*stages.structured);
   result.scheduled_ir = print(*stages.scheduled); result.bufferized_ir = print(*stages.bufferized); result.transform_ir = transformRecipe.str();
@@ -502,5 +516,14 @@ StrictFusedGemmArtifactV1 issueStrictFusedGemmArtifactV1(mlir::MLIRContext &cont
       "\ntransform_sha256=" + digest(result.transform_ir) + "\nscheduled_sha256=" + digest(result.scheduled_ir) +
       "\nbufferized_sha256=" + digest(result.bufferized_ir) + "\nllvm_sha256=" + digest(result.llvm_ir) + "\n";
   return result;
+}
+
+StrictFusedGemmArtifactV1 issueStrictFusedGemmArtifactV1(mlir::MLIRContext &context, bool address_sanitizer) {
+  return lowerPairStages(context, buildStrictFusedGemmStagesV1(context), address_sanitizer);
+}
+
+StrictFusedGemmArtifactV1 RegionStrictFusedOutlineV1::lower(mlir::MLIRContext &context,
+    mlir::OwningOpRef<mlir::ModuleOp> structuredBody, bool address_sanitizer) {
+  return lowerPairStages(context, buildPairStages(context, std::move(structuredBody)), address_sanitizer);
 }
 } // namespace matcore::mdslc::cpu_candidate

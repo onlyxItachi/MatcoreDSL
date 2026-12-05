@@ -26,17 +26,21 @@ void insertBefore(std::string &s, const std::string &anchor, const std::string &
 }
 struct Counts { std::uint64_t total, lateRead; };
 std::optional<Counts> run(const fs::path &root, const fs::path &testingArchive, bool sanitized,
-    bool lateReadSource = false, bool forward = false) {
+    bool lateReadSource = false, bool forward = false, bool fused = false) {
   auto install = dr::Installation::pinnedBuildTreeForTesting();
-  auto sample = root / (lateReadSource ? "tests/mlir_native/forward.mdsl" : "examples/experimental/two_gemm.mdsl");
+  auto sample = root / (fused ? "tests/closed_driver/strict_fused_pair.mdsl" :
+      lateReadSource ? "tests/mlir_native/forward.mdsl" : "examples/experimental/two_gemm.mdsl");
   auto options = install.options(sample, {});
   auto admitted = fe::admitExperimentalRegionHost(options, sample.parent_path().string(),
-      {install.public_header.path.string(), install.storage_header.path.string()}, "pipeline");
+      {install.public_header.path.string(), install.storage_header.path.string()},
+      fused ? "strict_fused_pipeline" : "pipeline");
   require(bool(admitted), admitted.error);
   std::string error;
-  const auto opt = forward ? cg::ClosedHostOptimization::PublicationReadForwarding : cg::ClosedHostOptimization::None;
+  const auto opt = fused ? cg::ClosedHostOptimization::StrictFusedPair :
+      forward ? cg::ClosedHostOptimization::PublicationReadForwarding : cg::ClosedHostOptimization::None;
   auto selected = cg::MlirNativeRegion::issue(*admitted.evidence, opt, sanitized, error);
   require(bool(selected), error);
+  require(selected->isFusedPair() == fused, "unexpected native leaf realization");
   auto shell = cg::emitExperimentalRegion(*admitted.evidence, cg::ClosedCpuPolicy::GeneratedStrict,
                                           opt, selected.get());
   require(bool(shell), shell.error);
@@ -50,21 +54,24 @@ std::optional<Counts> run(const fs::path &root, const fs::path &testingArchive, 
 void b1Arm(mch::Session&) noexcept;
 void b1Record(mch::Session&) noexcept;
 void b1Trace(char,std::uint64_t) noexcept;
+void b1Pair(std::uint64_t,std::uint64_t) noexcept;
 )");
   for (const auto &[marker, kind] : {std::pair{"return s->read(", 'r'}, {"return s->gemm(", 'g'},
          {"return s->publish(", 'p'}, {"return s->observe(", 'o'}, {"(void)s->complete(f);", 'c'}})
     insertBefore(cpp, marker, std::string("b1Trace('") + kind + "', f); ");
   if (forward) insertBefore(cpp, "return s->readForwarded(", "b1Trace('f', f); ");
+  if (fused) insertBefore(cpp, "return s->gemmStrictFusedPair(", "b1Pair(f1, f2); ");
   const std::string constructor = "mch::Session session(mch::Options{mch::Candidate::generated_strict});";
   insertBefore(cpp, constructor, "/* test-only configuration follows construction */ ");
   cpp.insert(cpp.find(constructor)+constructor.size(), "\n  b1Arm(session);");
   insertBefore(cpp, "return static_cast<mch::Session&&>(session).takeResult(location);", "b1Record(session); ");
   cpp += "\n#define B1_TEST_ENTRY " + shell.emission->helper_symbol;
   cpp += forward ? "\n#define B1_TEST_FORWARD 1\n" : "\n#define B1_TEST_FORWARD 0\n";
-  cpp += lateReadSource ? "#include \"forward_fault_probe.h\"\n" : "#include \"fault_probe.h\"\n";
+  cpp += fused ? "#include \"fused_fault_probe.h\"\n" :
+         lateReadSource ? "#include \"forward_fault_probe.h\"\n" : "#include \"fault_probe.h\"\n";
   dr::write(dir / "shell.cpp", cpp);
   dr::write(dir / "control.ll", selected->controlLLVM());
-  dr::write(dir / "leaf.ll", selected->leaf().llvm_ir);
+  dr::write(dir / "leaf.ll", fused ? selected->fusedPairLeaf().llvm_ir : selected->leaf().llvm_ir);
   support::ProcessRequestV1 p;
   p.working_directory = dir;
   p.environment = support::compiler_environment_sanitization_v1();
@@ -77,6 +84,7 @@ void b1Trace(char,std::uint64_t) noexcept;
       "shell.cpp", "control.ll", "leaf.ll", testingArchive.string(), install.runtime.path.string(),
       "-Wl,-rpath," + install.runtime.path.parent_path().string(), "-pthread", "-lm", "-o", "fault-probe"};
   for (const auto &a : install.accelerators) p.argv.push_back(a.path.string());
+  if (fused) p.argv.push_back("-Wl,--wrap=fegetenv");
   if (sanitized) p.argv.push_back("-fsanitize=address,undefined");
   auto checked = [&](const char *stage) {
     auto result = support::run_process_v1(p);
@@ -99,12 +107,16 @@ void b1Trace(char,std::uint64_t) noexcept;
 } // namespace
 int main(int argc, char **argv) {
   try {
-    require(argc == 3 || (argc == 4 && std::string(argv[3]) == "--sanitized"),
-            "usage: fault_test <compiler dir> <candidate TESTING archive> [--sanitized]");
+    bool fused = argc >= 4 && std::string(argv[3]) == "--fused-pair";
+    const int required = fused ? 4 : 3;
+    bool sanitized = argc == required+1 && std::string(argv[required]) == "--sanitized";
+    require(argc == required || sanitized,
+            "usage: fault_test <compiler dir> <candidate TESTING archive> [--fused-pair] [--sanitized]");
     const auto root = fs::canonical(argv[1]), archive = fs::canonical(argv[2]);
-    run(root, archive, argc == 4);
-    const auto ordinary = run(root, archive, argc == 4, true, false).value();
-    const auto forwarded = run(root, archive, argc == 4, true, true).value();
+    if (fused) { run(root, archive, sanitized, false, false, true); return 0; }
+    run(root, archive, sanitized);
+    const auto ordinary = run(root, archive, sanitized, true, false).value();
+    const auto forwarded = run(root, archive, sanitized, true, true).value();
     require(ordinary.lateRead > 0 && forwarded.lateRead == 0 &&
             ordinary.total == forwarded.total + ordinary.lateRead,
             "measured allocation reduction did not equal the original late snapshot cost");

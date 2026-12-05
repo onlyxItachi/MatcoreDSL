@@ -2,6 +2,7 @@
 
 #include "ClosedHostDerivedPlan.h"
 #include "../mlir/MatcoreCpuGemmCandidate.h"
+#include "../mlir/MatcoreCpuFusedGemmCandidate.h"
 
 namespace matcore::mdslc::codegen {
 // Immutable in-process issuance. There is no from-IR or from-manifest
@@ -14,6 +15,8 @@ public:
       cpu_candidate::StrictGemmScheduleV1 schedule = cpu_candidate::StrictGemmScheduleV1::ScalarMNK,
       gemm_pattern::OutputTilePatternV1 tiles = {});
   const cpu_candidate::StrictGemmArtifactV1 &leaf() const { return leaf_; }
+  bool isFusedPair() const { return optimization_ == ClosedHostOptimization::StrictFusedPair; }
+  const cpu_candidate::StrictFusedGemmArtifactV1 &fusedPairLeaf() const { return fused_leaf_; }
   const std::string &structuredRegion() const { return structured_; }
   const std::string &controlLLVM() const { return llvm_; }
   const std::string &identity() const { return identity_; }
@@ -34,6 +37,7 @@ private:
   ClosedHostOptimization optimization_ = ClosedHostOptimization::None;
   bool sanitized_ = false;
   cpu_candidate::StrictGemmArtifactV1 leaf_;
+  cpu_candidate::StrictFusedGemmArtifactV1 fused_leaf_;
   std::string structured_, llvm_, identity_, plan_, declarations_, invocation_;
 };
 

@@ -7,6 +7,7 @@
 #include <string>
 
 namespace llvm { class Module; }
+namespace matcore::mdslc::codegen { class MlirNativeRegion; }
 namespace matcore::mdslc::cpu_candidate {
 
 inline constexpr char kStrictFusedGemmSymbolV1[] = "__matcore_strict_fused_gemm_f32_v1";
@@ -56,6 +57,14 @@ struct StrictFusedGemmArtifactV1 {
   std::string transform_ir, llvm_ir, manifest, error;
   explicit operator bool() const { return !llvm_ir.empty(); }
 };
+// Only the source-bound outliner may transfer its reachable four-tensor pair
+// body into the row-panel recipe. No public entry accepts a supplied module.
+class RegionStrictFusedOutlineV1 {
+  friend class matcore::mdslc::codegen::MlirNativeRegion;
+  static StrictFusedGemmArtifactV1 lower(mlir::MLIRContext &,
+      mlir::OwningOpRef<mlir::ModuleOp> structured, bool address_sanitizer);
+};
+
 // Closed built-in issuer, exact 21.1.8 and Linux x64 baseline only. It accepts
 // no source, supplied MLIR/LLVM or caller Transform program. Runtime/source
 // matching, guard retirement and dispatch integration are separate boundaries.

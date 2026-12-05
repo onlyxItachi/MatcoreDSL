@@ -1,0 +1,19 @@
+#include <matcore/region.h>
+namespace md = matcore::mdsl;
+MATCORE_REGION md::Result pipeline(md::Storage A, md::Storage B, md::Storage Prefix,
+    md::Storage D, md::Storage E, md::Shape m, md::Shape k, md::Shape n,
+    md::Shape p) noexcept {
+  auto a = md::read(A, m, k);
+  auto b = md::read(B, k, n);
+  auto d = md::read(D, n, p);
+  md::publish(a, Prefix);
+  md::observe(Prefix);
+  auto c = md::gemm(a, b, md::Numerics::strict_f32);
+  auto e = md::gemm(c, d, md::Numerics::strict_f32);
+  md::publish(e, E);
+  md::observe(E);
+  return md::complete();
+}
+
+#define MDSLC_BENCH_PURE_PAIR
+#include "measure.h"

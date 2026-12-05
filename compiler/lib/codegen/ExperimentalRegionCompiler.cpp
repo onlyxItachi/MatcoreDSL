@@ -239,9 +239,10 @@ static ExperimentalLLVMCompilationResult compileRegion(
         function->removeFnAttr(llvm::Attribute::OptimizeNone);
         function->removeFnAttr(llvm::Attribute::NoInline);
       }
-      if (auto *function = implementation->getFunction("__mdsl_native_read_forwarded_v1")) {
+      for (const auto *name : {"__mdsl_native_read_forwarded_v1", "__mdsl_native_fused_pair_v1"})
+      if (auto *function = implementation->getFunction(name)) {
         if (function->isDeclaration()) {
-          result.error = "compiler-owned forwarding shim definition is missing";
+          result.error = "compiler-owned optional native shim definition is missing";
           return result;
         }
         function->removeFnAttr(llvm::Attribute::OptimizeNone);

@@ -58,6 +58,14 @@ if(region_provider_inputs)
 endif()
 set_property(TARGET mdslc-region PROPERTY MDSLC_REGION_PROVIDER_PATH "${region_provider_path}")
 file(RELATIVE_PATH region_prefix_from_bin "/${CMAKE_INSTALL_BINDIR}" "/")
+set(region_pair_kit_build "")
+set(region_pair_kit_filename "")
+set(region_pair_kit_dependency)
+if(TARGET matcore_closed_candidates_source_pair_v1)
+  set(region_pair_kit_build "$<TARGET_FILE:matcore_closed_candidates_source_pair_v1>")
+  set(region_pair_kit_filename "$<TARGET_FILE_NAME:matcore_closed_candidates_source_pair_v1>")
+  set(region_pair_kit_dependency matcore_closed_candidates_source_pair_v1)
+endif()
 configure_file(config.h.in region_driver_paths.h.in @ONLY)
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/region_driver_paths.h"
   INPUT "${CMAKE_CURRENT_BINARY_DIR}/region_driver_paths.h.in")
@@ -67,6 +75,7 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/region_driver_identity.h"
   COMMAND "${CMAKE_COMMAND}"
     "-DCANDIDATES=$<TARGET_FILE:matcore_closed_candidates_isolated_v1>"
     "-DRELINK_KIT=$<TARGET_FILE:matcore_closed_candidates_source_pattern_v1>"
+    "-DPAIR_KIT=${region_pair_kit_build}"
     "-DEXPORTS=${region_compiler_dir}/lib/regions/private_runtime_v2.exports"
     "-DRUNTIME=$<TARGET_FILE:matcore_runtime>"
     "-DPROVIDER=${region_provider_path}"
@@ -78,6 +87,7 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/region_driver_identity.h"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/installation_identity.cmake"
   DEPENDS matcore_closed_candidates_isolated_v1
     matcore_closed_candidates_source_pattern_v1 matcore_runtime
+    ${region_pair_kit_dependency}
     ${region_provider_path}
     ${MDSLC_CUDA_DRIVER_IDENTITY} ${MDSLC_HIP_RUNTIME_IDENTITY}
     "${MDSLC_CLANGXX_EXECUTABLE}" "${region_linker}"

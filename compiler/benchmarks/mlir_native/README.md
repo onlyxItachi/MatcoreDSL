@@ -95,3 +95,44 @@ order, and is not an isolated peeling comparison. Require all five variants to
 pass the same stability/floor gates, retaining every sample. There are 80
 processes per cell, with eight ratios per listed comparison. No schedule
 selection policy, optimality, BLAS parity or wider hardware claim follows.
+
+## Source-bound strict pair (separate, preregistered)
+
+`--phase fusion` is a fresh 2×2 on one source, `pure_pair.mdsl`. A and C
+are hybrid/native with optimization none; B and D are hybrid/native with
+`--optimization strict-fused-pair`. All use generated-strict, baseline ABI
+bridges and no output-tile request. A/B use the same stock candidate DSO.
+C/D bind their corresponding source-issued leaf to a private DSO, with the
+same canonical Runtime as the controls. The private DSO bytes need not match
+either one another or the stock DSO. Supply stock scalar `--stock-llvm` and
+`--stock-object` plus `--stock-pair-llvm` and `--stock-pair-object` (normal
+`strict-fused-pair-normal.ll/.o` from the same uninstrumented build).
+
+All four variants read A/B/D, publish and observe **A**, compute C=A×B and
+E=C×D, then publish and observe E. C is private, with no late read or
+intermediate publication. This is not the historical `two_gemm.mdsl`
+observable-C workload; never pool their samples. The two sources share the
+same timer, pinned inputs and scalar arithmetic oracle in `measure.h`. Verify
+each retained Result's two owning observations (saved A, independent E),
+final public buffers, completion 10, last effect 9, and no failure.
+
+Before timing, follow the public entry in each ELF to the unique requested
+checked Session import and its owning DSO's local leaf wrapper. In particular
+B must reach the stock pair, not two single calls. C's source-issued control
+has three reads, two single GEMMs and nine guards. D has three reads, one
+compound call at frontiers 6/7, eight guards, and the fixed row-panel-4
+recipe. Require exact stock/source LLVM bytes and object text/relocations for
+both matched leaves, single checked completion and matched Runtime ownership.
+Fail closed on a difference; do not time two unverified realizations.
+
+Use exactly the two cells, calls, warmup, five samples, pinning, 1 ms floor,
+1.20 raw-spread gate and 5% direction thresholds above. Each cell has two
+complete Williams blocks: ABDC, BCAD, CDBA, DACB, then the same four rows
+again (32 processes/cell, eight paired ratios per contrast). Fresh launch
+tokens are echoed outside timing to reject accidental receipt/sample replay.
+Reject incomplete/reordered rows; retain every sample and unfavorable result.
+C/A and D/B compare pipelines at fixed realization; B/A and D/C compare each
+pipeline's materialized versus fused execution, including changes to checked
+calls, allocation, intermediate writes and the panel recipe, not any one
+of those costs in isolation. No target ISA, autotuning, BLAS or automatic
+selection claim. No favorable reruns or policy change follows.

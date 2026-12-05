@@ -80,7 +80,9 @@ Invocation parse(int argc, char **argv) {
     if (args.candidate_count != 1)
       reject("--pipeline mlir-native requires exactly one --candidate generated-strict");
     validateSourcePatternInvocation(args.policy, args.optimization, args.compile_only,
-        args.output_tiles ? args.output_tiles->realization : SourcePatternRealizationV1::ScalarMNK,
+        args.output_tiles ? args.output_tiles->realization :
+          args.optimization == codegen::ClosedHostOptimization::StrictFusedPair ?
+            SourcePatternRealizationV1::StrictFusedPair : SourcePatternRealizationV1::ScalarMNK,
         codegen::ExperimentalCompilerPipeline::MlirNative);
     if (args.output_tiles) args.output_tiles->pipeline = codegen::ExperimentalCompilerPipeline::MlirNative;
   }
@@ -124,7 +126,9 @@ int run(int argc, char **argv) {
   if (args.output_tiles || args.mlir_native)
     source_pattern.emplace(SourcePatternInstance::issue(installation, *bundle,
         *admitted.evidence, args.region, args.policy, args.optimization,
-        args.output_tiles.value_or(OutputTileRequest{0, 0, SourcePatternRealizationV1::ScalarMNK,
+        args.output_tiles.value_or(OutputTileRequest{0, 0,
+          args.optimization == codegen::ClosedHostOptimization::StrictFusedPair ?
+            SourcePatternRealizationV1::StrictFusedPair : SourcePatternRealizationV1::ScalarMNK,
           codegen::ExperimentalCompilerPipeline::MlirNative})));
   auto compiler_inputs = source_pattern ? source_pattern->compilerInputs(staging.path / "helper", *admitted.evidence)
                                        : installation.compilerInputs(staging.path / "helper");

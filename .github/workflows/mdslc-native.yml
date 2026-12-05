@@ -615,10 +615,10 @@ jobs:
           cmake --build build-mdslc-asan-ubsan -- -j2
           grep -Fx 'schedule=scalar-mnk' \
             build-mdslc-asan-ubsan/lib/regions/strict-normal.ll.manifest
-          native_region_tests='^(frontend\.mlir_native_(proposal|faults)|driver\.mlir_native_(execution|installed_relocated|schedules|shims))$'
+          native_region_tests='^(frontend\.mlir_native_(proposal|faults|fused_proposal|fused_faults)|driver\.mlir_native_(execution|installed_relocated|schedules|shims|fused))$'
           ctest --test-dir build-mdslc-asan-ubsan -N -R "${native_region_tests}" \
             | tee build-mdslc-asan-ubsan/mlir-native-test-list.txt
-          grep -Fx 'Total Tests: 6' build-mdslc-asan-ubsan/mlir-native-test-list.txt
+          grep -Fx 'Total Tests: 9' build-mdslc-asan-ubsan/mlir-native-test-list.txt
           ctest --test-dir build-mdslc-asan-ubsan --output-on-failure -j1 \
             --no-tests=error -R "${native_region_tests}"
 

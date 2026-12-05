@@ -194,13 +194,16 @@ set(MDSLC_CLOSED_CANDIDATES_HAS_OPENBLAS "${MDSLC_CLOSED_CANDIDATES_HAS_OPENBLAS
 include(GpuCandidates.cmake)
 include(SpirvIssuer.cmake)
 function(mdslc_add_closed_candidate_runtime target)
-  cmake_parse_arguments(REGION "TESTING;NATIVE_ONLY;SHARED;SOURCE_PATTERN_KIT" "" "" ${ARGN})
+  cmake_parse_arguments(REGION "TESTING;NATIVE_ONLY;SHARED;SOURCE_PATTERN_KIT;SOURCE_PAIR_KIT" "" "" ${ARGN})
   if(REGION_UNPARSED_ARGUMENTS)
     message(FATAL_ERROR "Unknown closed candidate runtime option: ${REGION_UNPARSED_ARGUMENTS}")
   endif()
-  if(REGION_SOURCE_PATTERN_KIT AND
+  if((REGION_SOURCE_PATTERN_KIT OR REGION_SOURCE_PAIR_KIT) AND
      (REGION_TESTING OR REGION_NATIVE_ONLY OR REGION_SHARED))
     message(FATAL_ERROR "A source-pattern relink kit is a production-only PIC archive")
+  endif()
+  if(REGION_SOURCE_PAIR_KIT AND (REGION_SOURCE_PATTERN_KIT OR NOT MDSLC_CLOSED_CPU_X86))
+    message(FATAL_ERROR "A source-pair relink kit requires its separate x64 pair slot")
   endif()
   set(compiler_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../..")
   set(library_kind STATIC)
@@ -212,7 +215,7 @@ function(mdslc_add_closed_candidate_runtime target)
   target_include_directories(${target} PUBLIC
     "${compiler_dir}/lib/runtime" "${compiler_dir}/include")
   target_compile_features(${target} PUBLIC cxx_std_20)
-  if(REGION_SOURCE_PATTERN_KIT)
+  if(REGION_SOURCE_PATTERN_KIT OR REGION_SOURCE_PAIR_KIT)
     set_property(TARGET ${target} PROPERTY POSITION_INDEPENDENT_CODE ON)
   endif()
   target_compile_options(${target} PRIVATE -fno-fast-math -ffp-contract=off -frounding-math)
@@ -237,15 +240,21 @@ function(mdslc_add_closed_candidate_runtime target)
       target_sources(${target} PRIVATE "${MDSLC_CLOSED_GEMM_NORMAL_OBJECT}")
     endif()
     if(MDSLC_CLOSED_CPU_X86)
+      set(pair_objects "${MDSLC_FUSED_PAIR_NORMAL_OBJECT}")
+      if(REGION_SOURCE_PAIR_KIT)
+        set(pair_objects)
+      endif()
       target_sources(${target} PRIVATE "${MDSLC_CLOSED_REASSOCIATE_NORMAL_OBJECT}"
-        "${MDSLC_FUSED_PAIR_NORMAL_OBJECT}"
+        ${pair_objects}
         "${MDSLC_CLOSED_STRICT_AVX_NORMAL_OBJECT}"
         "${MDSLC_CLOSED_STRICT_AVX2_NORMAL_OBJECT}"
         "${MDSLC_CLOSED_STRICT_AVX512F_NORMAL_OBJECT}"
         "${compiler_dir}/lib/platform/closed_cpu_isa_v1.cpp"
         "${compiler_dir}/lib/platform/cpu_capability_v2.cpp"
         "${compiler_dir}/lib/platform/platform.cpp")
-      add_dependencies(${target} matcore_generated_fused_pair_normal_object)
+      if(NOT REGION_SOURCE_PAIR_KIT)
+        add_dependencies(${target} matcore_generated_fused_pair_normal_object)
+      endif()
     endif()
     target_include_directories(${target} PRIVATE "${compiler_dir}/lib")
     add_dependencies(${target} matcore_closed_candidates_leaf)

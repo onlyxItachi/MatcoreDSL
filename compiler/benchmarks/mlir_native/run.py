@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import platform
 import re
+import runpy
+import secrets
 import subprocess
 import tempfile
 
@@ -15,7 +17,29 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def analyze(rows, labels):
+WILLIAMS = ("ABDC", "BCAD", "CDBA", "DACB")
+
+
+def analyze(rows, labels, *, fusion=False):
+    if fusion:
+        expected = [(block, 4*block + group, label) for block in range(2)
+                    for group, order in enumerate(WILLIAMS) for label in order]
+        if labels != ("A", "B", "C", "D") or [
+                (r["block"], r["group"], r["label"]) for r in rows] != expected:
+            raise ValueError("incomplete or reordered fusion comparison")
+        calls, cpu = rows[0]["warmup"]["calls"], rows[0]["warmup"]["cpu"]
+        if calls not in (256, 8192) or cpu < 0:
+            raise ValueError("invalid fusion workload cell")
+        tokens = set()
+        for row in rows:
+            token = row["launch_token"]
+            records = [row["warmup"], *row["samples"]]
+            if (not re.fullmatch("[0-9a-f]{32}", token) or token in tokens or len(records) != 6 or
+                    any(s["launch_token"] != token or s["sample"] != i or s["warmup"] != (i == 0)
+                        or s["cpu"] != cpu or s["calls"] != calls or s["verified_calls"] != calls or s["wall_ns"] <= 0
+                        for i, s in enumerate(records))):
+                raise ValueError("replayed or incomplete fusion process")
+            tokens.add(token)
     if labels == ("C", "E"):
         # The shim protocol has four complete CEEC/ECCE rows, not a partial
         # zip or a vacuous all([]) comparison.
@@ -38,6 +62,7 @@ def analyze(rows, labels):
                     for label in ((a,b,b,a) if group % 2 == 0 else (b,a,a,b))]
         if [(r["group"], r["label"]) for r in rows] != expected:
             raise ValueError("wrong comparison launch order")
+    if fusion or labels in (("C", "E"), ("C", "T", "U", "V", "W")):
         for row in rows:
             samples = row["samples"]
             if len(samples) != 5 or any(s["calls"] <= 0 or s["wall_ns"] <= 0 for s in samples):
@@ -76,9 +101,11 @@ def analyze(rows, labels):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--driver", type=Path, required=True)
-    p.add_argument("--phase", choices=("baseline", "factorial", "shims", "schedules"), default="baseline")
+    p.add_argument("--phase", choices=("baseline", "factorial", "shims", "schedules", "fusion"), default="baseline")
     p.add_argument("--stock-llvm", type=Path, required=True)
     p.add_argument("--stock-object", type=Path, required=True)
+    p.add_argument("--stock-pair-llvm", type=Path)
+    p.add_argument("--stock-pair-object", type=Path)
     p.add_argument("--output", type=Path)
     p.add_argument("--cpu", type=int, default=2)
     args = p.parse_args()
@@ -89,11 +116,14 @@ def main():
     driver = args.driver.resolve(strict=True)
     stock_llvm = args.stock_llvm.resolve(strict=True)
     stock_object = args.stock_object.resolve(strict=True)
+    fusion = args.phase == "fusion"
+    if fusion != bool(args.stock_pair_llvm) or fusion != bool(args.stock_pair_object):
+        p.error("supply --stock-pair-llvm and --stock-pair-object exactly for --phase fusion")
     environment = {k: v for k, v in os.environ.items() if k not in (
         "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "LIBRARY_PATH", "COMPILER_PATH",
         "GCC_EXEC_PREFIX", "LD_RUN_PATH")}
     environment.update(LC_ALL="C", DEBUGINFOD_URLS="")
-    source = Path(__file__).resolve().with_name("two_gemm.mdsl")
+    source = Path(__file__).resolve().with_name("pure_pair.mdsl" if fusion else "two_gemm.mdsl")
     if args.output:
         output = args.output.absolute()
         output.mkdir(parents=False, exist_ok=False)
@@ -131,6 +161,7 @@ def main():
                   ("C", "E") if args.phase == "shims" else
                   ("A", "B", "C") if args.phase == "baseline" else ("A", "B", "C", "D"))
         snapshots = {str(driver): report["driver_sha256"], str(source): report["source_sha256"],
+                     str(source.with_name("measure.h")): sha(source.with_name("measure.h")),
                      str(stock_llvm): sha(stock_llvm), str(stock_object): sha(stock_object),
                      str(source.with_name("README.md")): report["protocol_sha256"],
                      str(Path(__file__).resolve()): report["runner_sha256"]}
@@ -142,10 +173,20 @@ def main():
                 raise RuntimeError("missing leaf text/relocations")
             return body
         stock_instructions = instructions(stock_object)
+        if fusion:
+            stock_pair_llvm = args.stock_pair_llvm.resolve(strict=True)
+            stock_pair_object = args.stock_pair_object.resolve(strict=True)
+            # Reuse the production test's direct-call walker only: subprocesses
+            # and all code inspection still go through this receipt's recorder.
+            walker = source.parents[2] / "tests/mlir_native/run.py"
+            snapshots.update({str(path): sha(path) for path in (stock_pair_llvm, stock_pair_object, walker)})
+            elf = runpy.run_path(str(walker))
+            pair_instructions = instructions(stock_pair_object)
         for label in labels:
             pipeline = "hybrid" if label in "ABTV" else "mlir-native"
-            optimization = "publication-read-forwarding" if label in "BD" else "none"
-            shim_flags = ["--native-shims", "optimized"] if label == "E" else []
+            optimization = ("strict-fused-pair" if fusion else "publication-read-forwarding") if label in "BD" else "none"
+            shim_flags = (["--native-shims", "optimized"] if label == "E" else
+                         ["--native-shims", "baseline"] if fusion and pipeline == "mlir-native" else [])
             schedule_flags = (["--gemm-output-tiles", "5,3"] if label in "TU" else
                               ["--gemm-output-tiles-peel-n", "5,3"] if label in "VW" else [])
             exe = output / label
@@ -182,6 +223,7 @@ def main():
                 manifest = dict(line.split("=", 1) for line in (bundle / "source-pattern.manifest").read_text().splitlines())
                 soname = manifest.get("candidate_soname", "")
                 schema = ("matcore-source-mlir-native-output-schedule-v1" if schedule_flags else
+                          "matcore-source-mlir-native-fused-pair-v1" if optimization == "strict-fused-pair" else
                           "matcore-source-mlir-native-region-v1") if pipeline == "mlir-native" else (
                           "matcore-source-output-peel-n-v1" if label == "V" else "matcore-source-output-pattern-v1")
                 if (manifest.get("schema") != schema or
@@ -195,8 +237,9 @@ def main():
                 resolved = re.search(r"^\s*" + re.escape(soname) + r" => (.+) \(0x[0-9a-f]+\)$", dependencies, re.M)
                 if not resolved or Path(resolved[1]).resolve() != (bundle / soname).resolve() or sha(bundle / soname) != manifest.get("dso_sha256"):
                     raise RuntimeError("loader does not resolve the exact freshly issued candidate")
-                if not schedule_flags and ((bundle / "gemm.ll").read_bytes() != stock_llvm.read_bytes() or
-                                           instructions(bundle / "gemm.o") != stock_instructions):
+                pair = optimization == "strict-fused-pair"
+                if not schedule_flags and ((bundle / "gemm.ll").read_bytes() != (stock_pair_llvm if pair else stock_llvm).read_bytes()
+                        or instructions(bundle / "gemm.o") != (pair_instructions if pair else stock_instructions)):
                     raise RuntimeError("pipeline comparison does not have identical actual leaf computation")
                 if schedule_flags and manifest.get("pattern_parameters") != "M:5,N:3,K:untiled":
                     raise RuntimeError("wrong requested scheduled parameters")
@@ -204,10 +247,26 @@ def main():
                     control = (bundle / "region.control.ll").read_text()
                     reads = len(re.findall(r"call ptr @__mdsl_native_read_v1\(", control))
                     forwarded = len(re.findall(r"call ptr @__mdsl_native_read_forwarded_v1\(", control))
-                    if (reads, forwarded) != ((4, 0) if optimization == "none" else (3, 1)):
+                    if (reads, forwarded) != ((3, 0) if fusion else (4, 0) if optimization == "none" else (3, 1)):
                         raise RuntimeError("actual selected control has unexpected snapshot/forwarding calls")
-                    if control.count("br i1 ") != 10 or control.count("call void @__mdsl_native_complete_v1(") != 1:
+                    branches = 8 if pair else 9 if fusion else 10
+                    if control.count("br i1 ") != branches or control.count("call void @__mdsl_native_complete_v1(") != 1:
                         raise RuntimeError("benchmark control lost an ordered branch/completion")
+                    if fusion:
+                        gemms = control.count("call ptr @__mdsl_native_gemm_v1(")
+                        combined = control.count("call ptr @__mdsl_native_fused_pair_v1(")
+                        if (gemms, combined) != ((0, 1) if pair else (2, 0)):
+                            raise RuntimeError("wrong source-owned single/compound execution path")
+                        if pair and (not re.search(r"call ptr @__mdsl_native_fused_pair_v1\(ptr %[^,]+, i64 6, i64 7,", control)
+                                or manifest.get("realization") != "strict-fused-pair-row-panel-4"
+                                or manifest.get("pattern_parameters") != "none;serial-row-panel-4"):
+                            raise RuntimeError("wrong compound frontiers or realized recipe")
+                        context = manifest.get("source_context_sha256", "")
+                        if (not re.fullmatch("sha256:[0-9a-f]{64}", context) or
+                                label == "D" and context != report["products"]["C"]["source_context_sha256"]):
+                            raise RuntimeError("different authenticated source context for C/D")
+                        product["source_context_sha256"] = context
+                        product.update(checked_gemms=gemms, checked_pairs=combined, branches=branches)
                     product["checked_reads"] = reads
                     product["checked_forwarded_reads"] = forwarded
                 product["bundle_sha256"] = {str(f.relative_to(bundle)): sha(f)
@@ -216,6 +275,43 @@ def main():
                                   for name, digest in product["bundle_sha256"].items()})
             elif needed.count(stock_name) != 1 or any(n.startswith("libmdslc-pattern-") for n in needed):
                 raise RuntimeError("hybrid control did not retain exactly the stock candidate")
+            if fusion:
+                def resolved(name):
+                    paths = re.findall(r"^\s*" + re.escape(name) + r" => (.+) \(0x[0-9a-f]+\)$", dependencies, re.M)
+                    if len(paths) != 1:
+                        raise RuntimeError("missing or ambiguous resolved dependency: " + name)
+                    return Path(paths[0]).resolve(strict=True)
+                dso = resolved(soname if bundle.is_dir() else stock_name)
+                runtime = resolved("libmatcore_runtime.so.0")
+                dynamic = run(["readelf", "-d", dso])
+                if "(SYMBOLIC)" not in dynamic or dynamic.count("[libmatcore_runtime.so.0]") != 1:
+                    raise RuntimeError("candidate did not retain local binding/canonical Runtime ownership")
+                product.update(runtime=str(runtime), candidate_dso=str(dso), candidate_dso_sha256=sha(dso))
+                if label != "A":
+                    a = report["products"]["A"]
+                    if str(runtime) != a["runtime"] or (label == "B" and str(dso) != a["candidate_dso"]):
+                        raise RuntimeError("fusion comparison changed its stock/runtime owner")
+                    if bundle.is_dir() and (manifest.get("canonical_runtime_sha256") != sha(runtime) or
+                            manifest.get("stock_candidates_sha256") != a["candidate_dso_sha256"]):
+                        raise RuntimeError("native fusion comparison is bound to different stock/runtime bytes")
+                def call_graph(path):
+                    return elf["calls"](run(["objdump", "-d", "--no-show-raw-insn", path]))
+                host = call_graph(exe)
+                public = [name for name in host if name.startswith("_Z8pipeline") and "." not in name]
+                if len(public) != 1:
+                    raise RuntimeError("missing or ambiguous public benchmark entry")
+                targets = elf["reachable"](host, public)
+                imports = [s for s in targets if s.endswith("@plt") and
+                           ("SessionAbiV24gemmE" in s or "SessionAbiV219gemmStrictFusedPairE" in s)]
+                pair = optimization == "strict-fused-pair"
+                leaf = "__matcore_strict_" + ("fused_" if pair else "") + "gemm_f32_v1"
+                wrapper = "_mlir_ciface_" + leaf
+                symbols = run(["nm", "--defined-only", "--format=posix", dso])
+                if (len(imports) != 1 or ("gemmStrictFusedPair" in imports[0]) != pair or
+                        any(len(re.findall("^" + re.escape(s) + " t ", symbols, re.M)) != 1 for s in (leaf, wrapper)) or
+                        wrapper not in elf["reachable"](call_graph(dso), [imports[0].removesuffix("@plt")])):
+                    raise RuntimeError("actual public entry does not reach requested checked adapter/leaf")
+                product.update(public_entry=public[0], checked_import=imports[0], reached_wrapper=wrapper)
             report["products"][label] = product
         if args.phase == "schedules":
             for label in ("T", "U", "V", "W"):
@@ -265,28 +361,28 @@ def main():
                            for order in ((a,b,b,a),(b,a,a,b))) if args.phase == "schedules" else (
                      ("C", "E", "E", "C"), ("E", "C", "C", "E")) if args.phase == "shims" else (
                      ("A", "C", "C", "A"), ("C", "A", "A", "C"),
-                      ("A", "B", "B", "A"), ("B", "A", "A", "B")) if args.phase == "baseline" else (
-                ("A", "B", "D", "C"), ("B", "C", "A", "D"),
-                ("C", "D", "B", "A"), ("D", "A", "C", "B"))
+                      ("A", "B", "B", "A"), ("B", "A", "A", "B")) if args.phase == "baseline" else WILLIAMS
             for block in range(2):
                 for group, order in enumerate(orders):
                     for label in order:
                         if any(sha(path) != expected for path, expected in snapshots.items()):
                             raise RuntimeError("frozen source/producer/artifact changed")
+                        token = secrets.token_hex(16) if fusion else None
                         records = [json.loads(line) for line in run([
-                            "taskset", "-c", args.cpu, output / label, cell, args.cpu]).splitlines()]
+                            "taskset", "-c", args.cpu, output / label, cell, args.cpu, *([token] if fusion else [])]).splitlines()]
                         calls = 256 if cell else 8192
                         if len(records) != 6 or any(r["sample"] != i or r["warmup"] != (i == 0)
                                 or r["calls"] != calls or r["verified_calls"] != calls
-                                or r["cpu"] != args.cpu or r["wall_ns"] <= 0
+                                or r["cpu"] != args.cpu or r["wall_ns"] <= 0 or (fusion and r.get("launch_token") != token)
                                 for i, r in enumerate(records)):
                             raise RuntimeError("missing or invalid measured samples")
                         samples = records[1:]
                         rows.append({"label": label, "block": block,
+                            **({"launch_token": token} if fusion else {}),
                             "group": block * len(orders) + group, "warmup": records[0],
                             "samples": samples, "ns_per_call": sum(r["wall_ns"] for r in samples)/(5*calls)})
                         save()
-            report["cells"][str(cell)]["analysis"] = analyze(rows, labels)
+            report["cells"][str(cell)]["analysis"] = analyze(rows, labels, fusion=fusion)
         if any(sha(path) != expected for path, expected in snapshots.items()):
             raise RuntimeError("frozen identity changed after measurement")
         if (run(["git", "-C", repository, "rev-parse", "HEAD"]).strip() != report["repository_head"] or
