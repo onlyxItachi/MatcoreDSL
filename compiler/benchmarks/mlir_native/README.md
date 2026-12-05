@@ -136,3 +136,57 @@ pipeline's materialized versus fused execution, including changes to checked
 calls, allocation, intermediate writes and the panel recipe, not any one
 of those costs in isolation. No target ISA, autotuning, BLAS or automatic
 selection claim. No favorable reruns or policy change follows.
+
+## Forced strict AVX2 on the observable-intermediate source (preregistered)
+
+`--phase avx2 --driver BUILD/bin/mdslc-region --stock-llvm BUILD/lib/regions/strict-normal.ll
+--stock-object BUILD/lib/regions/strict-normal.o --qualified-avx2-driver-sha256 QUALIFIED_DIGEST
+--cpu CPU --output NEW_DIRECTORY`. The digest must come from a separately
+qualified uninstrumented Release build, not from merely hashing an unknown
+driver. A clean second harness checkout may differ under benchmarks/docs;
+compiler, tests and build sources must match. The two stock AVX2 files and the
+noninstalled report test are located in that same build. Use
+`--avx2-preflight-only` to verify the artifacts and physically execute the
+untimed physical report check with empty timing cells. A later timing uses a
+fresh directory and the same qualified producer; a capability skip is not a pass.
+
+| Arm | Pipeline | Forced strict math |
+| --- | --- | --- |
+| A | hybrid | scalar MNK |
+| B | hybrid | AVX2 row-contiguous MKN |
+| C | MLIR-native | scalar MNK |
+| D | MLIR-native | AVX2 row-contiguous MKN |
+
+All four compile the same `two_gemm.mdsl`: observe published C, read C
+back and then read D, compute/publish/observe E, and complete. Optimization
+is none, shims baseline, no output tiles. The admitted region and `measure.h`
+are unchanged. Only the fixture's ordinary host entry adds an optional token
+around the six original stdout records, outside the timer. Record the new fixture
+hash. Do not pool earlier
+two-GEMM, pure-pair or private-output receipts; the latter's pinned
+`pure_pair.mdsl` and `measure.h` bytes have not changed.
+
+Before timing, require exact scalar and AVX2 stock/source LLVM and whole
+object bytes within each respective recipe, unchanged native control/structured
+region, actual Runtime/stock/private DSO owners, strict AVX2 packed multiply/add
+and scalar tail without FMA. On the chosen CPU, the existing wide source test
+shell must actually report successful forced AVX2 at both original GEMM sites;
+it checks issued Values and independent FP/output conditions. This probe uses
+its own source and private DSO. In each actual benchmark ELF inspect the unique
+reachable constructor call and the forced Session policy byte passed there
+(strict scalar=2 or AVX2=7); also follow the checked GEMM import to the requested
+local wrapper in its resolved DSO. A generic Session switch alone does not show
+case selection. Forced candidates cannot fall back, and every timed call must
+succeed with verified results. The benchmark calls are not individually
+instrumented; neither an implementation report from a timed call nor per-shape
+dynamic vector instruction counts are claimed.
+
+Use exactly the two original shapes, 8192/256 calls, one warmup and five timed
+aggregates per process. Two Williams blocks per cell, fresh process tokens,
+32 launches per cell; retain every sample. Verify every owning Result, both
+observations and final published buffers after timing. An aggregate must take
+at least 1 ms; all-arm raw spread must be ≤1.20; all eight within-row contrasts
+must cross the existing 5% threshold for a direction. B/A and D/C compare
+forced recipes (both schedule **and** ISA/codegen change); C/A and D/B compare
+pipelines at fixed recipe. No isolated ISA, BLAS parity, dispatch-policy,
+equivalence or other-machine claim. No favorable reruns.

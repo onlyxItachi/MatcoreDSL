@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Falsify timing interpretation without executing or measuring a compiler."""
 import unittest
+import json
 from copy import deepcopy
-from run import analyze
+from run import analyze, avx2_records, shell_request
 
 
 def rows(a=2_000_000, c=1_800_000):
@@ -31,6 +32,31 @@ class AnalysisTests(unittest.TestCase):
         def result(rows):
             return analyze(rows, ("A", "B", "C", "D"), fusion=True)
         ratios = result(observed)["comparisons"]
+        # AVX2 wraps each original observable-C process's unmodified six
+        # raw records in a token emitted by that same executable's host main.
+        avx = deepcopy(observed)
+        for row in avx:
+            token = row["launch_token"]
+            records = [row["warmup"], *row["samples"]]
+            for r in records:
+                del r["launch_token"]
+            row["launch_stdout"] = "\n".join(["begin "+token, *(json.dumps(r) for r in records), "end "+token])+"\n"
+            self.assertEqual(avx2_records(row["launch_stdout"], token), records)
+        def score(items):
+            return analyze(items, ("A","B","C","D"), avx2=True)
+        self.assertEqual(score(avx)["comparisons"], ratios)
+        for fault in ("partial", "wrong-order", "replayed-stdout", "spliced-sample", "no-trailer", "reused-token"):
+            bad = deepcopy(avx)
+            if fault == "partial": bad.pop()
+            elif fault == "wrong-order": bad[0], bad[1] = bad[1], bad[0]
+            elif fault == "replayed-stdout": bad[0]["launch_stdout"] = bad[1]["launch_stdout"]
+            elif fault == "spliced-sample": bad[0]["samples"][0]["wall_ns"] += 1
+            elif fault == "no-trailer": bad[0]["launch_stdout"] = "\n".join(bad[0]["launch_stdout"].splitlines()[:-1])
+            else:
+                saved = bad[1]["launch_token"]
+                bad[1]["launch_token"] = bad[0]["launch_token"]
+                bad[1]["launch_stdout"] = bad[1]["launch_stdout"].replace(saved, bad[0]["launch_token"])
+            with self.subTest(fault=fault), self.assertRaises(ValueError): score(bad)
         for comparison in ("C/A", "D/B", "B/A", "D/C"):
             a,b = comparison.split("/")
             self.assertEqual(ratios[comparison]["ratios"], [latencies[a]/latencies[b]] * 8)
@@ -58,6 +84,19 @@ class AnalysisTests(unittest.TestCase):
                 broken[0]["ns_per_call"] += 1
             with self.subTest(change=change), self.assertRaises(ValueError):
                 result(broken)
+
+    def test_forced_policy_in_reachable_shell(self):
+        scalar = ("00000000000043e0 <shell>:\n 4415: movb $0x2,-0x29(%rbp)\n"
+                  " 4419: movzbl -0x29(%rbp),%esi\n 441d: lea -0x2f0(%rbp),%rdi\n"
+                  " 4424: call 4980 <_ZN7matcore5mdslc7runtime14closed_host_v112SessionAbiV2C2ENS2_7OptionsE>")
+        wide = scalar.replace("$0x2,", "$0x7,")
+        self.assertEqual(shell_request(scalar, {"shell"}, False), "shell")
+        self.assertEqual(shell_request(wide, {"shell"}, True), "shell")
+        for bad in (scalar, wide.replace("movzbl -0x29", "movzbl -0x28"),
+                    wide.replace("%esi","%edi"), wide.replace("<shell>", "<dead>"),
+                    wide.replace("OptionsE","OtherE"), wide+"\n\n"+wide):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                shell_request(bad, {"shell"}, True)
 
     def test_shim_protocol_completeness(self):
         observed = [{"label": label, "group": group, "ns_per_call": 1800 if label == "E" else 2000,
