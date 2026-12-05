@@ -67,7 +67,9 @@ MATCORE_REGION m::Result pipeline(m::Storage A, m::Storage C) noexcept {
   auto b = m::gemm(a, a, m::Numerics::strict_f32);
   m::publish(b, C);
   m::observe(C);
-  auto c = m::read(C, m::rows(b), m::cols(b));
+  auto rows = m::rows(b);
+  auto cols = m::cols(b);
+  auto c = m::read(C, rows, cols);
   auto d = m::gemm(a, c, m::Numerics::strict_f32);
   m::publish(d, C);
   return m::complete();

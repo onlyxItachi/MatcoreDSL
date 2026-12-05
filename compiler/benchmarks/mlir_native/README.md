@@ -65,7 +65,9 @@ optimization. Original-host frontend arguments, source, source-derived control,
 scalar math, candidate DSO bytes, numerical scopes, checks and effects stay fixed.
 Require all private-bundle hashes to match, including the DSO. Before timing,
 inspect the real read bridge: C calls the status accessor and `memcpy`; E still
-calls checked Session::read but neither redundant call. Required by-value ABI
+calls checked Session::read but neither redundant call. If LLVM inlines the
+bridge, inspect its actual control body instead of requiring a redundant symbol.
+Required by-value ABI
 copies may remain. This code difference does not itself prove saved cycles.
 
 Use the same two cells, samples, retention, pinning, floor, stability and 5%

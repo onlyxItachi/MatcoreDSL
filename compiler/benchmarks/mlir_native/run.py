@@ -220,13 +220,15 @@ def main():
             for label in labels:
                 assembly = run(["objdump", "-d", "--no-show-raw-insn", output / label])
                 body = re.search(r"^[0-9a-f]+ <__mdsl_native_read_v1>:\n(.*?)(?=\n\n)", assembly, re.M | re.S)
+                if not body and label == "E":
+                    body = re.search(r"^[0-9a-f]+ <__mdsl_native_control_v1>:\n(.*?)(?=\n\n)", assembly, re.M | re.S)
                 if not body or "SessionAbiV24readE" not in body[1]:
                     raise RuntimeError("missing actual checked read bridge")
                 status_call = "StatuscvbEv" in body[1]
                 memcpy_call = "memcpy@plt" in body[1]
                 if (status_call, memcpy_call) != ((True, True) if label == "C" else (False, False)):
                     raise RuntimeError("shim mechanism did not change as preregistered")
-                report["products"][label]["read_bridge"] = body[1]
+                report["products"][label]["read_bridge_or_inlined_control"] = body[1]
         report["frozen_files"] = snapshots
         for cell in (0, 1):
             rows = []
