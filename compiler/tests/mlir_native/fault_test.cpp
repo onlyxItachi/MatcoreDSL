@@ -5,6 +5,8 @@
 #include "../../lib/codegen/MlirNativeRegion.h"
 #include <filesystem>
 #include <iostream>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
 
 namespace dr = matcore::mdslc::driver;
@@ -22,19 +24,21 @@ void insertBefore(std::string &s, const std::string &anchor, const std::string &
           "missing/ambiguous test-only shell insertion point: " + anchor);
   s.insert(pos, test);
 }
-void run(const fs::path &root, const fs::path &testingArchive, bool sanitized) {
+struct Counts { std::uint64_t total, lateRead; };
+std::optional<Counts> run(const fs::path &root, const fs::path &testingArchive, bool sanitized,
+    bool lateReadSource = false, bool forward = false) {
   auto install = dr::Installation::pinnedBuildTreeForTesting();
-  auto sample = root / "examples/experimental/two_gemm.mdsl";
+  auto sample = root / (lateReadSource ? "tests/mlir_native/forward.mdsl" : "examples/experimental/two_gemm.mdsl");
   auto options = install.options(sample, {});
   auto admitted = fe::admitExperimentalRegionHost(options, sample.parent_path().string(),
       {install.public_header.path.string(), install.storage_header.path.string()}, "pipeline");
   require(bool(admitted), admitted.error);
   std::string error;
-  auto selected = cg::MlirNativeRegion::issue(*admitted.evidence, cg::ClosedHostOptimization::None,
-                                              sanitized, error);
+  const auto opt = forward ? cg::ClosedHostOptimization::PublicationReadForwarding : cg::ClosedHostOptimization::None;
+  auto selected = cg::MlirNativeRegion::issue(*admitted.evidence, opt, sanitized, error);
   require(bool(selected), error);
   auto shell = cg::emitExperimentalRegion(*admitted.evidence, cg::ClosedCpuPolicy::GeneratedStrict,
-                                          cg::ClosedHostOptimization::None, selected.get());
+                                          opt, selected.get());
   require(bool(shell), shell.error);
   auto scratch = support::create_temp_directory_v1("mdslc-b1-fault-probe", error);
   require(bool(scratch), error);
@@ -50,11 +54,14 @@ void b1Trace(char,std::uint64_t) noexcept;
   for (const auto &[marker, kind] : {std::pair{"return s->read(", 'r'}, {"return s->gemm(", 'g'},
          {"return s->publish(", 'p'}, {"return s->observe(", 'o'}, {"(void)s->complete(f);", 'c'}})
     insertBefore(cpp, marker, std::string("b1Trace('") + kind + "', f); ");
+  if (forward) insertBefore(cpp, "return s->readForwarded(", "b1Trace('f', f); ");
   const std::string constructor = "mch::Session session(mch::Options{mch::Candidate::generated_strict});";
   insertBefore(cpp, constructor, "/* test-only configuration follows construction */ ");
   cpp.insert(cpp.find(constructor)+constructor.size(), "\n  b1Arm(session);");
   insertBefore(cpp, "return static_cast<mch::Session&&>(session).takeResult(location);", "b1Record(session); ");
-  cpp += "\n#define B1_TEST_ENTRY " + shell.emission->helper_symbol + "\n#include \"fault_probe.h\"\n";
+  cpp += "\n#define B1_TEST_ENTRY " + shell.emission->helper_symbol;
+  cpp += forward ? "\n#define B1_TEST_FORWARD 1\n" : "\n#define B1_TEST_FORWARD 0\n";
+  cpp += lateReadSource ? "#include \"forward_fault_probe.h\"\n" : "#include \"fault_probe.h\"\n";
   dr::write(dir / "shell.cpp", cpp);
   dr::write(dir / "control.ll", selected->controlLLVM());
   dr::write(dir / "leaf.ll", selected->leaf().llvm_ir);
@@ -76,17 +83,32 @@ void b1Trace(char,std::uint64_t) noexcept;
     std::cout << result.stdout_text;
     require(result.launched && result.exit_code == 0, std::string(stage) + ": " +
             result.error + "\n" + result.stderr_text);
+    return result.stdout_text;
   };
   checked("compile/link real control plus test adapter");
   p.argv = {(dir / "fault-probe").string()};
-  checked("fault execution");
+  const auto text = checked("fault execution");
+  if (!lateReadSource) return std::nullopt;
+  std::istringstream read(text);
+  Counts counts{};
+  std::string tag, extra;
+  require(bool(read >> tag >> counts.total >> counts.lateRead) && tag == "observed_allocations" &&
+          !(read >> extra), "missing actual allocation counts: " + text);
+  return counts;
 }
 } // namespace
 int main(int argc, char **argv) {
   try {
     require(argc == 3 || (argc == 4 && std::string(argv[3]) == "--sanitized"),
             "usage: fault_test <compiler dir> <candidate TESTING archive> [--sanitized]");
-    run(fs::canonical(argv[1]), fs::canonical(argv[2]), argc == 4);
+    const auto root = fs::canonical(argv[1]), archive = fs::canonical(argv[2]);
+    run(root, archive, argc == 4);
+    const auto ordinary = run(root, archive, argc == 4, true, false).value();
+    const auto forwarded = run(root, archive, argc == 4, true, true).value();
+    require(ordinary.lateRead > 0 && forwarded.lateRead == 0 &&
+            ordinary.total == forwarded.total + ordinary.lateRead,
+            "measured allocation reduction did not equal the original late snapshot cost");
+    std::cout << "Original snapshot attempts " << ordinary.lateRead << " -> 0; all measured prefixes preserved\n";
     return 0;
   } catch (const std::exception &e) {
     std::cerr << "MLIR-native fault test: " << e.what() << '\n';

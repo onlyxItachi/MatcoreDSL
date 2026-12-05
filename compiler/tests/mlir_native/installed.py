@@ -75,25 +75,37 @@ def main():
     shutil.copyfile(source, fixture)
     frozen = {source: b1.sha(source), fixture: b1.sha(fixture)}
     b1.require(frozen[source] == frozen[fixture], "consumer source copy differs from original")
+    for name in ("forward.mdsl", "forward_oracle.h"):
+        original_file = args.compiler_source / "tests/mlir_native" / name
+        copy = consumer / name
+        shutil.copyfile(original_file, copy)
+        frozen[original_file], frozen[copy] = b1.sha(original_file), b1.sha(copy)
+        b1.require(frozen[original_file] == frozen[copy], "forwarding consumer source copy differs")
     sanitized = b1.producer_sanitized(run([driver, "--version"]).stdout)
     report = {"installed_driver": str(driver), "installed_sha256": sdk_hashes,
               "producer_sanitized": sanitized, "products": {}}
     evidence = root / "evidence.json"
 
-    def compile_args(pipeline, exe):
-        return [driver, fixture, "--region", "pipeline", "--pipeline", pipeline, "--candidate",
-                "generated-strict", "--optimization", "none", "-o", exe]
+    def compile_args(pipeline, exe, consumer_source=fixture, opt="none"):
+        return [driver, consumer_source, "--region", "pipeline", "--pipeline", pipeline, "--candidate",
+                "generated-strict", "--optimization", opt, "-o", exe]
 
-    for pipeline in ("hybrid", "mlir-native"):
-        exe = output / pipeline
-        run(compile_args(pipeline, exe))
+    for label, pipeline, consumer_source, opt in [
+            ("hybrid","hybrid",fixture,"none"), ("mlir-native","mlir-native",fixture,"none"),
+            ("mlir-native-forward","mlir-native",consumer / "forward.mdsl","publication-read-forwarding")]:
+        exe = output / label
+        run(compile_args(pipeline, exe, consumer_source, opt))
         bundle = Path(str(exe) + ".mdslc-private")
         if pipeline == "hybrid":
             b1.require(not bundle.exists() and b1.needed(exe).count(b1.STOCK) == 1 and not any(
                        n.startswith("libmdslc-pattern-") for n in b1.needed(exe)), "hybrid linked foreign instance")
             candidate = stock
         else:
-            result = b1.manifest_and_code(exe, "pipeline", None, None, sanitized)
+            result = b1.manifest_and_code(exe, "pipeline", None, None, sanitized, optimization=opt,
+                                          guards=9 if opt == "none" else 10)
+            if opt != "none":
+                b1.require((bundle / "region.control.ll").read_text().count(
+                    "call ptr @__mdsl_native_read_forwarded_v1(") == 1, "installed forward was not selected")
             manifest = result["record"]
             for key, digest in sdk_hashes.items():
                 if key != "driver":
@@ -104,10 +116,15 @@ def main():
                     frozen[f] = b1.sha(f)
         frozen[exe] = b1.sha(exe)
         answers = []
-        for i, argv in enumerate(([], ["late-capacity"])):
+        cases = ([], ["late-capacity"]) if opt == "none" else ([],)
+        for i, argv in enumerate(cases):
             normal = run([exe, *argv])
             b1.require(not normal.stderr, "positive installed execution emitted diagnostics: " + normal.stderr)
-            b1.check_output("example", i, normal.stdout)
+            if opt == "none":
+                b1.check_output("example", i, normal.stdout)
+            else:
+                b1.require(normal.stdout == "PASS forwarding: success, late shape, extent priority, subsequent capacity\n",
+                           "relocated forward did not run all independent success/failure checks")
             answers.append(normal.stdout)
         # glibc's init records come from the loader actually running this
         # positive executable, not a simulated dependency list from readelf/ldd.
@@ -120,8 +137,8 @@ def main():
                                                             "libmdslc-pattern-"))]
         b1.require(set(matcore) == expected and len(matcore) == 2,
                    f"wrong initialized runtime/candidate: observed {matcore}, expected {expected}")
-        report["products"][pipeline] = {"sha256": frozen[exe], "loader_initialized": sorted(map(str, matcore)),
-                                        "success_and_failure": answers}
+        report["products"][label] = {"sha256": frozen[exe], "loader_initialized": sorted(map(str, matcore)),
+                                     "success_and_failure": answers}
         evidence.write_text(json.dumps(report, indent=2) + "\n")
     b1.require(report["products"]["hybrid"]["success_and_failure"] ==
                report["products"]["mlir-native"]["success_and_failure"], "installed A/B traces differ")

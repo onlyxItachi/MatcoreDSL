@@ -101,12 +101,12 @@ def needed(path):
     return re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", cmd(["readelf", "-d", path]))
 
 
-def manifest_and_code(exe, region, stock_llvm, stock_object, sanitized):
+def manifest_and_code(exe, region, stock_llvm, stock_object, sanitized, *, optimization="none", guards=9):
     bundle = Path(str(exe) + ".mdslc-private")
     record = fields(bundle / "source-pattern.manifest")
     require(record["schema"] == "matcore-source-mlir-native-region-v1" and
             record["compiler_pipeline"] == "mlir-native-v1" and record["candidate"] == "generated-strict" and
-            record["optimization"] == "none" and record["target"] == "x86_64-pc-linux-gnu" and
+            record["optimization"] == optimization and record["target"] == "x86_64-pc-linux-gnu" and
             bytes.fromhex(record["region_name_hex"]).decode() == region and
             record["manifest_authority"] == "inspection_only_never_imported", "wrong B1 manifest identity")
     raw = (bundle / "source-pattern.manifest").read_text()
@@ -133,7 +133,7 @@ def manifest_and_code(exe, region, stock_llvm, stock_object, sanitized):
     require(len(refs) == len(used) == 2 and refs == used and refs[0] != refs[1],
             "both checked source sites must consume their actual strict function operands")
     require(control.count("call ptr @" + BRIDGE + "(") == 2 and
-            control.count("br i1 ") == graph.count("cf.cond_br ") == 9 and
+            control.count("br i1 ") == graph.count("cf.cond_br ") == guards and
             control.count("call void @__mdsl_native_complete_v1(") == 1 and
             "linalg." not in control and CHECKED not in control,
             "lowered host control lost a checked call/branch or acquired another completion")
@@ -215,6 +215,46 @@ def check_output(name, index, text):
         require(summary and int(summary[2]) >= 20, "strict arithmetic/FP/frontier oracle did not run in full")
 
 
+def forwarding_cases(driver, src, scratch, stock_llvm, stock_object, sanitized):
+    results = {}
+    for name, guards, message in [
+            ("forward", 10, "PASS forwarding: success, late shape, extent priority, subsequent capacity"),
+            ("invalidate", 11, "PASS invalidation: disjoint/exact/partial x four source traces")]:
+        source = src / "tests/mlir_native" / (name + ".mdsl")
+        records = {}
+        for pipeline in ("hybrid", "mlir-native"):
+            for opt in ("none", "publication-read-forwarding"):
+                exe = scratch / f"{name}-{pipeline}-{opt}"
+                cmd([driver, source, "--region", "pipeline", "--pipeline", pipeline,
+                     "--candidate", "generated-strict", "--optimization", opt, "-o", exe])
+                require(cmd([exe]) == message + "\n", f"{exe}: independent public oracle failed")
+                forward = int(name == "forward" and opt != "none")
+                host = calls(objdump(exe))
+                roots = [n for n in host if n.startswith("_Z8pipeline") and "." not in n]
+                require(len(roots) == 1, "missing/ambiguous public test entry")
+                live = reachable(host, roots)
+                require(len([n for n in live if "SessionAbiV213readForwardedE" in n and n.endswith("@plt")])
+                        == forward, "wrong checked forwarding realization reachable from source entry")
+                if pipeline == "hybrid":
+                    require(STOCK in needed(exe) and not Path(str(exe) + ".mdslc-private").exists(),
+                            "forwarding control lost the original hybrid route")
+                    continue
+                report = manifest_and_code(exe, "pipeline", stock_llvm, stock_object, sanitized,
+                                           optimization=opt, guards=guards)
+                bundle = Path(str(exe) + ".mdslc-private")
+                control = (bundle / "region.control.ll").read_text()
+                require(control.count("call ptr @__mdsl_native_read_v1(") == 4-forward and
+                        control.count("call ptr @__mdsl_native_read_forwarded_v1(") == forward,
+                        "selected control did not implement the authenticated version")
+                records[opt] = report
+        a, b = records["none"]["record"], records["publication-read-forwarding"]["record"]
+        require(a["source_context_sha256"] == b["source_context_sha256"] and
+                a["object_sha256"] == b["object_sha256"] and a["binding_sha256"] != b["binding_sha256"],
+                "forwarding changed original input/leaf or failed to bind its own optimization")
+        results[name] = records
+    return results
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--driver", type=Path, required=True)
@@ -255,6 +295,9 @@ def main():
         evidence["cases"][name] = {"source_sha256": sha(source), "outputs": runs, "instance": instance}
         (scratch / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
         print(name, "passed through both public executables; linked ownership checked", flush=True)
+    evidence["forwarding"] = forwarding_cases(driver, src, scratch, args.stock_llvm, args.stock_object, sanitized)
+    (scratch / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    print("Forwarding and alias invalidation passed all four public pipeline/optimization selections", flush=True)
     source = src / items[0][1]
     for i, (flags, error) in enumerate([
             ([], "requires exactly one --candidate generated-strict"),
