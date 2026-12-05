@@ -169,6 +169,16 @@ def main():
     run([*pair_flags, "-o", pair_exe])
     b1.check_output("strict", 0, run([pair_exe]).stdout)
     pair_record = fused.check_pair(pair_exe)
+    traced_pair = run([pair_exe], changes={"LD_DEBUG": "libs"})
+    b1.check_output("strict", 0, traced_pair.stdout)
+    loaded_pair = [Path(s).resolve(strict=True) for s in re.findall(
+        r"^\s*\d+:\s+calling init:\s+(/[^\n]+?)\s*$", traced_pair.stderr, re.M)]
+    pair_owners = [p for p in loaded_pair if p.name.startswith(("libmatcore_runtime.so",
+                   "libmatcore_closed_candidates_", "libmdslc-pattern-"))]
+    pair_dso = Path(str(pair_exe) + ".mdslc-private") / pair_record["candidate_soname"]
+    b1.require(len(pair_owners) == 2 and set(pair_owners) ==
+               {runtime.resolve(strict=True), pair_dso.resolve(strict=True)},
+               "relocated native pair loaded the wrong actual runtime/leaf owners")
     pair_kit = private / "libmatcore_closed_candidates_source_pair_v1.a"
     b1.require(pair_record["relink_kit_sha256"] == b1.sha(pair_kit), "relocated pair did not bind its pair-only kit")
     frozen[pair_kit] = b1.sha(pair_kit)
@@ -190,6 +200,7 @@ def main():
     finally:
         parked_pair.rename(pair_kit)
     report["native_pair"] = pair_record
+    report["native_pair_initialized_owners"] = sorted(map(str, pair_owners))
     report["missing_pair_kit_refused_scalar_preserved"] = True
     # The producer build remains on disk. A moved, scratch-package-only
     # relink kit must be diagnosed, not silently taken from the build tree.

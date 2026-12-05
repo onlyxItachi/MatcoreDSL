@@ -1,5 +1,6 @@
 // Source-derived native pair and typed, upstream-valid proposal falsifiers.
 #include "DriverSupport.h"
+#include "SourcePattern.h"
 #include "../../lib/codegen/MlirNativeRegion.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -98,12 +99,58 @@ void run(const std::filesystem::path &eligible, const std::filesystem::path &ine
           "intermediate publication/observation was fused: " + error);
   require(!cg::MlirNativeRegion::issue(e,pair,false,error,cpu::StrictGemmScheduleV1::OutputTiledMKN,{5,3}),
           "pair incorrectly accepted single-output tiling");
+  // A stock pair has the same math and ABI, but not this source's execution
+  // derivation. Exercise the compiler's real instance gate, not just hashes.
+  auto tmp = dr::support::create_temp_directory_v1("mdslc-native-pair-binding", error);
+  require(bool(tmp), error);
+  for (auto name : {"pair-compile", "single-compile", "refused"})
+    std::filesystem::create_directory(tmp->path() / name);
+  dr::SourcePatternBundle pairBundle(tmp->path()/"pair"), singleBundle(tmp->path()/"single");
+  constexpr auto strict = cg::ClosedCpuPolicy::GeneratedStrict;
+  constexpr auto native = cg::ExperimentalCompilerPipeline::MlirNative;
+  constexpr auto none = cg::ClosedHostOptimization::None;
+  auto pairInstance = dr::SourcePatternInstance::issue(sdk, pairBundle, e, "strict_fused_pipeline", strict,
+      pair, {0,0,dr::SourcePatternRealizationV1::StrictFusedPair,native});
+  auto singleInstance = dr::SourcePatternInstance::issue(sdk, singleBundle, e, "strict_fused_pipeline", strict,
+      none, {0,0,dr::SourcePatternRealizationV1::ScalarMNK,native});
+  auto pairInputs = pairInstance.compilerInputs(tmp->path()/"pair-compile",e);
+  auto singleInputs = singleInstance.compilerInputs(tmp->path()/"single-compile",e);
+  auto pairCompiled = cg::compileExperimentalRegionToLLVM(e,pairInputs,strict,pair);
+  auto singleCompiled = cg::compileExperimentalRegionToLLVM(e,singleInputs,strict,none);
+  require(bool(pairCompiled) && bool(singleCompiled), pairCompiled.error + singleCompiled.error);
+  pairInstance.verifyCompilation(*pairCompiled.compilation);
+  singleInstance.verifyCompilation(*singleCompiled.compilation);
+  auto refused = [&](const fe::AuthenticatedClosedRegionEvidence &source, auto inputs,
+                     cg::ClosedHostOptimization optimization, const char *message) {
+    auto result = cg::compileExperimentalRegionToLLVM(source,inputs,strict,optimization);
+    require(!result && result.error.find(message) != std::string::npos,
+            std::string("wrong pair substitution refusal: ") + result.error);
+  };
+  auto changed = pairInputs;
+  changed.symbol_artifacts = sdk.symbolArtifacts();
+  refused(e,changed,pair,"artifact bytes differ from the immutable issued candidate");
+  changed = pairInputs;
+  changed.symbol_artifacts = singleInputs.symbol_artifacts;
+  refused(e,changed,pair,"artifact bytes differ from the immutable issued candidate");
+  changed = pairInputs;
+  changed.pipeline = cg::ExperimentalCompilerPipeline::Hybrid;
+  refused(e,changed,pair,"does not match the selected compiler pipeline");
+  changed = pairInputs;
+  changed.source_pattern_binding.reset();
+  refused(e,changed,pair,"requires its source-issued control");
+  refused(e,pairInputs,none,"differs from authenticated source");
+  auto reissued = admit(eligible,"strict_fused_pipeline"); require(bool(reissued), reissued.error);
+  refused(*reissued.evidence,pairInputs,pair,"differs from authenticated source");
+  auto substituted = *pairCompiled.compilation;
+  substituted.llvm_ir = singleCompiled.compilation->llvm_ir;
+  require(!substituted.source_pattern_compilation->matches(substituted,pairInputs.source_pattern_binding,error),
+          "source pair accepted substituted unfused final LLVM");
 }
 } // namespace
 int main(int argc, char **argv) {
   try {
     require(argc == 3, "expected strict_fused_pair.mdsl and two_gemm.mdsl");
     run(std::filesystem::absolute(argv[1]), std::filesystem::absolute(argv[2]));
-    std::cout << "Native pair: transported strict body, five valid-MLIR substitutions and source refusals checked\n";
+    std::cout << "Native pair: transported strict body, five valid-MLIR substitutions, seven binding substitutions and source refusals checked\n";
   } catch (const std::exception &ex) { std::cerr << ex.what() << '\n'; return 1; }
 }

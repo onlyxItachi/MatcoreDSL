@@ -79,6 +79,10 @@ if(TARGET mdslc-region)
       COMMAND matcore_mlir_native_fault_test "${CMAKE_CURRENT_SOURCE_DIR}/../.."
         "$<TARGET_FILE:matcore_closed_candidates_testing_v1>" ${mlir_native_fault_flags})
     set_tests_properties(frontend.mlir_native_faults PROPERTIES TIMEOUT 240)
+    add_test(NAME frontend.mlir_native_fused_faults
+      COMMAND matcore_mlir_native_fault_test "${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        "$<TARGET_FILE:matcore_closed_candidates_testing_v1>" --fused-pair ${mlir_native_fault_flags})
+    set_tests_properties(frontend.mlir_native_fused_faults PROPERTIES TIMEOUT 240)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME driver.mlir_native_execution
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../mlir_native/run.py"
