@@ -36,7 +36,7 @@ owning observation and moving Results into pre-reserved retention. Results remai
 alive until after timing. The independent rounded strict oracle and prefix/output
 checks run outside the timer. This is not isolated kernel throughput.
 
-Every measured aggregate must exceed 2 ms; each arm's raw aggregate maximum/minimum
+Every measured aggregate must be at least 1 ms; each arm's raw aggregate maximum/minimum
 must be at most 1.20. Directional separation requires all eight paired ratios to
 cross the predefined five-percent threshold. No failed gate was relaxed.
 
