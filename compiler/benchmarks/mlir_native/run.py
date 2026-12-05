@@ -30,6 +30,20 @@ def analyze(rows, labels):
                 (2 if label in pairs[(group % 10)//2] else 0)
                 for group in range(20) for label in labels):
             raise ValueError("incomplete schedule comparison")
+    if labels in (("C", "E"), ("C", "T", "U", "V", "W")):
+        pairs = (("C", "E"),) if labels == ("C", "E") else (
+                 ("T","U"),("V","W"),("T","V"),("U","W"),("C","U"))
+        expected = [(group, label) for group in range(4*len(pairs))
+                    for a, b in [pairs[(group//2) % len(pairs)]]
+                    for label in ((a,b,b,a) if group % 2 == 0 else (b,a,a,b))]
+        if [(r["group"], r["label"]) for r in rows] != expected:
+            raise ValueError("wrong comparison launch order")
+        for row in rows:
+            samples = row["samples"]
+            if len(samples) != 5 or any(s["calls"] <= 0 or s["wall_ns"] <= 0 for s in samples):
+                raise ValueError("invalid raw timing samples")
+            if row["ns_per_call"] != sum(s["wall_ns"] for s in samples)/sum(s["calls"] for s in samples):
+                raise ValueError("summary differs from raw samples")
     by_label = {label: [r["ns_per_call"] for r in rows if r["label"] == label]
                 for label in labels}
     raw = {label: [s["wall_ns"]/s["calls"] for r in rows if r["label"] == label
@@ -204,6 +218,15 @@ def main():
                 raise RuntimeError("hybrid control did not retain exactly the stock candidate")
             report["products"][label] = product
         if args.phase == "schedules":
+            for label in ("T", "U", "V", "W"):
+                bundle = Path(str(output / label) + ".mdslc-private")
+                leaf = dict(line.split("=", 1) for line in (bundle / "gemm.ll.manifest").read_text().splitlines())
+                expected = "output-tiled-peel-n-mkn" if label in "VW" else "output-tiled-mkn"
+                if leaf.get("schedule") != expected:
+                    raise RuntimeError("scheduled comparison issued the wrong recipe")
+                transform = (bundle / "gemm.ll.transform.mlir").read_text()
+                if ("transform.loop.peel" in transform) != (label in "VW"):
+                    raise RuntimeError("scheduled comparison did not perform requested peeling")
             for a, b in (("T", "U"), ("V", "W")):
                 ab, bb = (Path(str(output / label) + ".mdslc-private") for label in (a, b))
                 for filename in ("gemm.ll", "gemm.ll.manifest", "gemm.ll.transform.mlir", "gemm.ll.scheduled.mlir"):
@@ -211,6 +234,11 @@ def main():
                         raise RuntimeError("scheduled pipeline controls differ: " + filename)
                 if instructions(ab / "gemm.o") != instructions(bb / "gemm.o"):
                     raise RuntimeError("scheduled pipeline controls differ in actual leaf instructions")
+            c, u, w = (Path(str(output / label) + ".mdslc-private") for label in ("C", "U", "W"))
+            if len({(bundle / "region.control.ll").read_bytes() for bundle in (c,u,w)}) != 1:
+                raise RuntimeError("schedule selection changed original region control")
+            if (u / "gemm.ll.scheduled.mlir").read_bytes() == (w / "gemm.ll.scheduled.mlir").read_bytes():
+                raise RuntimeError("non-unit tiled and peeled payloads unexpectedly match")
         if args.phase == "shims":
             c, e = (report["products"][label] for label in labels)
             if c["bundle_sha256"] != e["bundle_sha256"]:

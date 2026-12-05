@@ -13,14 +13,21 @@ def rows(a=2_000_000, c=1_800_000):
 
 class AnalysisTests(unittest.TestCase):
     def test_shim_protocol_completeness(self):
-        observed = [{**r, "label": "E" if r["label"] == "C" else "C"}
-                    for r in rows() for _ in range(2)]
+        observed = [{"label": label, "group": group, "ns_per_call": 1800 if label == "E" else 2000,
+                     "samples": [{"wall_ns": 1_800_000 if label == "E" else 2_000_000, "calls": 1000} for _ in range(5)]}
+                    for group in range(4) for label in ("CEEC" if group % 2 == 0 else "ECCE")]
         r = analyze(observed, ("C", "E"))
         self.assertEqual(len(r["comparisons"]["E/C"]["ratios"]), 8)
         self.assertEqual(r["comparisons"]["E/C"]["verdict"], "lower_latency_within_protocol")
         for partial in ([], observed[:-1], [r for r in observed if r["label"] == "C"]):
             with self.assertRaises(ValueError):
                 analyze(partial, ("C", "E"))
+        swapped = [observed[1], observed[0], *observed[2:]]
+        with self.assertRaises(ValueError):
+            analyze(swapped, ("C", "E"))
+        observed[0] = {**observed[0], "ns_per_call": 1}
+        with self.assertRaises(ValueError):
+            analyze(observed, ("C", "E"))
 
     def test_consistent_lower_latency(self):
         r = analyze(rows(), ("A", "C"))
@@ -31,7 +38,8 @@ class AnalysisTests(unittest.TestCase):
         pairs = (("T","U"),("V","W"),("T","V"),("U","W"),("C","U"))
         observed = [{"label": label, "group": group, "ns_per_call": 2000,
                      "samples": [{"wall_ns": 2_000_000, "calls": 1000} for _ in range(5)]}
-                    for group in range(20) for label in pairs[(group % 10)//2] for _ in range(2)]
+                    for group in range(20) for a,b in [pairs[(group % 10)//2]]
+                    for label in ((a,b,b,a) if group % 2 == 0 else (b,a,a,b))]
         result = analyze(observed, ("C","T","U","V","W"))
         self.assertEqual(len(result["comparisons"]), 5)
         for comparison in result["comparisons"].values():
