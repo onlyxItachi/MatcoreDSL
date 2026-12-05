@@ -305,7 +305,7 @@ jobs:
             grep -Fx "Total Tests: 2" build-mdslc/forwarding-proof-test-list.txt
             ctest --test-dir build-mdslc -N -R '^generated_cpu_fused_pair\.' \
               | tee build-mdslc/fused-pair-test-list.txt
-            grep -Fx "Total Tests: 9" build-mdslc/fused-pair-test-list.txt
+            grep -Fx "Total Tests: 10" build-mdslc/fused-pair-test-list.txt
             ctest --test-dir build-mdslc -N \
               -R '^(frontend\.closed_host_strict_fused_pair_plan_v1|runtime\.closed_host\.strict_fused_pair_independent_v1|driver\.strict_fused_pair\..*)$' \
               | tee build-mdslc/fused-pair-source-test-list.txt
@@ -574,12 +574,12 @@ jobs:
           sanitizer_tests="${sanitizer_tests}|${region_tests}|${forwarding_tests}|${fused_pair_tests}|${fused_pair_source_tests}|${gpu_fused_frontier_tests}|${source_pattern_tests}"
           ctest --test-dir build-mdslc-asan-ubsan -N -R "${sanitizer_tests}" \
             | tee build-mdslc-asan-ubsan/focused-test-list.txt
-          grep -Fx "Total Tests: 236" \
+          grep -Fx "Total Tests: 237" \
             build-mdslc-asan-ubsan/focused-test-list.txt
           ctest --test-dir build-mdslc-asan-ubsan --output-on-failure -j1 \
             -R "${sanitizer_tests}"
           # The private vector recipe's arithmetic/metadata guard is a separate
-          # fixed sanitizer gate; retain the established 236-test scope above.
+          # fixed sanitizer gate; the 237 tests above include the postbuffer pair stage.
           ctest --test-dir build-mdslc-asan-ubsan -N -R '^mlir\.structured\.gemm-vector-readiness-v1$' \
             | tee build-mdslc-asan-ubsan/vector-readiness-test-list.txt
           grep -Fx 'Total Tests: 1' build-mdslc-asan-ubsan/vector-readiness-test-list.txt
@@ -615,10 +615,10 @@ jobs:
           cmake --build build-mdslc-asan-ubsan -- -j2
           grep -Fx 'schedule=scalar-mnk' \
             build-mdslc-asan-ubsan/lib/regions/strict-normal.ll.manifest
-          native_region_tests='^(frontend\.mlir_native_(proposal|faults|fused_proposal|fused_faults)|driver\.mlir_native_(execution|installed_relocated|schedules|shims|fused))$'
+          native_region_tests='^(frontend\.mlir_native_(proposal|faults|fused_proposal|fused_faults|avx2_report)|driver\.mlir_native_(execution|installed_relocated|schedules|shims|fused|avx2))$'
           ctest --test-dir build-mdslc-asan-ubsan -N -R "${native_region_tests}" \
             | tee build-mdslc-asan-ubsan/mlir-native-test-list.txt
-          grep -Fx 'Total Tests: 9' build-mdslc-asan-ubsan/mlir-native-test-list.txt
+          grep -Fx 'Total Tests: 11' build-mdslc-asan-ubsan/mlir-native-test-list.txt
           ctest --test-dir build-mdslc-asan-ubsan --output-on-failure -j1 \
             --no-tests=error -R "${native_region_tests}"
 

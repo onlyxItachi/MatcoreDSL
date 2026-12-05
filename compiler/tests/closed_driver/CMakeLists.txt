@@ -83,6 +83,15 @@ if(TARGET mdslc-region)
       COMMAND matcore_mlir_native_fault_test "${CMAKE_CURRENT_SOURCE_DIR}/../.."
         "$<TARGET_FILE:matcore_closed_candidates_testing_v1>" --fused-pair ${mlir_native_fault_flags})
     set_tests_properties(frontend.mlir_native_fused_faults PROPERTIES TIMEOUT 240)
+    add_executable(matcore_mlir_native_avx2_report ../mlir_native/avx2_report_test.cpp
+      ../../lib/platform/closed_cpu_isa_v1.cpp)
+    target_link_libraries(matcore_mlir_native_avx2_report PRIVATE
+      matcore_region_driver_support matcore_experimental_region_compiler)
+    mdslc_target_enable_warnings(matcore_mlir_native_avx2_report WERROR)
+    mdslc_target_match_llvm_rtti(matcore_mlir_native_avx2_report)
+    add_test(NAME frontend.mlir_native_avx2_report COMMAND matcore_mlir_native_avx2_report
+      "${CMAKE_CURRENT_SOURCE_DIR}/../.." ${mlir_native_fault_flags})
+    set_tests_properties(frontend.mlir_native_avx2_report PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME driver.mlir_native_execution
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../mlir_native/run.py"
@@ -108,9 +117,17 @@ if(TARGET mdslc-region)
         --stock-object "${CMAKE_BINARY_DIR}/lib/regions/strict-fused-pair-normal.o")
     set_tests_properties(driver.mlir_native_fused PROPERTIES TIMEOUT 600
       ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+    add_test(NAME driver.mlir_native_avx2
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../mlir_native/avx2.py"
+        --driver "$<TARGET_FILE:mdslc-region>" --probe "$<TARGET_FILE:matcore_strict_avx2_normal_execution_test>"
+        --stock-llvm "${CMAKE_BINARY_DIR}/lib/regions/strict-avx2-normal.ll"
+        --stock-object "${CMAKE_BINARY_DIR}/lib/regions/strict-avx2-normal.o")
+    set_tests_properties(driver.mlir_native_avx2 PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
     add_test(NAME driver.mlir_native_installed_relocated
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../mlir_native/installed.py"
         --cmake "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
+        --avx2-probe "$<TARGET_FILE:matcore_strict_avx2_normal_execution_test>"
         --compiler-source "${CMAKE_CURRENT_SOURCE_DIR}/../.."
         --bindir "${CMAKE_INSTALL_BINDIR}" --libdir "${CMAKE_INSTALL_LIBDIR}"
         --includedir "${CMAKE_INSTALL_INCLUDEDIR}")

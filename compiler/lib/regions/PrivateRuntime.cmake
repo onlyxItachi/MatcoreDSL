@@ -29,7 +29,8 @@ if(MDSLC_ENABLE_EXPERIMENTAL_REGIONS)
     # The pair is issued from the actual region's tensor SSA. Keep the stock
     # single leaves, but do not let a stock pair satisfy that source binding.
     mdslc_add_closed_candidate_runtime(matcore_closed_candidates_source_pair_v1 SOURCE_PAIR_KIT)
-    install(TARGETS matcore_closed_candidates_source_pair_v1
+    mdslc_add_closed_candidate_runtime(matcore_closed_candidates_source_avx2_v1 SOURCE_AVX2_KIT)
+    install(TARGETS matcore_closed_candidates_source_pair_v1 matcore_closed_candidates_source_avx2_v1
       ARCHIVE DESTINATION "${MDSLC_EXPERIMENTAL_REGION_PRIVATE_LIBDIR}")
   endif()
   install(FILES "${region_private_exports}"

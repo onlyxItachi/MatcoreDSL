@@ -56,16 +56,7 @@ constexpr auto reassociateContract =
 // Change only the independent output traversal. For each (m,n), K remains
 // scalar, increasing and complete. No vector contraction, reduction tiling,
 // padding, arithmetic reassociation or new input/destination alias fact.
-constexpr llvm::StringLiteral rowContiguousTransform = R"mlir(
-module attributes {transform.with_named_sequence} {
-  transform.named_sequence @__transform_main(%root: !transform.any_op {transform.readonly}) {
-    %matmul = transform.structured.match ops{["linalg.matmul"]} in %root : (!transform.any_op) -> !transform.any_op
-    %generic = transform.structured.generalize %matmul : (!transform.any_op) -> !transform.any_op
-    %scheduled = transform.structured.interchange %generic iterator_interchange = [0, 2, 1] : (!transform.any_op) -> !transform.any_op
-    transform.yield
-  }
-}
-)mlir";
+using detail::rowContiguousTransform;
 
 std::string digest(llvm::StringRef value) {
   const auto bytes = llvm::SHA256::hash(llvm::arrayRefFromStringRef(value));
@@ -757,7 +748,7 @@ StrictGemmArtifactV1 issueStrictGemmArtifactV1(mlir::MLIRContext &context,
 
 StrictGemmArtifactV1 RegionStrictOutlineV1::lower(mlir::MLIRContext &context,
     StrictGemmStagesV1 stages, bool address_sanitizer, StrictGemmScheduleV1 schedule,
-    gemm_pattern::OutputTilePatternV1 tiles) {
+    gemm_pattern::OutputTilePatternV1 tiles, StrictCpuIsaV1 isa) {
   // Discard any earlier buffer result; lower precisely the function transported
   // from the verified region. No sidecar or separately rebuilt primitive.
   stages.bufferized = nullptr;
@@ -768,7 +759,7 @@ StrictGemmArtifactV1 RegionStrictOutlineV1::lower(mlir::MLIRContext &context,
   }
   bufferizeIssuedBody(stages, false, nullptr);
   return issueStrictGemm(context, address_sanitizer, schedule,
-      CpuTargetV1::LinuxX86_64, StrictCpuIsaV1::Baseline, tiles, &stages);
+      CpuTargetV1::LinuxX86_64, isa, tiles, &stages);
 }
 StrictGemmStagesV1 RegionStrictOutlineV1::seed(mlir::MLIRContext &context) {
   return buildGemmStages(context, false, nullptr, false);

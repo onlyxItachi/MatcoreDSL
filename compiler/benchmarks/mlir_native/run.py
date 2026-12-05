@@ -19,28 +19,73 @@ def sha(path):
 
 
 WILLIAMS = ("ABDC", "BCAD", "CDBA", "DACB")
+AVX2_SOURCE_SHA = "858d37621c5912f1dd059b00979f7039309da9447af19d1e6c66e29e43cf6fe1"
+AVX2_MEASURE_SHA = "67f63138d35132aa602415943f2975a3a5d6a059a44c615d2abb1b53aa90598c"
 
 
-def analyze(rows, labels, *, fusion=False):
-    if fusion:
+def avx2_fixture(source_sha, measure_sha):
+    if (source_sha, measure_sha) != (AVX2_SOURCE_SHA, AVX2_MEASURE_SHA):
+        raise ValueError("AVX2 comparison requires the original observable-C source and measurement/oracle")
+
+
+def shell_request(assembly, reachable, wide):
+    # The pinned baseline shell passes one byte (Options::candidate) in ESI,
+    # not a runtime report. Match the actual call and stack slot, not a stray
+    # immediate elsewhere. A new compiler encoding needs independent review.
+    owners = []
+    for block in assembly.split("\n\n"):
+        head = re.search(r"^[0-9a-f]+ <([^>]+)>:$", block, re.M)
+        if not head or head[1] not in reachable:
+            continue
+        ops = re.findall(r"^\s*[0-9a-f]+:\s+(.+)$", block, re.M)
+        for i, op in enumerate(ops):
+            if not re.fullmatch(r"callq?\s+[0-9a-f]+ <_ZN7matcore5mdslc7runtime14closed_host_v112SessionAbiV2C[12]ENS2_7OptionsE>", op):
+                continue
+            setup = "\n".join(ops[max(i-3,0):i])
+            args = re.fullmatch(r"movb\s+\$0x([0-9a-f]+),(-0x[0-9a-f]+\(%rbp\))\nmovzbl\s+\2,%esi\nlea\s+-0x[0-9a-f]+\(%rbp\),%rdi", setup)
+            if not args or int(args[1],16) != (7 if wide else 2):
+                raise ValueError("unverified or incorrect forced Session policy in benchmark shell")
+            owners.append(head[1])
+    if len(owners) != 1:
+        raise ValueError("expected one reachable forced Session policy constructor call")
+    return owners[0]
+
+
+def analyze(rows, labels, *, fusion=False, avx2=False, commands=None, output=None, cell=None, pinned_cpu=None):
+    if fusion or avx2:
         expected = [(block, 4*block + group, label) for block in range(2)
                     for group, order in enumerate(WILLIAMS) for label in order]
         if labels != ("A", "B", "C", "D") or [
                 (r["block"], r["group"], r["label"]) for r in rows] != expected:
-            raise ValueError("incomplete or reordered fusion comparison")
+            raise ValueError("incomplete or reordered Williams comparison")
         calls, cpu = rows[0]["warmup"]["calls"], rows[0]["warmup"]["cpu"]
         if calls not in (256, 8192) or cpu < 0:
-            raise ValueError("invalid fusion workload cell")
+            raise ValueError("invalid Williams workload cell")
+        if avx2 and (cell not in (0,1) or cpu != pinned_cpu or calls != (256 if cell else 8192)):
+            raise ValueError("AVX2 process belongs to a different cell or CPU")
         tokens = set()
-        for row in rows:
-            token = row["launch_token"]
+        for offset, row in enumerate(rows):
             records = [row["warmup"], *row["samples"]]
-            if (not re.fullmatch("[0-9a-f]{32}", token) or token in tokens or len(records) != 6 or
-                    any(s["launch_token"] != token or s["sample"] != i or s["warmup"] != (i == 0)
+            if avx2:
+                index = row["command_index"]
+                if (not commands or not output or index != rows[0]["command_index"] + offset or
+                        index < 0 or index >= len(commands)):
+                    raise ValueError("missing or reordered AVX2 process capture")
+                captured = commands[index]
+                argv = ["taskset","-c",str(cpu),str(output/row["label"]),str(cell),str(cpu)]
+                if (captured["argv"] != argv or captured["returncode"] != 0 or
+                        [json.loads(line) for line in captured["stdout"].splitlines()] != records):
+                    raise ValueError("AVX2 samples do not match the actual launch command/stdout")
+            else:
+                token = row["launch_token"]
+                if (not re.fullmatch("[0-9a-f]{32}",token) or token in tokens or
+                        any(s["launch_token"] != token for s in records)):
+                    raise ValueError("stale fusion process token")
+                tokens.add(token)
+            if (len(records) != 6 or any(s["sample"] != i or s["warmup"] != (i == 0)
                         or s["cpu"] != cpu or s["calls"] != calls or s["verified_calls"] != calls or s["wall_ns"] <= 0
                         for i, s in enumerate(records))):
-                raise ValueError("replayed or incomplete fusion process")
-            tokens.add(token)
+                raise ValueError("replayed or incomplete Williams process")
     if labels == ("C", "E"):
         # The shim protocol has four complete CEEC/ECCE rows, not a partial
         # zip or a vacuous all([]) comparison.
@@ -63,7 +108,7 @@ def analyze(rows, labels, *, fusion=False):
                     for label in ((a,b,b,a) if group % 2 == 0 else (b,a,a,b))]
         if [(r["group"], r["label"]) for r in rows] != expected:
             raise ValueError("wrong comparison launch order")
-    if fusion or labels in (("C", "E"), ("C", "T", "U", "V", "W")):
+    if fusion or avx2 or labels in (("C", "E"), ("C", "T", "U", "V", "W")):
         for row in rows:
             samples = row["samples"]
             if len(samples) != 5 or any(s["calls"] <= 0 or s["wall_ns"] <= 0 for s in samples):
@@ -106,11 +151,13 @@ def main():
     p.add_argument("--new-revision")
     p.add_argument("--new-driver-sha256")
     p.add_argument("--preflight-only", action="store_true")
-    p.add_argument("--phase", choices=("baseline", "factorial", "shims", "schedules", "fusion", "private-outputs"), default="baseline")
+    p.add_argument("--phase", choices=("baseline", "factorial", "shims", "schedules", "fusion", "avx2", "private-outputs", "pair-mkn"), default="baseline")
     p.add_argument("--stock-llvm", type=Path)
     p.add_argument("--stock-object", type=Path)
     p.add_argument("--stock-pair-llvm", type=Path)
     p.add_argument("--stock-pair-object", type=Path)
+    p.add_argument("--qualified-avx2-driver-sha256")
+    p.add_argument("--avx2-preflight-only", action="store_true")
     p.add_argument("--output", type=Path)
     p.add_argument("--cpu", type=int, default=2)
     args = p.parse_args()
@@ -119,14 +166,20 @@ def main():
     if args.cpu not in os.sched_getaffinity(0):
         p.error("requested CPU is not in the allowed affinity mask")
     driver = args.driver.resolve(strict=True)
-    private = args.phase == "private-outputs"
+    mkn = args.phase == "pair-mkn"
+    private = args.phase == "private-outputs" or mkn
     fusion = args.phase == "fusion" or private
+    avx2 = args.phase == "avx2"
+    if avx2 != bool(args.qualified_avx2_driver_sha256) or (avx2 and sha(driver) != args.qualified_avx2_driver_sha256):
+        p.error("AVX2 phase requires the independently qualified SHA-256 of this exact driver")
+    if args.avx2_preflight_only and not avx2:
+        p.error("--avx2-preflight-only is only for --phase avx2")
     if args.preflight_only and not private:
-        p.error("--preflight-only requires --phase private-outputs")
+        p.error("--preflight-only requires --phase private-outputs or pair-mkn")
     if any(private != bool(option) for option in (args.new_driver, args.new_revision, args.new_driver_sha256)):
-        p.error("supply --new-driver, --new-revision and --new-driver-sha256 exactly for --phase private-outputs")
+        p.error("supply --new-driver, --new-revision and --new-driver-sha256 exactly for --phase private-outputs or pair-mkn")
     if private == bool(args.stock_llvm) or private == bool(args.stock_object):
-        p.error("supply --stock-llvm and --stock-object except for --phase private-outputs (derived from both builds)")
+        p.error("supply --stock-llvm and --stock-object except for private-outputs or pair-mkn (derived from both builds)")
     if (args.phase == "fusion") != bool(args.stock_pair_llvm) or (args.phase == "fusion") != bool(args.stock_pair_object):
         p.error("supply --stock-pair-llvm and --stock-pair-object exactly for --phase fusion")
     if not private:
@@ -188,21 +241,49 @@ def main():
             return body
         if not private:
             stock_instructions = instructions(stock_object)
-        if fusion:
+        if fusion or avx2:
             # Reuse the production test's direct-call walker only: subprocesses
             # and all code inspection still go through this receipt's recorder.
             walker = source.parents[2] / "tests/mlir_native/run.py"
             snapshots[str(walker)] = sha(walker)
             elf = runpy.run_path(str(walker))
-            if not private:
-                stock_pair_llvm = args.stock_pair_llvm.resolve(strict=True)
-                stock_pair_object = args.stock_pair_object.resolve(strict=True)
-                snapshots.update({str(path): sha(path) for path in (stock_pair_llvm, stock_pair_object)})
-                pair_instructions = instructions(stock_pair_object)
+        if args.phase == "fusion":
+            stock_pair_llvm = args.stock_pair_llvm.resolve(strict=True)
+            stock_pair_object = args.stock_pair_object.resolve(strict=True)
+            snapshots.update({str(path): sha(path) for path in (stock_pair_llvm, stock_pair_object)})
+            pair_instructions = instructions(stock_pair_object)
+        if avx2:
+            avx2_fixture(sha(source), sha(source.with_name("measure.h")))
+            # Use the same qualified build tree, not an arbitrary report/probe.
+            regions = driver.parents[1] / "lib/regions"
+            build_cache = driver.parents[1] / "CMakeCache.txt"
+            cmake_source = re.findall(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$", build_cache.read_text(), re.M)
+            if (len(cmake_source) != 1 or "CMAKE_BUILD_TYPE:STRING=Release" not in build_cache.read_text().splitlines() or
+                    (stock_llvm, stock_object) != (regions/"strict-normal.ll", regions/"strict-normal.o")):
+                raise ValueError("AVX2 phase requires the qualified Release build and its stock scalar leaf")
+            compiler = Path(cmake_source[0]).resolve(strict=True)
+            producer = compiler.parent
+            report["producer_head"] = run(["git","-C",producer,"rev-parse","HEAD"]).strip()
+            def verify_avx2_checkouts():
+                for root, head in ((producer,report["producer_head"]), (repository,report["repository_head"])):
+                    if run(["git","-C",root,"rev-parse","HEAD"]).strip() != head or run(["git","-C",root,"status","--porcelain"]):
+                        raise ValueError("AVX2 producer or harness checkout changed")
+            verify_avx2_checkouts()
+            run(["git","-C",repository,"diff","--exit-code",report["producer_head"],report["repository_head"],
+                 "--","compiler",":(exclude)compiler/benchmarks"])
+            wide_ll, wide_o = regions/"strict-avx2-normal.ll", regions/"strict-avx2-normal.o"
+            probe = driver.with_name("matcore_mlir_native_avx2_report")
+            snapshots.update({str(f): sha(f) for f in (build_cache, wide_ll, wide_o, probe)})
+            wide_instructions = instructions(wide_o)
+            # This test-only shell checks the real requested/actual AVX2
+            # report on 129 columns. Unsupported/skip (77) is NOT a pass.
+            if run(["taskset", "-c",args.cpu,probe,compiler]).splitlines() != [
+                    "AVX2 source available: 129 columns, ordered prefix and exact FP state"]:
+                raise ValueError("missing physical forced-AVX2 selection/FP qualification")
         if private:
             report["frozen_files"] = snapshots
             new = args.new_driver.resolve(strict=True)
-            po.producer_contrast(sha(driver), sha(new), args.new_driver_sha256, args.new_revision)
+            po.producer_contrast(sha(driver), sha(new), args.new_driver_sha256, args.new_revision, mkn=mkn)
             po.require(sha(source) == po.OLD_SOURCE and sha(source.with_name("measure.h")) == po.OLD_MEASURE,
                        "not the original pure pair and scalar oracle")
             po.require("uninstrumented" in run([new, "--version"]), "instrumented new driver")
@@ -211,7 +292,7 @@ def main():
             builds = report["producer_builds"] = {}
             stocks = {}
             for role, tool, rev in (("old", driver, None), ("new", new, args.new_revision)):
-                builds[role] = po.build_config(tool, run, snapshots, sha, rev)
+                builds[role] = po.build_config(tool, run, snapshots, sha, rev, mkn=mkn)
                 lib = tool.parents[1] / "lib"
                 ll = lib / "regions/strict-fused-pair-normal.ll"
                 obj = ll.with_suffix(".o")
@@ -219,17 +300,33 @@ def main():
                 kit = lib / "libmatcore_closed_candidates_source_pair_v1.a"
                 rt = (lib / "libmatcore_runtime.so.0").resolve(strict=True)
                 snapshots.update({str(f): sha(f) for f in (ll, obj, dso, kit, rt)})
+                if mkn:
+                    sidecars = ("manifest", "semantic.mlir", "structured.mlir", "scheduled.mlir",
+                                "bufferized.mlir", "transform.mlir")
+                    for suffix in sidecars:
+                        path = Path(str(ll) + "." + suffix)
+                        snapshots[str(path)] = sha(path)
                 stocks[role] = (ll, obj, dso.resolve(strict=True), kit, rt, instructions(obj))
             old_ll, old_obj, old_dso, old_kit, old_rt, old_text = stocks["old"]
             new_ll, new_obj, new_dso, new_kit, new_rt, new_text = stocks["new"]
             po.require(builds["old"]["config"] == builds["new"]["config"], "different producer configuration")
-            po.require((sha(old_ll), sha(old_obj), sha(old_dso)) == (po.OLD_LL, po.OLD_OBJ, po.OLD_STOCK)
+            expected_stock = po.MKN_OLD_STOCK if mkn else (po.OLD_LL, po.OLD_OBJ, po.OLD_STOCK)
+            po.require((sha(old_ll), sha(old_obj), sha(old_dso)) == expected_stock
                        and sha(old_rt) == sha(new_rt) == po.OLD_RUNTIME and sha(old_kit) == sha(new_kit),
                        "stale old artifacts or different canonical Runtime/adapter kit")
-            po.ir_contrast(old_ll.read_bytes(), new_ll.read_bytes())
+            if mkn:
+                po.require(sha(old_kit) == po.MKN_OLD_KIT and sha(str(old_ll)+".manifest") == po.MKN_OLD_MANIFEST,
+                           "not the preserved private-output kit and stage manifest")
+                po.mkn_llvm(old_ll.read_bytes(), new_ll.read_bytes())
+            else:
+                po.ir_contrast(old_ll.read_bytes(), new_ll.read_bytes())
         for label in labels:
             pipeline = "hybrid" if label in "ABTV" else "mlir-native"
             optimization = ("strict-fused-pair" if fusion else "publication-read-forwarding") if label in "BD" else "none"
+            wide = avx2 and label in "BD"
+            candidate = "generated-strict-avx2" if wide else "generated-strict"
+            if avx2:
+                optimization = "none"
             tool = driver
             if private:
                 role = "old" if label in "AC" else "new"
@@ -237,14 +334,14 @@ def main():
                 stock_pair_llvm, stock_pair_object, stock_dso, kit, expected_rt, pair_instructions = stocks[role]
                 optimization = "strict-fused-pair"
             shim_flags = (["--native-shims", "optimized"] if label == "E" else
-                         ["--native-shims", "baseline"] if fusion and pipeline == "mlir-native" else [])
+                         ["--native-shims", "baseline"] if (fusion or avx2) and pipeline == "mlir-native" else [])
             schedule_flags = (["--gemm-output-tiles", "5,3"] if label in "TU" else
                               ["--gemm-output-tiles-peel-n", "5,3"] if label in "VW" else [])
             exe = output / label
             run([tool, source, "--region", "pipeline", "--pipeline", pipeline,
-                 "--candidate", "generated-strict", "--optimization", optimization,
+                 "--candidate", candidate, "--optimization", optimization,
                  *shim_flags, *schedule_flags, "-o", exe])
-            product = {"pipeline": pipeline, "optimization": optimization,
+            product = {"pipeline": pipeline, "optimization": optimization, "candidate": candidate,
                        "native_shims": "optimized" if label == "E" else "baseline",
                        "schedule_request": schedule_flags,
                        "executable_sha256": sha(exe), "needed": run(["readelf", "-d", exe])}
@@ -275,14 +372,15 @@ def main():
             if bundle.exists():
                 manifest = dict(line.split("=", 1) for line in (bundle / "source-pattern.manifest").read_text().splitlines())
                 soname = manifest.get("candidate_soname", "")
-                schema = ("matcore-source-mlir-native-output-schedule-v1" if schedule_flags else
+                schema = ("matcore-source-mlir-native-strict-avx2-v1" if wide else
+                          "matcore-source-mlir-native-output-schedule-v1" if schedule_flags else
                           "matcore-source-mlir-native-fused-pair-v1" if optimization == "strict-fused-pair" else
                           "matcore-source-mlir-native-region-v1") if pipeline == "mlir-native" else (
                           "matcore-source-output-peel-n-v1" if label == "V" else "matcore-source-output-pattern-v1")
                 if (manifest.get("schema") != schema or
                         (pipeline == "mlir-native" and manifest.get("compiler_pipeline") != "mlir-native-v1") or
                         manifest.get("optimization") != optimization or
-                        manifest.get("candidate") != "generated-strict" or
+                        manifest.get("candidate") != candidate or
                         not re.fullmatch(r"libmdslc-pattern-[0-9a-f]{64}\.so", soname) or
                         needed.count(soname) != 1 or stock_name in needed or
                         any(n.startswith("libmdslc-pattern-") and n != soname for n in needed)):
@@ -291,12 +389,38 @@ def main():
                 if not resolved or Path(resolved[1]).resolve() != (bundle / soname).resolve() or sha(bundle / soname) != manifest.get("dso_sha256"):
                     raise RuntimeError("loader does not resolve the exact freshly issued candidate")
                 pair = optimization == "strict-fused-pair"
-                if not schedule_flags and ((bundle / "gemm.ll").read_bytes() != (stock_pair_llvm if pair else stock_llvm).read_bytes()
-                        or instructions(bundle / "gemm.o") != (pair_instructions if pair else stock_instructions)):
+                if not schedule_flags and ((bundle / "gemm.ll").read_bytes() != (wide_ll if wide else stock_pair_llvm if pair else stock_llvm).read_bytes()
+                        or instructions(bundle / "gemm.o") != (wide_instructions if wide else pair_instructions if pair else stock_instructions)):
                     raise RuntimeError("pipeline comparison does not have identical actual leaf computation")
+                if avx2:
+                    raw = (bundle/"source-pattern.manifest").read_bytes()
+                    prefix, marker, _ = raw.partition(b"\nbinding_sha256=")
+                    domain = b"matcore-source-mlir-native-" + (b"strict-avx2" if wide else b"region") + b"-binding-v1"
+                    seal = hashlib.sha256(b"".join(str(len(x)).encode()+b":"+x for x in (domain, prefix+b"\n"))).hexdigest()
+                    kit = regions.parent / ("libmatcore_closed_candidates_source_" + ("avx2" if wide else "pattern") + "_v1.a")
+                    snapshots[str(kit)] = sha(kit)
+                    if (not marker or manifest["binding_sha256"] != seal or soname != f"libmdslc-pattern-{seal}.so" or
+                            manifest["relink_kit_sha256"] != sha(kit) or any(manifest[key+"_sha256"] != sha(bundle/name)
+                            for key,name in (("llvm","gemm.ll"),("object","gemm.o"),("issuer_manifest","gemm.ll.manifest"),
+                                             ("region_structured","region.executable.mlir"),("region_control_llvm","region.control.ll")))):
+                        raise ValueError("incorrect source/request binding, relink kit or math/control artifact")
+                    leaf_record = elf["fields"](bundle/"gemm.ll.manifest")
+                    if ((leaf_record.get("isa"), leaf_record["schedule"]) != (
+                            ("avx2","row-contiguous-mkn") if wide else (None,"scalar-mnk")) or
+                            leaf_record["profile"] != "strict_f32" or leaf_record["address_sanitizer"] != "off"):
+                        raise ValueError("wrong actual strict ISA or schedule")
+                    if (bundle/"gemm.o").read_bytes() != (wide_o if wide else stock_object).read_bytes():
+                        raise ValueError("native full object differs from requested stock recipe")
+                    if wide and (not all(re.search(op, wide_instructions) for op in (r"\bvmulps[^\n]*%ymm",r"\bvaddps[^\n]*%ymm",
+                                r"\bvbroadcastss\s+%xmm\d+,%ymm",r"\bvmulss\b",r"\bvaddss\b")) or
+                            re.search(r"\bv(?:fma|fnma|fms|fnms|cvtph)|%zmm", wide_instructions)):
+                        raise ValueError("missing qualified strict AVX2 body/tail or unexpected ISA")
                 if private:
                     po.require(sha(bundle / "gemm.o") == sha(stock_pair_object),
                                "stock/source pair full objects differ")
+                    if mkn:
+                        po.require(all((bundle/("gemm.ll."+s)).read_bytes() == Path(str(stock_pair_llvm)+"."+s).read_bytes()
+                                       for s in sidecars), "stock/source pair issuer or mathematical stages differ")
                 if schedule_flags and manifest.get("pattern_parameters") != "M:5,N:3,K:untiled":
                     raise RuntimeError("wrong requested scheduled parameters")
                 if pipeline == "mlir-native":
@@ -308,7 +432,7 @@ def main():
                     branches = 8 if pair else 9 if fusion else 10
                     if control.count("br i1 ") != branches or control.count("call void @__mdsl_native_complete_v1(") != 1:
                         raise RuntimeError("benchmark control lost an ordered branch/completion")
-                    if fusion:
+                    if fusion or avx2:
                         gemms = control.count("call ptr @__mdsl_native_gemm_v1(")
                         combined = control.count("call ptr @__mdsl_native_fused_pair_v1(")
                         if (gemms, combined) != ((0, 1) if pair else (2, 0)):
@@ -331,7 +455,7 @@ def main():
                                   for name, digest in product["bundle_sha256"].items()})
             elif needed.count(stock_name) != 1 or any(n.startswith("libmdslc-pattern-") for n in needed):
                 raise RuntimeError("hybrid control did not retain exactly the stock candidate")
-            if fusion:
+            if fusion or avx2:
                 def resolved(name):
                     paths = re.findall(r"^\s*" + re.escape(name) + r" => (.+) \(0x[0-9a-f]+\)$", dependencies, re.M)
                     if len(paths) != 1:
@@ -358,7 +482,8 @@ def main():
                         raise RuntimeError("native fusion comparison is bound to different stock/runtime bytes")
                 def call_graph(path):
                     return elf["calls"](run(["objdump", "-d", "--no-show-raw-insn", path]))
-                host = call_graph(exe)
+                host_asm = run(["objdump", "-d", "--no-show-raw-insn", exe])
+                host = elf["calls"](host_asm)
                 public = [name for name in host if name.startswith("_Z8pipeline") and "." not in name]
                 if len(public) != 1:
                     raise RuntimeError("missing or ambiguous public benchmark entry")
@@ -367,6 +492,8 @@ def main():
                            ("SessionAbiV24gemmE" in s or "SessionAbiV219gemmStrictFusedPairE" in s)]
                 pair = optimization == "strict-fused-pair"
                 leaf = "__matcore_strict_" + ("fused_" if pair else "") + "gemm_f32_v1"
+                if wide:
+                    leaf = "__matcore_strict_gemm_f32_avx2_v1"
                 wrapper = "_mlir_ciface_" + leaf
                 symbols = run(["nm", "--defined-only", "--format=posix", dso])
                 dso_graph = call_graph(dso)
@@ -375,6 +502,10 @@ def main():
                         wrapper not in elf["reachable"](dso_graph, [imports[0].removesuffix("@plt")])):
                     raise RuntimeError("actual public entry does not reach requested checked adapter/leaf")
                 product.update(public_entry=public[0], checked_import=imports[0], reached_wrapper=wrapper)
+                if avx2:
+                    if dso != (bundle/soname if bundle.is_dir() else regions.parent/stock_name).resolve() or runtime != (regions.parent/"libmatcore_runtime.so.0").resolve():
+                        raise ValueError("wrong selected build's loader owners")
+                    product["forced_policy_shell"] = shell_request(host_asm, targets, wide)
                 if private:
                     math = {}
                     for symbol in [wrapper] + ([leaf] if leaf in elf["reachable"](dso_graph, [wrapper]) else []):
@@ -389,8 +520,13 @@ def main():
                         po.require(dump.stat().st_size > 0, "empty host text")
                         product["host_text_sha256"] = sha(dump)
             report["products"][label] = product
+        if avx2:
+            c, d = [Path(str(output/label)+".mdslc-private") for label in "CD"]
+            for filename in ("region.control.ll", "region.executable.mlir"):
+                if (c/filename).read_bytes() != (d/filename).read_bytes():
+                    raise ValueError("candidate selection changed source control/structured graph")
         if private:
-            po.bundles(output/"C.mdslc-private", output/"D.mdslc-private", sha)
+            po.bundles(output/"C.mdslc-private", output/"D.mdslc-private", sha, mkn=mkn)
             def check_private_inputs():
                 po.require(all(sha(f) == digest for f, digest in snapshots.items()), "changed frozen contrast input")
                 roots = {b["source"]: b["head"] for b in builds.values()}
@@ -445,6 +581,12 @@ def main():
                     raise RuntimeError("shim mechanism did not change as preregistered")
                 report["products"][label]["read_bridge_or_inlined_control"] = body[1]
         report["frozen_files"] = snapshots
+        if args.avx2_preflight_only:
+            if any(sha(path) != expected for path, expected in snapshots.items()):
+                raise ValueError("frozen input changed during AVX2 preflight")
+            verify_avx2_checkouts()
+            report["status"] = "PREFLIGHT_ONLY"
+            return
         for cell in (0, 1):
             rows = []
             report["cells"][str(cell)] = {"processes": rows}
@@ -459,8 +601,8 @@ def main():
                         if any(sha(path) != expected for path, expected in snapshots.items()):
                             raise RuntimeError("frozen source/producer/artifact changed")
                         token = secrets.token_hex(16) if fusion else None
-                        records = [json.loads(line) for line in run([
-                            "taskset", "-c", args.cpu, output / label, cell, args.cpu, *([token] if fusion else [])]).splitlines()]
+                        stdout = run(["taskset", "-c", args.cpu, output / label, cell, args.cpu, *([token] if token else [])])
+                        records = [json.loads(line) for line in stdout.splitlines()]
                         calls = 256 if cell else 8192
                         if len(records) != 6 or any(r["sample"] != i or r["warmup"] != (i == 0)
                                 or r["calls"] != calls or r["verified_calls"] != calls
@@ -469,13 +611,16 @@ def main():
                             raise RuntimeError("missing or invalid measured samples")
                         samples = records[1:]
                         rows.append({"label": label, "block": block,
-                            **({"launch_token": token} if fusion else {}),
+                            **({"launch_token": token} if token else {}), **({"command_index":len(report["commands"])-1} if avx2 else {}),
                             "group": block * len(orders) + group, "warmup": records[0],
                             "samples": samples, "ns_per_call": sum(r["wall_ns"] for r in samples)/(5*calls)})
                         save()
-            report["cells"][str(cell)]["analysis"] = analyze(rows, labels, fusion=fusion)
+            report["cells"][str(cell)]["analysis"] = analyze(rows, labels, fusion=fusion, avx2=avx2,
+                commands=report["commands"], output=output, cell=cell, pinned_cpu=args.cpu)
         if any(sha(path) != expected for path, expected in snapshots.items()):
             raise RuntimeError("frozen identity changed after measurement")
+        if avx2:
+            verify_avx2_checkouts()
         if private:
             check_private_inputs()
         if (run(["git", "-C", repository, "rev-parse", "HEAD"]).strip() != report["repository_head"] or

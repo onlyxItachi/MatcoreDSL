@@ -61,10 +61,20 @@ file(RELATIVE_PATH region_prefix_from_bin "/${CMAKE_INSTALL_BINDIR}" "/")
 set(region_pair_kit_build "")
 set(region_pair_kit_filename "")
 set(region_pair_kit_dependency)
+set(region_avx2_kit_build "")
+set(region_avx2_kit_filename "")
+set(region_avx2_inputs)
 if(TARGET matcore_closed_candidates_source_pair_v1)
   set(region_pair_kit_build "$<TARGET_FILE:matcore_closed_candidates_source_pair_v1>")
   set(region_pair_kit_filename "$<TARGET_FILE_NAME:matcore_closed_candidates_source_pair_v1>")
   set(region_pair_kit_dependency matcore_closed_candidates_source_pair_v1)
+endif()
+if(TARGET matcore_closed_candidates_source_avx2_v1)
+  set(region_avx2_kit_build "$<TARGET_FILE:matcore_closed_candidates_source_avx2_v1>")
+  set(region_avx2_kit_filename "$<TARGET_FILE_NAME:matcore_closed_candidates_source_avx2_v1>")
+  set(region_avx2_object "${MDSLC_CLOSED_STRICT_AVX2_NORMAL_OBJECT}")
+  string(REGEX REPLACE "\\.o$" ".ll" region_avx2_ir "${region_avx2_object}")
+  set(region_avx2_inputs matcore_closed_candidates_source_avx2_v1 "${region_avx2_ir}" "${region_avx2_object}")
 endif()
 configure_file(config.h.in region_driver_paths.h.in @ONLY)
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/region_driver_paths.h"
@@ -76,6 +86,8 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/region_driver_identity.h"
     "-DCANDIDATES=$<TARGET_FILE:matcore_closed_candidates_isolated_v1>"
     "-DRELINK_KIT=$<TARGET_FILE:matcore_closed_candidates_source_pattern_v1>"
     "-DPAIR_KIT=${region_pair_kit_build}"
+    "-DAVX2_KIT=${region_avx2_kit_build}"
+    "-DAVX2_IR=${region_avx2_ir}" "-DAVX2_OBJECT=${region_avx2_object}"
     "-DEXPORTS=${region_compiler_dir}/lib/regions/private_runtime_v2.exports"
     "-DRUNTIME=$<TARGET_FILE:matcore_runtime>"
     "-DPROVIDER=${region_provider_path}"
@@ -88,6 +100,7 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/region_driver_identity.h"
   DEPENDS matcore_closed_candidates_isolated_v1
     matcore_closed_candidates_source_pattern_v1 matcore_runtime
     ${region_pair_kit_dependency}
+    ${region_avx2_inputs}
     ${region_provider_path}
     ${MDSLC_CUDA_DRIVER_IDENTITY} ${MDSLC_HIP_RUNTIME_IDENTITY}
     "${MDSLC_CLANGXX_EXECUTABLE}" "${region_linker}"

@@ -51,9 +51,7 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
     result.error = "experimental implementation requires a sealed named entry and known candidate policy";
     return result;
   }
-  if (native && (policy != ClosedCpuPolicy::GeneratedStrict ||
-                 !native->matches(evidence, optimization, result.error))) {
-    if (result.error.empty()) result.error = "MLIR-native shell requires its sealed generated-strict source derivation";
+  if (native && !native->matches(evidence, optimization, result.error, policy)) {
     return result;
   }
   if (optimization == ClosedHostOptimization::StrictFusedPair) {

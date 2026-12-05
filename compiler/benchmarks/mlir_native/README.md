@@ -137,6 +137,61 @@ calls, allocation, intermediate writes and the panel recipe, not any one
 of those costs in isolation. No target ISA, autotuning, BLAS or automatic
 selection claim. No favorable reruns or policy change follows.
 
+## Forced strict AVX2 on the observable-intermediate source (preregistered)
+
+`--phase avx2 --driver BUILD/bin/mdslc-region --stock-llvm BUILD/lib/regions/strict-normal.ll
+--stock-object BUILD/lib/regions/strict-normal.o --qualified-avx2-driver-sha256 QUALIFIED_DIGEST
+--cpu CPU --output NEW_DIRECTORY`. The digest must come from a separately
+qualified uninstrumented Release build, not from merely hashing an unknown
+driver. A clean second harness checkout may differ under benchmarks/docs;
+compiler, tests and build sources must match. The two stock AVX2 files and the
+noninstalled report test are located in that same build. Use
+`--avx2-preflight-only` to verify the artifacts and physically execute the
+untimed physical report check with empty timing cells. A later timing uses a
+fresh directory and the same qualified producer; a capability skip is not a pass.
+
+| Arm | Pipeline | Forced strict math |
+| --- | --- | --- |
+| A | hybrid | scalar MNK |
+| B | hybrid | AVX2 row-contiguous MKN |
+| C | MLIR-native | scalar MNK |
+| D | MLIR-native | AVX2 row-contiguous MKN |
+
+All four compile the same `two_gemm.mdsl`: observe published C, read C
+back and then read D, compute/publish/observe E, and complete. Optimization
+is none, shims baseline, no output tiles. The entire original `two_gemm.mdsl`
+and `measure.h` are byte-identical, including the host `main`, timer and oracle.
+Do not pool earlier two-GEMM, pure-pair or private-output receipts.
+
+Before timing, require exact scalar and AVX2 stock/source LLVM and whole
+object bytes within each respective recipe, unchanged native control/structured
+region, actual Runtime/stock/private DSO owners, strict AVX2 packed multiply/add
+and scalar tail without FMA. On the chosen CPU, the existing wide source test
+shell must actually report successful forced AVX2 at both original GEMM sites;
+it checks issued Values and independent FP/output conditions. This probe uses
+its own source and private DSO. In each actual benchmark ELF inspect the unique
+reachable constructor call and the forced Session policy byte passed there
+(strict scalar=2 or AVX2=7); also follow the checked GEMM import to the requested
+local wrapper in its resolved DSO. A generic Session switch alone does not show
+case selection. Forced candidates cannot fall back, and every timed call must
+succeed with verified results. The benchmark calls are not individually
+instrumented; neither an implementation report from a timed call nor per-shape
+dynamic vector instruction counts are claimed.
+
+Use exactly the two original shapes, 8192/256 calls, one warmup and five timed
+aggregates per process. Two Williams blocks, 32 fresh launches per cell. The
+original observable-C main does not echo a process token. Check every launch
+against the recorder's consecutive command indices, executable, cell, CPU,
+successful exit and all six raw stdout records; this does not authenticate
+an arbitrary imported log. The separate pure-pair phase retains its tokens.
+Retain every sample. Verify every owning Result, both
+observations and final published buffers after timing. An aggregate must take
+at least 1 ms; all-arm raw spread must be ≤1.20; all eight within-row contrasts
+must cross the existing 5% threshold for a direction. B/A and D/C compare
+forced recipes (both schedule **and** ISA/codegen change); C/A and D/B compare
+pipelines at fixed recipe. No isolated ISA, BLAS parity, dispatch-policy,
+equivalence or other-machine claim. No favorable reruns.
+
 ## Private aligned outputs on the already fused pair (fresh comparison)
 
 `--phase private-outputs --old-driver OLD/bin/mdslc-region --new-driver
@@ -181,3 +236,57 @@ B/A and D/C are the new/old producer contrasts within hybrid and native;
 C/A and D/B compare pipelines at fixed producer. Retain higher latency,
 no separation and inconclusive outcomes; no reruns, per-cell tuning, dispatch
 recommendation or claim about other inputs/hardware.
+
+## Both contractions row-contiguous in the private pair (preregistered)
+
+`--phase pair-mkn --old-driver OLD/bin/mdslc-region --new-driver NEW/bin/mdslc-region
+--new-revision FULL_QUALIFIED_HEAD --new-driver-sha256 QUALIFIED_DIGEST --cpu CPU --output NEW_DIRECTORY`.
+Use `--preflight-only` first. The old producer is exactly `8af58bda4695914ec1e55222348a649843750216`:
+aligned E/workspace noalias already present, row-panel-4, original two MNK contractions.
+The new producer must separately qualify the `a21ba456` inner Transform on **both**
+bufferized contractions, with the same baseline x86-64, compiler/flags, noalias facts,
+strict f32 arithmetic, row panel, five-descriptor ABI and runtime. A diagnostic graph,
+checkout or hash of an unqualified binary is not executable qualification.
+The new producer must descend from the reviewed LLVM pin commit `39971fd26edb5c66f65ac85113e9a693ee123ca4`
+and match its entire production `compiler/` tree (exclude only tests and benchmarks).
+Documentation or benchmark changes need not change that tree; there is no issuer exception.
+
+| Arm | Pipeline | Pair producer |
+| --- | --- | --- |
+| A / B | hybrid | old MNK / new MKN |
+| C / D | MLIR-native | old MNK / new MKN |
+
+All four arms force `generated-strict`, `strict-fused-pair`, baseline shims and no
+single-output tile request. Use only the original `pure_pair.mdsl` and `measure.h`
+digests. Prefix A and final E are published, observed and checked, never C. No
+observations from private-outputs, fusion, AVX2, or an earlier preflight are imported.
+
+Preflight pins the old driver/LLVM/object/DSO/kit/issuer manifest and oracle.
+Both producers must use byte-identical Runtime and pair-hole kit. Each native
+product must match **its own producer's** stock LLVM, full object and all six
+issuer/stage sidecars. The new flattened leaf retains exactly `noalias` on the two
+private aligned data formals (22/29). Removing only those annotations and the
+diagnostic ModuleID must recover the independently captured normal raw MKN hash
+`45055f7f360422645d203fac6a5f19622a235a3a93b7cc364c431dacd5866fec`.
+Across producers retain semantic/structured/outer-scheduled tensor bytes and region
+control. The new Transform bundle must comprise the exact old program plus the
+registered inner program, with the old buffer hash bound as its input and two actual
+postbuffer generics. Only the new inner-recipe fields, transform/postbuffer/LLVM,
+object and corresponding derived identities may differ. Do not require identical
+postbuffer loops; do not relax the independent `private-outputs` phase.
+
+Require the original loaded Runtime/stock or sealed private DSO, two original checked
+frontiers, equal host `.text` old/new within pipeline and matching reached linked pair
+instructions stock/private within producer. No changed reached math means no timing.
+Separately inspect the reached producer and consumer loops before interpreting any
+mechanism (packed instructions are not required); the experiment changes both loop
+orders, potentially affecting memory traffic and scalar/codegen behavior as well.
+
+Only after independent source/physical qualification and successful preflight, launch
+once into a new directory: M/K/N/P = 2/3/4/2 (8192 calls) and 33/35/37/31 (256).
+Use the original two Williams blocks per cell, unique launch tokens, one warmup and five
+timed aggregates/process: 64 new processes and 320 timed aggregates total. Keep every
+sample; floor 1 ms and all-arm max/min ≤1.20 for the cell, then all eight within-row
+ratios ≤0.95 or ≥1/0.95 for direction. B/A and D/C compare pair recipes; C/A and D/B
+compare pipelines at fixed recipe. Retain regressions and inconclusive cells; no
+favorable rerun, tuning, default-policy, isolated SIMD or general-speed claim.
