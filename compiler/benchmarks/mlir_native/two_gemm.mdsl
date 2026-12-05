@@ -30,6 +30,11 @@ MATCORE_REGION md::Result pipeline(md::Storage A, md::Storage B, md::Storage C,
 #pragma STDC FP_CONTRACT OFF
 namespace {
 void require(bool ok) { if (!ok) throw std::runtime_error("benchmark contract failed"); }
+void pinned(unsigned cpu) {
+  cpu_set_t affinity{};
+  require(sched_getaffinity(0,sizeof(affinity),&affinity)==0 &&
+          CPU_COUNT(&affinity)==1 && CPU_ISSET(cpu,&affinity) && sched_getcpu()==int(cpu));
+}
 std::uint64_t now(clockid_t clock) {
   timespec t{};
   require(clock_gettime(clock, &t) == 0 && t.tv_sec >= 0);
@@ -62,9 +67,7 @@ int main(int argc, char **argv) {
     require(argc==3);
     const unsigned cell=std::stoul(argv[1]), cpu=std::stoul(argv[2]);
     require(cell<2 && cpu<CPU_SETSIZE);
-    cpu_set_t affinity{};
-    require(sched_getaffinity(0,sizeof(affinity),&affinity)==0 &&
-            CPU_COUNT(&affinity)==1 && CPU_ISSET(cpu,&affinity));
+    pinned(cpu);
     const unsigned m=cell?33:2, k=cell?35:3, n=cell?37:4, p=cell?31:2;
     const unsigned calls=cell?256:8192;
     std::vector<float> a(m*k), b(k*n), d(n*p), c(m*n), e(m*p);
@@ -75,7 +78,7 @@ int main(int argc, char **argv) {
     for (unsigned sample=0; sample<6; ++sample) {
       std::vector<md::Result> results;
       results.reserve(calls);
-      require(sched_getcpu()==int(cpu));
+      pinned(cpu);
       rusage before{}, after{};
       require(getrusage(RUSAGE_THREAD,&before)==0);
       const auto thread_begin=now(CLOCK_THREAD_CPUTIME_ID), begin=now(CLOCK_MONOTONIC);
@@ -83,7 +86,8 @@ int main(int argc, char **argv) {
         results.emplace_back(pipeline(view(a,m,k),view(b,k,n),view(c,m,n),
             view(d,n,p),view(e,m,p),m,k,n,p));
       const auto end=now(CLOCK_MONOTONIC), thread_end=now(CLOCK_THREAD_CPUTIME_ID);
-      require(getrusage(RUSAGE_THREAD,&after)==0 && sched_getcpu()==int(cpu));
+      require(getrusage(RUSAGE_THREAD,&after)==0);
+      pinned(cpu);
       for (const auto &result : results) {
         require(result.ok() && result.failed_frontier()==0 && result.completed_frontier()==11 &&
                 result.completed_effect_frontier()==10 && result.publication_count()==2 && result.observation_count()==2);

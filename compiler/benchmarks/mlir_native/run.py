@@ -156,6 +156,8 @@ def main():
                 product["checked_forwarded_reads"] = forwarded
                 product["bundle_sha256"] = {str(f.relative_to(bundle)): sha(f)
                     for f in bundle.iterdir() if f.is_file()}
+                snapshots.update({str(bundle / name): digest
+                                  for name, digest in product["bundle_sha256"].items()})
             elif needed.count(stock_name) != 1 or any(n.startswith("libmdslc-pattern-") for n in needed):
                 raise RuntimeError("hybrid control did not retain exactly the stock candidate")
             report["products"][label] = product
