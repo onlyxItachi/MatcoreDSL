@@ -47,3 +47,10 @@ This worktree ran only source inspection, Python CLI loading and whitespace
 checks. No configure, compiler build, compiled test, sanitizer, physical
 execution, timing or performance claim. The integration owner handles those
 gates after the pair experiment.
+
+Independent review found the Debug ASan/UBSan workflow still selected only
+the nine pre-AVX2 native tests. Its explicit selector now adds
+`frontend.mlir_native_avx2_report` and `driver.mlir_native_avx2`, with an
+exact discovery count of eleven. All nine earlier names remain; both new tests
+retain CTest's hardware-unavailable skip (77). This is a workflow correction,
+not a local or hosted sanitizer result.
