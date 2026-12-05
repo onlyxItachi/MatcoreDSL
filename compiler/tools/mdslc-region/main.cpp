@@ -14,6 +14,8 @@ struct Invocation {
   std::vector<std::string> host_options;
   bool compile_only = false;
   bool optimization_seen = false;
+  bool pipeline_seen = false;
+  bool mlir_native = false;
   unsigned candidate_count = 0;
   std::optional<OutputTileRequest> output_tiles;
 };
@@ -28,6 +30,14 @@ Invocation parse(int argc, char **argv) {
     if (argument == "-o") { if (!args.output.empty()) reject("duplicate -o"); args.output = value(); }
     else if (argument == "--region") { if (!args.region.empty()) reject("duplicate --region"); args.region = value(); }
     else if (argument == "-c") args.compile_only = true;
+    else if (argument == "--pipeline") {
+      if (args.pipeline_seen) reject("duplicate --pipeline");
+      args.pipeline_seen = true;
+      const auto pipeline = value();
+      if (pipeline != "hybrid" && pipeline != "mlir-native")
+        reject("unknown compiler pipeline; expected hybrid or mlir-native");
+      args.mlir_native = pipeline == "mlir-native";
+    }
     else if (argument == "--candidate") {
       ++args.candidate_count;
       args.policy = parseCandidatePolicy(value());
@@ -53,7 +63,14 @@ Invocation parse(int argc, char **argv) {
     else reject("unknown or unsupported argument: " + argument);
   }
   if (args.source.empty() || args.output.empty() || args.region.empty())
-    reject(std::string("usage: mdslc-region source.mdsl --region qualified_name [-c] [--candidate ") + candidatePolicyUsage() + "] [--optimization " + optimizationUsage() + "] [--gemm-output-tiles M,N | --gemm-output-tiles-peel-n M,N] -o NEW_OUTPUT [-- bounded C++ include/macro options]");
+    reject(std::string("usage: mdslc-region source.mdsl --region qualified_name [-c] [--pipeline hybrid|mlir-native] [--candidate ") + candidatePolicyUsage() + "] [--optimization " + optimizationUsage() + "] [--gemm-output-tiles M,N | --gemm-output-tiles-peel-n M,N] -o NEW_OUTPUT [-- bounded C++ include/macro options]");
+  if (args.mlir_native) {
+    if (args.output_tiles) reject("MLIR-native pipeline cannot be combined with source-time output tiles");
+    if (args.candidate_count != 1)
+      reject("--pipeline mlir-native requires exactly one --candidate generated-strict");
+    validateSourcePatternInvocation(args.policy, args.optimization, args.compile_only,
+        SourcePatternRealizationV1::MlirNativeScalar);
+  }
   if (args.output_tiles) {
     const std::string option = args.output_tiles->realization == SourcePatternRealizationV1::OutputTiledMKN ?
         "--gemm-output-tiles" : "--gemm-output-tiles-peel-n";
@@ -82,7 +99,7 @@ int run(int argc, char **argv) {
   args.output = fs::absolute(args.output);
   validateNewOutput(args.output);
   std::optional<SourcePatternBundle> bundle;
-  if (args.output_tiles) bundle.emplace(args.output); // Before host directory capture.
+  if (args.output_tiles || args.mlir_native) bundle.emplace(args.output); // Before host directory capture.
   Staging staging(args.output.parent_path()); // Before any host directory capture.
   write(staging.path / "host.ll", ""); write(staging.path / "result", "");
   const Installation installation;
@@ -91,9 +108,10 @@ int run(int argc, char **argv) {
       {installation.public_header.path.string(), installation.storage_header.path.string()}, args.region);
   if (!admitted) reject(admitted.error);
   std::optional<SourcePatternInstance> source_pattern;
-  if (args.output_tiles)
+  if (args.output_tiles || args.mlir_native)
     source_pattern.emplace(SourcePatternInstance::issue(installation, *bundle,
-        *admitted.evidence, args.region, args.policy, args.optimization, *args.output_tiles));
+        *admitted.evidence, args.region, args.policy, args.optimization,
+        args.output_tiles.value_or(OutputTileRequest{0, 0, SourcePatternRealizationV1::MlirNativeScalar})));
   auto compilation = codegen::compileExperimentalRegionToLLVM(*admitted.evidence,
       source_pattern ? source_pattern->compilerInputs(staging.path / "helper", *admitted.evidence)
                      : installation.compilerInputs(staging.path / "helper"),
