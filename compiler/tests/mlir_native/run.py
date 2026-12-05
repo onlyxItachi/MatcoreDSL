@@ -17,8 +17,9 @@ CHECKED = "__mdsl_native_checked_apply_v1"
 BRIDGE = "__mdsl_native_gemm_v1"
 STOCK = "libmatcore_closed_candidates_isolated_v1.so"
 ENV = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH")}
-ENV.update(LC_ALL="C", DEBUGINFOD_URLS="", UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1",
-           ASAN_OPTIONS="halt_on_error=1:detect_leaks=0:exitcode=1:symbolize=1")
+ENV.update(LC_ALL="C", DEBUGINFOD_URLS="")
+ENV.setdefault("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+ENV.setdefault("ASAN_OPTIONS", "halt_on_error=1:detect_leaks=1:exitcode=1:symbolize=1")
 
 
 def require(ok, why):
@@ -30,12 +31,29 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def sanitizer_clean(stderr):
+    # A leak reported while exiting an intentionally refused compilation may
+    # share its expected status. A driver diagnostic plus a sanitizer finding
+    # is not a passing negative test. LD_DEBUG symbol-probe chatter is distinct.
+    require(not re.search(r"(?:ERROR|SUMMARY): (?:LeakSanitizer|AddressSanitizer|UndefinedBehaviorSanitizer)"
+                          r"|AddressSanitizer:DEADLYSIGNAL|Sanitizer CHECK failed|: runtime error:", stderr),
+            "sanitizer finding from subprocess:\n" + stderr)
+
+
+def producer_sanitized(banner):
+    match = re.fullmatch(r"MDSLC experimental regions: native Linux x86-64, Clang/MLIR 21\.1\.8, "
+                         r"(ASan\+UBSan|uninstrumented); API/ABI not frozen\n", banner)
+    require(match, "missing or unknown producer instrumentation profile: " + banner)
+    return match[1] == "ASan+UBSan"
+
+
 def cmd(args, *, refuse=None):
     proc = subprocess.run(list(map(str, args)), env=ENV, capture_output=True, text=True, timeout=120)
+    sanitizer_clean(proc.stderr)
     if refuse is None:
         require(proc.returncode == 0, f"{args}: exit {proc.returncode}\n{proc.stdout}\n{proc.stderr}")
     else:
-        require(proc.returncode > 0 and re.search(refuse, proc.stderr),
+        require(proc.returncode == 1 and re.search(refuse, proc.stderr),
                 f"wrong refusal for {args}: exit {proc.returncode}: {proc.stderr}")
     return proc.stdout
 
@@ -83,7 +101,7 @@ def needed(path):
     return re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", cmd(["readelf", "-d", path]))
 
 
-def manifest_and_code(exe, region, stock_llvm, stock_object):
+def manifest_and_code(exe, region, stock_llvm, stock_object, sanitized):
     bundle = Path(str(exe) + ".mdslc-private")
     record = fields(bundle / "source-pattern.manifest")
     require(record["schema"] == "matcore-source-mlir-native-region-v1" and
@@ -121,7 +139,26 @@ def manifest_and_code(exe, region, stock_llvm, stock_object):
             "lowered host control lost a checked call/branch or acquired another completion")
     require(re.search(r"\bfmul float\b", math) and re.search(r"\bfadd float\b", math) and
             not re.search(r"\b(?:fast|reassoc|contract|llvm\.fma)\b", math), "wrong strict LLVM arithmetic")
-    require(fields(bundle / "gemm.ll.manifest")["schedule"] == "scalar-mnk", "wrong issued leaf recipe")
+    leaf_manifest = fields(bundle / "gemm.ll.manifest")
+    require(leaf_manifest["schedule"] == "scalar-mnk", "wrong issued leaf recipe")
+    require(leaf_manifest["address_sanitizer"] == ("function_attributes" if sanitized else "off") and
+            record["address_sanitizer"] == ("function_attributes_and_object" if sanitized else "off"),
+            "source-instance or leaf instrumentation recipe differs from the producer")
+    attrs = dict(re.findall(r"^attributes #(\d+) = \{([^}\n]*)\}$", math, re.M))
+    for symbol in (LEAF, WRAPPER):
+        function = re.search(r"^define void @" + re.escape(symbol) + r"\([^\n]*\)([^{}\n]*)\{", math, re.M)
+        require(function, "missing LLVM leaf function: " + symbol)
+        groups = re.findall(r"#(\d+)", function[1])
+        require(all(g in attrs for g in groups), "unknown function attribute group")
+        flags = " ".join([function[1], *(attrs[g] for g in groups)]).split()
+        require(("sanitize_address" in flags) == sanitized, symbol + ": incorrect per-function ASan intent")
+    # These two owned f32 arithmetic entrypoints access both inputs and their
+    # private output. A sanitized surrounding adapter is not a sanitized leaf.
+    reports = {"__asan_report_load4", "__asan_report_store4"}
+    imports = {line.split()[0] for line in cmd(["nm", "-u", "--format=posix", bundle / "gemm.o"]).splitlines()
+               if line.strip()}
+    require(reports <= imports if sanitized else not any(i.startswith("__asan_") for i in imports),
+            "emitted object ASan load/store imports differ from producer")
     if stock_llvm:
         require((bundle / "gemm.ll").read_bytes() == stock_llvm.read_bytes(),
                 "A and B did not use byte-identical issued scalar LLVM")
@@ -154,6 +191,10 @@ def manifest_and_code(exe, region, stock_llvm, stock_object):
     native = calls(objdump(dso))
     require(WRAPPER in reachable(native, [adapters[0].removesuffix("@plt")]),
             "the actual owning Session GEMM does not reach this DSO's local strict wrapper")
+    for entry in (LEAF, WRAPPER):
+        names = {n.removesuffix("@plt") for n in reachable(native, [entry])}
+        require(reports <= names if sanitized else reports.isdisjoint(names),
+                "wrong reachable ASan instrumentation in final private DSO from " + entry)
     return {"executable": sha(exe), "record": record, "public_entry": public[0], "adapter": adapters[0]}
 
 
@@ -191,7 +232,8 @@ def main():
              ("lhs", "tests/driver_storage_conformance/lhs.mdsl", "pipeline", [[]]),
              ("rhs", "tests/driver_storage_conformance/rhs.mdsl", "pipeline", [[]]),
              ("strict", "tests/closed_driver/strict_fused_pair.mdsl", "strict_fused_pipeline", [[]])]
-    evidence = {"driver_sha256": sha(driver), "cases": {}}
+    sanitized = producer_sanitized(cmd([driver, "--version"]))
+    evidence = {"driver_sha256": sha(driver), "producer_sanitized": sanitized, "cases": {}}
     for name, relative, region, inputs in items:
         source = src / relative
         runs = {}
@@ -208,7 +250,7 @@ def main():
                 require(STOCK in needed(exe) and not Path(str(exe) + ".mdslc-private").exists(),
                         "control did not retain its existing stock isolated candidate")
             else:
-                instance = manifest_and_code(exe, region, args.stock_llvm, args.stock_object)
+                instance = manifest_and_code(exe, region, args.stock_llvm, args.stock_object, sanitized)
         require(runs["hybrid"] == runs["mlir-native"], name + ": independently passing A/B traces differ")
         evidence["cases"][name] = {"source_sha256": sha(source), "outputs": runs, "instance": instance}
         (scratch / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")

@@ -48,7 +48,8 @@ def main():
     def run(argv, *, changes=None, negative=False):
         result = subprocess.run([str(s) for s in argv], cwd=working, capture_output=True,
                                 text=True, env={**env, **(changes or {})}, timeout=180)
-        b1.require(result.returncode > 0 if negative else result.returncode == 0,
+        b1.sanitizer_clean(result.stderr)
+        b1.require(result.returncode == 1 if negative else result.returncode == 0,
                    f"{argv}: exit {result.returncode}\n{result.stdout}\n{result.stderr}")
         return result
 
@@ -74,7 +75,9 @@ def main():
     shutil.copyfile(source, fixture)
     frozen = {source: b1.sha(source), fixture: b1.sha(fixture)}
     b1.require(frozen[source] == frozen[fixture], "consumer source copy differs from original")
-    report = {"installed_driver": str(driver), "installed_sha256": sdk_hashes, "products": {}}
+    sanitized = b1.producer_sanitized(run([driver, "--version"]).stdout)
+    report = {"installed_driver": str(driver), "installed_sha256": sdk_hashes,
+              "producer_sanitized": sanitized, "products": {}}
     evidence = root / "evidence.json"
 
     def compile_args(pipeline, exe):
@@ -90,7 +93,7 @@ def main():
                        n.startswith("libmdslc-pattern-") for n in b1.needed(exe)), "hybrid linked foreign instance")
             candidate = stock
         else:
-            result = b1.manifest_and_code(exe, "pipeline", None, None)
+            result = b1.manifest_and_code(exe, "pipeline", None, None, sanitized)
             manifest = result["record"]
             for key, digest in sdk_hashes.items():
                 if key != "driver":
