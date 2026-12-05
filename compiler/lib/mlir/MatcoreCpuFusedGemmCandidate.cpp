@@ -543,9 +543,14 @@ static bool verifyPairLLVM(const llvm::Module &module, bool address_sanitizer,
     *rawReview = graph;
     return fail(error, "raw MKN inspection only; not an issued artifact");
   }
-  // Research fence. Populate only from independently reviewed actual
-  // coherent-21.1.8 MKN lowering. Do not accept a hash supplied by callers.
-  static constexpr llvm::StringLiteral rawNormal = "", rawAsan = "", issuedNormal = "", issuedAsan = "";
+  // Complete coherent-21.1.8 graphs independently reviewed at a21ba456.
+  // Only the two proven aligned writable formals differ in issued graphs.
+  // These pins are not runtime/source authority or numerical qualification.
+  static constexpr llvm::StringLiteral
+      rawNormal = "45055f7f360422645d203fac6a5f19622a235a3a93b7cc364c431dacd5866fec",
+      rawAsan = "21400eab190bf2c7b347ceeb5c946a4ffa6fcc371482414591b63479352faabc",
+      issuedNormal = "c68345a191a5a9cd23347b0e381f990b941a62c386dc95201ca0663e28c6d502",
+      issuedAsan = "a78aa5800009ffcc9692c01ebf4985393f192bb3dd12e35f78911d99c36098b9";
   llvm::StringRef expected = privateDataFacts ? (address_sanitizer ? issuedAsan : issuedNormal)
                                               : (address_sanitizer ? rawAsan : rawNormal);
   const auto observed = digest(graph);
