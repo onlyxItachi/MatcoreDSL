@@ -1,0 +1,57 @@
+# Two-GEMM pipeline comparison (premeasurement protocol)
+
+Question: on one pinned Linux x64 CPU, what whole-source-region cost changes
+when MLIR owns orchestration, with identical scalar strict GEMM bodies? Then,
+does source-proven publication/read forwarding remove a measurable cost?
+No BLAS comparison, new numerical permission, automatic policy or target claim.
+
+First run the baseline A/C comparison, before implementing the MLIR optimization:
+two blocks of `A C C A`, `C A A C`, `A B B A`, `B A A B` with the same two cells,
+sample policy and interpretation gates below. A/B measures the existing hybrid
+forwarding mechanism as a control for whether the repeated snapshot is worth
+targeting; it does not attribute every timing difference to memcpy alone.
+Inspect costs and preserve any regression. The
+factorial comparison is a separate subsequent run, never pooled with baseline.
+
+Four binaries then compile the same `two_gemm.mdsl` using one exact producer:
+hybrid/none (A), hybrid/publication-read-forwarding (B), mlir-native/none (C),
+mlir-native/publication-read-forwarding (D). The original witness is unchanged.
+The explicit publication and owning observations remain in every realization.
+The structured read rewrite removes one snapshot and its allocation/copy work, not the
+publication or observation. Confirm the actual checked call and body transport,
+including equal stock/source-issued leaf instructions, before timing.
+
+Cells M/K/N/P=2/3/4/2 (8192 calls per aggregate), 33/35/37/31 (256 calls).
+Allocate inputs and reserve Result storage before the timer. Measure region call
+and moving each owning Result into reserved storage; verify every observation
+after the timer, then retire owners. Allocation inside calls, copies, dispatch
+and preemption count. This is neither isolated kernel throughput nor an
+allocator-neutral result. Use deterministic exactly representable inputs and
+an independent strict scalar oracle; reject mismatched output or failure traces.
+
+One process provides one warmup and five measured aggregates. Pin it to one
+allowed CPU. CLOCK_MONOTONIC wall time is primary; thread time, context switches,
+affinity and loader-resolution/artifact hashes are diagnostics. Resolution is
+not a claim that every listed library was mapped during measurement. Scrub
+loader injection variables identically for all compiler/inspection/run children.
+Require byte-identical issued leaf LLVM and stock/source object text/relocations
+before timing; do not infer a matched kernel from its candidate name.
+No per-sample rejection,
+outlier trimming or retry-until-fast. Retain all raw commands, source/tool/output
+identities and failures. Do not run builds or other benchmark lanes concurrently.
+
+For each cell, run two complete blocks of these four orders:
+`A B D C`, `B C A D`, `C D B A`, `D A C B`.
+Every variant occupies every position within each block. This balances positions
+and directed within-row neighbors; process startup/cache/thermal history is not
+fully controlled. All five samples from each process contribute to its latency.
+
+Correctness/artifact failure, missing samples or affinity drift -> INVALID.
+Any measured aggregate below 1ms or per-variant max/min of raw per-call aggregate
+latencies >1.20 -> INCONCLUSIVE.
+Otherwise report full per-variant ranges and paired ratios C/A, D/B, B/A, D/C
+per row. A ratio consistently <=0.95 in both blocks supports a bounded lower
+latency result; consistently >=1/0.95 supports higher latency. Mixed categories
+or ratios crossing 1 -> no demonstrated directional separation, not equivalence.
+No confidence interval or broader performance policy follows. Negative results
+remain valid engineering evidence. These thresholds precede measurement.
