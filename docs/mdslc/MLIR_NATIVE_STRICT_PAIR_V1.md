@@ -140,3 +140,24 @@ and [receipt/binary reconstruction](agent-reports/mlir-native-pair-timing-indepe
 describe their exact scopes. Exposing the existing private-buffer disjointness to
 LLVM is a separate subsequent experiment, not a result or implementation in this
 checkpoint. Defaults and automatic selection remain unchanged.
+
+## Subsequent private-output fact candidate
+
+The follow-up issuer verifies the complete raw LLVM graph first, then transfers
+the existing private E/workspace disjoint-range contract to **only** their
+aligned data arguments 22/29 as LLVM `noalias`. It verifies the resulting graph
+again and binds `aligned_E22_workspace29_noalias_v1` into the issuer manifest.
+Both builtin and source-derived pairs use this same path. Input-input aliases,
+shared allocated bases for disjoint windows and nullable unused empty data stay
+legal; descriptor identity is not a storage proof. No argument receives inferred
+nonnull, alignment, dereferenceability or descriptor-level disjointness.
+
+Adversarial tests reject stale raw graphs, wrong fields/attributes, wrapper-call
+attributes and escaped metadata accesses. Normal and ASan execution exercise
+shared input descriptors and one backing allocation with disjoint writable
+windows and canaries. The private runtime contract and guards are unchanged.
+See [independent contract review](agent-reports/strict-pair-private-output-alias-review-v1.md)
+and [controlled result](../performance/cpu/mlir-native-pair-private-outputs-20261206.md):
+both actual linked reductions lose their per-term stores, but no latency win
+qualified. This subsequent candidate has its own regression and hosted gates;
+the earlier checkpoint's green results do not qualify its modified issuer.

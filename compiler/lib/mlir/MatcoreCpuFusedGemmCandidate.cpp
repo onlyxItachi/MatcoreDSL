@@ -372,7 +372,10 @@ StrictFusedGemmStagesV1 buildStrictFusedGemmStagesV1(mlir::MLIRContext &context)
   return buildPairStages(context, std::nullopt);
 }
 
-bool verifyStrictFusedGemmLLVMV1(const llvm::Module &module, bool address_sanitizer, std::string &error) {
+// Aligned data fields, not allocated bases or C-interface descriptor pointers.
+static constexpr unsigned eData = 3 * 7 + 1, panelData = 4 * 7 + 1;
+static bool verifyPairLLVM(const llvm::Module &module, bool address_sanitizer,
+                           bool privateDataFacts, std::string &error) {
   error.clear();
   auto *leaf = module.getFunction(kStrictFusedGemmSymbolV1), *wrapper = module.getFunction(kStrictFusedGemmCInterfaceV1);
   if (llvm::verifyModule(module) || !module.global_empty() || !module.alias_empty() ||
@@ -385,7 +388,10 @@ bool verifyStrictFusedGemmLLVMV1(const llvm::Module &module, bool address_saniti
     return fail(error, "private LLVM module/target/five-descriptor ABI changed");
   for (const auto &arg : leaf->args()) {
     unsigned i = arg.getArgNo(); auto *type = arg.getType();
-    if ((i % 7 < 2 ? !type->isPointerTy() || type->getPointerAddressSpace() != 0 : !type->isIntegerTy(64)) || leaf->getAttributes().getParamAttrs(i).hasAttributes())
+    const auto attrs = leaf->getAttributes().getParamAttrs(i);
+    const bool privateData = privateDataFacts && (i == eData || i == panelData);
+    if ((i % 7 < 2 ? !type->isPointerTy() || type->getPointerAddressSpace() != 0 : !type->isIntegerTy(64)) ||
+        (privateData ? attrs.getNumAttributes() != 1 || !attrs.hasAttribute(llvm::Attribute::NoAlias) : attrs.hasAttributes()))
       return fail(error, "leaf descriptor expansion/attributes changed");
   }
   for (const auto &arg : wrapper->args())
@@ -409,14 +415,18 @@ bool verifyStrictFusedGemmLLVMV1(const llvm::Module &module, bool address_saniti
         if (load->getType()->isFloatTy()) {
           ++floatsLoaded; auto *base = pointerArgument(load->getPointerOperand());
           if (&fn != leaf || !base || base->getParent() != leaf ||
-              (base->getArgNo() != 1 && base->getArgNo() != 8 && base->getArgNo() != 15 && base->getArgNo() != 22 && base->getArgNo() != 29)) return fail(error, "float load escaped declared data pointers");
+              (base->getArgNo() != 1 && base->getArgNo() != 8 && base->getArgNo() != 15 && base->getArgNo() != eData && base->getArgNo() != panelData)) return fail(error, "float load escaped declared data pointers");
+        } else if (&fn == leaf) {
+          auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(load->getPointerOperand());
+          if (!load->getType()->isIntegerTy(64) || !gep || !llvm::isa<llvm::AllocaInst>(gep->getPointerOperand()))
+            return fail(error, "nondata load escaped local dimension metadata");
         }
       }
       if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
         if (store->isVolatile() || store->isAtomic()) return fail(error, "volatile/atomic store");
         if (store->getValueOperand()->getType()->isFloatTy()) {
           ++floatsStored; auto *base = pointerArgument(store->getPointerOperand());
-          if (&fn != leaf || !base || base->getParent() != leaf || (base->getArgNo() != 22 && base->getArgNo() != 29)) return fail(error, "float store escaped private output/workspace");
+          if (&fn != leaf || !base || base->getParent() != leaf || (base->getArgNo() != eData && base->getArgNo() != panelData)) return fail(error, "float store escaped private output/workspace");
           if (auto *seed = llvm::dyn_cast<llvm::ConstantFP>(store->getValueOperand())) {
             if (!seed->getValueAPF().isZero() || seed->getValueAPF().isNegative()) return fail(error, "LLVM fill seed is not positive zero");
           } else {
@@ -437,12 +447,12 @@ bool verifyStrictFusedGemmLLVMV1(const llvm::Module &module, bool address_saniti
       if (inst.getOpcode() == llvm::Instruction::FMul) {
         ++multiplies; auto *lhs = llvm::dyn_cast<llvm::LoadInst>(inst.getOperand(0)); auto *rhs = llvm::dyn_cast<llvm::LoadInst>(inst.getOperand(1));
         auto *a = lhs ? pointerArgument(lhs->getPointerOperand()) : nullptr; auto *b = rhs ? pointerArgument(rhs->getPointerOperand()) : nullptr;
-        if (!a || !b || (multiplies == 1 ? a->getArgNo() != 1 || b->getArgNo() != 8 : a->getArgNo() != 29 || b->getArgNo() != 15)) return fail(error, "LLVM ordered product inputs changed");
+        if (!a || !b || (multiplies == 1 ? a->getArgNo() != 1 || b->getArgNo() != 8 : a->getArgNo() != panelData || b->getArgNo() != 15)) return fail(error, "LLVM ordered product inputs changed");
       }
       if (inst.getOpcode() == llvm::Instruction::FAdd) {
         ++adds; auto *acc = llvm::dyn_cast<llvm::LoadInst>(inst.getOperand(0)); auto *base = acc ? pointerArgument(acc->getPointerOperand()) : nullptr;
         auto *mul = llvm::dyn_cast<llvm::Instruction>(inst.getOperand(1));
-        if (!base || base->getArgNo() != (adds == 1 ? 29U : 22U) || !mul || mul->getOpcode() != llvm::Instruction::FMul) return fail(error, "LLVM reduction accumulator changed");
+        if (!base || base->getArgNo() != (adds == 1 ? panelData : eData) || !mul || mul->getOpcode() != llvm::Instruction::FMul) return fail(error, "LLVM reduction accumulator changed");
       }
       if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
         auto *callee = call->getCalledFunction();
@@ -453,7 +463,9 @@ bool verifyStrictFusedGemmLLVMV1(const llvm::Module &module, bool address_saniti
             auto *load = extract ? llvm::dyn_cast<llvm::LoadInst>(extract->getAggregateOperand()) : nullptr;
             llvm::SmallVector<unsigned> indices;
             unsigned f = i % 7; if (f < 3) indices.push_back(f); else { indices.push_back(f < 5 ? 3 : 4); indices.push_back((f - 3) % 2); }
-            if (!extract || !load || load->getPointerOperand() != wrapper->getArg(i / 7) || extract->getIndices() != llvm::ArrayRef<unsigned>(indices)) return fail(error, "wrapper descriptor-to-leaf bindings changed");
+            if (!extract || !load || load->getPointerOperand() != wrapper->getArg(i / 7) ||
+                extract->getIndices() != llvm::ArrayRef<unsigned>(indices) || call->getAttributes().getParamAttrs(i).hasAttributes())
+              return fail(error, "wrapper descriptor-to-leaf bindings/attributes changed");
           }
         } else if (&fn == leaf && callee && callee->getIntrinsicID() == llvm::Intrinsic::smin && call->arg_size() == 2 && llvm::isa<llvm::ConstantInt>(call->getArgOperand(1)) && llvm::cast<llvm::ConstantInt>(call->getArgOperand(1))->equalsInt(4)) ++minCalls;
         else return fail(error, "allocation/copy/provider/unknown LLVM call");
@@ -473,10 +485,17 @@ bool verifyStrictFusedGemmLLVMV1(const llvm::Module &module, bool address_saniti
   llvm::raw_string_ostream stream(graph);
   module.print(stream, nullptr); stream.flush();
   if (llvm::StringRef(graph).starts_with("; ModuleID = ")) graph.erase(0, graph.find('\n') + 1);
-  const auto expected = address_sanitizer ?
+  const auto raw = address_sanitizer ?
       "f59028c30e1908a464095f8767369f63a4068fbea1454e502fab1b78a7fb432e" :
       "5e90b9e7c2724035aae97402455d0bc66ecca70b21f757a53e80102310cabcbe";
-  return digest(graph) == expected ? true : fail(error, "pinned complete LLVM schedule graph changed");
+  const auto issued = address_sanitizer ?
+      "6ad2078a8ae161becf79d3fad06c99111adc0fe04aa134fcd6903f79f5b94781" :
+      "6a265fdd4a35861116a13befda154503ec98400792dfb4c5b089488703aa22e9";
+  return digest(graph) == (privateDataFacts ? issued : raw) ? true : fail(error, "pinned complete LLVM schedule graph changed");
+}
+
+bool verifyStrictFusedGemmLLVMV1(const llvm::Module &module, bool address_sanitizer, std::string &error) {
+  return verifyPairLLVM(module, address_sanitizer, /*privateDataFacts=*/true, error);
 }
 
 static StrictFusedGemmArtifactV1 lowerPairStages(mlir::MLIRContext &context,
@@ -500,6 +519,13 @@ static StrictFusedGemmArtifactV1 lowerPairStages(mlir::MLIRContext &context,
   for (auto &function : *lowered) if (!function.isDeclaration()) {
     function.addFnAttr("target-cpu", "x86-64"); if (address_sanitizer) function.addFnAttr(llvm::Attribute::SanitizeAddress);
   }
+  // First prove the actual descriptor expansion, accesses and complete raw
+  // graph. The private caller already guarantees disjoint writable E/panel
+  // ranges; only their aligned data pointers transport this fact to LLVM.
+  if (!verifyPairLLVM(*lowered, address_sanitizer, /*privateDataFacts=*/false, result.error)) return result;
+  auto *leaf = lowered->getFunction(kStrictFusedGemmSymbolV1);
+  leaf->addParamAttr(eData, llvm::Attribute::NoAlias);
+  leaf->addParamAttr(panelData, llvm::Attribute::NoAlias);
   if (!verifyStrictFusedGemmLLVMV1(*lowered, address_sanitizer, result.error)) return result;
   llvm::raw_string_ostream output(result.llvm_ir); lowered->print(output, nullptr); output.flush();
   result.manifest = "schema=matcore-builtin-strict-fused-cpu-gemm-v1\nsource_authority=none_builtin_primitive_only\n"
@@ -510,6 +536,7 @@ static StrictFusedGemmArtifactV1 lowerPairStages(mlir::MLIRContext &context,
       "leaf_precondition=E_nonempty_after_both_original_guard_frontiers\n"
       "tensor_allocations=0\ncopies=0\ninput_input_alias=permitted\n"
       "writable_storage=private_E_and_workspace_disjoint_from_each_other_and_inputs\n"
+      "llvm_private_data_recipe=aligned_E22_workspace29_noalias_v1\n"
       "llvm_calls=smin_i64_and_ciface_to_leaf_only\nbackend_imports=trusted_conforming_memset_possible\n"
       "address_sanitizer=" + std::string(address_sanitizer ? "function_attributes" : "off") + "\n"
       "semantic_sha256=" + digest(result.semantic_ir) + "\nstructured_sha256=" + digest(result.structured_ir) +

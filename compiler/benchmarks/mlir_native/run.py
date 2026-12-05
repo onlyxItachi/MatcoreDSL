@@ -11,6 +11,7 @@ import runpy
 import secrets
 import subprocess
 import tempfile
+import private_outputs as po
 
 
 def sha(path):
@@ -100,10 +101,14 @@ def analyze(rows, labels, *, fusion=False):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--driver", type=Path, required=True)
-    p.add_argument("--phase", choices=("baseline", "factorial", "shims", "schedules", "fusion"), default="baseline")
-    p.add_argument("--stock-llvm", type=Path, required=True)
-    p.add_argument("--stock-object", type=Path, required=True)
+    p.add_argument("--driver", "--old-driver", type=Path, required=True)
+    p.add_argument("--new-driver", type=Path)
+    p.add_argument("--new-revision")
+    p.add_argument("--new-driver-sha256")
+    p.add_argument("--preflight-only", action="store_true")
+    p.add_argument("--phase", choices=("baseline", "factorial", "shims", "schedules", "fusion", "private-outputs"), default="baseline")
+    p.add_argument("--stock-llvm", type=Path)
+    p.add_argument("--stock-object", type=Path)
     p.add_argument("--stock-pair-llvm", type=Path)
     p.add_argument("--stock-pair-object", type=Path)
     p.add_argument("--output", type=Path)
@@ -114,11 +119,19 @@ def main():
     if args.cpu not in os.sched_getaffinity(0):
         p.error("requested CPU is not in the allowed affinity mask")
     driver = args.driver.resolve(strict=True)
-    stock_llvm = args.stock_llvm.resolve(strict=True)
-    stock_object = args.stock_object.resolve(strict=True)
-    fusion = args.phase == "fusion"
-    if fusion != bool(args.stock_pair_llvm) or fusion != bool(args.stock_pair_object):
+    private = args.phase == "private-outputs"
+    fusion = args.phase == "fusion" or private
+    if args.preflight_only and not private:
+        p.error("--preflight-only requires --phase private-outputs")
+    if any(private != bool(option) for option in (args.new_driver, args.new_revision, args.new_driver_sha256)):
+        p.error("supply --new-driver, --new-revision and --new-driver-sha256 exactly for --phase private-outputs")
+    if private == bool(args.stock_llvm) or private == bool(args.stock_object):
+        p.error("supply --stock-llvm and --stock-object except for --phase private-outputs (derived from both builds)")
+    if (args.phase == "fusion") != bool(args.stock_pair_llvm) or (args.phase == "fusion") != bool(args.stock_pair_object):
         p.error("supply --stock-pair-llvm and --stock-pair-object exactly for --phase fusion")
+    if not private:
+        stock_llvm = args.stock_llvm.resolve(strict=True)
+        stock_object = args.stock_object.resolve(strict=True)
     environment = {k: v for k, v in os.environ.items() if k not in (
         "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "LIBRARY_PATH", "COMPILER_PATH",
         "GCC_EXEC_PREFIX", "LD_RUN_PATH")}
@@ -162,9 +175,10 @@ def main():
                   ("A", "B", "C") if args.phase == "baseline" else ("A", "B", "C", "D"))
         snapshots = {str(driver): report["driver_sha256"], str(source): report["source_sha256"],
                      str(source.with_name("measure.h")): sha(source.with_name("measure.h")),
-                     str(stock_llvm): sha(stock_llvm), str(stock_object): sha(stock_object),
                      str(source.with_name("README.md")): report["protocol_sha256"],
                      str(Path(__file__).resolve()): report["runner_sha256"]}
+        if not private:
+            snapshots.update({str(f): sha(f) for f in (stock_llvm, stock_object)})
         if "uninstrumented" not in run([driver, "--version"]):
             raise RuntimeError("performance experiment requires an uninstrumented producer")
         def instructions(path):
@@ -172,31 +186,70 @@ def main():
             if not sep or not body.strip():
                 raise RuntimeError("missing leaf text/relocations")
             return body
-        stock_instructions = instructions(stock_object)
+        if not private:
+            stock_instructions = instructions(stock_object)
         if fusion:
-            stock_pair_llvm = args.stock_pair_llvm.resolve(strict=True)
-            stock_pair_object = args.stock_pair_object.resolve(strict=True)
             # Reuse the production test's direct-call walker only: subprocesses
             # and all code inspection still go through this receipt's recorder.
             walker = source.parents[2] / "tests/mlir_native/run.py"
-            snapshots.update({str(path): sha(path) for path in (stock_pair_llvm, stock_pair_object, walker)})
+            snapshots[str(walker)] = sha(walker)
             elf = runpy.run_path(str(walker))
-            pair_instructions = instructions(stock_pair_object)
+            if not private:
+                stock_pair_llvm = args.stock_pair_llvm.resolve(strict=True)
+                stock_pair_object = args.stock_pair_object.resolve(strict=True)
+                snapshots.update({str(path): sha(path) for path in (stock_pair_llvm, stock_pair_object)})
+                pair_instructions = instructions(stock_pair_object)
+        if private:
+            report["frozen_files"] = snapshots
+            new = args.new_driver.resolve(strict=True)
+            po.producer_contrast(sha(driver), sha(new), args.new_driver_sha256, args.new_revision)
+            po.require(sha(source) == po.OLD_SOURCE and sha(source.with_name("measure.h")) == po.OLD_MEASURE,
+                       "not the original pure pair and scalar oracle")
+            po.require("uninstrumented" in run([new, "--version"]), "instrumented new driver")
+            helper = Path(po.__file__).resolve()
+            snapshots.update({str(helper): sha(helper), str(new): sha(new)})
+            builds = report["producer_builds"] = {}
+            stocks = {}
+            for role, tool, rev in (("old", driver, None), ("new", new, args.new_revision)):
+                builds[role] = po.build_config(tool, run, snapshots, sha, rev)
+                lib = tool.parents[1] / "lib"
+                ll = lib / "regions/strict-fused-pair-normal.ll"
+                obj = ll.with_suffix(".o")
+                dso = lib / "libmatcore_closed_candidates_isolated_v1.so"
+                kit = lib / "libmatcore_closed_candidates_source_pair_v1.a"
+                rt = (lib / "libmatcore_runtime.so.0").resolve(strict=True)
+                snapshots.update({str(f): sha(f) for f in (ll, obj, dso, kit, rt)})
+                stocks[role] = (ll, obj, dso.resolve(strict=True), kit, rt, instructions(obj))
+            old_ll, old_obj, old_dso, old_kit, old_rt, old_text = stocks["old"]
+            new_ll, new_obj, new_dso, new_kit, new_rt, new_text = stocks["new"]
+            po.require(builds["old"]["config"] == builds["new"]["config"], "different producer configuration")
+            po.require((sha(old_ll), sha(old_obj), sha(old_dso)) == (po.OLD_LL, po.OLD_OBJ, po.OLD_STOCK)
+                       and sha(old_rt) == sha(new_rt) == po.OLD_RUNTIME and sha(old_kit) == sha(new_kit),
+                       "stale old artifacts or different canonical Runtime/adapter kit")
+            po.ir_contrast(old_ll.read_bytes(), new_ll.read_bytes())
         for label in labels:
             pipeline = "hybrid" if label in "ABTV" else "mlir-native"
             optimization = ("strict-fused-pair" if fusion else "publication-read-forwarding") if label in "BD" else "none"
+            tool = driver
+            if private:
+                role = "old" if label in "AC" else "new"
+                tool = driver if role == "old" else new
+                stock_pair_llvm, stock_pair_object, stock_dso, kit, expected_rt, pair_instructions = stocks[role]
+                optimization = "strict-fused-pair"
             shim_flags = (["--native-shims", "optimized"] if label == "E" else
                          ["--native-shims", "baseline"] if fusion and pipeline == "mlir-native" else [])
             schedule_flags = (["--gemm-output-tiles", "5,3"] if label in "TU" else
                               ["--gemm-output-tiles-peel-n", "5,3"] if label in "VW" else [])
             exe = output / label
-            run([driver, source, "--region", "pipeline", "--pipeline", pipeline,
+            run([tool, source, "--region", "pipeline", "--pipeline", pipeline,
                  "--candidate", "generated-strict", "--optimization", optimization,
                  *shim_flags, *schedule_flags, "-o", exe])
             product = {"pipeline": pipeline, "optimization": optimization,
                        "native_shims": "optimized" if label == "E" else "baseline",
                        "schedule_request": schedule_flags,
                        "executable_sha256": sha(exe), "needed": run(["readelf", "-d", exe])}
+            if private:
+                product.update(producer=role, driver=str(tool), driver_sha256=sha(tool))
             instructions_exe = run(["objdump", "-d", "-C", "--no-show-raw-insn", exe])
             forwarded_calls = len(re.findall(r"\b(?:callq?|jmpq?)\s+[0-9a-f]+ <[^>]*SessionAbiV2::readForwarded\(", instructions_exe))
             if bool(forwarded_calls) != (optimization == "publication-read-forwarding"):
@@ -241,6 +294,9 @@ def main():
                 if not schedule_flags and ((bundle / "gemm.ll").read_bytes() != (stock_pair_llvm if pair else stock_llvm).read_bytes()
                         or instructions(bundle / "gemm.o") != (pair_instructions if pair else stock_instructions)):
                     raise RuntimeError("pipeline comparison does not have identical actual leaf computation")
+                if private:
+                    po.require(sha(bundle / "gemm.o") == sha(stock_pair_object),
+                               "stock/source pair full objects differ")
                 if schedule_flags and manifest.get("pattern_parameters") != "M:5,N:3,K:untiled":
                     raise RuntimeError("wrong requested scheduled parameters")
                 if pipeline == "mlir-native":
@@ -263,7 +319,7 @@ def main():
                             raise RuntimeError("wrong compound frontiers or realized recipe")
                         context = manifest.get("source_context_sha256", "")
                         if (not re.fullmatch("sha256:[0-9a-f]{64}", context) or
-                                label == "D" and context != report["products"]["C"]["source_context_sha256"]):
+                                not private and label == "D" and context != report["products"]["C"]["source_context_sha256"]):
                             raise RuntimeError("different authenticated source context for C/D")
                         product["source_context_sha256"] = context
                         product.update(checked_gemms=gemms, checked_pairs=combined, branches=branches)
@@ -287,7 +343,13 @@ def main():
                 if "(SYMBOLIC)" not in dynamic or dynamic.count("[libmatcore_runtime.so.0]") != 1:
                     raise RuntimeError("candidate did not retain local binding/canonical Runtime ownership")
                 product.update(runtime=str(runtime), candidate_dso=str(dso), candidate_dso_sha256=sha(dso))
-                if label != "A":
+                if private:
+                    po.require(runtime == expected_rt and (dso == stock_dso if not bundle.is_dir() else
+                               manifest["canonical_runtime_sha256"] == sha(runtime) and
+                               manifest["relink_kit_sha256"] == sha(kit) and
+                               manifest["stock_candidates_sha256"] == sha(stock_dso)),
+                               "incorrect producer-specific stock/private or Runtime owner")
+                elif label != "A":
                     a = report["products"]["A"]
                     if str(runtime) != a["runtime"] or (label == "B" and str(dso) != a["candidate_dso"]):
                         raise RuntimeError("fusion comparison changed its stock/runtime owner")
@@ -307,12 +369,41 @@ def main():
                 leaf = "__matcore_strict_" + ("fused_" if pair else "") + "gemm_f32_v1"
                 wrapper = "_mlir_ciface_" + leaf
                 symbols = run(["nm", "--defined-only", "--format=posix", dso])
+                dso_graph = call_graph(dso)
                 if (len(imports) != 1 or ("gemmStrictFusedPair" in imports[0]) != pair or
                         any(len(re.findall("^" + re.escape(s) + " t ", symbols, re.M)) != 1 for s in (leaf, wrapper)) or
-                        wrapper not in elf["reachable"](call_graph(dso), [imports[0].removesuffix("@plt")])):
+                        wrapper not in elf["reachable"](dso_graph, [imports[0].removesuffix("@plt")])):
                     raise RuntimeError("actual public entry does not reach requested checked adapter/leaf")
                 product.update(public_entry=public[0], checked_import=imports[0], reached_wrapper=wrapper)
+                if private:
+                    math = {}
+                    for symbol in [wrapper] + ([leaf] if leaf in elf["reachable"](dso_graph, [wrapper]) else []):
+                        asm = run(["objdump", "-d", "--no-show-raw-insn", "--disassemble="+symbol, dso])
+                        math[symbol] = po.linked_instructions(asm, symbol)
+                    product["reached_math_sha256"] = hashlib.sha256(json.dumps(math).encode()).hexdigest()
+                    # objcopy only reads the original ELF. A separate section dump
+                    # and disposable copy ensure it never rewrites a frozen host.
+                    with tempfile.TemporaryDirectory(dir=output) as tmp:
+                        dump = Path(tmp) / "host.text"
+                        run(["objcopy", "--dump-section", ".text="+str(dump), exe, Path(tmp)/"copy"])
+                        po.require(dump.stat().st_size > 0, "empty host text")
+                        product["host_text_sha256"] = sha(dump)
             report["products"][label] = product
+        if private:
+            po.bundles(output/"C.mdslc-private", output/"D.mdslc-private", sha)
+            def check_private_inputs():
+                po.require(all(sha(f) == digest for f, digest in snapshots.items()), "changed frozen contrast input")
+                roots = {b["source"]: b["head"] for b in builds.values()}
+                roots[str(repository)] = report["repository_head"]
+                for root, head in roots.items():
+                    po.require(run(["git", "-C", root, "rev-parse", "HEAD"]).strip() == head and
+                               not run(["git", "-C", root, "status", "--porcelain"]), "producer/harness checkout changed")
+            check_private_inputs()
+            po.code_contrast(report["products"])
+            po.require(old_text != new_text and sha(old_dso) != sha(new_dso), "unexplained unchanged stock object or DSO")
+            if args.preflight_only:
+                report["status"] = "PREFLIGHT_ONLY"
+                return
         if args.phase == "schedules":
             for label in ("T", "U", "V", "W"):
                 bundle = Path(str(output / label) + ".mdslc-private")
@@ -385,10 +476,14 @@ def main():
             report["cells"][str(cell)]["analysis"] = analyze(rows, labels, fusion=fusion)
         if any(sha(path) != expected for path, expected in snapshots.items()):
             raise RuntimeError("frozen identity changed after measurement")
+        if private:
+            check_private_inputs()
         if (run(["git", "-C", repository, "rev-parse", "HEAD"]).strip() != report["repository_head"] or
                 run(["git", "-C", repository, "status", "--porcelain"])):
             raise RuntimeError("source checkout changed during measurement")
         report["status"] = "complete"
+    except po.NoCodeContrast as error:
+        report.update(status="NO_MACHINE_CODE_CONTRAST", reason=str(error))
     except Exception as error:
         report["status"] = "INVALID"
         report["error"] = str(error)

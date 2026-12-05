@@ -113,6 +113,24 @@ int main(int argc, char **argv) {
     run(a.data(), a.data(), a.data(), size,size,size,size, "identical input aliases");
     run(a.data(), a.data()+1, a.data(), size,size,size,size, "partial input aliases");
   }
+  {
+    // One real allocation, disjoint accessed ranges, and a single shared
+    // descriptor for all three read-only inputs. Two panels exercise reuse.
+    constexpr int n = 5, cells = n * n, panelCells = 4 * n;
+    constexpr float sentinel = -14321.25f;
+    std::vector<float> backing(cells + cells + panelCells + 4, sentinel);
+    float *a = backing.data() + 1, *e = a + cells + 1, *w = e + cells + 1;
+    const auto input = data(cells);
+    std::copy(input.begin(), input.end(), a);
+    const auto c = strict(a, a, n, n, n), expected = strict(c.data(), a, n, n, n);
+    auto ad = view(a, n, n), ed = view(e, n, n), wd = view(w, 4, n);
+    ad.allocated = ed.allocated = wd.allocated = backing.data();
+    _mlir_ciface___matcore_strict_fused_gemm_f32_v1(&ad, &ad, &ad, &ed, &wd);
+    check(std::equal(expected.begin(), expected.end(), e, same), "disjoint aligned output/workspace spans, shared allocation");
+    check(std::equal(input.begin(), input.end(), a, same), "aliased input descriptor preserved");
+    check(backing.front() == sentinel && a[cells] == sentinel && e[cells] == sentinel && backing.back() == sentinel,
+          "no writes outside the two private spans");
+  }
   const float eps = std::ldexp(1.0f, -23);
   float aFma[] = {-1.0f,1.0f+eps}, bFma[] = {1.0f,1.0f-eps}, one[] = {1.0f};
   auto fma = run(aFma,bFma,one,1,2,1,1,"FMA discriminator");

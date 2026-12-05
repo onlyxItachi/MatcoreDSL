@@ -21,7 +21,11 @@ inline constexpr char kStrictFusedGemmCInterfaceV1[] =
 // capacities/objects, host access, offset=0, strides={columns,1}, race freedom,
 // nearest-even/gradual-underflow/masked FP controls and actual leaf availability.
 // E[M,P] and workspace[min(4,M),N] are writable private storage, disjoint from
-// each other and all inputs. A/B/D may alias. E MUST be nonempty: caller retires
+// each other and all inputs over the bytes accessed by the leaf. Only their
+// aligned data fields (#22/#29 in the expanded leaf ABI) carry LLVM noalias.
+// A/B/D may alias, even by sharing an input descriptor. Allocated-base values
+// may coincide for disjoint windows; C-interface descriptor pointers acquire
+// no disjointness attribute. E MUST be nonempty: caller retires
 // both original guard frontiers before skipping M=0/P=0; no zero-output loop is
 // authorized. Validated E byte extent also bounds row IV+4 without overflow.
 // Empty input/workspace data may be null; descriptor objects must exist. K=0

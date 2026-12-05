@@ -2,7 +2,11 @@
 """Falsify timing interpretation without executing or measuring a compiler."""
 import unittest
 from copy import deepcopy
-from run import analyze
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import private_outputs as po
+from run import analyze, sha
 
 
 def rows(a=2_000_000, c=1_800_000):
@@ -13,6 +17,86 @@ def rows(a=2_000_000, c=1_800_000):
 
 
 class AnalysisTests(unittest.TestCase):
+    def test_private_producer_and_ir_contrast(self):
+        new, revision = "a"*64, "b"*40
+        po.producer_contrast(po.OLD_DRIVER, new, new, revision)
+        for args in [(new, po.OLD_DRIVER, po.OLD_DRIVER, revision), (po.OLD_DRIVER, new, "f"*64, revision),
+                     (po.OLD_DRIVER, po.OLD_DRIVER, po.OLD_DRIVER, revision), (po.OLD_DRIVER, new, new, po.OLD_REV)]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                po.producer_contrast(*args)
+        old = (f"define void @{po.LEAF}(ptr %8, ptr %22, ptr %29, i64 %30) {{\n"
+               "  %31 = fmul float %x, %y\n}\n").encode()
+        expected = old.replace(b"ptr %22,", b"ptr noalias %22,").replace(b"ptr %29,", b"ptr noalias %29,")
+        po.ir_contrast(old, expected)
+        for altered in (old, expected.replace(b"fmul", b"fadd"), expected.replace(b"ptr %8", b"ptr noalias %8"),
+                        expected.replace(b"ptr noalias %29", b"ptr %29"), expected+b"; extra"):
+            with self.subTest(altered=altered), self.assertRaises(ValueError):
+                po.ir_contrast(old, altered)
+
+    def test_private_reached_code_not_just_object_hash(self):
+        base = {k: {"reached_math_sha256":"old" if k in "AC" else "new",
+                    "host_text_sha256":"hybrid" if k in "AB" else "native"} for k in "ABCD"}
+        po.code_contrast(base)
+        for mode in ("missing_arm","stale_private","host_changed","only_unreached_code_changed"):
+            changed = deepcopy(base)
+            if mode == "missing_arm":
+                del changed["C"]
+            elif mode == "stale_private":
+                changed["D"]["reached_math_sha256"] = "old"
+            elif mode == "host_changed":
+                changed["B"]["host_text_sha256"] = "other host"
+            else:
+                for arm in changed.values():
+                    arm["reached_math_sha256"] = "same"
+            with self.subTest(mode=mode), self.assertRaises(po.NoCodeContrast if mode.startswith("only") else ValueError):
+                po.code_contrast(changed)
+        old = "100 <wrapper>:\n  100:\tcall   210 <memset@plt>\n  105:\tret\n"
+        new = "400 <wrapper>:\n  400:\tcall   510 <memset@plt>\n  405:\tret\n"
+        self.assertEqual(po.linked_instructions(old,"wrapper"), po.linked_instructions(new,"wrapper"))
+        self.assertNotEqual(po.linked_instructions(old,"wrapper"),
+                            po.linked_instructions(new.replace("memset","memcpy"),"wrapper"))
+        straight = "100 <w>:\n  100: jne 105 <w+0x5>\n  102: mulss %xmm1,%xmm0\n  105: ret\n"
+        padded = "400 <w>:\n  400: jne 40a <w+0xa>\n  402: mulss %xmm1,%xmm0\n  405: nopl (%rax)\n  40a: ret\n"
+        self.assertEqual(po.linked_instructions(straight,"w"), po.linked_instructions(padded,"w"))
+
+    def test_private_bundle_math_control_and_owner(self):
+        def write(root, new, fault=""):
+            root.mkdir(exist_ok=True)
+            stages = ("semantic","structured","transform","scheduled","bufferized")
+            m = {"address_sanitizer":"off", "provider_sha256":"none", "accelerator_count":"0",
+                 "relink_kit_sha256":"wrong" if fault == "kit" else "same"}
+            leaf = {"llvm_private_data_recipe":po.RECIPE} if new else {}
+            files = {"region_structured":"region.executable.mlir", "region_control_llvm":"region.control.ll",
+                     "object":"gemm.o", "llvm":"gemm.ll", **{s:f"gemm.ll.{s}.mlir" for s in stages}}
+            for key, name in files.items():
+                content = name + ("new" if new and key in ("llvm","object") or key == fault else "")
+                (root/name).write_text(content)
+                m[key+"_sha256"] = sha(root/name)
+                if key in stages or key == "llvm":
+                    leaf[key+"_sha256"] = sha(root/name)
+            if fault == "recipe":
+                leaf["llvm_private_data_recipe"] = "new-math"
+            serialize = lambda obj: "".join(f"{k}={v}\n" for k,v in obj.items())
+            (root/"gemm.ll.manifest").write_text(serialize(leaf))
+            m["issuer_manifest_sha256"] = sha(root/"gemm.ll.manifest")
+            prefix = serialize(m)
+            domain = "matcore-source-mlir-native-fused-pair-binding-v1"
+            seal = sha256(f"{len(domain)}:{domain}{len(prefix)}:{prefix}".encode()).hexdigest()
+            m["binding_sha256"] = "stale" if fault == "seal" else seal
+            m["candidate_soname"] = "libmdslc-pattern-"+seal+".so"
+            (root/m["candidate_soname"]).write_text("new" if new else "old")
+            m["dso_sha256"] = sha(root/m["candidate_soname"])
+            (root/"source-pattern.manifest").write_text(serialize(m))
+        with TemporaryDirectory() as tmp:
+            old, new = Path(tmp)/"C", Path(tmp)/"D"
+            write(old, False)
+            write(new, True)
+            po.bundles(old,new,sha)
+            for fault in ("semantic","region_control_llvm","kit","seal","recipe"):
+                write(new,True,fault)
+                with self.subTest(fault=fault), self.assertRaises(ValueError):
+                    po.bundles(old,new,sha)
+
     def test_fusion_protocol(self):
         # Independent enumeration: never derive the test oracle from the
         # runner's launch table or fabricate a completed second block.
