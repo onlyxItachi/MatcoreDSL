@@ -76,6 +76,14 @@ if(TARGET mdslc-region)
         --stock-llvm "${CMAKE_BINARY_DIR}/lib/regions/strict-normal.ll"
         --stock-object "${CMAKE_BINARY_DIR}/lib/regions/strict-normal.o")
     set_tests_properties(driver.mlir_native_execution PROPERTIES TIMEOUT 600)
+    add_test(NAME driver.mlir_native_installed_relocated
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../mlir_native/installed.py"
+        --cmake "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
+        --compiler-source "${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        --bindir "${CMAKE_INSTALL_BINDIR}" --libdir "${CMAKE_INSTALL_LIBDIR}"
+        --includedir "${CMAKE_INSTALL_INCLUDEDIR}")
+    # cmake --install also writes the producer's install manifest.
+    set_tests_properties(driver.mlir_native_installed_relocated PROPERTIES RUN_SERIAL TRUE TIMEOUT 360)
   endif()
   if(MDSLC_CLOSED_CPU_X86)
     foreach(pair_mode IN ITEMS generated-strict program)

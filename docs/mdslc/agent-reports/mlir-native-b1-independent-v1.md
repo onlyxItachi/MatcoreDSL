@@ -92,3 +92,19 @@ Updated three-test Release run: proposal 7.67 s; faults 2.53 s; execution
 44.51 s, including the deferred-source-helper refusal. The runner receipt
 SHA-256 was `894d62110fb6408db42ba32d1d327f2e31da93b8dddc8240ffe376005d08631d`.
 These are evidence bytes, never execution/import authority.
+
+## Installed/relocated control
+
+`driver.mlir_native_installed_relocated` stages the already-built package in
+an exclusive private DESTDIR and renames that SDK before compiling a separate
+consumer-source copy. It requires independent expected success and late
+capacity failure from both public executables, as well as equivalent traces.
+It checks that the source-private manifest binds the relocated headers, relink
+kit, exports, stock adapter and canonical Runtime; the final ELF and initialized
+glibc loader paths must name the expected owning libraries. Temporarily moving
+only the test-owned SDK's relink archive must stop B1 compilation despite the
+presence of the producer build. The test restores that archive and rechecks
+input/artifact bytes. This test does not relocate or declare portable the
+already-issued executable and private bundle, delete the producer, or attest
+runtime integrity against a hostile loader. Registration is not a pass: its
+result must be recorded by the integration qualification run.

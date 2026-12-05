@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Exercise a physically relocated SDK, not relocation of already-linked executables."""
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("b1_owned_artifact_checks", Path(__file__).with_name("run.py"))
+b1 = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(b1)
+
+
+def relpath(name):
+    path = Path(name)
+    if path.is_absolute() or ".." in path.parts or not path.parts:
+        raise ValueError(f"expected a relative package install directory: {name!r}")
+    return path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("cmake", "build", "compiler-source"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    for name in ("bindir", "libdir", "includedir"):
+        parser.add_argument("--" + name, type=relpath, required=True)
+    args = parser.parse_args()
+    build = args.build.resolve(strict=True)
+    source = (args.compiler_source / "examples/experimental/two_gemm.mdsl").resolve(strict=True)
+    root = Path(tempfile.mkdtemp(prefix="mdslc-installed-b1-")).resolve()
+    # No existing directory is adopted and nothing is recursively removed. A
+    # private DESTDIR keeps even an absolute install destination out of the host.
+    stage, sdk = root / "destdir", root / "relocated SDK"
+    consumer, output, working = root / "consumer", root / "issued", root / "working"
+    for directory in (stage, consumer, output, working):
+        directory.mkdir()
+    print("Installed MLIR-native evidence (retained):", root, flush=True)
+    env = {k: v for k, v in b1.ENV.items() if not k.startswith("LD_") and k not in {
+        "DESTDIR", "CMAKE_INSTALL_MODE", "CMAKE_INSTALL_PREFIX", "CMAKE_PREFIX_PATH",
+        "CPATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX"}}
+
+    def run(argv, *, changes=None, negative=False):
+        result = subprocess.run([str(s) for s in argv], cwd=working, capture_output=True,
+                                text=True, env={**env, **(changes or {})}, timeout=180)
+        b1.require(result.returncode > 0 if negative else result.returncode == 0,
+                   f"{argv}: exit {result.returncode}\n{result.stdout}\n{result.stderr}")
+        return result
+
+    run([args.cmake.resolve(strict=True), "--install", build, "--prefix", "/b1-sdk"],
+        changes={"DESTDIR": str(stage)})
+    original = stage / "b1-sdk"
+    original.rename(sdk)
+    b1.require(not original.exists(), "unrelocated prefix still present")
+    driver = sdk / args.bindir / "mdslc-region"
+    private = sdk / args.libdir / "mdslc/experimental-regions"
+    runtime = sdk / args.libdir / "libmatcore_runtime.so.0"
+    stock = private / b1.STOCK
+    kit = private / "libmatcore_closed_candidates_source_pattern_v1.a"
+    headers = sdk / args.includedir / "matcore"
+    sdk_files = {"driver": driver, "stock_candidates_sha256": stock, "canonical_runtime_sha256": runtime,
+                 "relink_kit_sha256": kit, "exports_sha256": private / "private_runtime_v2.exports",
+                 "public_header_sha256": headers / "region.h", "storage_header_sha256": headers / "detail/region_storage.h",
+                 "private_header_sha256": private / "include/closed_host_v1.h"}
+    for f in sdk_files.values():
+        b1.require(f.resolve(strict=True).is_relative_to(sdk), f"SDK input resolves outside relocated prefix: {f}")
+    sdk_hashes = {key: b1.sha(path) for key, path in sdk_files.items()}
+    fixture = consumer / "two_gemm.mdsl"
+    shutil.copyfile(source, fixture)
+    frozen = {source: b1.sha(source), fixture: b1.sha(fixture)}
+    b1.require(frozen[source] == frozen[fixture], "consumer source copy differs from original")
+    report = {"installed_driver": str(driver), "installed_sha256": sdk_hashes, "products": {}}
+    evidence = root / "evidence.json"
+
+    def compile_args(pipeline, exe):
+        return [driver, fixture, "--region", "pipeline", "--pipeline", pipeline, "--candidate",
+                "generated-strict", "--optimization", "none", "-o", exe]
+
+    for pipeline in ("hybrid", "mlir-native"):
+        exe = output / pipeline
+        run(compile_args(pipeline, exe))
+        bundle = Path(str(exe) + ".mdslc-private")
+        if pipeline == "hybrid":
+            b1.require(not bundle.exists() and b1.needed(exe).count(b1.STOCK) == 1 and not any(
+                       n.startswith("libmdslc-pattern-") for n in b1.needed(exe)), "hybrid linked foreign instance")
+            candidate = stock
+        else:
+            result = b1.manifest_and_code(exe, "pipeline", None, None)
+            manifest = result["record"]
+            for key, digest in sdk_hashes.items():
+                if key != "driver":
+                    b1.require(manifest[key] == digest, f"issued candidate did not bind relocated SDK input: {key}")
+            candidate = bundle / manifest["candidate_soname"]
+            for f in bundle.iterdir():
+                if f.is_file():
+                    frozen[f] = b1.sha(f)
+        frozen[exe] = b1.sha(exe)
+        answers = []
+        for i, argv in enumerate(([], ["late-capacity"])):
+            normal = run([exe, *argv])
+            b1.require(not normal.stderr, "positive installed execution emitted diagnostics: " + normal.stderr)
+            b1.check_output("example", i, normal.stdout)
+            answers.append(normal.stdout)
+        # glibc's init records come from the loader actually running this
+        # positive executable, not a simulated dependency list from readelf/ldd.
+        traced = run([exe], changes={"LD_DEBUG": "libs"})
+        b1.require(traced.stdout == answers[0], "loader-traced actual invocation changed source output")
+        loaded = [Path(s).resolve(strict=True) for s in re.findall(
+            r"^\s*\d+:\s+calling init:\s+(/[^\n]+?)\s*$", traced.stderr, re.M)]
+        expected = {runtime.resolve(strict=True), candidate.resolve(strict=True)}
+        matcore = [p for p in loaded if p.name.startswith(("libmatcore_runtime.so", "libmatcore_closed_candidates_",
+                                                            "libmdslc-pattern-"))]
+        b1.require(set(matcore) == expected and len(matcore) == 2,
+                   f"wrong initialized runtime/candidate: observed {matcore}, expected {expected}")
+        report["products"][pipeline] = {"sha256": frozen[exe], "loader_initialized": sorted(map(str, matcore)),
+                                        "success_and_failure": answers}
+        evidence.write_text(json.dumps(report, indent=2) + "\n")
+    b1.require(report["products"]["hybrid"]["success_and_failure"] ==
+               report["products"]["mlir-native"]["success_and_failure"], "installed A/B traces differ")
+    # The producer build remains on disk. A moved, scratch-package-only
+    # relink kit must be diagnosed, not silently taken from the build tree.
+    parked = root / "temporarily-parked-relink-kit.a"
+    refused = output / "refused-no-kit"
+    b1.require(not parked.exists(), "test-owned parking path already exists")
+    kit.rename(parked)
+    try:
+        failed = run(compile_args("mlir-native", refused), negative=True)
+        b1.require("invalid or oversized compiler artifact: " + str(kit) in failed.stderr and
+                   not refused.exists() and not Path(str(refused) + ".mdslc-private").exists(),
+                   "missing installed relink kit did not fail closed: " + failed.stderr)
+    finally:
+        parked.rename(kit)
+    for key, f in sdk_files.items():
+        b1.require(b1.sha(f) == sdk_hashes[key], f"relocated SDK artifact changed: {f}")
+    for f, digest in frozen.items():
+        b1.require(b1.sha(f) == digest, f"input or issued instance changed: {f}")
+    report["missing_kit_refused"] = True
+    report["consumer_source_sha256"] = frozen[fixture]
+    evidence.write_text(json.dumps(report, indent=2) + "\n")
+    print("Relocated SDK: A/B public success + late failure, initialized owners and missing-kit refusal verified")
+
+
+if __name__ == "__main__":
+    main()
