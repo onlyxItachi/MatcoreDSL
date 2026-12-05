@@ -272,3 +272,32 @@ the same two cells. Do not globally strip attributes, optimize arbitrary named
 functions, alter host macro semantics, inline across the isolated arithmetic
 boundary, or change the scalar schedule in that comparison. No implementation
 of this follow-up was started during the completed B1/forwarding experiment.
+
+## Checkpoint follow-up: enclosing sanitizer job budget
+
+The initial documentation-only #142 head
+`d49fa45bcfc3e3aedd59eeb106cfadcab44bcc98` did **not** complete its full hosted
+gate. Push sanitizer [job 145735917888](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/47540008629/job/145735917888)
+was cancelled at the enclosing 60-minute limit. GitHub's annotation states
+`The job has exceeded the maximum execution time of 1h0m0s`. Its raw log
+SHA-256 is `adb69ed913cb3c3e31c7c98638d903104562dc446ca9d9ba4005384f793b4bcb`.
+All original groups completed (the 236 selection had 217 passes and 19
+AVX-512 skips), followed by the scalar rebuild and the proposal/fault tests.
+Native source execution had only run about 149 s when cancelled, below its
+unchanged 600 s per-test limit; installed/relocated had not started.
+Neither missing outcome is a pass, nor is a sanitizer defect established.
+
+The same-tree [PR sanitizer job](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/47540014627/job/145735937294)
+completed all four native cases: execution took 218.20 s and installed/relocated
+39.66 s. The cancelled job's earlier 236 selection took 2238.30 s versus the
+PR job's 1520.65 s. These are observed durations, not a diagnosis of physical
+runner contention or proof that the interrupted case would have passed.
+
+After independent review, #142 includes a focused enclosing ASan job allowance
+change from 60 to 90 minutes, matching the existing Release/Debug budgets.
+Every selector, assertion, per-test/subprocess timeout, sanitizer option and
+two-job build/serial-test limit remains unchanged. This is a checkpoint plus
+CI-budget correction, not documentation-only or a compiler/runtime change.
+The revised head requires fresh complete push and PR qualification; the
+cancelled attempt remains historical and grants no missing test credit. The
+final exact-head receipt belongs on [PR #142](https://github.com/onlyxItachi/MatcoreDSL/pull/142).
