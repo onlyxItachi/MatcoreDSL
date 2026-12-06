@@ -71,9 +71,15 @@ This finite additive kit is not a scalable public kernel-registration interface.
 Two independent source reviews are recorded in
 [frontend/native review](agent-reports/typed-math-vector-source-review-20261207.md)
 and [issuer/runtime review](agent-reports/vector-math-issuer-and-independent-native-review-20261207.md).
-Initial neutral-verifier and runtime strong-slot **test-double** tests passed;
-they do not establish generated execution. Actual issuer, source execution,
-relocated installation, regression and sanitizer qualification remain pending.
+The full Release target set built. Neutral/runtime tests passed, followed by
+actual issuer/proposal checks (2/2, 0.54s) and three real source programs (26.12s,
+15 oracle calls: 11 successes and four expected checked failures). The
+[retained ELF review](agent-reports/rank-one-vector-retained-elf-audit-20261207.md)
+traces the six source-selected chain operations into the owning DSO and
+rechecks all 81 stages per bundle. Ordered sum remains serial in the optimized
+object; independent map coordinates can use SIMD. This is not timing evidence.
+Relocated installation, full regression and hosted sanitizer qualification are
+separate remaining gates; do not treat the test doubles as generated execution.
 
 Adversarial tests distinguish vector/scalar operands, swapped same-signature
 operations, altered reduction identity/order, unused function references, wrong
