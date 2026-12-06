@@ -6,6 +6,15 @@ in `context.md`.
 
 ## Architecture boundary
 
+- **Owner expansion authorization, 2026-12-06:** read
+  `docs/mdslc/MATHEMATICAL_EXPANSION_DIRECTION_V1.md`. Existing exactly-two-GEMM,
+  rank-two and inspection-only non-GEMM limits are qualification checkpoints,
+  not permanent bans. Extend the shared frontend-neutral typed semantics and
+  earn source-to-executable authority for new math without silently removing
+  checks. Scalar SSA is distinct from rank-zero storage. Preserve supported
+  behavior/defaults and all numerical/effect/failure/source/artifact contracts.
+  Further GEMM micro-optimization is not a prerequisite for this expansion.
+
 - **Owner clarification, 2026-12-03:** read
   `docs/mdslc/OWNER_COMPILER_PIPELINE_DIRECTION_V1.md` before architectural work.
   MDSLC owns backend-independent mathematical/value/resource/effect/numerical
