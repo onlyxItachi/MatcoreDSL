@@ -158,8 +158,57 @@ extern "C" bool ordinary_host(matcore::mdslc::runtime::closed_host_v1::Status s)
   for (const auto &f : *a)
     require(print(f) == print(*b->getFunction(f.getName())), "profile changed LLVM definition: " + f.getName().str());
 }
+void graphCardinality(const dr::Installation &installation) {
+  std::string error;
+  auto dir = dr::support::create_temp_directory_v1("mdslc-graph-cardinality", error);
+  require(bool(dir), error);
+  for (unsigned products : {0U, 1U, 3U, 4U}) {
+    const auto source = dir->path() / ("graph" + std::to_string(products) + ".mdsl");
+    std::string cpp = "#include <matcore/region.h>\nnamespace m=matcore::mdsl;\n"
+        "MATCORE_REGION m::Result pipeline(m::Storage A,m::Storage C) noexcept {\n"
+        "auto a=m::read(A,2,2);\n";
+    std::string last = "a";
+    for (unsigned i=0;i<products;++i) {
+      auto next = "v" + std::to_string(i);
+      cpp += "auto " + next + "=m::gemm(" + last + ",a,m::Numerics::strict_f32);\n";
+      last = next;
+    }
+    cpp += "m::publish(" + last + ",C); return m::complete();}\n";
+    dr::write(source, cpp);
+    auto admitted = fe::admitExperimentalRegionHost(installation.options(source, {}), source.parent_path().string(),
+        {installation.public_header.path.string(), installation.storage_header.path.string()}, "pipeline");
+    require(bool(admitted), admitted.error);
+    constexpr auto none = cg::ClosedHostOptimization::None;
+    auto issued = cg::MlirNativeRegion::issue(*admitted.evidence, none, false, error);
+    if (!products) {
+      require(!issued && error.find("at least one strict GEMM") != std::string::npos,
+              "zero-product admission acquired unqualified execution authority: " + error);
+      continue;
+    }
+    require(bool(issued), error);
+    require(cg::verifyMlirNativeRegionProposal(*admitted.evidence, none, issued->structuredRegion(), error), error);
+    mlir::MLIRContext ctx;
+    matcore::mdslc::mlir_bridge::registerBufferizedGemmHandoffDialectsV1(ctx);
+    ctx.getOrLoadDialect<mlir::cf::ControlFlowDialect>();
+    ctx.getOrLoadDialect<mlir::LLVM::LLVMDialect>();
+    auto graph = mlir::parseSourceString<mlir::ModuleOp>(issued->structuredRegion(), &ctx);
+    require(bool(graph), "general source graph did not parse");
+    auto sites = calls(*graph, "__mdsl_native_checked_apply_v1", products);
+    if (products > 1) {
+      // Same type, earlier dominating Value, wrong mathematical dependency.
+      // Upstream validity must not substitute for the original source graph.
+      sites.back().setOperand(3, sites.front().getOperand(3));
+      require(mlir::succeeded(mlir::verify(*graph)), "dependency witness must remain valid upstream IR");
+      require(!cg::verifyMlirNativeRegionProposal(*admitted.evidence, none, cr::printModule(*graph), error) &&
+          error.starts_with("MLIR-native source frontier verification failed:"),
+          "later mathematical dependency substitution passed: " + error);
+    }
+  }
+}
+
 int run(const std::filesystem::path &source, const std::filesystem::path &forwardSource) {
   const auto installation = dr::Installation::pinnedBuildTreeForTesting();
+  graphCardinality(installation);
   shimIsolation(installation);
   auto options = installation.options(source, {});
   auto admission = fe::admitExperimentalRegionHost(options, source.parent_path().string(),
