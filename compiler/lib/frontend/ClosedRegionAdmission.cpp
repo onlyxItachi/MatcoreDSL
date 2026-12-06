@@ -101,7 +101,7 @@ public:
                       "preprocessing altered the compiler-owned declaration buffer");
     discover(anchor_->getTranslationUnitDecl());
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
-        ops_.size() != (policy_.experimental ? 12 : 6) ||
+        ops_.size() != (policy_.experimental ? 17 : 6) ||
         (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ || !orientation_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
     if (entries_.size() != 1 || selected_declarations_.size() != 1)
@@ -122,7 +122,11 @@ public:
         binding.id = next_resource_++;
         region.resources.push_back(
             {binding.id, parameter->getNameAsString(), index,
-             cr::ValueType::tensor(cr::ElementType::F32, vectorType(parameter->getType(), view_template_) ? 1 : 2)});
+             cr::ValueType::tensor(cr::ElementType::F32, storageRank(parameter->getType()))});
+      } else if (scalarType(parameter->getType())) {
+        binding.kind = BindingKind::Value;
+        binding.id = next_value_++;
+        region.scalar_parameters.push_back({binding.id, parameter->getNameAsString(), index});
       } else if (isShape(parameter->getType())) {
         binding.kind = BindingKind::Shape;
         binding.dimension.kind = cr::Dimension::Kind::ShapeParameter;
@@ -131,7 +135,7 @@ public:
                                            parameter->getNameAsString(), index});
       } else {
         return reject(parameter->getLocation(),
-                      "region parameters must be Storage or Shape by value");
+                      "region parameters must be admitted storage, shape or f32 scalar values");
       }
       environment[parameter] = binding;
       ++index;
@@ -286,10 +290,12 @@ private:
     std::reverse(entry_binding_->namespaces.begin(), entry_binding_->namespaces.end());
     for (const auto *parameter : function->parameters()) {
       using Kind = ClosedRegionParameterBinding::Kind;
-      const bool vector = vectorType(parameter->getType(), view_template_);
+      const auto type = parameter->getType();
+      const bool scalar = scalarType(type);
+      const unsigned rank = storageRank(type);
       entry_binding_->parameters.push_back({parameter->getNameAsString(),
-          isShape(parameter->getType()) ? Kind::Shape : vector ? Kind::TensorView : Kind::Storage,
-          cr::ValueType::tensor(cr::ElementType::F32, vector ? 1 : 2)});
+          isShape(type) ? Kind::Shape : scalar ? Kind::Scalar : rank != 2 ? Kind::TensorView : Kind::Storage,
+          scalar ? cr::ValueType::scalar(cr::ElementType::F32) : cr::ValueType::tensor(cr::ElementType::F32, rank)});
     }
     return error_.empty();
   }
@@ -503,7 +509,8 @@ private:
           const std::string name = function->getNameAsString();
           if (name == "read" || name == "gemm" || name == "publish" ||
               name == "observe" || name == "rows" || name == "cols" ||
-              (policy_.experimental && (name == "complete" || name == "gemv" || name == "extent")))
+              (policy_.experimental && (name == "complete" || name == "gemv" || name == "extent" ||
+                                        name == "dot" || name == "mul" || name == "add")))
             ops_[function->getCanonicalDecl()] = name;
         }
         if (inMain(function->getLocation()) &&
@@ -541,8 +548,31 @@ private:
            context_.hasSameType(element.getAsType(), context_.FloatTy) &&
            rank.getKind() == clang::TemplateArgument::Integral && rank.getAsIntegral() == 1;
   }
+  bool rankZeroView(clang::QualType type) const {
+    if (!view_template_ || type.isNull() || type.isVolatileQualified() || type->isReferenceType()) return false;
+    const auto *record = type->getAsCXXRecordDecl();
+    const auto *spec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(
+        record ? record->getDefinition() : nullptr);
+    // Only the full specialization defined in the physically authenticated header.
+    // Its complete redeclaration/member chain is checked in discover().
+    if (!spec || !inHeader(spec->getLocation()) || spec->hasAttrs() ||
+        spec->getSpecializationKind() != clang::TSK_ExplicitSpecialization ||
+        spec->getSpecializedTemplate()->getCanonicalDecl() != view_template_ ||
+        spec->getTemplateArgs().size() != 2) return false;
+    const auto &element = spec->getTemplateArgs()[0], &rank = spec->getTemplateArgs()[1];
+    return element.getKind() == clang::TemplateArgument::Type &&
+           context_.hasSameType(element.getAsType(), context_.FloatTy) &&
+           rank.getKind() == clang::TemplateArgument::Integral && rank.getAsIntegral() == 0;
+  }
+  unsigned storageRank(clang::QualType type) const {
+    return rankZeroView(type) ? 0 : vectorType(type, view_template_) ? 1 : 2;
+  }
+  bool scalarType(clang::QualType type) const {
+    return policy_.experimental && !type.isNull() && !type.isVolatileQualified() &&
+           context_.hasSameType(type.getUnqualifiedType(), context_.FloatTy);
+  }
   bool storageType(clang::QualType type) const {
-    return isRecord(type, storage_type_) || vectorType(type, view_template_);
+    return isRecord(type, storage_type_) || vectorType(type, view_template_) || rankZeroView(type);
   }
   bool valueType(clang::QualType type) const {
     return isRecord(type, value_type_) || vectorType(type, value_template_);
@@ -552,7 +582,7 @@ private:
            context_.hasSameType(type.getUnqualifiedType(), context_.UnsignedLongLongTy);
   }
   bool admittedType(clang::QualType type) const {
-    return valueType(type) || storageType(type) || isShape(type);
+    return valueType(type) || storageType(type) || isShape(type) || scalarType(type);
   }
   bool validateTypeLocation(const clang::TypeSourceInfo *information, clang::FileID owner = {}) {
     if (owner.isInvalid()) owner = active_file_;
@@ -913,11 +943,24 @@ private:
       operation.lhs = first.id;
       operation.rhs = second.id;
       result = {BindingKind::Value, operation.result, {}};
+    } else if (name == "dot" || name == "mul" || name == "add") {
+      if (call->getNumArgs() != 3 ||
+          !argument(call, 0, BindingKind::Value, environment, first) ||
+          !argument(call, 1, BindingKind::Value, environment, second) ||
+          !numerical(call->getArg(2), operation.numerical_profile)) return false;
+      if (helper || operation.numerical_profile != cr::NumericalProfile::StrictF32)
+        return reject(call->getExprLoc(), "dot and scalar arithmetic require a region and strict_f32");
+      operation.kind = name == "dot" ? cr::Operation::Kind::Dot :
+                       name == "mul" ? cr::Operation::Kind::ScalarMul : cr::Operation::Kind::ScalarAdd;
+      operation.lhs = first.id;
+      operation.rhs = second.id;
+      operation.result = next_value_++;
+      result = {BindingKind::Value, operation.result, {}};
     } else if (name == "publish") {
       if (call->getNumArgs() != 2 ||
           !argument(call, 0, BindingKind::Value, environment, first) ||
           !argument(call, 1, BindingKind::Storage, environment, second)) return false;
-      operation.kind = cr::Operation::Kind::Publish;
+      operation.kind = scalarType(call->getArg(0)->getType()) ? cr::Operation::Kind::PublishScalar : cr::Operation::Kind::Publish;
       operation.lhs = first.id;
       operation.resource = second.id;
     } else if (name == "observe") {
@@ -1047,7 +1090,7 @@ private:
       Binding binding;
       if (!expression(variable->getInit(), environment, operations, helper, binding)) return false;
       const bool compatible =
-          (binding.kind == BindingKind::Value && valueType(variable->getType())) ||
+          (binding.kind == BindingKind::Value && (valueType(variable->getType()) || scalarType(variable->getType()))) ||
           (binding.kind == BindingKind::Storage && storageType(variable->getType())) ||
           (binding.kind == BindingKind::Shape && isShape(variable->getType()));
       if (!compatible) return reject(variable->getLocation(), "local semantic type mismatch");
