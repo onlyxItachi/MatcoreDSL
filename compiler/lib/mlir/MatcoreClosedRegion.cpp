@@ -96,6 +96,11 @@ mlir::ArrayAttr strings(mlir::Builder &b, llvm::ArrayRef<llvm::StringRef> names)
     result.push_back(b.getStringAttr(name));
   return b.getArrayAttr(result);
 }
+llvm::StringRef mapObligation(mlir::Value lhs, mlir::Value rhs) {
+  if (rhs.getType().isF32()) return "map_vs";
+  const auto t = mlir::dyn_cast<mlir::RankedTensorType>(lhs.getType());
+  return t && t.getRank() > 1 ? "map_tt" : "map_vv";
+}
 mlir::DictionaryAttr obligations(mlir::Builder &b, llvm::StringRef kind) {
   if (kind == "read")
     return b.getDictionaryAttr({
@@ -105,9 +110,10 @@ mlir::DictionaryAttr obligations(mlir::Builder &b, llvm::StringRef kind) {
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", strings(b, {"contraction_shape_equal", "result_extent_product_representable", "rounding_nearest_ties_even", "gradual_underflow"})),
         b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
-  if (kind == "map_vv" || kind == "map_vs")
+  if (kind == "map_vv" || kind == "map_vs" || kind == "map_tt")
     return b.getDictionaryAttr({
-        b.getNamedAttr("runtime_required", kind == "map_vv" ?
+        b.getNamedAttr("runtime_required", kind == "map_tt" ?
+            strings(b, {"all_logical_extents_equal", "immutable_result_allocation", "rounding_nearest_ties_even", "gradual_underflow"}) : kind == "map_vv" ?
             strings(b, {"vector_lengths_equal", "immutable_result_allocation", "rounding_nearest_ties_even", "gradual_underflow"}) :
             strings(b, {"immutable_result_allocation", "rounding_nearest_ties_even", "gradual_underflow"})),
         b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
@@ -136,11 +142,20 @@ void addSource(mlir::Operation *op, mlir::Builder &b, const Operation &source,
   op->setAttr("helper_calls", b.getArrayAttr(calls));
   op->setAttr("frontier", b.getStringAttr(path));
 }
+const char *reductionOrder(mlir::Operation *op, bool strict, bool elementwise, bool sum) {
+  if (elementwise) return "none";
+  if (!sum) return strict ? "increasing_k" : "reassociation_permitted";
+  // Malformed supplied witnesses are checked without assuming operand arity/type.
+  if (op->getNumOperands() > 1)
+    if (auto t = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(1).getType()); t && t.getRank() == 3)
+      return "lexicographic_increasing_axes_last_fastest";
+  return "increasing_axis0";
+}
 void addNumerics(mlir::Operation *op, mlir::Builder &b, NumericalProfile profile, bool elementwise = false, bool sum = false) {
   const bool strict = profile == NumericalProfile::StrictF32;
   op->setAttr("numerical_profile", b.getStringAttr(strict ? "strict_f32" : "reassociate_f32"));
   op->setAttr("accumulator", b.getStringAttr(elementwise ? "none" : "f32"));
-  op->setAttr("reduction_order", b.getStringAttr(elementwise ? "none" : sum ? "increasing_axis0" : strict ? "increasing_k" : "reassociation_permitted"));
+  op->setAttr("reduction_order", b.getStringAttr(reductionOrder(op, strict, elementwise, sum)));
   op->setAttr("multiply_add_contraction", b.getStringAttr(strict ? "forbidden" : "permitted"));
   op->setAttr("operation_boundary_rounding", b.getStringAttr("f32_nearest_ties_even"));
   op->setAttr("cross_operation_reassociation", b.getStringAttr("forbidden"));
@@ -264,7 +279,7 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
         op->setAttr("elementwise", b.getStringAttr(source.elementwise == ElementwiseKind::Add ? "add" : "mul"));
       }
       if (sum) op->setAttr("initial_accumulator", b.getStringAttr("positive_zero_f32"));
-      const auto obligation = map ? (inputs[2].getType().isF32() ? "map_vs" : "map_vv") :
+      const auto obligation = map ? mapObligation(inputs[1], inputs[2]) :
                                    sum ? "sum" : dot ? "dot" : "scalar";
       op->setAttr("obligations", obligations(b, obligation));
       op->setAttr("evidence", b.getStringAttr("required_not_discharged"));
@@ -358,13 +373,13 @@ bool sourceValid(mlir::Attribute attr, const std::vector<SourceFile> &files) {
 }
 bool tensor(mlir::Type type) {
   auto ranked = mlir::dyn_cast<mlir::RankedTensorType>(type);
-  return ranked && (ranked.getRank() == 1 || ranked.getRank() == 2) && ranked.getElementType().isF32() && !ranked.getEncoding();
+  return ranked && (ranked.getRank() == 1 || ranked.getRank() == 2 || ranked.getRank() == 3) && ranked.getElementType().isF32() && !ranked.getEncoding();
 }
 bool numericsValid(mlir::Operation *op, bool elementwise = false, bool sum = false) {
   const bool strict = textIs(op, "numerical_profile", "strict_f32");
   return (strict || textIs(op, "numerical_profile", "reassociate_f32")) &&
          textIs(op, "accumulator", elementwise ? "none" : "f32") &&
-         textIs(op, "reduction_order", elementwise ? "none" : sum ? "increasing_axis0" : strict ? "increasing_k" : "reassociation_permitted") &&
+         textIs(op, "reduction_order", reductionOrder(op, strict, elementwise, sum)) &&
          textIs(op, "multiply_add_contraction", strict ? "forbidden" : "permitted") &&
          textIs(op, "operation_boundary_rounding", "f32_nearest_ties_even") &&
          textIs(op, "cross_operation_reassociation", "forbidden") &&
@@ -525,7 +540,7 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
     }
     if (read || check || arithmetic || publish || observe) {
       allowed.append({"obligations", "evidence"});
-      const auto kind = map ? (op->getOperand(2).getType().isF32() ? "map_vs" : "map_vv") :
+      const auto kind = map ? mapObligation(op->getOperand(1), op->getOperand(2)) :
           arithmetic ? (sum ? "sum" : dot ? "dot" : "scalar") : read ? "read" : check ? (vector ? "check_gemv" : "check_gemm") : publish ? "publish" : "observe";
       if (!textIs(op, "evidence", "required_not_discharged") || op->getAttr("obligations") != obligations(b, kind))
         return fail(error, "obligations were dropped, changed or asserted discharged");
@@ -811,7 +826,7 @@ bool verifyModule(mlir::ModuleOp module, std::string &error) {
       auto argument = function.getArgument(i);
       if (argument.getType() == mdsl::RegionDescriptorType::get(module.getContext())) {
         std::int64_t rank = 2;
-        if (rankAttr && (!typed || !i64(rankAttr, rank) || (rank != 0 && rank != 1)))
+        if (rankAttr && (!typed || !i64(rankAttr, rank) || (rank != 0 && rank != 1 && rank != 3)))
           return fail(error, "invalid resource rank or schema");
         state.resource_ranks[argument] = rank;
         if (!i64(attrs.get("mdsl_admission.resource_id"), id) || id <= 0 ||
