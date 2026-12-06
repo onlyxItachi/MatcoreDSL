@@ -37,6 +37,28 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   context.getOrLoadDialect<mlir::LLVM::LLVMDialect>();
   auto graph = mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(),&context);
   require(bool(graph),"could not parse actual scalar region");
+  if (mode=="--repeated-axis") {
+    // The canonical three requested dimensions have equal meaning, but each
+    // emitted getter must still consume a real immutable Value at this site.
+    mlir::OwningOpRef<mlir::ModuleOp> clone = graph->clone();
+    auto control=clone->lookupSymbol<mlir::func::FuncOp>("__mdsl_native_control_v1");
+    llvm::SmallVector<mlir::func::CallOp> getters;
+    control.walk([&](mlir::func::CallOp c) {
+      if (c.getCallee()=="__mdsl_native_extent_v1") getters.push_back(c);
+    });
+    require(getters.size()==3 && getters[0]->getBlock()==getters[2]->getBlock(),
+            "missing repeated-axis getters at one checked read");
+    for (unsigned i=1; i<3; ++i) {
+      auto c=getters[i];
+      c.getResult(0).replaceAllUsesWith(getters[0].getResult(0));
+      c->setOperand(0,control.getArgument(0)); // session is !llvm.ptr, not a Value
+    }
+    require(mlir::succeeded(mlir::verify(*clone)),"orphan getter probe must remain valid MLIR");
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*clone),error) &&
+            error.starts_with("MLIR-native source frontier verification failed:"),
+            "orphan opaque-pointer getters did not fail at the source frontier: "+error);
+    return;
+  }
   if (mode=="--rank3") {
     auto challenge = [&](const char *label,auto mutation) {
       mlir::OwningOpRef<mlir::ModuleOp> clone=graph->clone();
@@ -164,7 +186,10 @@ void run(const std::filesystem::path &source, const std::string &mode) {
 int main(int argc, char **argv) {
   try {
     if (argc!=2 && !(argc==3 && (std::string(argv[2])=="--vector" || std::string(argv[2])=="--rank3"))) return 2;
-    run(std::filesystem::absolute(argv[1]),argc==3 ? argv[2] : "");
+    const auto source=std::filesystem::absolute(argv[1]);
+    run(source,argc==3 ? argv[2] : "");
+    if (argc==3 && std::string(argv[2])=="--rank3")
+      run(source.parent_path()/"rank3_repeated_axis.mdsl","--repeated-axis");
     return 0;
   } catch (const std::exception &e) { std::cerr << e.what() << '\n'; return 1; }
 }
