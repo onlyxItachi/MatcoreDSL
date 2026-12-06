@@ -419,7 +419,9 @@ bool rankedLoops(mlir::func::FuncOp fn,const ABI &a,std::string &error) {
     return (!scratch && !init && r.getMemRef()==fn.getArgument(1) && write.getMemRef()==fn.getArgument(2) &&
         l.getIndices()==r.getIndices() && l.getIndices()==write.getIndices()) ||
         fail(error,"map did not read/write the same coordinate");
-  if (!scratch || !init || init->getBlock()!=&fn.front() || init.getMemRef()!=scratch.getResult() ||
+  if (!scratch || scratch.getType()!=mlir::MemRefType::get({},mlir::Float32Type::get(fn.getContext())))
+    return fail(error,"sum requires one rank-zero f32 scratch cell");
+  if (!init || init->getBlock()!=&fn.front() || init.getMemRef()!=scratch.getResult() ||
       l.getMemRef()!=scratch.getResult() || write.getMemRef()!=scratch.getResult())
     return fail(error,"sum does not have one outermost accumulator");
   auto zero=init.getValue().getDefiningOp<ar::ConstantOp>();

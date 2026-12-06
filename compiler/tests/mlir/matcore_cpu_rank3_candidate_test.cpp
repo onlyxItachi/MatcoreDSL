@@ -1,4 +1,5 @@
 #include "MatcoreCpuScalarCandidate.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -65,6 +66,23 @@ int main() {
               !cpu::verifyStrictRank3LoopFootprintV1(*changed,v,error) &&
               error.find("unaccounted load")!=std::string::npos,
               "unclaimed duplicate or out-of-domain load must fail the footprint gate");
+        }
+        if (scheduled && sum) {
+          mlir::OwningOpRef<mlir::ModuleOp> changed=scheduled->clone();
+          auto fn=changed->lookupSymbol<mlir::func::FuncOp>(cpu::strictVectorSymbolV1(v));
+          auto scratch=*fn.front().getOps<mlir::memref::AllocaOp>().begin();
+          mlir::OpBuilder at(scratch.getOperation());
+          scratch.getResult().setType(mlir::MemRefType::get({2},at.getF32Type()));
+          mlir::Value outer=at.create<mlir::arith::ConstantIndexOp>(fn.getLoc(),0);
+          mlir::Value inner=at.create<mlir::arith::ConstantIndexOp>(fn.getLoc(),1);
+          for (mlir::Operation *user : llvm::to_vector(scratch->getUsers())) {
+            mlir::Value index=user->getBlock()==&fn.front()?outer:inner;
+            user->insertOperands(user->getNumOperands(),mlir::ValueRange{index});
+          }
+          check(mlir::succeeded(mlir::verify(*changed)) &&
+              !cpu::verifyStrictRank3LoopFootprintV1(*changed,v,error) &&
+              error.find("rank-zero f32 scratch cell")!=std::string::npos,
+              "initialization/final read and updates must use the same single cell");
         }
       }
       check(b.contains("memref.alloca")==sum && !b.contains("memref.alloc(") && !b.contains("memref.copy"),"owned scratch only");
