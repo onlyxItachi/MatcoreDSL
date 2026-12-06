@@ -120,5 +120,11 @@ int main() {
   auto invalid=p;
   invalid.regions.push_back(r); // Even when the first region verified, never leak partial facts.
   if (cr::verifyProgram(invalid,error,&facts) || !facts.regions.empty()) return 14;
+  r.body = {read(1,{1,0x7fffffffffffffffULL,0x7fffffffffffffffULL})};
+  if (cr::verifyProgram(p,error)) return 15; // Entirely static, nonempty overflow.
+  r.body[0].read_extents[0]={cr::Dimension::Kind::ShapeParameter,0,1};
+  if (!cr::verifyProgram(p,error,&facts) || facts.regions[0].at(1).shape.extents[0]) return 16;
+  r.body[0].read_extents[2].literal=0x8000000000000000ULL;
+  if (cr::verifyProgram(p,error)) return 17; // Dynamic/zero never masks an illegal axis.
   return 0;
 }

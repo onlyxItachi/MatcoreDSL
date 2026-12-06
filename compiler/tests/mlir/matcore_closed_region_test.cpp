@@ -477,6 +477,13 @@ int main() {
       all(c,"elementwise_binary").front()->setAttr("elementwise",mlir::StringAttr::get(&context,"mul"));
     },"unqualified rank-three operation fails standalone witness verification");
   }
+  auto conditionalEmpty=rank3;
+  auto &only=conditionalEmpty.regions.front().body;
+  only.resize(1);
+  only[0].read_extents={{cr::Dimension::Kind::ShapeParameter,0,1},
+                        literal(0x7fffffffffffffffULL),literal(0x7fffffffffffffffULL)};
+  check(bool(cr::buildModule(conditionalEmpty,context)),
+        "unchecked runtime product is not a static contradiction when its unknown axis may be zero");
   auto emptyVector = vector;
   emptyVector.regions[0].body[0].read_extents[1] = literal(0);
   emptyVector.regions[0].body[1].read_extents[0] = literal(0);

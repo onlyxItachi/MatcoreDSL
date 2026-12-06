@@ -92,10 +92,12 @@ bool extentProduct(const TensorShape &shape, std::string &error) {
     if (extent && *extent > static_cast<std::uint64_t>(maximum))
       return fail(error, "extent overflows the semantic index domain");
   }
-  if (std::find(shape.extents.begin(), shape.extents.end(), Extent{0}) != shape.extents.end())
-    return true;
+  // A dynamic axis may be zero. Even an overflowing product of *other*
+  // static axes cannot prove this tensor overflows (e.g. [n, MAX, MAX]).
+  // Retain the complete product check at the ordered read/allocation frontier.
+  if (std::any_of(shape.extents.begin(), shape.extents.end(),
+                  [](Extent e) { return !e || *e == 0; })) return true;
   for (auto extent : shape.extents) {
-    if (!extent) continue;
     if (*extent > static_cast<std::uint64_t>(maximum) / product)
       return fail(error, "static extent product overflows the semantic index domain");
     product *= *extent;
