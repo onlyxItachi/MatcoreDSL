@@ -370,7 +370,7 @@ bool bufferizeMap(mlir::ModuleOp m,V v,std::string &error) {
 // "sum" nor a reduction iterator by itself establishes a strict fold order.
 bool rankedLoops(mlir::func::FuncOp fn,const ABI &a,std::string &error) {
   namespace ar=mlir::arith; namespace mem=mlir::memref; namespace scf=mlir::scf;
-  bool bad=false; unsigned adds=0,stores=0;
+  bool bad=false; unsigned adds=0,stores=0,loads=0;
   ar::AddFOp add; mem::AllocaOp scratch; mem::StoreOp init,write;
   llvm::SmallVector<scf::ForOp> loops;
   fn.walk([&](mlir::Operation *op){
@@ -378,17 +378,21 @@ bool rankedLoops(mlir::func::FuncOp fn,const ABI &a,std::string &error) {
     else if (auto alloc=mlir::dyn_cast<mem::AllocaOp>(op)) {
       if (!a.reduction || scratch || alloc->getBlock()!=&fn.front()) bad=true;
       scratch=alloc;
-    } else if (auto fadd=mlir::dyn_cast<ar::AddFOp>(op)) { add=fadd; ++adds; }
+    } else if (mlir::isa<mem::LoadOp>(op)) ++loads;
+    else if (auto fadd=mlir::dyn_cast<ar::AddFOp>(op)) { add=fadd; ++adds; }
     else if (auto store=mlir::dyn_cast<mem::StoreOp>(op)) {
       ++stores;
       if (store.getValue().getDefiningOp<ar::AddFOp>()) write=store;
       else init=store;
     } else if (!mlir::isa<mlir::func::FuncOp,mlir::func::ReturnOp,ar::ConstantOp,
-                   mem::DimOp,mem::LoadOp,scf::YieldOp>(op)) bad=true;
+                   mem::DimOp,scf::YieldOp>(op)) bad=true;
   });
   if (bad || loops.size()!=a.rank || adds!=1 || stores!=unsigned(a.reduction)+1 || !write ||
       add.getFastmath()!=ar::FastMathFlags::none)
     return fail(error,"unexpected arithmetic, loop, stack or store in ranked payload");
+  // Below we identify two distinct innermost loads (lhs and rhs), plus
+  // the post-loop scalar read for a reduction. No other access is justified.
+  if (loads!=2u+unsigned(a.reduction)) return fail(error,"unaccounted load in ranked loop footprint");
   auto x=fn.getArgument(0);
   auto l=add.getLhs().getDefiningOp<mem::LoadOp>(),r=add.getRhs().getDefiningOp<mem::LoadOp>();
   auto load=a.reduction?r:l;
@@ -502,6 +506,21 @@ GemmArtifactV1 issueStrictScalarArtifactV1(mlir::MLIRContext &ctx,P p,bool asan)
 Module RegionStrictVectorOutlineV1::seed(mlir::MLIRContext &ctx,V v) { return canonical(ctx,v); }
 bool verifyStrictVectorStructuredV1(mlir::ModuleOp m,V v,std::string &error) {
   error.clear(); return exact(m,v,error);
+}
+bool verifyStrictRank3LoopFootprintV1(mlir::ModuleOp m,V v,std::string &error) {
+  error.clear();
+  if ((v!=V::AddRank3 && v!=V::SumRank3) || !m || mlir::failed(mlir::verify(m)) ||
+      !llvm::hasSingleElement(m.getBody()->getOperations())) return fail(error,"wrong ranked loop module");
+  auto fn=m.lookupSymbol<mlir::func::FuncOp>(strictVectorSymbolV1(v));
+  const bool sum=v==V::SumRank3;
+  if (!fn || !llvm::hasSingleElement(fn.getBody()) ||
+      fn.getNumArguments()!=(sum?1u:3u) || fn.getNumResults()!=unsigned(sum) ||
+      (sum && !fn.getResultTypes().front().isF32())) return fail(error,"wrong ranked loop signature");
+  auto input=mlir::MemRefType::get(llvm::SmallVector<int64_t>(3,mlir::ShapedType::kDynamic),
+                                   mlir::Float32Type::get(m.getContext()));
+  if (!llvm::all_of(fn.getArgumentTypes(),[&](auto type){return type==input;}))
+    return fail(error,"wrong ranked loop input");
+  return rankedLoops(fn,abi(v),error);
 }
 GemmArtifactV1 RegionStrictVectorOutlineV1::lower(mlir::MLIRContext &ctx,Module actual,V v,bool asan) {
   return lowerOwned(ctx,std::move(actual),v,asan);

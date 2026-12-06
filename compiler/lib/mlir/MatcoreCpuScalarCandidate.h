@@ -25,6 +25,9 @@ inline constexpr StrictVectorPrimitiveV1 kStrictRank3PrimitivesV1[]={
 const char *strictVectorSymbolV1(StrictVectorPrimitiveV1);
 const char *strictVectorStageV1(StrictVectorPrimitiveV1);
 bool verifyStrictVectorStructuredV1(mlir::ModuleOp, StrictVectorPrimitiveV1, std::string &error);
+// Diagnostic for the fixed rank-three SCF memory/iteration footprint only.
+// A submitted module cannot be issued, linked or executed through this API.
+bool verifyStrictRank3LoopFootprintV1(mlir::ModuleOp, StrictVectorPrimitiveV1, std::string &error);
 GemmArtifactV1 issueStrictVectorArtifactV1(mlir::MLIRContext &, StrictVectorPrimitiveV1, bool asan);
 class RegionStrictVectorOutlineV1 {
   friend class matcore::mdslc::codegen::MlirNativeRegion;
