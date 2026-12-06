@@ -58,7 +58,7 @@ def fixture(root, mode):
     source = (HERE / "scalar_only.mdsl").read_text() if mode == "pure" else PRE + (DOT if mode == "dot" else MIXED)
     _, consumer, anchors = SPEC[mode]
     lines = [next(i for i, text in enumerate(source.splitlines(), 1) if token in text) for token in anchors]
-    source += (HERE / "scalar_oracle.h").read_text()
+    source += (HERE / "strict_oracle.h").read_text() + (HERE / "scalar_oracle.h").read_text()
     source += ("\nint main(){need(std::fesetenv(FE_DFL_ENV)==0,\"oracle RNE\"); " + consumer + "(pipeline," +
                ",".join(map(str, lines)) + "); std::puts(\"scalar oracle passed\");}\n")
     path = root / (mode + ".mdsl")
@@ -66,20 +66,34 @@ def fixture(root, mode):
     return path
 
 
-def artifacts(exe, mode, sanitized, sdk=None):
+VECTOR_OPS = ("add_vv", "add_vs", "mul_vv", "mul_vs", "sum")
+
+
+def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontiers=None):
+    vector = vector_operations is not None
+    family = "vector" if vector else "scalar"
+    symbol = dict(SYMBOL)
+    bridge = dict(BRIDGE)
+    if vector:
+        symbol.update({op: "__matcore_strict_vector_" + op + "_f32_v1" for op in VECTOR_OPS})
+        symbol["gemm"] = b1.LEAF
+        bridge.update({op: "vector_" + op for op in VECTOR_OPS})
+        bridge["gemm"] = "gemm"
     bundle = Path(str(exe) + ".mdslc-private")
     record = b1.fields(bundle / "source-pattern.manifest")
     text = (bundle / "source-pattern.manifest").read_text()
     prefix, sep, tail = text.partition("\nbinding_sha256=")
-    binding = (b"matcore-source-mlir-native-scalar-math-binding-v1", (prefix + "\n").encode())
+    binding = (f"matcore-source-mlir-native-{family}-math-binding-v1".encode(), (prefix + "\n").encode())
     identity = hashlib.sha256(b"".join(str(len(p)).encode() + b":" + p for p in binding)).hexdigest()
     soname = record["candidate_soname"]
     check = b1.require
     check(sep and tail.startswith(identity + "\n") and soname == "libmdslc-pattern-" + identity + ".so" and
-          record["schema"] == "matcore-source-mlir-native-scalar-math-v1" and
-          record["realization"] == "source-scalar-strict-f32" and record["optimization"] == "none" and
+          record["schema"] == f"matcore-source-mlir-native-{family}-math-v1" and
+          record["realization"] == f"source-{family}-strict-f32" and record["optimization"] == "none" and
           record["manifest_authority"] == "inspection_only_never_imported", "wrong scalar artifact identity")
     stems = ("gemm.ll", "gemv-normal.ll", "gemv-transpose.ll", "dot.ll", "scalar-mul.ll", "scalar-add.ll")
+    if vector:
+        stems += tuple("vector-" + op.replace("_", "-") + ".ll" for op in VECTOR_OPS)
     required = {stem + ext for stem in stems for ext in ("", ".manifest", ".semantic.mlir", ".structured.mlir",
                                                          ".bufferized.mlir", ".scheduled.mlir", ".transform.mlir")}
     required.update(("math.ll", "math.leaves.manifest", "region.control.ll", "region.executable.mlir"))
@@ -93,19 +107,19 @@ def artifacts(exe, mode, sanitized, sdk=None):
         check(record[key] == b1.sha(bundle / name), "stale " + key)
     graph = (bundle / "region.executable.mlir").read_text()
     control = (bundle / "region.control.ll").read_text()
-    expected = Counter(SPEC[mode][0])
-    for op, leaf in SYMBOL.items():
+    expected = Counter(vector_operations if vector else SPEC[mode][0])
+    for op, leaf in symbol.items():
         refs = re.findall(r"(%[\w.$-]+) = (?:func\.)?constant @" + leaf + r"\s*:", graph)
         check(len(refs) == expected[op], "wrong number of issued mathematical references: " + op)
-        checked = "__mdsl_native_checked_" + BRIDGE[op] + "_v1"
+        checked = "__mdsl_native_checked_" + ("apply" if op == "gemm" else bridge[op]) + "_v1"
         for ref in refs:
             check(bool(re.search(r"(?:func\.)?call @" + checked + r"\(" + re.escape(ref) + ",", graph)),
                   "checked operation is not using its mathematical definition")
-        check(control.count("call " + ("ptr" if op == "gemv" else "i32") + " @__mdsl_native_" +
-                            BRIDGE[op] + "_v1(") == expected[op], "lowered invocation mismatch: " + op)
+        check(control.count("call " + ("i32" if op in ("sum","dot","mul","add") else "ptr") + " @__mdsl_native_" +
+                            bridge[op] + "_v1(") == expected[op], "lowered invocation mismatch: " + op)
     check(control.count("call void @__mdsl_native_complete_v1(") == 1 and
-          control.count("br i1 ") == {"pure":5, "dot":7, "mixed":13}[mode] and
-          len(re.findall(r"\bload float,", control)) == sum(expected[op] for op in ("dot", "mul", "add")),
+          control.count("br i1 ") == (frontiers if vector else {"pure":5, "dot":7, "mixed":13}[mode]) and
+          len(re.findall(r"\bload float,", control)) == sum(expected[op] for op in ("dot", "mul", "add", "sum")),
           "lost ordered scalar status, guarded f32 issue, or completion")
     for stem, token in (("dot", "linalg.dot"), ("scalar-mul", "arith.mulf"), ("scalar-add", "arith.addf")):
         check(token in (bundle / (stem + ".ll.structured.mlir")).read_text(), "missing scalar math " + token)
@@ -118,6 +132,8 @@ def artifacts(exe, mode, sanitized, sdk=None):
     check(all(x in dot_buffer for x in ("memref.alloca", "linalg.fill", "linalg.dot", "memref.load")),
           "lost DOT private stack initialization, accumulation or return")
     group = [b1.LEAF, SYMBOL["gemv"], "__matcore_strict_gemv_transpose_f32_v1", SYMBOL["dot"]]
+    if vector:
+        group.extend(symbol[op] for op in VECTOR_OPS)
     definitions = [*group, *("_mlir_ciface_" + leaf for leaf in group), SYMBOL["mul"], SYMBOL["add"]]
     obj = b1.cmd(["nm", "--defined-only", "--format=posix", bundle / "math.o"])
     dso = b1.cmd(["nm", "--defined-only", "--format=posix", bundle / soname])
@@ -146,7 +162,7 @@ def artifacts(exe, mode, sanitized, sdk=None):
         reached = {s.removesuffix("@plt") for s in b1.reachable(linked, [name])}
         if not sanitized:
             check(not any(s.startswith("__asan_") for s in reached), "unexpected reachable ASan report: " + name)
-        elif name in (SYMBOL["dot"], "_mlir_ciface_" + SYMBOL["dot"]):
+        elif name.removeprefix("_mlir_ciface_") in (SYMBOL["dot"], symbol.get("sum")):
             # DOT returns f32 and has no external output buffer. Its fixed f32
             # scratch may promote into a register before object instrumentation.
             check("__asan_report_load4" in reached, "DOT's real vector reads lack ASan checks: " + name)
@@ -165,16 +181,22 @@ def artifacts(exe, mode, sanitized, sdk=None):
     roots = [name for name in host if name.startswith("_Z8pipeline") and "." not in name]
     check(len(roots) == 1, "missing unique compiled source entry")
     public = b1.reachable(host, roots)
-    for op, method in (("dot","dot"), ("mul","scalarMul"), ("add","scalarAdd"), ("gemv","gemv")):
+    methods = {"dot": "dot", "mul": "scalarMul", "add": "scalarAdd", "gemv": "gemv"}
+    if vector:
+        methods.update({"gemm": "gemm", "sum": "sum", "add_vv": "elementwiseAdd", "add_vs": "elementwiseAdd",
+                        "mul_vv": "elementwiseMul", "mul_vs": "elementwiseMul"})
+    for op, method in methods.items():
         adapters = [s.removesuffix("@plt") for s in public if s.endswith("@plt") and
                     "SessionAbiV2" + str(len(method)) + method + "E" in s]
-        check(len(adapters) == int(bool(expected[op])), "incorrect reachable checked operation " + op)
-        if adapters:
-            target = ("_mlir_ciface_" if op in ("dot", "gemv") else "") + SYMBOL[op]
-            check(target in b1.reachable(linked, adapters), "source adapter cannot reach issued leaf " + op)
+        same_method = [key for key, val in methods.items() if val == method]
+        check(len(adapters) == sum(bool(expected[key]) for key in same_method), "wrong reachable overloads: " + method)
+        target = ("" if op in ("mul", "add") else "_mlir_ciface_") + symbol[op]
+        check((target in b1.reachable(linked, adapters)) == bool(expected[op]),
+              "checked adapter/source disagreement for actual leaf " + op)
 
 
-def main():
+
+def producer(label):
     parser = argparse.ArgumentParser()
     producer = parser.add_mutually_exclusive_group(required=True)
     producer.add_argument("--driver", type=Path)
@@ -182,8 +204,8 @@ def main():
     parser.add_argument("--cmake", default="cmake")
     parser.add_argument("--bindir", default="bin")
     args = parser.parse_args()
-    root = Path(tempfile.mkdtemp(prefix="mdslc-scalar-expression-")).resolve()
-    print("Retained scalar source/artifacts:", root, flush=True)
+    root = Path(tempfile.mkdtemp(prefix="mdslc-" + label + "-")).resolve()
+    print("Retained " + label + " source/artifacts:", root, flush=True)
     for key in ("CPATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX",
                 "DESTDIR", "CMAKE_INSTALL_PREFIX", "CMAKE_INSTALL_MODE", "CMAKE_PREFIX_PATH"):
         b1.ENV.pop(key, None)
@@ -201,6 +223,11 @@ def main():
         b1.require(driver.is_relative_to(sdk), "relocated driver escaped the installed prefix")
     else:
         driver = args.driver.resolve(strict=True)
+    return driver, root, sdk
+
+
+def main():
+    driver, root, sdk = producer("scalar-expression")
     sanitized = b1.producer_sanitized(b1.cmd([driver, "--version"]))
     for mode in (("mixed",) if sdk else SPEC):
         source = fixture(root, mode)

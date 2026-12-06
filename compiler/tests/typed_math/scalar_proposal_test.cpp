@@ -2,6 +2,7 @@
 #include "DriverSupport.h"
 #include "SourcePattern.h"
 #include "../../lib/codegen/MlirNativeRegion.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -19,7 +20,7 @@ namespace fe = matcore::mdslc::frontend;
 namespace cpu = matcore::mdslc::cpu_candidate;
 namespace {
 void require(bool ok, const std::string &why) { if (!ok) throw std::runtime_error(why); }
-void run(const std::filesystem::path &source) {
+void run(const std::filesystem::path &source, bool vector) {
   const auto sdk = dr::Installation::pinnedBuildTreeForTesting();
   auto input = fe::admitExperimentalRegionHost(sdk.options(source, {}), source.parent_path().string(),
       {sdk.public_header.path.string(), sdk.storage_header.path.string()}, "pipeline");
@@ -36,6 +37,48 @@ void run(const std::filesystem::path &source) {
   context.getOrLoadDialect<mlir::LLVM::LLVMDialect>();
   auto graph = mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(),&context);
   require(bool(graph),"could not parse actual scalar region");
+  if (vector) {
+    auto challenge = [&](const char *label, bool frontier, auto mutation) {
+      mlir::OwningOpRef<mlir::ModuleOp> clone = graph->clone();
+      llvm::SmallVector<mlir::func::CallOp> sites;
+      clone->walk([&](mlir::func::CallOp op) {
+        if (op.getCallee().starts_with("__mdsl_native_checked_vector_")) sites.push_back(op);
+      });
+      require(sites.size()==4 && sites[0].getCallee().ends_with("_add_vv_v1") &&
+              sites[1].getCallee().ends_with("_mul_vv_v1") && sites[2].getCallee().ends_with("_mul_vs_v1") &&
+              sites[3].getCallee().ends_with("_sum_v1"), "missing source-selected vector form");
+      mutation(*clone,sites);
+      require(mlir::succeeded(mlir::verify(*clone)),std::string(label)+": invalid MLIR mutation");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*clone),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:")==frontier,
+              std::string(label)+": wrong acceptance/gate: "+error);
+    };
+    challenge("commuted source inputs",true,[](auto, auto &ops) {
+      auto a=ops[0].getOperand(3), b=ops[0].getOperand(4);
+      ops[0]->setOperand(3,b); ops[0]->setOperand(4,a);
+    });
+    challenge("pre-publication vector substituted for late read",true,[](auto, auto &ops) {
+      ops[1]->setOperand(4,ops[0].getOperand(3));
+    });
+    challenge("shared private map output slot",true,[](auto, auto &ops) {
+      ops[1]->setOperand(5,ops[0].getOperand(5));
+    });
+    challenge("stale pre-map vector for sum",true,[](auto, auto &ops) {
+      ops[3]->setOperand(3,ops[0].getOperand(3));
+    });
+    challenge("negated reduction initial zero",false,[](mlir::ModuleOp module, auto &) {
+      auto fn=module.lookupSymbol<mlir::func::FuncOp>("__matcore_strict_vector_sum_f32_v1");
+      require(bool(fn),"missing sum definition");
+      unsigned changed=0;
+      fn.walk([&](mlir::arith::ConstantOp c) {
+        if (c.getType().isF32()) {
+          c->setAttr("value",mlir::Builder(c.getContext()).getF32FloatAttr(-0.0F)); ++changed;
+        }
+      });
+      require(changed==1,"unexpected sum initializer");
+    });
+    return;
+  }
   auto mutate = [&](const char *label, auto action) {
     mlir::OwningOpRef<mlir::ModuleOp> clone = graph->clone();
     llvm::SmallVector<mlir::LLVM::LoadOp> loads;
@@ -71,8 +114,8 @@ void run(const std::filesystem::path &source) {
 }
 int main(int argc, char **argv) {
   try {
-    if (argc!=2) return 2;
-    run(std::filesystem::absolute(argv[1]));
+    if (argc!=2 && !(argc==3 && std::string(argv[2])=="--vector")) return 2;
+    run(std::filesystem::absolute(argv[1]),argc==3);
     return 0;
   } catch (const std::exception &e) { std::cerr << e.what() << '\n'; return 1; }
 }
