@@ -530,7 +530,9 @@ private:
   }
   bool vectorType(clang::QualType type, const clang::ClassTemplateDecl *primary) const {
     if (!primary || type.isNull() || type.isVolatileQualified() || type->isReferenceType()) return false;
-    const auto *record = type->getAsCXXRecordDecl();
+    // Resolve the real definition in pinned Clang. The derived inline query
+    // would emit a competing LLVM bump allocator into this instrumented TU.
+    const clang::TagDecl *record = type->getAsCXXRecordDecl();
     const auto *spec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(
         record ? record->getDefinition() : nullptr);
     if (!spec || spec->getSpecializationKind() != clang::TSK_ImplicitInstantiation ||
