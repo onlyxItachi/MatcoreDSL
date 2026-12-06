@@ -113,6 +113,7 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
         check(record[key] == b1.sha(bundle / name), "stale " + key)
     graph = (bundle / "region.executable.mlir").read_text()
     control = (bundle / "region.control.ll").read_text()
+    returns_scalar = {"dot", "mul", "add", "sum", "rank3_sum"}
     expected = Counter(vector_operations if vector else SPEC[mode][0])
     for op, leaf in symbol.items():
         refs = re.findall(r"(%[\w.$-]+) = (?:func\.)?constant @" + leaf + r"\s*:", graph)
@@ -121,11 +122,11 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
         for ref in refs:
             check(bool(re.search(r"(?:func\.)?call @" + checked + r"\(" + re.escape(ref) + ",", graph)),
                   "checked operation is not using its mathematical definition")
-        check(control.count("call " + ("i32" if op in ("sum","dot","mul","add") else "ptr") + " @__mdsl_native_" +
+        check(control.count("call " + ("i32" if op in returns_scalar else "ptr") + " @__mdsl_native_" +
                             bridge[op] + "_v1(") == expected[op], "lowered invocation mismatch: " + op)
     check(control.count("call void @__mdsl_native_complete_v1(") == 1 and
           control.count("br i1 ") == (frontiers if vector else {"pure":5, "dot":7, "mixed":13}[mode]) and
-          len(re.findall(r"\bload float,", control)) == sum(expected[op] for op in ("dot", "mul", "add", "sum")),
+          len(re.findall(r"\bload float,", control)) == sum(expected[op] for op in returns_scalar),
           "lost ordered scalar status, guarded f32 issue, or completion")
     for stem, token in (("dot", "linalg.dot"), ("scalar-mul", "arith.mulf"), ("scalar-add", "arith.addf")):
         check(token in (bundle / (stem + ".ll.structured.mlir")).read_text(), "missing scalar math " + token)
