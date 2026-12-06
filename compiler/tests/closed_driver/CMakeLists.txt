@@ -139,6 +139,11 @@ if(TARGET mdslc-region)
         --stock-object "${CMAKE_BINARY_DIR}/lib/regions/strict-avx2-normal.o")
     set_tests_properties(driver.mlir_native_avx2 PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77
       ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+    add_test(NAME driver.typed_math_scalar
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/scalar.py"
+        --driver "$<TARGET_FILE:mdslc-region>")
+    set_tests_properties(driver.typed_math_scalar PROPERTIES TIMEOUT 600
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
     add_test(NAME driver.typed_math_gemv
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/gemv.py"
         --driver "$<TARGET_FILE:mdslc-region>")
