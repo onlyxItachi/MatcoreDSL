@@ -1,6 +1,5 @@
 // Consumer-side oracle, appended after the authenticated region. This code is
 // ordinary C++: its row/column indexing and ordered arithmetic do not call MDSLC.
-#include "closed_fp_fixture.h"
 #include <algorithm>
 #include <bit>
 #include <cfenv>
@@ -14,6 +13,27 @@ using F = std::vector<float>;
 using md::Shape;
 static void check(bool good, const char *what) {
   if (!good) { std::fprintf(stderr, "GEMV oracle: %s\n", what); std::abort(); }
+}
+// The executable fixture targets glibc on Linux x86-64. Snapshot the x87 and
+// SSE fields via libc so the frozen host needs no instruction-level assembly.
+struct OracleFpSnapshot {
+  unsigned short control, status;
+  unsigned mxcsr;
+  bool operator==(const OracleFpSnapshot &) const = default;
+};
+static std::fenv_t oracleFpEnvironment() {
+  std::fenv_t env{};
+  check(std::fegetenv(&env)==0,"read caller FP environment");
+  return env;
+}
+static OracleFpSnapshot oracleFpSnapshot() {
+  const auto env=oracleFpEnvironment();
+  return {env.__control_word,env.__status_word,env.__mxcsr};
+}
+static void oracleEnableFlush() {
+  auto env=oracleFpEnvironment();
+  env.__mxcsr |= 0x8040U; // FTZ | DAZ
+  check(std::fesetenv(&env)==0,"enable caller FTZ and DAZ");
 }
 static bool same(float a, float b) {
   return std::isnan(a) ? std::isnan(b) : std::bit_cast<unsigned>(a) == std::bit_cast<unsigned>(b);
@@ -72,10 +92,11 @@ static void run(Shape m, Shape k, Shape n, F a, F b, F x, int fault=0) {
   auto Y=view(output.data()+1,out,out);
   std::fenv_t saved;
   check(std::fegetenv(&saved)==0 && std::fesetround(FE_DOWNWARD)==0,"prepare caller rounding");
-  std::feraiseexcept(FE_INEXACT); closed_fp_fixture::enableFlush();
-  const auto before=closed_fp_fixture::snapshot();
+  check(std::feraiseexcept(FE_INEXACT)==0,"raise caller inexact flag");
+  oracleEnableFlush();
+  const auto before=oracleFpSnapshot();
   auto result=pipeline(A,B,X,P,L,Y,m,k,n,X.extents[0]);
-  const bool restored=closed_fp_fixture::snapshot()==before;
+  const bool restored=oracleFpSnapshot()==before;
   check(std::fesetenv(&saved)==0 && restored,"caller FP state not exactly restored");
   check(output.front()==-787 && output.back()==-787 && shared.back()==7,"guard elements retained");
   if (fault) {

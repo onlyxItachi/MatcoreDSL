@@ -5,7 +5,6 @@ import hashlib
 import importlib
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -172,7 +171,6 @@ def main():
     for key in ("CPATH","CPLUS_INCLUDE_PATH","LIBRARY_PATH","COMPILER_PATH","GCC_EXEC_PREFIX",
                 "DESTDIR","CMAKE_INSTALL_PREFIX","CMAKE_INSTALL_MODE","CMAKE_PREFIX_PATH"):
         b1.ENV.pop(key,None)
-    shutil.copyfile(HERE.parent/"support/closed_fp_fixture.h",root/"closed_fp_fixture.h")
     if args.install_build:
         stage=root/"stage"
         stage.mkdir()
