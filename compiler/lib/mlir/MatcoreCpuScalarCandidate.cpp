@@ -53,7 +53,10 @@ constexpr VectorRecipe vectors[] = {
   {"__matcore_strict_vector_mul_vs_f32_v1","vector-mul-vs.ll",P::Mul,true},
   {"__matcore_strict_vector_sum_f32_v1","vector-sum.ll",P::Add,false,1,true},
   {"__matcore_strict_rank3_add_f32_v1","rank3-add.ll",P::Add,false,3,false},
-  {"__matcore_strict_rank3_sum_f32_v1","rank3-sum.ll",P::Add,false,3,true}
+  {"__matcore_strict_rank3_sum_f32_v1","rank3-sum.ll",P::Add,false,3,true},
+  {"__matcore_strict_matrix_add_vs_f32_v1","matrix-add-vs.ll",P::Add,true,2},
+  {"__matcore_strict_matrix_mul_vv_f32_v1","matrix-mul-vv.ll",P::Mul,false,2},
+  {"__matcore_strict_matrix_sum_f32_v1","matrix-sum.ll",P::Add,false,2,true}
 };
 const VectorRecipe *recipe(V v) {
   auto i=static_cast<unsigned>(v);
@@ -103,7 +106,8 @@ cr::Program primitive(V v) {
   cr::Program p;
   const auto &spec=*recipe(v);
   p.source_identity=std::string("matcore-builtin:")+strictVectorSymbolV1(v);
-  auto contract=p.source_identity+(spec.rank==1?":strict-f32-rank-one":":strict-f32-dense-rank-three");
+  auto contract=p.source_identity+(spec.rank==1?":strict-f32-rank-one":
+                                   spec.rank==2?":strict-f32-dense-matrix":":strict-f32-dense-rank-three");
   p.source_sha256=digest(contract); p.source_files={{1,p.source_identity,p.source_sha256,contract.size()}};
   p.header_sha256=digest("no-source-header:compiler-owned-primitive");
   p.compiler_identity="matcore-vector:LLVM-" LLVM_VERSION_STRING;
@@ -232,7 +236,8 @@ bool exact(mlir::ModuleOp m,Kind p,std::string &error) {
   }
   return true;
 }
-bool bufferizeReduction(mlir::ModuleOp module,bool dot,unsigned rank,std::string &error) {
+bool bufferizeReduction(mlir::ModuleOp module,const V *sumRecipe,unsigned rank,std::string &error) {
+  const bool dot=!sumRecipe;
   auto &ctx=*module.getContext();
   mlir::OpBuilder b(&ctx);
   auto f32=b.getF32Type();
@@ -267,7 +272,7 @@ bool bufferizeReduction(mlir::ModuleOp module,bool dot,unsigned rank,std::string
   auto stack=*stacks.begin(); auto z=*constants.begin(); auto fill=*fills.begin();
   mlir::Operation *reduce=dot ? (*dots.begin()).getOperation() : (*sums.begin()).getOperation();
   if (!dot) {
-    auto expected=canonical(ctx,rank==1 ? V::Sum : V::SumRank3);
+    auto expected=canonical(ctx,*sumRecipe);
     auto expectedFn=*expected->getOps<mlir::func::FuncOp>().begin();
     auto ref=*expectedFn.front().getOps<mlir::linalg::GenericOp>().begin();
     auto sum=*sums.begin();
@@ -290,7 +295,7 @@ bool bufferizeReduction(mlir::ModuleOp module,bool dot,unsigned rank,std::string
 }
 struct ABI {
   const char *symbol;
-  const char *arguments; // v = dense rank-one descriptor; s = plain f32
+  const char *arguments; // v = dense descriptor of the recipe rank; s = plain f32
   bool wrapped, scalar_result, reduction, multiply, add;
   unsigned rank=1;
 };
@@ -370,8 +375,9 @@ bool bufferizeMap(mlir::ModuleOp m,V v,std::string &error) {
 // "sum" nor a reduction iterator by itself establishes a strict fold order.
 bool rankedLoops(mlir::func::FuncOp fn,const ABI &a,std::string &error) {
   namespace ar=mlir::arith; namespace mem=mlir::memref; namespace scf=mlir::scf;
-  bool bad=false; unsigned adds=0,stores=0,loads=0;
-  ar::AddFOp add; mem::AllocaOp scratch; mem::StoreOp init,write;
+  const bool scalarRhs=llvm::StringRef(a.arguments)=="vsv";
+  bool bad=false; unsigned arithCount=0,stores=0,loads=0;
+  mlir::Operation *arith=nullptr; mem::AllocaOp scratch; mem::StoreOp init,write;
   llvm::SmallVector<scf::ForOp> loops;
   fn.walk([&](mlir::Operation *op){
     if (auto loop=mlir::dyn_cast<scf::ForOp>(op)) loops.push_back(loop);
@@ -379,25 +385,32 @@ bool rankedLoops(mlir::func::FuncOp fn,const ABI &a,std::string &error) {
       if (!a.reduction || scratch || alloc->getBlock()!=&fn.front()) bad=true;
       scratch=alloc;
     } else if (mlir::isa<mem::LoadOp>(op)) ++loads;
-    else if (auto fadd=mlir::dyn_cast<ar::AddFOp>(op)) { add=fadd; ++adds; }
+    else if (mlir::isa<ar::AddFOp,ar::MulFOp>(op)) {
+      auto flags=mlir::isa<ar::AddFOp>(op) ? mlir::cast<ar::AddFOp>(op).getFastmath() :
+                                             mlir::cast<ar::MulFOp>(op).getFastmath();
+      if (mlir::isa<ar::AddFOp>(op)!=a.add || mlir::isa<ar::MulFOp>(op)!=a.multiply ||
+          flags!=ar::FastMathFlags::none) bad=true;
+      arith=op; ++arithCount;
+    }
     else if (auto store=mlir::dyn_cast<mem::StoreOp>(op)) {
       ++stores;
-      if (store.getValue().getDefiningOp<ar::AddFOp>()) write=store;
+      if (arith && store.getValue().getDefiningOp()==arith) write=store;
       else init=store;
     } else if (!mlir::isa<mlir::func::FuncOp,mlir::func::ReturnOp,ar::ConstantOp,
                    mem::DimOp,scf::YieldOp>(op)) bad=true;
   });
-  if (bad || loops.size()!=a.rank || adds!=1 || stores!=unsigned(a.reduction)+1 || !write ||
-      add.getFastmath()!=ar::FastMathFlags::none)
+  if (bad || loops.size()!=a.rank || arithCount!=1 || stores!=unsigned(a.reduction)+1 || !write)
     return fail(error,"unexpected arithmetic, loop, stack or store in ranked payload");
-  // Below we identify two distinct innermost loads (lhs and rhs), plus
-  // the post-loop scalar read for a reduction. No other access is justified.
-  if (loads!=2u+unsigned(a.reduction)) return fail(error,"unaccounted load in ranked loop footprint");
+  // A plain scalar argument is not a memory load. A reduction additionally
+  // reads its fixed accumulator after the nest.
+  if (loads!=(scalarRhs?1u:2u)+unsigned(a.reduction)) return fail(error,"unaccounted load in ranked loop footprint");
   auto x=fn.getArgument(0);
-  auto l=add.getLhs().getDefiningOp<mem::LoadOp>(),r=add.getRhs().getDefiningOp<mem::LoadOp>();
+  auto lhs=arith->getOperand(0),rhs=arith->getOperand(1);
+  auto l=lhs.getDefiningOp<mem::LoadOp>(),r=rhs.getDefiningOp<mem::LoadOp>();
   auto load=a.reduction?r:l;
-  if (!l || !r || load.getMemRef()!=x || load.getIndices().size()!=a.rank ||
-      write.getValue()!=add.getResult()) return fail(error,"ranked input indexing or arithmetic source changed");
+  if (!l || (scalarRhs ? rhs!=fn.getArgument(1) : !r) || load.getMemRef()!=x ||
+      load.getIndices().size()!=a.rank || write.getValue()!=arith->getResult(0))
+    return fail(error,"ranked input indexing or arithmetic source changed");
   // Recover actual nesting from the IVs addressing the input (not walk order).
   mlir::Operation *parent=fn.getOperation();
   for (unsigned axis=0;axis<a.rank;++axis) {
@@ -413,11 +426,11 @@ bool rankedLoops(mlir::func::FuncOp fn,const ABI &a,std::string &error) {
       return fail(error,"wrong ranked loop origin, stride or source extent");
     parent=loop;
   }
-  if (add->getParentOp()!=parent || l->getParentOp()!=parent || r->getParentOp()!=parent ||
+  if (arith->getParentOp()!=parent || l->getParentOp()!=parent || (!scalarRhs && r->getParentOp()!=parent) ||
       write->getParentOp()!=parent) return fail(error,"arithmetic escaped innermost ranked coordinate");
   if (!a.reduction)
-    return (!scratch && !init && r.getMemRef()==fn.getArgument(1) && write.getMemRef()==fn.getArgument(2) &&
-        l.getIndices()==r.getIndices() && l.getIndices()==write.getIndices()) ||
+    return (!scratch && !init && (scalarRhs || (r.getMemRef()==fn.getArgument(1) && l.getIndices()==r.getIndices())) &&
+        write.getMemRef()==fn.getArgument(2) && l.getIndices()==write.getIndices()) ||
         fail(error,"map did not read/write the same coordinate");
   if (!scratch || scratch.getType()!=mlir::MemRefType::get({},mlir::Float32Type::get(fn.getContext())))
     return fail(error,"sum requires one rank-zero f32 scratch cell");
@@ -444,7 +457,11 @@ GemmArtifactV1 lowerOwned(mlir::MLIRContext &ctx,Module actual,Kind p,bool asan)
   auto semantic=cr::buildModule(primitive(p),ctx);
   if (!semantic) { a.error=semantic.error; return a; }
   a.semantic_ir=cr::printModule(*semantic.module); a.structured_ir=cr::printModule(*actual);
-  if (contract.reduction && !bufferizeReduction(*actual,std::is_same_v<Kind,P>,contract.rank,a.error)) return a;
+  if (contract.reduction) {
+    const V *sumRecipe=nullptr;
+    if constexpr (std::is_same_v<Kind,V>) sumRecipe=&p;
+    if (!bufferizeReduction(*actual,sumRecipe,contract.rank,a.error)) return a;
+  }
   if constexpr (std::is_same_v<Kind,V>)
     if (!contract.scalar_result && !bufferizeMap(*actual,p,a.error)) return a;
   a.scheduled_ir=a.bufferized_ir=cr::printModule(*actual);
@@ -483,7 +500,7 @@ GemmArtifactV1 lowerOwned(mlir::MLIRContext &ctx,Module actual,Kind p,bool asan)
   llvm::raw_string_ostream stream(a.llvm_ir); result->print(stream,nullptr); stream.flush();
   a.manifest=std::string(std::is_same_v<Kind,P> ? "schema=matcore-builtin-strict-scalar-v1" :
       contract.rank==1 ? "schema=matcore-builtin-strict-vector-v1" :
-      "schema=matcore-builtin-strict-ranked-tensor-v1\nrank=3")+"\nsource_authority=none_builtin_primitive_only\n"
+      "schema=matcore-builtin-strict-ranked-tensor-v1\nrank="+std::to_string(contract.rank))+"\nsource_authority=none_builtin_primitive_only\n"
       "toolchain=21.1.8\nprofile=strict_f32\ntarget="+std::string(kCpuTargetV1)+"\nleaf_symbol="+
       contract.symbol+"\nresult="+(contract.scalar_result?"f32":contract.rank==1?"caller_owned_vector":"caller_owned_tensor")+"\nbufferization="+
       (contract.reduction ? "one_shot_fixed_scalar_stack" : contract.wrapped ? "one_shot_in_place_dps" : "identity_scalar_ssa")+
@@ -510,18 +527,23 @@ bool verifyStrictVectorStructuredV1(mlir::ModuleOp m,V v,std::string &error) {
   error.clear(); return exact(m,v,error);
 }
 bool verifyStrictRank3LoopFootprintV1(mlir::ModuleOp m,V v,std::string &error) {
+  if (v!=V::AddRank3 && v!=V::SumRank3) return fail(error,"wrong rank-three loop recipe");
+  return verifyStrictRankedLoopFootprintV1(m,v,error);
+}
+bool verifyStrictRankedLoopFootprintV1(mlir::ModuleOp m,V v,std::string &error) {
   error.clear();
-  if ((v!=V::AddRank3 && v!=V::SumRank3) || !m || mlir::failed(mlir::verify(m)) ||
+  auto *r=recipe(v);
+  if (!r || r->rank<2 || !m || mlir::failed(mlir::verify(m)) ||
       !llvm::hasSingleElement(m.getBody()->getOperations())) return fail(error,"wrong ranked loop module");
   auto fn=m.lookupSymbol<mlir::func::FuncOp>(strictVectorSymbolV1(v));
-  const bool sum=v==V::SumRank3;
+  const bool sum=r->reduction;
   if (!fn || !llvm::hasSingleElement(fn.getBody()) ||
       fn.getNumArguments()!=(sum?1u:3u) || fn.getNumResults()!=unsigned(sum) ||
       (sum && !fn.getResultTypes().front().isF32())) return fail(error,"wrong ranked loop signature");
-  auto input=mlir::MemRefType::get(llvm::SmallVector<int64_t>(3,mlir::ShapedType::kDynamic),
-                                   mlir::Float32Type::get(m.getContext()));
-  if (!llvm::all_of(fn.getArgumentTypes(),[&](auto type){return type==input;}))
-    return fail(error,"wrong ranked loop input");
+  auto f32=mlir::Float32Type::get(m.getContext());
+  auto input=mlir::MemRefType::get(llvm::SmallVector<int64_t>(r->rank,mlir::ShapedType::kDynamic),f32);
+  for (auto [i,type]:llvm::enumerate(fn.getArgumentTypes()))
+    if (type!=(r->scalar_rhs && i==1 ? mlir::Type(f32) : mlir::Type(input))) return fail(error,"wrong ranked loop input");
   return rankedLoops(fn,abi(v),error);
 }
 GemmArtifactV1 RegionStrictVectorOutlineV1::lower(mlir::MLIRContext &ctx,Module actual,V v,bool asan) {
