@@ -30,7 +30,7 @@ struct SourceSite {
 enum class ElementType { F32, I1 };
 enum class ValueKind { Scalar, Tensor };
 struct TensorShape {
-  using Extent = std::optional<std::uint64_t>; // absent = dynamic, never zero
+  using Extent = std::optional<std::uint64_t>; // absent = dynamic; zero is a known extent
   std::vector<Extent> extents;
   bool operator==(const TensorShape &) const = default;
 };

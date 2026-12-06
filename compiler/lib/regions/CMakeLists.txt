@@ -6,7 +6,7 @@ add_library(matcore_closed_region_semantics STATIC ../mlir/MatcoreClosedRegion.c
 target_compile_features(matcore_closed_region_semantics PUBLIC cxx_std_20)
 target_include_directories(matcore_closed_region_semantics PUBLIC ../mlir)
 target_link_libraries(matcore_closed_region_semantics PUBLIC
-  matcore_mlir_semantics PRIVATE MLIRParser MLIRArithDialect MLIRFuncDialect)
+  matcore_closed_region_program matcore_mlir_semantics PRIVATE MLIRParser MLIRArithDialect MLIRFuncDialect)
 mdslc_target_enable_warnings(matcore_closed_region_semantics)
 mdslc_target_match_llvm_rtti(matcore_closed_region_semantics)
 

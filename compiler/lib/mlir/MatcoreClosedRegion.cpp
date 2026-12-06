@@ -1,4 +1,5 @@
 #include "MatcoreClosedRegion.h"
+#include "../ir/ClosedRegionProgramChecks.h"
 #include "MatcoreDialect.h"
 #include "MatcoreRegionBoundaryOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -18,205 +19,14 @@
 namespace matcore::mdslc::closed_region {
 namespace {
 namespace mdsl = mlir_dialect;
-using Extent = TensorShape::Extent;
+using detail::digest;
+using detail::extentProduct;
+using detail::fail;
+using detail::filesValid;
+using detail::productType;
+using detail::siteValid;
 constexpr auto dynamic = mlir::ShapedType::kDynamic;
 constexpr auto maximum = std::numeric_limits<std::int64_t>::max();
-
-bool fail(std::string &error, const std::string &message) {
-  error = "closed-region admission: " + message;
-  return false;
-}
-bool digest(const std::string &value) {
-  return value.size() == 64 && std::all_of(value.begin(), value.end(), [](char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-  });
-}
-bool filesValid(const std::vector<SourceFile> &files, const std::string &main_path,
-                const std::string &main_digest) {
-  if (files.empty() || files.size() > 4096 || files.front().path != main_path ||
-      files.front().sha256 != main_digest) return false;
-  std::set<std::string> paths;
-  std::uint64_t bytes = 0;
-  for (std::size_t index = 0; index < files.size(); ++index) {
-    const auto &file = files[index];
-    if (file.id != index + 1 || file.path.empty() || file.path.size() > 4096 ||
-        file.path.find('\0') != std::string::npos || !digest(file.sha256) ||
-        !file.byte_size || file.byte_size > 16U * 1024U * 1024U ||
-        !paths.insert(file.path).second ||
-        (index > 1 && files[index - 1].path >= file.path)) return false;
-    bytes += file.byte_size;
-  }
-  return bytes <= 64U * 1024U * 1024U;
-}
-bool siteValid(const SourceSite &site, const std::vector<SourceFile> &files) {
-  if (!site.file_id || site.file_id > files.size()) return false;
-  const auto size = files[site.file_id - 1].byte_size;
-  return site.length && site.line && site.column && site.offset <= maximum &&
-         site.length <= static_cast<std::uint64_t>(maximum) - site.offset &&
-         site.line <= maximum && site.column <= maximum && site.offset <= size &&
-         site.length <= size - site.offset;
-}
-bool emptyDimension(const Dimension &dim) {
-  return dim.kind == Dimension::Kind::Literal && !dim.literal && !dim.reference && !dim.axis;
-}
-bool profileValid(NumericalProfile profile) {
-  return profile == NumericalProfile::StrictF32 ||
-         profile == NumericalProfile::ReassociateF32;
-}
-bool comparisonValid(Comparison comparison) {
-  return comparison >= Comparison::Less && comparison <= Comparison::GreaterEqual;
-}
-bool dimension(const Dimension &dim, const std::set<Id> &parameters,
-               const std::map<Id, ValueType> &values, Extent &extent,
-               std::string &error) {
-  if (dim.kind != Dimension::Kind::ValueAxis && dim.axis)
-    return fail(error, "unexpected dimension axis");
-  switch (dim.kind) {
-  case Dimension::Kind::Literal:
-    if (dim.reference || dim.literal > static_cast<std::uint64_t>(maximum))
-      return fail(error, "literal extent is not a nonnegative signed-index value");
-    extent = static_cast<std::int64_t>(dim.literal);
-    return true;
-  case Dimension::Kind::ShapeParameter:
-    if (dim.literal || !parameters.count(dim.reference))
-      return fail(error, "dimension does not reference a declared shape parameter");
-    extent.reset();
-    return true;
-  case Dimension::Kind::ValueRows:
-  case Dimension::Kind::ValueColumns:
-  case Dimension::Kind::ValueAxis: {
-    auto found = values.find(dim.reference);
-    if (dim.literal || found == values.end())
-      return fail(error, "dimension references a value outside its dominating scope");
-    const auto &type = found->second;
-    if (type.kind != ValueKind::Tensor || dim.valueAxis() >= type.shape.extents.size())
-      return fail(error, "dimension axis is outside the value rank");
-    extent = type.shape.extents[dim.valueAxis()];
-    return true;
-  }
-  }
-  return fail(error, "unknown dimension kind");
-}
-bool extentProduct(const TensorShape &shape, std::string &error) {
-  std::uint64_t product = 1;
-  for (auto extent : shape.extents) {
-    if (extent && *extent > static_cast<std::uint64_t>(maximum))
-      return fail(error, "extent overflows the semantic index domain");
-  }
-  if (std::find(shape.extents.begin(), shape.extents.end(), Extent{0}) != shape.extents.end())
-    return true;
-  for (auto extent : shape.extents) {
-    if (!extent) continue;
-    if (*extent > static_cast<std::uint64_t>(maximum) / product)
-      return fail(error, "static extent product overflows the semantic index domain");
-    product *= *extent;
-  }
-  return true;
-}
-// Shared logical shape law for Program and its exact witness. This is not a
-// GEMV-by-GEMM rewrite; physical indexing maps are owned by the MLIR topology.
-bool productType(bool vector, MatrixOrientation orientation, const ValueType &lhs,
-                 const ValueType &rhs, ValueType &result, std::string &error) {
-  const auto &a = lhs.shape.extents, &b = rhs.shape.extents;
-  if (lhs.kind != ValueKind::Tensor || rhs.kind != ValueKind::Tensor ||
-      lhs.element != ElementType::F32 || rhs.element != ElementType::F32 ||
-      a.size() != 2 || b.size() != (vector ? 1U : 2U))
-    return fail(error, "contraction operand rank or element type mismatch");
-  const unsigned outer = orientation == MatrixOrientation::Transpose ? 1 : 0;
-  if (a[1-outer] && b[0] && a[1-outer] != b[0])
-    return fail(error, "statically incompatible contraction dimensions");
-  result = ValueType::tensor(ElementType::F32, b.size());
-  result.shape.extents[0] = a[outer];
-  if (!vector) result.shape.extents[1] = b[1];
-  return extentProduct(result.shape, error);
-}
-bool verifyBody(const std::vector<Operation> &body,
-                const std::map<Id, ValueType> &resources, const std::set<Id> &parameters,
-                std::map<Id, ValueType> values, std::set<Id> &allValues,
-                const std::vector<SourceFile> &files, unsigned depth, std::string &error) {
-  if (depth > 16)
-    return fail(error, "shape-control nesting exceeds the bounded admission depth");
-  for (const auto &op : body) {
-    if (!siteValid(op.site, files) ||
-        !std::all_of(op.helper_calls.begin(), op.helper_calls.end(),
-                     [&](const SourceSite &site) { return siteValid(site, files); }))
-      return fail(error, "invalid source or helper-call site");
-    if (!profileValid(op.numerical_profile) || !comparisonValid(op.comparison))
-      return fail(error, "unknown numerical profile or shape comparison");
-    const bool hasControl = !op.then_body.empty() || !op.else_body.empty() ||
-                            !emptyDimension(op.condition_lhs) ||
-                            !emptyDimension(op.condition_rhs) ||
-                            op.comparison != Comparison::Equal;
-    const bool hasShape = !op.read_extents.empty();
-    if (op.orientation != MatrixOrientation::Normal &&
-        !(op.kind == Operation::Kind::Gemv && op.orientation == MatrixOrientation::Transpose))
-      return fail(error, "invalid operation orientation");
-    auto newValue = [&](ValueType type) {
-      if (!op.result || op.result > maximum || !allValues.insert(op.result).second)
-        return fail(error, "value identity is zero, duplicate or unrepresentable");
-      values.emplace(op.result, type);
-      return extentProduct(type.shape, error);
-    };
-    auto knownValue = [&](Id id) { return values.find(id) != values.end(); };
-    switch (op.kind) {
-    case Operation::Kind::Read: {
-      if (!resources.count(op.resource) || op.lhs || op.rhs || hasControl ||
-          op.numerical_profile != NumericalProfile::StrictF32)
-        return fail(error, "read has an invalid resource or unrelated fields");
-      auto type = resources.at(op.resource);
-      if (op.read_extents.size() != type.shape.extents.size())
-        return fail(error, "read extent count differs from resource rank");
-      for (std::size_t i = 0; i < op.read_extents.size(); ++i)
-        if (!dimension(op.read_extents[i], parameters, values, type.shape.extents[i], error))
-          return false;
-      if (!newValue(type)) return false;
-      break;
-    }
-    case Operation::Kind::Gemm:
-    case Operation::Kind::Gemv: {
-      const bool vector = op.kind == Operation::Kind::Gemv;
-      if (!knownValue(op.lhs) || !knownValue(op.rhs) || op.resource ||
-          hasShape || hasControl || (vector && op.numerical_profile != NumericalProfile::StrictF32))
-        return fail(error, "contraction needs two dominating immutable values and supported numerics");
-      ValueType result{};
-      if (!productType(vector, op.orientation, values.at(op.lhs), values.at(op.rhs), result, error) ||
-          !newValue(result))
-        return false;
-      break;
-    }
-    case Operation::Kind::Publish:
-      if (!resources.count(op.resource) || !knownValue(op.lhs) || op.result ||
-          op.rhs || hasShape || hasControl ||
-          op.numerical_profile != NumericalProfile::StrictF32)
-        return fail(error, "publication needs a resource and a dominating value only");
-      if (values.at(op.lhs).shape.extents.size() != resources.at(op.resource).shape.extents.size())
-        return fail(error, "publication value and destination ranks differ");
-      break;
-    case Operation::Kind::Observe:
-      if (!resources.count(op.resource) || op.result || op.lhs || op.rhs ||
-          hasShape || hasControl || op.numerical_profile != NumericalProfile::StrictF32)
-        return fail(error, "observation needs a declared resource only");
-      break;
-    case Operation::Kind::ShapeIf: {
-      Extent ignored;
-      if (op.result || op.resource || op.lhs || op.rhs || hasShape ||
-          op.numerical_profile != NumericalProfile::StrictF32)
-        return fail(error, "shape-if cannot export branch-local values or resources");
-      if (!dimension(op.condition_lhs, parameters, values, ignored, error) ||
-          !dimension(op.condition_rhs, parameters, values, ignored, error) ||
-          !verifyBody(op.then_body, resources, parameters, values, allValues, files,
-                      depth + 1, error) ||
-          !verifyBody(op.else_body, resources, parameters, values, allValues, files,
-                      depth + 1, error))
-        return false;
-      break;
-    }
-    default:
-      return fail(error, "unknown operation kind");
-    }
-  }
-  return true;
-}
 
 // Registered private inspection operations. They intentionally provide no
 // lowering, execution interface or speculation permission. Generic MLIR
@@ -762,37 +572,6 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
 }
 } // namespace
 
-bool verifyProgram(const Program &program, std::string &error) {
-  error.clear();
-  if (program.source_identity.empty() || !digest(program.source_sha256) ||
-      !digest(program.header_sha256) || program.compiler_identity.empty() || program.regions.empty())
-    return fail(error, "missing source/header/compiler identity or region");
-  if (!filesValid(program.source_files, program.source_identity, program.source_sha256))
-    return fail(error, "missing, invalid or nondeterministic semantic source-file table");
-  std::set<std::string> names;
-  for (const auto &region : program.regions) {
-    if (region.name.empty() || !names.insert(region.name).second ||
-        region.site.file_id != 1 || !siteValid(region.site, program.source_files))
-      return fail(error, "duplicate region name or invalid region source site");
-    std::map<Id, ValueType> resources;
-    std::set<Id> parameters, allValues, parameterIndices;
-    for (const auto &resource : region.resources)
-      if (!resource.id || resource.id > maximum || resource.name.empty() ||
-          (resource.type != ValueType::tensor(ElementType::F32, 1) &&
-           resource.type != ValueType::tensor(ElementType::F32, 2)) ||
-          !resources.emplace(resource.id, resource.type).second || resource.parameter_index > maximum ||
-          !parameterIndices.insert(resource.parameter_index).second)
-        return fail(error, "duplicate or invalid resource parameter");
-    for (const auto &parameter : region.shape_parameters)
-      if (!parameter.id || parameter.id > maximum || parameter.name.empty() ||
-          !parameters.insert(parameter.id).second || parameter.parameter_index > maximum ||
-          !parameterIndices.insert(parameter.parameter_index).second)
-        return fail(error, "duplicate or invalid shape parameter");
-    if (!verifyBody(region.body, resources, parameters, {}, allValues, program.source_files, 0, error))
-      return false;
-  }
-  return true;
-}
 void registerDialects(mlir::MLIRContext &context) {
   context.getOrLoadDialect<mdsl::MatcoreDialect>();
   context.getOrLoadDialect<mlir::func::FuncDialect>();
