@@ -62,20 +62,51 @@ inconclusive. Execution qualification does not turn that into a speedup.
 The independent [mechanism review](strict-pair-private-output-linked-mechanism-v1.md)
 demonstrates removed running stores, not qualified lower latency.
 
-## Subsequent candidates — not yet canonical in this ledger
+## #147 — source-derived strict AVX2, merged
 
 #147 submitted `1a03c881262821c915862376a39d5ffa9f7a3775` is the separately
 forced source-native AVX2 route. Fresh local focused 5/5 and affected 30/30 passed
 without skips; full local 369/369 passed without skips in 1852.64 seconds,
 log SHA-256 `d8a178487d3c2e202358e219da257380d7b583c49895842e4001200124ac7e52`.
-Final hosted qualification remains separate.
+All 26 exact-head hosted checks succeeded across eight runs. Both direct native
+ASan/UBSan scopes passed 11/11 without skips; the broad sanitizer selector
+passed 236/236. Push and PR scalar Release passed 373/373 without skips.
+Final required-OpenBLAS PR selected 372: 353 passed and 19 explicit AVX-512
+skips, including all eleven native tests passed. Its production-without-tests
+step was conditionally skipped; that build passed in the designated scalar job.
+
+The tested PR checkout `b77f6d765fb0e759a09f34a888bcf69c3c87388a` has root
+`4f4164bf9cf0cb3f6a18e1a6dfaf35e779559a63`, identical to the feature head.
+Actual normal merge `236b1ed757b59a3da281599161f87753747ed42f` at
+2026-12-06T00:10:44Z has parents `2e1e48f1235dea430d863b1ebf283745210bb0d2`
+and the submitted head; root `496a32d674c1e65b62dfd716b0b8e88f346ec5e7`.
+Root and independent reviewer checked the prospective and actual tree. Only
+the same three qualified #144 documentation files differ from the tested head;
+the later composed tree was not a hosted checkout.
+[Premerge record](https://github.com/onlyxItachi/MatcoreDSL/pull/147#issuecomment-7448148703),
+[final provider job](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/47576573220/job/145851123668),
+[designated scalar job](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/47576573220/job/145851123610).
 The [timing receipt and interpretation](../../performance/cpu/mlir-native-forced-avx2-20261206.md)
 retain the small-cell regression and larger-cell instability. Its older b1c27cb
 head failed a shared-parser diagnostic assertion in hosted ARM; that failure
 was corrected without weakening the original test. Its interrupted local
 full-suite run is not a pass and does not qualify the corrected head.
 
-#148 is a draft postbuffer row-contiguous pair experiment. Its reviewed LLVM
-graphs and stage-only tests are not physical execution or latency evidence.
+## #148 — pending combined qualification
+
+#148 is a draft postbuffer row-contiguous pair experiment. Frozen timing
+producer `7405e8f` passed 24/24 affected tests without skips, including actual
+normal/ASan, source and relocated execution; its full 368 suite was not run.
+Combined producer `c1f1fcd` passed 28/28 affected tests without skips in 582.19 s
+(log SHA-256 `222da0510f6a5d356067cb80c337791ed2562b3a33a5592fe7736a3b1078af29`);
+its own full 370 and hosted qualification remain pending. Neither producer is
+qualified by borrowing #147's regression result. Both new timings remain unrun.
 The source-neutral semantics, original witness, runtime guards/defaults and
 independent GPU/SPIR-V routes remain authoritative throughout the campaign.
+
+At 00:04:47Z, ordinary cancellation was requested and later confirmed for
+superseded post-merge push/main run `47578517584` on #145's `14707859`; it still
+occupied four runners while current main `2e1e48f` had replacement run
+`47581006128`. This historical post-merge run is cancelled, not passed. It is
+distinct from the 26 successful feature-head checks used for #145 integration.
+Current main/#147/#148 gates were left untouched; no other repository was changed.
