@@ -452,6 +452,31 @@ int main() {
   }
   modelReject(mapProgram,[](auto &p) { p.regions[0].body[1].read_extents = {literal(2)}; },
               "vector-vector known unequal lengths reject");
+  auto rank3 = mapProgram;
+  auto &r3 = rank3.regions.front();
+  r3.resources[0].type = r3.resources[1].type = cr::ValueType::tensor(cr::ElementType::F32,3);
+  r3.body[0].read_extents = r3.body[1].read_extents = {literal(2),literal(3),literal(4)};
+  r3.body.erase(r3.body.begin()+3); // no rank-three scalar projection
+  r3.body[3].lhs = r3.body[2].result;
+  auto r3Witness = cr::buildModule(rank3,context);
+  check(bool(r3Witness),"all axes survive neutral-to-witness derivation: "+r3Witness.error);
+  if (r3Witness) {
+    auto m=*r3Witness.module;
+    auto *map=all(m,"elementwise_binary").front();
+    check(mlir::cast<mlir::RankedTensorType>(map->getResult(0).getType()).getShape() ==
+              llvm::ArrayRef<std::int64_t>{2,3,4} && all(m,"sum").front()->getResult(0).getType().isF32(),
+          "rank-three map preserves logical axes; ordered all-axis reduction yields scalar SSA");
+    reject(rank3,m,[&](mlir::ModuleOp c) {
+      all(c,"sum").front()->setAttr("reduction_order",mlir::StringAttr::get(&context,"increasing_axis0"));
+    },"rank-one iteration order is not the all-axis contract");
+    if (mapWitness) reject(rank3,m,[&](mlir::ModuleOp c) {
+      all(c,"elementwise_binary").front()->setAttr("obligations",
+          all(*mapWitness.module,"elementwise_binary").front()->getAttr("obligations"));
+    },"equal vector length cannot discharge per-axis agreement");
+    reject(rank3,m,[&](mlir::ModuleOp c) {
+      all(c,"elementwise_binary").front()->setAttr("elementwise",mlir::StringAttr::get(&context,"mul"));
+    },"unqualified rank-three operation fails standalone witness verification");
+  }
   auto emptyVector = vector;
   emptyVector.regions[0].body[0].read_extents[1] = literal(0);
   emptyVector.regions[0].body[1].read_extents[0] = literal(0);

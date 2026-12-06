@@ -98,5 +98,27 @@ int main() {
       !rejected([](auto &r) { r.body[3].lhs = 7; }) ||
       !rejected([](auto &r) { r.body[3].numerical_profile = cr::NumericalProfile::ReassociateF32; }))
     return 9;
+  const auto t3 = cr::ValueType::tensor(cr::ElementType::F32,3);
+  r.resources[0].type = r.resources[1].type = t3;
+  map.elementwise = cr::ElementwiseKind::Add; map.lhs = 1; map.rhs = 2;
+  r.body = {read(1,{2,3,4}),read(2,{2,3,4}),map,sum,pub};
+  cr::VerifiedProgramTypes facts;
+  if (!cr::verifyProgram(p,error,&facts) || facts.regions.size()!=1) return 10;
+  const auto &types = facts.regions.front();
+  cr::TensorShape expected{{2,3,4}};
+  if (types.at(4).shape != expected || types.at(5) != cr::ValueType::scalar(cr::ElementType::F32) ||
+      types.at(7) != r.scalar_parameters[0].type) return 11;
+  if (!rejected([&](auto &r){ r.body[1]=read(2,{4,2,3}); }) ||
+      !rejected([&](auto &r){ r.body[0]=read(1,{0,2,3}); r.body[1]=read(2,{2,0,3}); }) ||
+      !rejected([](auto &r){ r.body[2].elementwise=cr::ElementwiseKind::Mul; }) ||
+      !rejected([](auto &r){ r.body[2].rhs=7; }) ||
+      !rejected([](auto &r){ r.body[2].kind=cr::Operation::Kind::Dot; }) ||
+      !rejected([](auto &r){ r.body[1].read_extents[0]={cr::Dimension::Kind::ValueAxis,0,1,3}; })) return 12;
+  r.body[0].read_extents[1]={cr::Dimension::Kind::ShapeParameter,0,1};
+  r.body[1].read_extents[2]={cr::Dimension::Kind::ValueAxis,0,1,2};
+  if (!cr::verifyProgram(p,error,&facts) || facts.regions.front().at(4).shape.extents[1]) return 13;
+  auto invalid=p;
+  invalid.regions.push_back(r); // Even when the first region verified, never leak partial facts.
+  if (cr::verifyProgram(invalid,error,&facts) || !facts.regions.empty()) return 14;
   return 0;
 }

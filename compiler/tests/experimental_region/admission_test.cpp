@@ -129,7 +129,7 @@ int main(int argc, char **argv) {
              vectorSource("auto x=read(X,k);", "namespace matcore::mdsl {template<unsigned R> struct tensor_value<float,R> {tensor_value()=delete;};}"),
              vectorSource("auto x=read(X,k);","extern template struct matcore::mdsl::tensor_view<float,1>;"),
              preamble + "MATCORE_REGION Result region(tensor_view<double,1> x) noexcept {return complete();}",
-             preamble + "MATCORE_REGION Result region(tensor_view<float,3> x) noexcept {return complete();}"}) {
+             preamble + "MATCORE_REGION Result region(tensor_view<float,4> x) noexcept {return complete();}"}) {
       Fixture f(argv[1], argv[2], include, source);
       const auto refused = f.admit();
       check(refused.syntax_valid && !refused, "valid C++ ranked impostor/unsupported contract refused: " + refused.error);
@@ -223,6 +223,46 @@ int main(int argc, char **argv) {
       Fixture f(argv[1],argv[2],include,source);
       const auto result=f.admit();
       check(!result.syntax_valid && !result,"no source overload for reversed splat, scalar sum, or rank-zero resource");
+    }
+    const auto rank3 = [&](std::string body, std::string prefix = {}) {
+      return preamble + prefix + "using T=tensor_view<float,3>;MATCORE_REGION Result region(T X,T Y,"
+          "tensor_view<float,0> S,Shape m,Shape n,Shape p) noexcept {auto x=read(X,m,n,p);" +
+          body + "return complete();}";
+    };
+    {
+      Fixture f(argv[1],argv[2],include,rank3("auto a=extent(x,0);auto b=extent(x,1);auto c=extent(x,2);"
+          "auto y=read(Y,a,b,c);auto z=add(x,y,Numerics::strict_f32);publish(z,Y);observe(Y);"
+          "auto v=sum(z,Numerics::strict_f32);publish(v,S);observe(S);"));
+      auto result=f.admit();
+      check(result.syntax_valid && bool(result),"rank-three axes/source ABI: "+result.error);
+      if (result) {
+        const auto &r=result.evidence->program().regions.front();
+        const auto &dims=r.body.at(1).read_extents;
+        const auto &param=result.evidence->entryBinding()->parameters.at(0);
+        check(r.body.size()==8 && param.kind==fe::ClosedRegionParameterBinding::Kind::TensorView &&
+              param.type==cr::ValueType::tensor(cr::ElementType::F32,3) && dims.size()==3 &&
+              dims[0].valueAxis()==0 && dims[1].valueAxis()==1 && dims[2].valueAxis()==2 &&
+              dims[2].kind==cr::Dimension::Kind::ValueAxis && dims[2].reference==r.body[0].result,
+              "all literal axis identities, logical tensor type and actual ABI class are retained");
+      }
+      paired(result,"three-axis map and lexicographic sum");
+    }
+    for (auto source : {rank3("auto a=extent(x,n);"),rank3("auto a=extent(x,3);"),
+         rank3("auto a=extent(x,1+1);"),rank3("auto y=read(Y,m,n+1,p);"),
+         rank3("auto s=sum(x,Numerics::reassociate_f32);"),rank3("auto y=add(x,x,Numerics::reassociate_f32);"),
+         rank3("","extern template struct matcore::mdsl::tensor_view<float,3>;"),
+         rank3("","namespace matcore::mdsl {template<> struct tensor_view<float,3>{float *data;Shape extents[3];Shape capacity_elements;Access access;};}"),
+         rank3("","namespace matcore::mdsl {template<unsigned R> struct tensor_value<float,R>{tensor_value()=delete;};}"),
+         rank3("auto z=add(x,x,Numerics::strict_f32);","namespace matcore::mdsl {tensor_value<float,3> add(tensor_value<float,3>,tensor_value<float,3>,Numerics) noexcept;}"),
+         preamble+"MATCORE_REGION Result region(tensor_view<double,3> X) noexcept {return complete();}",
+         preamble+"MATCORE_REGION Result region(tensor_view<float,2> X) noexcept {return complete();}"}) {
+      Fixture f(argv[1],argv[2],include,source);auto result=f.admit();
+      check(result.syntax_valid && !result,"valid C++ cannot forge rank-three operations or dimensions: "+result.error);
+    }
+    for (auto source : {rank3("auto z=mul(x,x,Numerics::strict_f32);"),rank3("auto z=add(x,1.0F,Numerics::strict_f32);"),
+                        rank3("auto z=dot(x,x,Numerics::strict_f32);"),rank3("auto z=rows(x);")}) {
+      Fixture f(argv[1],argv[2],include,source);auto result=f.admit();
+      check(!result.syntax_valid && !result,"no accidental rank-three mul, scalar projection, DOT or matrix rows overload");
     }
     const std::vector<std::pair<std::string, std::string>> admitted = {
       {"unpolluted ordinary host spelling", "int mdsl_probe = 9;\n" + program(math + "return complete();")},
