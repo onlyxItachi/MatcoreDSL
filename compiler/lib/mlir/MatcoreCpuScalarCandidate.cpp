@@ -192,12 +192,24 @@ Module canonical(mlir::MLIRContext &ctx,V v,bool buffers=false) {
   mlir::func::ReturnOp::create(b,loc,mlir::ValueRange{result});
   return m;
 }
+// OperationEquivalence may exploit a commutative trait. The source contract
+// additionally pins operand identity, including accumulator-before-element.
+bool orderedVectorUses(mlir::ModuleOp m,V v) {
+  auto fn=*m.getOps<mlir::func::FuncOp>().begin();
+  auto g=*fn.front().getOps<mlir::linalg::GenericOp>().begin();
+  auto &bb=g.getRegion().front();
+  auto &arith=bb.front();
+  bool sum=v==V::Sum;
+  return arith.getOperand(0)==bb.getArgument(sum?1:0) && arith.getOperand(1)==bb.getArgument(sum?0:1);
+}
 template<class Kind>
 bool exact(mlir::ModuleOp m,Kind p,std::string &error) {
   if (!m || mlir::failed(mlir::verify(m))) return fail(error,"invalid structured primitive");
   auto ref=canonical(*m.getContext(),p);
   if (!ref || !mlir::OperationEquivalence::isEquivalentTo(m,*ref,mlir::OperationEquivalence::IgnoreLocations))
     return fail(error,"transported entry differs from canonical types, operand use or strict arithmetic");
+  if constexpr (std::is_same_v<Kind,V>) if (!orderedVectorUses(m,p))
+    return fail(error,"strict vector operands are not in source order");
   if constexpr (std::is_same_v<Kind,P>) if (p==P::Dot) {
     auto fn=*m.getOps<mlir::func::FuncOp>().begin();
     auto dot=*fn.front().getOps<mlir::linalg::DotOp>().begin();
@@ -336,7 +348,8 @@ bool bufferizeMap(mlir::ModuleOp m,V v,std::string &error) {
       stats.numBufferAlloc || stats.numBufferDealloc || stats.numTensorOutOfPlace || mlir::failed(mlir::verify(m)))
     return fail(error,"One-Shot did not preserve caller-owned map destination");
   auto ref=canonical(*m.getContext(),v,true);
-  return (ref && mlir::OperationEquivalence::isEquivalentTo(m,*ref,mlir::OperationEquivalence::IgnoreLocations)) ||
+  return (ref && mlir::OperationEquivalence::isEquivalentTo(m,*ref,mlir::OperationEquivalence::IgnoreLocations) &&
+      orderedVectorUses(m,v)) ||
       fail(error,"bufferized map destination, operand or arithmetic changed");
 }
 template<class Kind>
