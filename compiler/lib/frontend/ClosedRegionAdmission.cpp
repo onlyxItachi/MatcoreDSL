@@ -101,7 +101,7 @@ public:
                       "preprocessing altered the compiler-owned declaration buffer");
     discover(anchor_->getTranslationUnitDecl());
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
-        ops_.size() != (policy_.experimental ? 22 : 6) ||
+        ops_.size() != (policy_.experimental ? 28 : 6) ||
         (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ || !orientation_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
     if (entries_.size() != 1 || selected_declarations_.size() != 1)
@@ -122,7 +122,7 @@ public:
         binding.id = next_resource_++;
         region.resources.push_back(
             {binding.id, parameter->getNameAsString(), index,
-             cr::ValueType::tensor(cr::ElementType::F32, storageRank(parameter->getType()))});
+             cr::ValueType::tensor(cr::ElementType::F32, *storageRank(parameter->getType()))});
       } else if (scalarType(parameter->getType())) {
         binding.kind = BindingKind::Value;
         binding.id = next_value_++;
@@ -292,10 +292,12 @@ private:
       using Kind = ClosedRegionParameterBinding::Kind;
       const auto type = parameter->getType();
       const bool scalar = scalarType(type);
-      const unsigned rank = storageRank(type);
+      const auto rank = storageRank(type);
+      if (!rank && !scalar && !isShape(type))
+        return reject(parameter->getLocation(), "unsupported source ABI parameter type");
       entry_binding_->parameters.push_back({parameter->getNameAsString(),
-          isShape(type) ? Kind::Shape : scalar ? Kind::Scalar : rank != 2 ? Kind::TensorView : Kind::Storage,
-          scalar ? cr::ValueType::scalar(cr::ElementType::F32) : cr::ValueType::tensor(cr::ElementType::F32, rank)});
+          isShape(type) ? Kind::Shape : scalar ? Kind::Scalar : isRecord(type, storage_type_) ? Kind::Storage : Kind::TensorView,
+          scalar ? cr::ValueType::scalar(cr::ElementType::F32) : cr::ValueType::tensor(cr::ElementType::F32, rank.value_or(2))});
     }
     return error_.empty();
   }
@@ -528,8 +530,8 @@ private:
     const auto *actual = type->getAsCXXRecordDecl();
     return actual && actual->getCanonicalDecl() == record;
   }
-  bool vectorType(clang::QualType type, const clang::ClassTemplateDecl *primary) const {
-    if (!primary || type.isNull() || type.isVolatileQualified() || type->isReferenceType()) return false;
+  std::optional<unsigned> implicitTensorRank(clang::QualType type, const clang::ClassTemplateDecl *primary) const {
+    if (!primary || type.isNull() || type.isVolatileQualified() || type->isReferenceType()) return std::nullopt;
     // Resolve the real definition in pinned Clang. The derived inline query
     // would emit a competing LLVM bump allocator into this instrumented TU.
     const clang::TagDecl *record = type->getAsCXXRecordDecl();
@@ -538,17 +540,20 @@ private:
     if (!spec || spec->getSpecializationKind() != clang::TSK_ImplicitInstantiation ||
         spec->getInstantiatedFrom().dyn_cast<clang::ClassTemplateDecl *>() != primary ||
         !inHeader(spec->getLocation()) || spec->hasAttrs() ||
-        spec->getTemplateArgs().size() != 2) return false;
+        spec->getTemplateArgs().size() != 2) return std::nullopt;
     const auto *canonical = static_cast<const clang::Decl *>(spec->getCanonicalDecl());
     for (auto *raw : canonical->redecls()) {
       const auto *redecl = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(raw);
       if (!redecl || !inHeader(redecl->getLocation()) || redecl->hasAttrs() ||
-          redecl->isExplicitInstantiationOrSpecialization()) return false;
+          redecl->isExplicitInstantiationOrSpecialization()) return std::nullopt;
     }
     const auto &element = spec->getTemplateArgs()[0], &rank = spec->getTemplateArgs()[1];
-    return element.getKind() == clang::TemplateArgument::Type &&
-           context_.hasSameType(element.getAsType(), context_.FloatTy) &&
-           rank.getKind() == clang::TemplateArgument::Integral && rank.getAsIntegral() == 1;
+    if (element.getKind() != clang::TemplateArgument::Type ||
+        !context_.hasSameType(element.getAsType(), context_.FloatTy) ||
+        rank.getKind() != clang::TemplateArgument::Integral) return std::nullopt;
+    const auto &n = rank.getAsIntegral();
+    if (n != 1 && n != 3) return std::nullopt; // Qualified implicit specializations only.
+    return static_cast<unsigned>(n.getZExtValue());
   }
   bool rankZeroView(clang::QualType type) const {
     if (!view_template_ || type.isNull() || type.isVolatileQualified() || type->isReferenceType()) return false;
@@ -567,18 +572,20 @@ private:
            context_.hasSameType(element.getAsType(), context_.FloatTy) &&
            rank.getKind() == clang::TemplateArgument::Integral && rank.getAsIntegral() == 0;
   }
-  unsigned storageRank(clang::QualType type) const {
-    return rankZeroView(type) ? 0 : vectorType(type, view_template_) ? 1 : 2;
+  std::optional<unsigned> storageRank(clang::QualType type) const {
+    if (isRecord(type, storage_type_)) return 2;
+    if (rankZeroView(type)) return 0;
+    return implicitTensorRank(type, view_template_);
   }
   bool scalarType(clang::QualType type) const {
     return policy_.experimental && !type.isNull() && !type.isVolatileQualified() &&
            context_.hasSameType(type.getUnqualifiedType(), context_.FloatTy);
   }
   bool storageType(clang::QualType type) const {
-    return isRecord(type, storage_type_) || vectorType(type, view_template_) || rankZeroView(type);
+    return storageRank(type).has_value();
   }
   bool valueType(clang::QualType type) const {
-    return isRecord(type, value_type_) || vectorType(type, value_template_);
+    return isRecord(type, value_type_) || implicitTensorRank(type, value_template_).has_value();
   }
   bool isShape(clang::QualType type) const {
     return !type.isNull() && !type.isVolatileQualified() &&
@@ -911,10 +918,10 @@ private:
     operation.helper_calls = helper_sites_;
     Binding first, second;
     if (name == "read") {
-      const unsigned rank = vectorType(call->getArg(0)->getType(), view_template_) ? 1 : 2;
-      if (call->getNumArgs() != rank + 1 ||
+      const auto rank = storageRank(call->getArg(0)->getType());
+      if (!rank || *rank == 0 || call->getNumArgs() != *rank + 1 ||
           !argument(call, 0, BindingKind::Storage, environment, first)) return false;
-      for (unsigned i = 0; i < rank; ++i) {
+      for (unsigned i = 0; i < *rank; ++i) {
         Binding dim;
         if (!argument(call, i + 1, BindingKind::Shape, environment, dim)) return false;
         operation.read_extents.push_back(dim.dimension);
@@ -957,7 +964,7 @@ private:
       // Read the canonical resolved overload, not an unevaluated user's spelling.
       if (sum) operation.kind = cr::Operation::Kind::Sum;
       else if (name == "dot") operation.kind = cr::Operation::Kind::Dot;
-      else if (vectorType(callee->getReturnType(), value_template_)) {
+      else if (implicitTensorRank(callee->getReturnType(), value_template_)) {
         operation.kind = cr::Operation::Kind::ElementwiseBinary;
         operation.elementwise = name == "mul" ? cr::ElementwiseKind::Mul : cr::ElementwiseKind::Add;
       } else operation.kind = name == "mul" ? cr::Operation::Kind::ScalarMul : cr::Operation::Kind::ScalarAdd;
@@ -983,8 +990,10 @@ private:
           !argument(call, 0, BindingKind::Value, environment, first)) return false;
       if (axis) {
         auto *literal = llvm::dyn_cast_or_null<clang::IntegerLiteral>(unwrap(call->getArg(1)));
-        if (!literal || !literal->getValue().isZero())
-          return reject(call->getExprLoc(), "rank-one extent requires the literal axis zero");
+        const auto rank = implicitTensorRank(call->getArg(0)->getType(), value_template_);
+        if (!rank || !literal || literal->getValue().uge(*rank))
+          return reject(call->getExprLoc(), "extent requires a literal axis within the tensor rank");
+        result.dimension.axis = literal->getValue().getZExtValue();
       }
       result.kind = BindingKind::Shape;
       result.dimension.kind = axis ? cr::Dimension::Kind::ValueAxis : name == "rows" ? cr::Dimension::Kind::ValueRows

@@ -16,13 +16,18 @@ class RegionStrictScalarOutlineV1 {
 public:
   static mlir::OwningOpRef<mlir::ModuleOp> seed(mlir::MLIRContext &, StrictScalarPrimitiveV1);
 };
-enum class StrictVectorPrimitiveV1 { AddVV, AddVS, MulVV, MulVS, Sum };
+enum class StrictVectorPrimitiveV1 { AddVV, AddVS, MulVV, MulVS, Sum, AddRank3, SumRank3 };
 inline constexpr StrictVectorPrimitiveV1 kStrictVectorPrimitivesV1[]={
   StrictVectorPrimitiveV1::AddVV,StrictVectorPrimitiveV1::AddVS,StrictVectorPrimitiveV1::MulVV,
   StrictVectorPrimitiveV1::MulVS,StrictVectorPrimitiveV1::Sum};
+inline constexpr StrictVectorPrimitiveV1 kStrictRank3PrimitivesV1[]={
+  StrictVectorPrimitiveV1::AddRank3,StrictVectorPrimitiveV1::SumRank3};
 const char *strictVectorSymbolV1(StrictVectorPrimitiveV1);
 const char *strictVectorStageV1(StrictVectorPrimitiveV1);
 bool verifyStrictVectorStructuredV1(mlir::ModuleOp, StrictVectorPrimitiveV1, std::string &error);
+// Diagnostic for the fixed rank-three SCF memory/iteration footprint only.
+// A submitted module cannot be issued, linked or executed through this API.
+bool verifyStrictRank3LoopFootprintV1(mlir::ModuleOp, StrictVectorPrimitiveV1, std::string &error);
 GemmArtifactV1 issueStrictVectorArtifactV1(mlir::MLIRContext &, StrictVectorPrimitiveV1, bool asan);
 class RegionStrictVectorOutlineV1 {
   friend class matcore::mdslc::codegen::MlirNativeRegion;

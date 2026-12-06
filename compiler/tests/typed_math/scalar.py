@@ -69,9 +69,9 @@ def fixture(root, mode):
 VECTOR_OPS = ("add_vv", "add_vs", "mul_vv", "mul_vs", "sum")
 
 
-def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontiers=None):
+def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontiers=None, rank3=False):
     vector = vector_operations is not None
-    family = "vector" if vector else "scalar"
+    family = "rank3" if rank3 else "vector" if vector else "scalar"
     symbol = dict(SYMBOL)
     bridge = dict(BRIDGE)
     if vector:
@@ -79,6 +79,10 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
         symbol["gemm"] = b1.LEAF
         bridge.update({op: "vector_" + op for op in VECTOR_OPS})
         bridge["gemm"] = "gemm"
+    if rank3:
+        for op in ("rank3_add", "rank3_sum"):
+            symbol[op] = "__matcore_strict_" + op + "_f32_v1"
+            bridge[op] = op
     bundle = Path(str(exe) + ".mdslc-private")
     record = b1.fields(bundle / "source-pattern.manifest")
     text = (bundle / "source-pattern.manifest").read_text()
@@ -94,6 +98,8 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
     stems = ("gemm.ll", "gemv-normal.ll", "gemv-transpose.ll", "dot.ll", "scalar-mul.ll", "scalar-add.ll")
     if vector:
         stems += tuple("vector-" + op.replace("_", "-") + ".ll" for op in VECTOR_OPS)
+    if rank3:
+        stems += ("rank3-add.ll", "rank3-sum.ll")
     required = {stem + ext for stem in stems for ext in ("", ".manifest", ".semantic.mlir", ".structured.mlir",
                                                          ".bufferized.mlir", ".scheduled.mlir", ".transform.mlir")}
     required.update(("math.ll", "math.leaves.manifest", "region.control.ll", "region.executable.mlir"))
@@ -107,6 +113,7 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
         check(record[key] == b1.sha(bundle / name), "stale " + key)
     graph = (bundle / "region.executable.mlir").read_text()
     control = (bundle / "region.control.ll").read_text()
+    returns_scalar = {"dot", "mul", "add", "sum", "rank3_sum"}
     expected = Counter(vector_operations if vector else SPEC[mode][0])
     for op, leaf in symbol.items():
         refs = re.findall(r"(%[\w.$-]+) = (?:func\.)?constant @" + leaf + r"\s*:", graph)
@@ -115,11 +122,11 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
         for ref in refs:
             check(bool(re.search(r"(?:func\.)?call @" + checked + r"\(" + re.escape(ref) + ",", graph)),
                   "checked operation is not using its mathematical definition")
-        check(control.count("call " + ("i32" if op in ("sum","dot","mul","add") else "ptr") + " @__mdsl_native_" +
+        check(control.count("call " + ("i32" if op in returns_scalar else "ptr") + " @__mdsl_native_" +
                             bridge[op] + "_v1(") == expected[op], "lowered invocation mismatch: " + op)
     check(control.count("call void @__mdsl_native_complete_v1(") == 1 and
           control.count("br i1 ") == (frontiers if vector else {"pure":5, "dot":7, "mixed":13}[mode]) and
-          len(re.findall(r"\bload float,", control)) == sum(expected[op] for op in ("dot", "mul", "add", "sum")),
+          len(re.findall(r"\bload float,", control)) == sum(expected[op] for op in returns_scalar),
           "lost ordered scalar status, guarded f32 issue, or completion")
     for stem, token in (("dot", "linalg.dot"), ("scalar-mul", "arith.mulf"), ("scalar-add", "arith.addf")):
         check(token in (bundle / (stem + ".ll.structured.mlir")).read_text(), "missing scalar math " + token)
@@ -134,6 +141,8 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
     group = [b1.LEAF, SYMBOL["gemv"], "__matcore_strict_gemv_transpose_f32_v1", SYMBOL["dot"]]
     if vector:
         group.extend(symbol[op] for op in VECTOR_OPS)
+    if rank3:
+        group.extend((symbol["rank3_add"], symbol["rank3_sum"]))
     definitions = [*group, *("_mlir_ciface_" + leaf for leaf in group), SYMBOL["mul"], SYMBOL["add"]]
     obj = b1.cmd(["nm", "--defined-only", "--format=posix", bundle / "math.o"])
     dso = b1.cmd(["nm", "--defined-only", "--format=posix", bundle / soname])
@@ -162,7 +171,7 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
         reached = {s.removesuffix("@plt") for s in b1.reachable(linked, [name])}
         if not sanitized:
             check(not any(s.startswith("__asan_") for s in reached), "unexpected reachable ASan report: " + name)
-        elif name.removeprefix("_mlir_ciface_") in (SYMBOL["dot"], symbol.get("sum")):
+        elif name.removeprefix("_mlir_ciface_") in (SYMBOL["dot"], symbol.get("sum"), symbol.get("rank3_sum")):
             # DOT returns f32 and has no external output buffer. Its fixed f32
             # scratch may promote into a register before object instrumentation.
             check("__asan_report_load4" in reached, "DOT's real vector reads lack ASan checks: " + name)
@@ -185,6 +194,8 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
     if vector:
         methods.update({"gemm": "gemm", "sum": "sum", "add_vv": "elementwiseAdd", "add_vs": "elementwiseAdd",
                         "mul_vv": "elementwiseMul", "mul_vs": "elementwiseMul"})
+    if rank3:
+        methods.update({"rank3_add": "addRank3", "rank3_sum": "sumRank3"})
     for op, method in methods.items():
         adapters = [s.removesuffix("@plt") for s in public if s.endswith("@plt") and
                     "SessionAbiV2" + str(len(method)) + method + "E" in s]

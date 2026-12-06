@@ -23,6 +23,7 @@ public:
   bool hasRankedMath() const { return !math_llvm_.empty(); }
   bool hasScalarMath() const { return scalar_math_; }
   bool hasVectorMath() const { return vector_math_; }
+  bool hasRank3Math() const { return rank3_math_; }
   const cpu_candidate::GemmArtifactV1 &vectorLeaf(cpu_candidate::StrictVectorPrimitiveV1 kind) const {
     return vector_leaves_.at(static_cast<std::size_t>(kind));
   }
@@ -63,8 +64,9 @@ private:
   cpu_candidate::GemmArtifactV1 gemv_normal_, gemv_transpose_;
   bool scalar_math_ = false;
   bool vector_math_ = false;
+  bool rank3_math_ = false;
   std::array<cpu_candidate::GemmArtifactV1,3> scalar_leaves_;
-  std::array<cpu_candidate::GemmArtifactV1,5> vector_leaves_;
+  std::array<cpu_candidate::GemmArtifactV1,7> vector_leaves_;
   std::string structured_, llvm_, identity_, plan_, declarations_, invocation_;
   std::string math_llvm_, math_manifests_;
 };

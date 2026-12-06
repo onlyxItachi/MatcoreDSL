@@ -163,6 +163,32 @@ extern "C" void _mlir_ciface___matcore_strict_gemv_normal_f32_v1(
 extern "C" void _mlir_ciface___matcore_strict_gemv_transpose_f32_v1(
     GeneratedMemref *, GeneratedVectorMemref *, GeneratedVectorMemref *);
 #endif
+#if defined(MDSLC_CLOSED_HOST_SOURCE_RANK3)
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_VECTOR)
+#error "The rank-three bundle must also bind the vector family"
+#endif
+template<unsigned Rank> struct RankedLeafMemref {
+  float *allocated, *aligned;
+  std::int64_t offset, sizes[Rank], strides[Rank];
+};
+using M3 = RankedLeafMemref<3>;
+static_assert(sizeof(M3)==72 && alignof(M3)==8 && offsetof(M3,sizes)==24 && offsetof(M3,strides)==48);
+extern "C" void _mlir_ciface___matcore_strict_rank3_add_f32_v1(M3 *,M3 *,M3 *);
+extern "C" float _mlir_ciface___matcore_strict_rank3_sum_f32_v1(M3 *);
+// Called only for immutable, validated, nonempty storage; every suffix
+// product is bounded by the full checked count. Huge empty shapes bypass it.
+template<unsigned Rank>
+RankedLeafMemref<Rank> nonemptyDescriptor(const Value &v,float *data) noexcept {
+  RankedLeafMemref<Rank> m{data,data,0,{},{}};
+  std::int64_t stride=1;
+  for (unsigned axis=Rank; axis--;) {
+    m.sizes[axis]=static_cast<std::int64_t>(v.extent(axis));
+    m.strides[axis]=stride;
+    stride*=m.sizes[axis];
+  }
+  return m;
+}
+#endif
 GeneratedVectorMemref vectorDescriptor(RankedValueStorageV1 &s) noexcept {
   auto *data = s.elements.data();
   return {data, data, 0, {static_cast<std::int64_t>(s.rows)}, {1}};
@@ -919,7 +945,8 @@ Status SessionAbiV2::gemv(Frontier frontier, const Value &matrix, const Value &v
 template<Implementation P>
 Status SessionAbiV2::checkedScalar(Frontier f, Numeric numeric, float &out,
     float a, float b, const Value *x, const Value *w) noexcept {
-  constexpr bool dot = P == Implementation::generated_strict_dot, sum = P == Implementation::vector_sum;
+  constexpr bool rank3=P==Implementation::rank3_sum;
+  constexpr bool dot = P == Implementation::generated_strict_dot, sum = P == Implementation::vector_sum || rank3;
   static_assert(dot || sum || P == Implementation::generated_strict_scalar_mul ||
                 P == Implementation::generated_strict_scalar_add);
   if (!begin(f)) return status_;
@@ -928,7 +955,7 @@ Status SessionAbiV2::checkedScalar(Frontier f, Numeric numeric, float &out,
   auto reject = [&](Code c) { candidate_report_.code = c; return fail(c, f); };
   if constexpr (dot || sum) {
     if (!x->valid() || (dot && !w->valid())) return reject(Code::invalid_value);
-    if (x->rank() != 1 || (dot && (w->rank() != 1 || x->extent(0) != w->extent(0)))) return reject(Code::shape_mismatch);
+    if (x->rank() != (rank3?3u:1u) || (dot && (w->rank() != 1 || x->extent(0) != w->extent(0)))) return reject(Code::shape_mismatch);
   }
   if (numeric != Numeric::strict_f32 && numeric != Numeric::reassociate_f32) return reject(Code::invalid_value);
   if (options_.candidate != Candidate::generated_strict || numeric != Numeric::strict_f32)
@@ -943,23 +970,32 @@ Status SessionAbiV2::checkedScalar(Frontier f, Numeric numeric, float &out,
 #if !defined(MDSLC_CLOSED_HOST_SOURCE_VECTOR)
   if constexpr (sum) return reject(Code::candidate_unavailable);
 #endif
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_RANK3)
+  if constexpr (rank3) return reject(Code::candidate_unavailable);
+#endif
   ScopedFp fp;
   if (!fp.valid()) return reject(Code::unsupported_fp_environment);
   float value;
   candidate_report_.actual = P;
   if constexpr (dot || sum) {
-    if (x->extent(0) == 0) {
+    if (x->storage_->elements.empty()) {
       candidate_report_.actual = Implementation::zero_reduction;
       value = 0.0F;
     } else {
-      auto lhs = vectorDescriptor(*x->storage_);
       candidate_report_.invocation_attempted = true;
-      if constexpr (dot) {
-        auto rhs = vectorDescriptor(*w->storage_);
+      if constexpr (rank3) {
+#if defined(MDSLC_CLOSED_HOST_SOURCE_RANK3)
+        auto lhs=nonemptyDescriptor<3>(*x,x->storage_->elements.data());
+        value=_mlir_ciface___matcore_strict_rank3_sum_f32_v1(&lhs);
+#else
+        return reject(Code::candidate_unavailable);
+#endif
+      } else if constexpr (dot) {
+        auto lhs=vectorDescriptor(*x->storage_), rhs=vectorDescriptor(*w->storage_);
         value = _mlir_ciface___matcore_strict_dot_f32_v1(&lhs, &rhs);
       }
 #if defined(MDSLC_CLOSED_HOST_SOURCE_VECTOR)
-      else value = _mlir_ciface___matcore_strict_vector_sum_f32_v1(&lhs);
+      else { auto lhs=vectorDescriptor(*x->storage_); value=_mlir_ciface___matcore_strict_vector_sum_f32_v1(&lhs); }
 #else
       else return reject(Code::candidate_unavailable);
 #endif
@@ -986,11 +1022,15 @@ Status SessionAbiV2::dot(Frontier f, const Value &x, const Value &w, Numeric n, 
 Status SessionAbiV2::sum(Frontier f, const Value &x, Numeric n, float &out) noexcept {
   return checkedScalar<Implementation::vector_sum>(f,n,out,0,0,&x,nullptr);
 }
+Status SessionAbiV2::sumRank3(Frontier f,const Value &x,Numeric n,float &out) noexcept {
+  return checkedScalar<Implementation::rank3_sum>(f,n,out,0,0,&x,nullptr);
+}
 // Source-selected strong slots; the Right type encodes VV vs VS (a scalar
 // is passed by value, never presented as a rank-zero descriptor).
 template<Implementation P, class Right>
 Status SessionAbiV2::checkedMap(Frontier f, const Value &x, Right rhs, Numeric n, Value &out) noexcept {
-  constexpr bool vv = P == Implementation::vector_add_vv || P == Implementation::vector_mul_vv;
+  constexpr unsigned rank=P==Implementation::rank3_add ? 3 : 1;
+  constexpr bool vv = rank==3 || P == Implementation::vector_add_vv || P == Implementation::vector_mul_vv;
   static_assert(vv || P == Implementation::vector_add_vs || P == Implementation::vector_mul_vs);
   static_assert(vv ? std::is_same_v<Right,const Value *> : std::is_same_v<Right,float>);
   if (!begin(f)) return status_;
@@ -999,39 +1039,54 @@ Status SessionAbiV2::checkedMap(Frontier f, const Value &x, Right rhs, Numeric n
   auto reject = [&](Code c) { candidate_report_.code=c; return fail(c,f); };
   if (!x.valid()) return reject(Code::invalid_value);
   if constexpr (vv) if (!rhs->valid()) return reject(Code::invalid_value);
-  if (x.rank()!=1) return reject(Code::shape_mismatch);
-  const auto length=x.extent(0);
-  if constexpr (vv) if (rhs->rank()!=1 || rhs->extent(0)!=length) return reject(Code::shape_mismatch);
+  if (x.rank()!=rank) return reject(Code::shape_mismatch);
+  if constexpr (vv) if (rhs->rank()!=rank) return reject(Code::shape_mismatch);
+  std::array<std::uint64_t,rank> dims{};
+  for (unsigned i=0;i<rank;++i) {
+    dims[i]=x.extent(i);
+    if constexpr (vv) if (rhs->extent(i)!=dims[i]) return reject(Code::shape_mismatch);
+  }
   if (n!=Numeric::strict_f32 && n!=Numeric::reassociate_f32) return reject(Code::invalid_value);
   if (n!=Numeric::strict_f32 || options_.candidate!=Candidate::generated_strict) return reject(Code::candidate_incompatible);
 #if defined(MDSLC_CLOSED_HOST_TESTING)
   if (test_candidate_) return reject(Code::candidate_incompatible);
 #endif
 #if !defined(MDSLC_CLOSED_HOST_SOURCE_VECTOR)
-  (void)length;
   (void)out;
   return reject(Code::candidate_unavailable);
 #else
   std::size_t count=0;
-  auto code=rankedExtent(1,&length,count);
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_RANK3)
+  if constexpr (rank==3) return reject(Code::candidate_unavailable);
+#endif
+  auto code=rankedExtent(rank,dims.data(),count);
   if (code!=Code::ok) return reject(code);
   Value owned;
-  code=allocateRanked(1,&length,count,owned);
+  code=allocateRanked(rank,dims.data(),count,owned);
   if (code!=Code::ok) return reject(code);
   ScopedFp fp;
   if (!fp.valid()) return reject(Code::unsupported_fp_environment);
-  if (!length) candidate_report_.actual=Implementation::empty_output;
+  if (!count) candidate_report_.actual=Implementation::empty_output;
   else {
-    auto a=vectorDescriptor(*x.storage_), y=vectorDescriptor(*owned.storage_);
     candidate_report_.actual=P;
     candidate_report_.invocation_attempted=true;
     candidate_report_.actual_threads=1;
-    if constexpr (vv) {
-      auto b=vectorDescriptor(*rhs->storage_);
-      if constexpr (P==Implementation::vector_add_vv) _mlir_ciface___matcore_strict_vector_add_vv_f32_v1(&a,&b,&y);
-      else _mlir_ciface___matcore_strict_vector_mul_vv_f32_v1(&a,&b,&y);
-    } else if constexpr (P==Implementation::vector_add_vs) _mlir_ciface___matcore_strict_vector_add_vs_f32_v1(&a,rhs,&y);
-    else _mlir_ciface___matcore_strict_vector_mul_vs_f32_v1(&a,rhs,&y);
+    if constexpr (rank==3) {
+#if defined(MDSLC_CLOSED_HOST_SOURCE_RANK3)
+      auto a=nonemptyDescriptor<rank>(x,x.storage_->elements.data());
+      auto b=nonemptyDescriptor<rank>(*rhs,rhs->storage_->elements.data());
+      auto y=nonemptyDescriptor<rank>(owned,owned.storage_->elements.data());
+      _mlir_ciface___matcore_strict_rank3_add_f32_v1(&a,&b,&y);
+#endif
+    } else {
+      auto a=vectorDescriptor(*x.storage_), y=vectorDescriptor(*owned.storage_);
+      if constexpr (vv) {
+        auto b=vectorDescriptor(*rhs->storage_);
+        if constexpr (P==Implementation::vector_add_vv) _mlir_ciface___matcore_strict_vector_add_vv_f32_v1(&a,&b,&y);
+        else _mlir_ciface___matcore_strict_vector_mul_vv_f32_v1(&a,&b,&y);
+      } else if constexpr (P==Implementation::vector_add_vs) _mlir_ciface___matcore_strict_vector_add_vs_f32_v1(&a,rhs,&y);
+      else _mlir_ciface___matcore_strict_vector_mul_vs_f32_v1(&a,rhs,&y);
+    }
   }
   const bool unchanged=fp.controlsUnchanged();
   fp.restore();
@@ -1044,6 +1099,9 @@ Status SessionAbiV2::checkedMap(Frontier f, const Value &x, Right rhs, Numeric n
 }
 Status SessionAbiV2::elementwiseAdd(Frontier f,const Value &x,const Value &y,Numeric n,Value &out) noexcept {
   return checkedMap<Implementation::vector_add_vv>(f,x,&y,n,out);
+}
+Status SessionAbiV2::addRank3(Frontier f,const Value &x,const Value &y,Numeric n,Value &out) noexcept {
+  return checkedMap<Implementation::rank3_add>(f,x,&y,n,out);
 }
 Status SessionAbiV2::elementwiseAdd(Frontier f,const Value &x,float y,Numeric n,Value &out) noexcept {
   return checkedMap<Implementation::vector_add_vs>(f,x,y,n,out);
@@ -1421,6 +1479,8 @@ const char *implementationName(Implementation implementation) noexcept {
   case Implementation::vector_mul_vv: return "closed.generated.strict_vector_mul_vv_f32.mlir21.v1";
   case Implementation::vector_mul_vs: return "closed.generated.strict_vector_mul_vs_f32.mlir21.v1";
   case Implementation::vector_sum: return "closed.generated.strict_vector_sum_f32.mlir21.v1";
+  case Implementation::rank3_add: return "closed.generated.strict_rank3_add_f32.mlir21.v1";
+  case Implementation::rank3_sum: return "closed.generated.strict_rank3_sum_f32.mlir21.v1";
   case Implementation::existing_reference: return "cpu.reference.f32.v1";
   case Implementation::authenticated_openblas: return "cpu.external.openblas.f32.v1";
   case Implementation::empty_output: return "closed.semantic.empty_output.v1";
