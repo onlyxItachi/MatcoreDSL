@@ -47,6 +47,10 @@ bool legacyOptimizationBody(const std::vector<cr::Operation> &body) {
       if (!legacyOptimizationBody(op.then_body) || !legacyOptimizationBody(op.else_body)) return false;
       break;
     case cr::Operation::Kind::Gemv:
+    case cr::Operation::Kind::Dot:
+    case cr::Operation::Kind::ScalarMul:
+    case cr::Operation::Kind::ScalarAdd:
+    case cr::Operation::Kind::PublishScalar:
     default: return false;
     }
   }
@@ -75,7 +79,7 @@ bool authenticatedSnapshot(
     return false;
   const auto &region = program.regions.front();
   if (optimization != ClosedHostOptimization::None &&
-      (!legacyOptimizationBody(region.body) ||
+      (!region.scalar_parameters.empty() || !legacyOptimizationBody(region.body) ||
        !std::all_of(region.resources.begin(), region.resources.end(), [](const auto &resource) {
          return resource.type == cr::ValueType::tensor(cr::ElementType::F32, 2);
        }))) {
@@ -108,6 +112,10 @@ public:
         current_ = ClosedHostForwardedRead{
             0, frontier, operation.resource, operation.lhs};
         break;
+      case cr::Operation::Kind::PublishScalar:
+        // Not eligible for forwarding. A scalar write may alias any resource.
+        current_.reset();
+        break;
       case cr::Operation::Kind::ShapeIf:
         current_.reset();
         body(operation.then_body);
@@ -116,7 +124,10 @@ public:
         current_.reset();
         break;
       case cr::Operation::Kind::Gemm:
-      case cr::Operation::Kind::Gemv: // never selected: envelope checked before derivation
+      case cr::Operation::Kind::Gemv:
+      case cr::Operation::Kind::Dot:
+      case cr::Operation::Kind::ScalarMul:
+      case cr::Operation::Kind::ScalarAdd: // never selected: envelope checked before derivation
       case cr::Operation::Kind::Observe:
         break;
       }
@@ -152,10 +163,14 @@ void countUses(const std::vector<cr::Operation> &body, UseCounts &uses) {
       break;
     case cr::Operation::Kind::Gemm:
     case cr::Operation::Kind::Gemv:
+    case cr::Operation::Kind::Dot:
+    case cr::Operation::Kind::ScalarMul:
+    case cr::Operation::Kind::ScalarAdd:
       ++uses[operation.lhs];
       ++uses[operation.rhs];
       break;
     case cr::Operation::Kind::Publish:
+    case cr::Operation::Kind::PublishScalar:
       ++uses[operation.lhs];
       break;
     case cr::Operation::Kind::Observe:
