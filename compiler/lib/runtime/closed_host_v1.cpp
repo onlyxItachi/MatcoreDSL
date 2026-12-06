@@ -116,7 +116,7 @@ namespace {
 #if defined(MDSLC_CLOSED_HOST_GENERATED_STRICT) || \
     defined(MDSLC_CLOSED_HOST_GENERATED_REASSOCIATE) || \
     defined(MDSLC_CLOSED_HOST_GENERATED_STRICT_ISA) || \
-    defined(MDSLC_CLOSED_HOST_SOURCE_GEMV) || \
+    defined(MDSLC_CLOSED_HOST_SOURCE_GEMV) || defined(MDSLC_CLOSED_HOST_SOURCE_SCALAR) || \
     defined(MDSLC_HAS_FUSED_PAIR_CPU_V1)
 // Private pinned MLIR 21 Linux LP64 identity-memref ABI, never an installed type.
 struct GeneratedMemref {
@@ -129,7 +129,7 @@ struct GeneratedMemref {
 static_assert(sizeof(GeneratedMemref) == 56 && alignof(GeneratedMemref) == 8);
 static_assert(offsetof(GeneratedMemref, sizes) == 24 &&
               offsetof(GeneratedMemref, strides) == 40);
-#if defined(MDSLC_CLOSED_HOST_SOURCE_GEMV)
+#if defined(MDSLC_CLOSED_HOST_SOURCE_GEMV) || defined(MDSLC_CLOSED_HOST_SOURCE_SCALAR)
 struct GeneratedVectorMemref {
   float *allocated;
   float *aligned;
@@ -140,10 +140,17 @@ struct GeneratedVectorMemref {
 static_assert(sizeof(GeneratedVectorMemref) == 40 && alignof(GeneratedVectorMemref) == 8 &&
               offsetof(GeneratedVectorMemref, sizes) == 24 &&
               offsetof(GeneratedVectorMemref, strides) == 32);
+#if defined(MDSLC_CLOSED_HOST_SOURCE_SCALAR)
+extern "C" float _mlir_ciface___matcore_strict_dot_f32_v1(GeneratedVectorMemref *, GeneratedVectorMemref *);
+extern "C" float __matcore_strict_scalar_mul_f32_v1(float, float);
+extern "C" float __matcore_strict_scalar_add_f32_v1(float, float);
+#endif
+#if defined(MDSLC_CLOSED_HOST_SOURCE_GEMV)
 extern "C" void _mlir_ciface___matcore_strict_gemv_normal_f32_v1(
     GeneratedMemref *, GeneratedVectorMemref *, GeneratedVectorMemref *);
 extern "C" void _mlir_ciface___matcore_strict_gemv_transpose_f32_v1(
     GeneratedMemref *, GeneratedVectorMemref *, GeneratedVectorMemref *);
+#endif
 GeneratedVectorMemref vectorDescriptor(RankedValueStorageV1 &s) noexcept {
   auto *data = s.elements.data();
   return {data, data, 0, {static_cast<std::int64_t>(s.rows)}, {1}};
@@ -170,7 +177,7 @@ extern "C" void _mlir_ciface___matcore_strict_gemm_f32_avx512f_v1(
 extern "C" void _mlir_ciface___matcore_reassociate_gemm_f32_avx2_v1(
     GeneratedMemref *, GeneratedMemref *, GeneratedMemref *);
 #endif
-GeneratedMemref descriptor(const RankedValueStorageV1 &value) noexcept {
+[[maybe_unused]] GeneratedMemref descriptor(const RankedValueStorageV1 &value) noexcept {
   auto *data = const_cast<float *>(value.elements.data());
   return {data, data, 0,
           {static_cast<std::int64_t>(value.rows),
@@ -894,6 +901,70 @@ Status SessionAbiV2::gemv(Frontier frontier, const Value &matrix, const Value &v
   return succeed(frontier);
 #endif
 }
+// Compile-time specialization keeps each checked method connected to exactly
+// its strong symbol. There is no submitted function, run-time opcode or heap
+// scalar handle. The only external write is the last, after full FP restore.
+template<Implementation P>
+Status SessionAbiV2::checkedScalar(Frontier f, Numeric numeric, float &out,
+    float a, float b, const Value *x, const Value *w) noexcept {
+  static_assert(P == Implementation::generated_strict_dot || P == Implementation::generated_strict_scalar_mul ||
+                P == Implementation::generated_strict_scalar_add);
+  if (!begin(f)) return status_;
+  ActiveCall active(*this);
+  candidate_report_ = {f, options_.candidate, Implementation::none, numeric};
+  auto reject = [&](Code c) { candidate_report_.code = c; return fail(c, f); };
+  if constexpr (P == Implementation::generated_strict_dot) {
+    if (!x->valid() || !w->valid()) return reject(Code::invalid_value);
+    if (x->rank() != 1 || w->rank() != 1 || x->extent(0) != w->extent(0)) return reject(Code::shape_mismatch);
+  }
+  if (numeric != Numeric::strict_f32 && numeric != Numeric::reassociate_f32) return reject(Code::invalid_value);
+  if (options_.candidate != Candidate::generated_strict || numeric != Numeric::strict_f32)
+    return reject(Code::candidate_incompatible);
+#if defined(MDSLC_CLOSED_HOST_TESTING)
+  if (test_candidate_) return reject(Code::candidate_incompatible);
+#endif
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_SCALAR)
+  (void)a; (void)b; (void)out;
+  return reject(Code::candidate_unavailable);
+#else
+  ScopedFp fp;
+  if (!fp.valid()) return reject(Code::unsupported_fp_environment);
+  float value;
+  candidate_report_.actual = P;
+  if constexpr (P == Implementation::generated_strict_dot) {
+    if (x->extent(0) == 0) {
+      candidate_report_.actual = Implementation::zero_reduction;
+      value = 0.0F;
+    } else {
+      auto lhs = vectorDescriptor(*x->storage_), rhs = vectorDescriptor(*w->storage_);
+      candidate_report_.invocation_attempted = true;
+      value = _mlir_ciface___matcore_strict_dot_f32_v1(&lhs, &rhs);
+    }
+  } else {
+    candidate_report_.invocation_attempted = true;
+    if constexpr (P == Implementation::generated_strict_scalar_mul)
+      value = __matcore_strict_scalar_mul_f32_v1(a, b);
+    else value = __matcore_strict_scalar_add_f32_v1(a, b);
+  }
+  if (candidate_report_.invocation_attempted) candidate_report_.actual_threads = 1;
+  const bool unchanged = fp.controlsUnchanged();
+  fp.restore();
+  if (!status_) { candidate_report_.code = status_.code; return status_; }
+  if (!unchanged) return reject(Code::candidate_failure);
+  out = value;
+  candidate_report_.value_issued = true;
+  return succeed(f);
+#endif
+}
+Status SessionAbiV2::dot(Frontier f, const Value &x, const Value &w, Numeric n, float &out) noexcept {
+  return checkedScalar<Implementation::generated_strict_dot>(f,n,out,0,0,&x,&w);
+}
+Status SessionAbiV2::scalarMul(Frontier f, float a, float b, Numeric n, float &out) noexcept {
+  return checkedScalar<Implementation::generated_strict_scalar_mul>(f,n,out,a,b,nullptr,nullptr);
+}
+Status SessionAbiV2::scalarAdd(Frontier f, float a, float b, Numeric n, float &out) noexcept {
+  return checkedScalar<Implementation::generated_strict_scalar_add>(f,n,out,a,b,nullptr,nullptr);
+}
 Status SessionAbiV2::gemmStrictFusedPair(
     Frontier f1, Frontier f2, const Value &a, const Value &b, const Value &d,
     Numeric first, Numeric second, Value &result) noexcept {
@@ -1104,6 +1175,20 @@ Status SessionAbiV2::publishRanked(Frontier frontier, const Value &value,
   status_.completed_effect_frontier = frontier;
   return succeed(frontier);
 }
+Status SessionAbiV2::publishScalar(Frontier f, float value, RankedResourceView destination) noexcept {
+  if (!begin(f)) return status_;
+  ActiveCall active(*this);
+  std::size_t count = 0;
+  const auto code = validate(destination, true, count);
+  if (code != Code::ok) return fail(code, f);
+  if (destination.rank != 0) return fail(Code::shape_mismatch, f);
+  // A validated rank-zero external tensor holds exactly one f32. Copy its
+  // representation; this is publication, not a floating-point operation.
+  std::memcpy(destination.data, &value, sizeof(float));
+  ++status_.publications;
+  status_.completed_effect_frontier = f;
+  return succeed(f);
+}
 Status SessionAbiV2::observe(Frontier frontier, ResourceView view) noexcept {
   if (!begin(frontier)) return status_;
   ActiveCall active(*this);
@@ -1233,6 +1318,9 @@ const char *implementationName(Implementation implementation) noexcept {
     return "closed.generated.strict_fused_pair_f32.rocdl.gfx1150.staged.mlir21.row_panel4.v1";
   case Implementation::generated_strict_gemv_normal: return "closed.generated.strict_gemv_f32.normal.mlir21.v1";
   case Implementation::generated_strict_gemv_transpose: return "closed.generated.strict_gemv_f32.transpose.mlir21.v1";
+  case Implementation::generated_strict_dot: return "closed.generated.strict_dot_f32.mlir21.v1";
+  case Implementation::generated_strict_scalar_mul: return "closed.generated.strict_scalar_mul_f32.mlir21.v1";
+  case Implementation::generated_strict_scalar_add: return "closed.generated.strict_scalar_add_f32.mlir21.v1";
   case Implementation::existing_reference: return "cpu.reference.f32.v1";
   case Implementation::authenticated_openblas: return "cpu.external.openblas.f32.v1";
   case Implementation::empty_output: return "closed.semantic.empty_output.v1";

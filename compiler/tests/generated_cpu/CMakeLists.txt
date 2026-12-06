@@ -32,6 +32,10 @@ add_test(NAME generated_cpu.target_cli_contract COMMAND "${CMAKE_COMMAND}"
   "-DISSUER=$<TARGET_FILE:matcore-cpu-gemm-candidate>"
   -P "${CMAKE_CURRENT_SOURCE_DIR}/cpu_target_cli_contract.cmake")
 if(MDSLC_CLOSED_CPU_X86)
+add_executable(matcore_cpu_scalar_candidate_test ../mlir/matcore_cpu_scalar_candidate_test.cpp)
+target_link_libraries(matcore_cpu_scalar_candidate_test PRIVATE matcore_cpu_gemm_candidate MLIRLinalgDialect LLVM)
+mdslc_target_match_llvm_rtti(matcore_cpu_scalar_candidate_test)
+add_test(NAME generated_cpu.strict_scalar_candidate COMMAND matcore_cpu_scalar_candidate_test)
 add_executable(matcore_cpu_gemv_candidate_test ../mlir/matcore_cpu_gemv_candidate_test.cpp)
 target_link_libraries(matcore_cpu_gemv_candidate_test PRIVATE matcore_cpu_gemm_candidate MLIRLinalgDialect LLVM)
 mdslc_target_match_llvm_rtti(matcore_cpu_gemv_candidate_test)

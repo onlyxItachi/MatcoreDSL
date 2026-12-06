@@ -42,5 +42,42 @@ int main() {
     late.read_extents[0].kind = kind;
     if (cr::verifyProgram(p, error) || error.empty()) return 4;
   }
+  auto &r = p.regions[0];
+  r.body.resize(2);
+  r.resources.push_back({3, "out", 2, cr::ValueType::tensor(cr::ElementType::F32, 0)});
+  r.scalar_parameters.push_back({7, "alpha", 3});
+  r.shape_parameters.push_back({1, "unused_extent", 4});
+  cr::Operation dot = gemv;
+  dot.kind = cr::Operation::Kind::Dot;
+  dot.lhs = dot.rhs = 2;
+  auto mul = dot;
+  mul.kind = cr::Operation::Kind::ScalarMul;
+  mul.lhs = 3; mul.rhs = 7; mul.result = 4;
+  auto add = mul;
+  add.kind = cr::Operation::Kind::ScalarAdd;
+  add.lhs = 4; add.result = 5;
+  cr::Operation pub;
+  pub.kind = cr::Operation::Kind::PublishScalar;
+  pub.site = r.site; pub.resource = 3; pub.lhs = 5;
+  r.body.insert(r.body.end(), {dot, mul, add, pub});
+  if (!cr::verifyProgram(p, error)) return 5;
+  const auto rejected = [&](auto mutate) {
+    auto bad = p;
+    mutate(bad.regions[0]);
+    return !cr::verifyProgram(bad, error) && !error.empty();
+  };
+  if (!rejected([](auto &r) { r.scalar_parameters[0].id = r.body[0].result; }) ||
+      !rejected([](auto &r) { r.resources[0].parameter_index = 5; }) ||
+      !rejected([](auto &r) { r.shape_parameters[0].parameter_index = 5; }) ||
+      !rejected([](auto &r) { r.scalar_parameters[0].parameter_index = 5; }) ||
+      !rejected([](auto &r) { r.scalar_parameters[0].parameter_index = r.resources[0].parameter_index; }) ||
+      !rejected([](auto &r) { r.scalar_parameters[0].type = r.resources.back().type; }) ||
+      !rejected([](auto &r) { r.body[2].lhs = 7; }) || !rejected([](auto &r) { r.body[3].lhs = 2; }) ||
+      !rejected([](auto &r) { r.body[4].numerical_profile = cr::NumericalProfile::ReassociateF32; }) ||
+      !rejected([](auto &r) { r.body[5].kind = cr::Operation::Kind::Publish; }) ||
+      !rejected([](auto &r) { r.body[5].resource = 2; }) ||
+      !rejected([](auto &r) { r.body[0].read_extents[0] = {cr::Dimension::Kind::ValueAxis, 0, 7, 0}; }) ||
+      !rejected([](auto &r) { r.body[0].resource = 3; r.body[0].read_extents.clear(); }))
+    return 6;
   return 0;
 }

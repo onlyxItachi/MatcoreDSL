@@ -56,7 +56,7 @@ struct Dimension {
 enum class NumericalProfile { StrictF32, ReassociateF32 };
 enum class Comparison { Less, LessEqual, Equal, NotEqual, Greater, GreaterEqual };
 struct Operation {
-  enum class Kind { Read, Gemm, Publish, Observe, ShapeIf, Gemv };
+  enum class Kind { Read, Gemm, Publish, Observe, ShapeIf, Gemv, Dot, ScalarMul, ScalarAdd, PublishScalar };
   Kind kind = Kind::Read;
   SourceSite site;
   // A helper's own source site remains `site`; its admitted call sites are
@@ -86,12 +86,19 @@ struct ShapeParameter {
   std::string name;
   std::uint64_t parameter_index = 0;
 };
+struct ScalarParameter {
+  Id id = 0; // An SSA value ID, in the same namespace as Operation::result.
+  std::string name;
+  std::uint64_t parameter_index = 0;
+  ValueType type = ValueType::scalar(ElementType::F32);
+};
 struct Region {
   std::string name;
   SourceSite site;
   std::vector<Resource> resources;
   std::vector<ShapeParameter> shape_parameters;
   std::vector<Operation> body;
+  std::vector<ScalarParameter> scalar_parameters;
 };
 struct Program {
   std::string source_identity;
