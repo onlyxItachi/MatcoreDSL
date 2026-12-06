@@ -155,6 +155,16 @@ if(TARGET mdslc-region)
         --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
     set_tests_properties(driver.typed_math_vector_installed_relocated PROPERTIES RUN_SERIAL TRUE TIMEOUT 240
       ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+    add_test(NAME driver.typed_math_rank3
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/rank3.py"
+        --driver "$<TARGET_FILE:mdslc-region>")
+    set_tests_properties(driver.typed_math_rank3 PROPERTIES TIMEOUT 600
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+    add_test(NAME driver.typed_math_rank3_installed_relocated
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/rank3.py"
+        --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
+    set_tests_properties(driver.typed_math_rank3_installed_relocated PROPERTIES RUN_SERIAL TRUE TIMEOUT 240
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
     add_test(NAME driver.typed_math_scalar
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/scalar.py"
         --driver "$<TARGET_FILE:mdslc-region>")
