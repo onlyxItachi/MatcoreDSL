@@ -101,7 +101,7 @@ public:
                       "preprocessing altered the compiler-owned declaration buffer");
     discover(anchor_->getTranslationUnitDecl());
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
-        ops_.size() != (policy_.experimental ? 22 : 6) ||
+        ops_.size() != (policy_.experimental ? 28 : 6) ||
         (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ || !orientation_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
     if (entries_.size() != 1 || selected_declarations_.size() != 1)
