@@ -62,13 +62,26 @@ llvm::SmallVector<VectorPrimitive> vectorPrimitives(bool rank3) {
   if (rank3) for (auto kind : cpu::kStrictRank3PrimitivesV1) result.push_back(kind);
   return result;
 }
-VectorPrimitive vectorPrimitive(const cr::Operation &op, const cr::RegionValueTypes &types) {
+std::optional<VectorPrimitive> vectorPrimitive(const cr::Operation &op, const cr::RegionValueTypes &types) {
   // These facts come from the shared neutral verifier, not C++ spelling or
   // an independently reconstructed type model. They are not dominance proofs.
-  if (types.at(op.lhs).shape.extents.size()==3)
-    return op.kind == Kind::Sum ? VectorPrimitive::SumRank3 : VectorPrimitive::AddRank3;
-  if (op.kind == Kind::Sum) return VectorPrimitive::Sum;
-  const bool scalar = types.at(op.rhs).kind == cr::ValueKind::Scalar;
+  const auto &lhs = types.at(op.lhs);
+  const auto rank = lhs.shape.extents.size();
+  if (lhs.kind!=cr::ValueKind::Tensor || lhs.element!=cr::ElementType::F32 || (rank!=1 && rank!=3))
+    return std::nullopt;
+  if (op.kind == Kind::Sum)
+    return rank==3 ? VectorPrimitive::SumRank3 : VectorPrimitive::Sum;
+  if (op.kind!=Kind::ElementwiseBinary) return std::nullopt;
+  const auto &rhs = types.at(op.rhs);
+  const bool scalar = rhs==cr::ValueType::scalar(cr::ElementType::F32);
+  if (!scalar && (rhs.kind!=cr::ValueKind::Tensor || rhs.element!=cr::ElementType::F32 ||
+      rhs.shape.extents.size()!=rank)) return std::nullopt;
+  if (rank==3) {
+    if (!scalar && op.elementwise==cr::ElementwiseKind::Add) return VectorPrimitive::AddRank3;
+    return std::nullopt;
+  }
+  if (op.elementwise!=cr::ElementwiseKind::Add && op.elementwise!=cr::ElementwiseKind::Mul)
+    return std::nullopt;
   return op.elementwise == cr::ElementwiseKind::Add ?
       (scalar ? VectorPrimitive::AddVS : VectorPrimitive::AddVV) :
       (scalar ? VectorPrimitive::MulVS : VectorPrimitive::MulVV);
@@ -290,6 +303,11 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
         (mathematics(op.kind) && op.numerical_profile != cr::NumericalProfile::StrictF32)) {
       error = "MLIR-native v1 admits only straight-line strict-f32 mathematical regions"; return false;
     }
+    // Neutral semantic validity does not grant a pipeline implementation.
+    // A future operation/rank admitted elsewhere must not select an old leaf.
+    if (vectorOperation(op.kind) && !vectorPrimitive(op,out.types)) {
+      error = "MLIR-native tensor arithmetic has no qualified typed realization"; return false;
+    }
     products += mathematics(op.kind);
     out.vector_math |= vectorOperation(op.kind);
     out.scalar |= scalarOperation(op.kind) || op.kind == Kind::PublishScalar;
@@ -473,7 +491,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     }
     case Kind::ElementwiseBinary:
     case Kind::Sum: {
-      const auto kind = vectorPrimitive(op, out.types);
+      const auto kind = *vectorPrimitive(op, out.types);
       auto fn = out.module->lookupSymbol<mlir::func::FuncOp>(cpu::strictVectorSymbolV1(kind));
       auto body = mlir::func::ConstantOp::create(b, loc, fn.getFunctionType(), fn.getName());
       llvm::SmallVector<Value> operands{body, session, at, values.at(op.lhs)};
@@ -691,10 +709,11 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
         return reject("GEMV mathematical operands/orientation/outline");
     } else if (vectorOperation(op.kind)) {
       const auto kind = vectorPrimitive(op, types);
+      if (!kind) return reject("no qualified typed tensor realization");
       const bool sum = op.kind == Kind::Sum;
       auto ref = operation.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
-      if (operation.getCallee() != vectorChecked(kind) || args.size() != (sum ? 2u : 3u) ||
-          !ref || !ref->hasOneUse() || ref.getValue() != cpu::strictVectorSymbolV1(kind) ||
+      if (operation.getCallee() != vectorChecked(*kind) || args.size() != (sum ? 2u : 3u) ||
+          !ref || !ref->hasOneUse() || ref.getValue() != cpu::strictVectorSymbolV1(*kind) ||
           args[0] != issued.at(op.lhs) || (!sum && args[1] != issued.at(op.rhs)))
         return reject("vector mathematical operands, scalar projection or outline");
     } else if (returnsScalar) {
