@@ -52,9 +52,11 @@ bool SourcePatternCompilationBinding::matches(
     error = "source-issued private candidate does not match the selected compiler pipeline";
     return false;
   }
-  if (native_ && (policy != ClosedCpuPolicy::GeneratedStrict ||
-      !native_->matches(evidence, optimization, inputs.address_undefined_sanitizers, error))) {
-    if (error.empty()) error = "MLIR-native v1 requires forced generated-strict";
+  if (native_ && !native_->matches(evidence, optimization, inputs.address_undefined_sanitizers, error, policy)) {
+    return false;
+  }
+  if (native_ && policy == ClosedCpuPolicy::GeneratedStrictAvx2 && inputs.optimize_native_shims) {
+    error = "MLIR-native forced AVX2 requires baseline shims";
     return false;
   }
   auto expected = frontend::detail::ClosedRegionCompilationAccess::host(evidence_);

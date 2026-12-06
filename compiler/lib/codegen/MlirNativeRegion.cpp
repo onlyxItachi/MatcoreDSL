@@ -572,12 +572,20 @@ MlirNativeRegion::MlirNativeRegion(frontend::AuthenticatedClosedRegionEvidence e
 std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
     const frontend::AuthenticatedClosedRegionEvidence &evidence, ClosedHostOptimization optimization,
     bool sanitized, std::string &error, cpu::StrictGemmScheduleV1 schedule,
-    gemm_pattern::OutputTilePatternV1 tiles) {
+    gemm_pattern::OutputTilePatternV1 tiles, ClosedCpuPolicy policy) {
   error.clear();
 #if !defined(__linux__) || !defined(__x86_64__)
   error = "MLIR-native v1 requires native Linux x64"; return {};
 #endif
-  if (schedule != cpu::StrictGemmScheduleV1::ScalarMNK &&
+  const bool avx2 = policy == ClosedCpuPolicy::GeneratedStrictAvx2;
+  if (avx2 && (schedule != cpu::StrictGemmScheduleV1::RowContiguousMKN ||
+      tiles.tile_m || tiles.tile_n || optimization != ClosedHostOptimization::None)) {
+    error = "MLIR-native forced AVX2 requires its untiled row-contiguous schedule and optimization none"; return {};
+  }
+  if (!avx2 && policy != ClosedCpuPolicy::GeneratedStrict) {
+    error = "unsupported MLIR-native strict candidate"; return {};
+  }
+  if (!avx2 && schedule != cpu::StrictGemmScheduleV1::ScalarMNK &&
       schedule != cpu::StrictGemmScheduleV1::OutputTiledMKN &&
       schedule != cpu::StrictGemmScheduleV1::OutputTiledPeelNMKN) {
     error = "MLIR-native strict outline requires a supported baseline schedule"; return {};
@@ -594,6 +602,7 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   auto result = std::shared_ptr<MlirNativeRegion>(new MlirNativeRegion(evidence));
   result->optimization_ = optimization;
   result->sanitized_ = sanitized;
+  result->policy_ = policy;
   result->plan_ = plan.plan->identity();
   result->structured_ = cr::printModule(*graph.module);
   result->declarations_ = std::move(graph.declarations);
@@ -635,7 +644,8 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
     error = "MLIR-native strict-fused-pair requires native Linux x64"; return {};
 #endif
   } else {
-    result->leaf_ = cpu::RegionStrictOutlineV1::lower(context, std::move(graph.math), sanitized, schedule, tiles);
+    result->leaf_ = cpu::RegionStrictOutlineV1::lower(context, std::move(graph.math), sanitized, schedule, tiles,
+        avx2 ? cpu::StrictCpuIsaV1::AVX2 : cpu::StrictCpuIsaV1::Baseline);
     if (!result->leaf_) { error = result->leaf_.error; return {}; }
   }
   (*graph.module)->setAttr("llvm.target_triple", b.getStringAttr(cpu::kCpuTargetV1));
@@ -655,6 +665,7 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   // derivation therefore binds the issuer's exact recipe/parameters as well
   // as the moved body; leave the original scalar domain unchanged.
   const auto domain = fused ? "mdsl-native-strict-fused-pair-v1:" + result->fused_leaf_.manifest + ":" :
+      avx2 ? "mdsl-native-generated-strict-avx2-v1:" + result->leaf_.manifest + ":" :
       schedule == cpu::StrictGemmScheduleV1::ScalarMNK ? std::string("mdsl-native-scalar-v1:") :
       "mdsl-native-output-schedule-v1:" + result->leaf_.manifest + ":";
   const auto binding = domain + result->plan_ + ":" + evidence.entryBinding()->signature_sha256
@@ -664,12 +675,12 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
 }
 
 bool MlirNativeRegion::matches(const frontend::AuthenticatedClosedRegionEvidence &e,
-    ClosedHostOptimization optimization, bool sanitized, std::string &error) const {
+    ClosedHostOptimization optimization, bool sanitized, std::string &error, ClosedCpuPolicy policy) const {
   error.clear();
   auto plan = deriveClosedHostPlan(e, optimization);
   if (!plan) { error = plan.error; return false; }
   if (&evidence_.program() != &e.program() || plan_ != plan.plan->identity() ||
-      optimization_ != optimization || sanitized_ != sanitized) {
+      optimization_ != optimization || sanitized_ != sanitized || policy_ != policy) {
     error = "MLIR-native issuance differs from authenticated source/plan/controls"; return false;
   }
   return true;
