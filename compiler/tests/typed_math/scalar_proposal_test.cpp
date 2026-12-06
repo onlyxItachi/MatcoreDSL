@@ -59,6 +59,30 @@ void run(const std::filesystem::path &source, const std::string &mode) {
             "orphan opaque-pointer getters did not fail at the source frontier: "+error);
     return;
   }
+  if (mode=="--matrix") {
+    for (unsigned which : {0u,1u,2u}) {
+      mlir::OwningOpRef<mlir::ModuleOp> clone=graph->clone();
+      auto control=clone->lookupSymbol<mlir::func::FuncOp>("__mdsl_native_control_v1");
+      mlir::func::CallOp bias,square,sum;
+      control.walk([&](mlir::func::CallOp c) {
+        if (c.getCallee()=="__mdsl_native_checked_matrix_add_vs_v1") bias=c;
+        if (c.getCallee()=="__mdsl_native_checked_matrix_mul_vv_v1") square=c;
+        if (c.getCallee()=="__mdsl_native_checked_matrix_sum_v1") sum=c;
+      });
+      require(bias && square && sum && square.getOperand(3)==square.getOperand(4),
+              "absent matrix bias/square/sum source flow");
+      // All three pointer substitutions are well typed in LLVM/MLIR. None
+      // has the value, ordering, or scalar result ownership of this source.
+      if (which==0) square->setOperand(4,bias.getOperand(3)); // unbiased GEMM product
+      if (which==1) sum->setOperand(3,square.getOperand(3)); // biased but unsquared
+      if (which==2) sum->setOperand(4,bias.getOperand(5)); // pointer to a Value, not float
+      require(mlir::succeeded(mlir::verify(*clone)),"matrix proposal probe must remain valid MLIR");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*clone),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:"),
+              "matrix substitution did not fail at exact source frontier: "+error);
+    }
+    return;
+  }
   if (mode=="--rank3") {
     auto challenge = [&](const char *label,auto mutation) {
       mlir::OwningOpRef<mlir::ModuleOp> clone=graph->clone();
@@ -185,7 +209,8 @@ void run(const std::filesystem::path &source, const std::string &mode) {
 }
 int main(int argc, char **argv) {
   try {
-    if (argc!=2 && !(argc==3 && (std::string(argv[2])=="--vector" || std::string(argv[2])=="--rank3"))) return 2;
+    if (argc!=2 && !(argc==3 && (std::string(argv[2])=="--vector" || std::string(argv[2])=="--rank3" ||
+                                 std::string(argv[2])=="--matrix"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
     if (argc==3 && std::string(argv[2])=="--rank3")
