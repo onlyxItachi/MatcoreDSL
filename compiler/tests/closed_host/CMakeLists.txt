@@ -36,6 +36,20 @@ mdslc_closed_host_test(matcore_closed_host_forwarded_independent_tests
 mdslc_closed_host_test(matcore_ranked_resource_tests ranked_gemv_adapter_test.cpp
   matcore_closed_host_test_v1 runtime.closed_host.ranked_resources_v1)
 if(MDSLC_CLOSED_CPU_X86)
+  mdslc_closed_host_test(matcore_scalar_unavailable_tests scalar_expression_adapter_test.cpp
+    matcore_closed_host_test_v1 runtime.closed_host.scalar_unavailable_v1)
+  add_executable(matcore_scalar_expression_adapter_tests scalar_expression_adapter_test.cpp
+    ../../lib/runtime/closed_host_v1.cpp ../../lib/platform/closed_fp_environment_v1.cpp)
+  target_compile_features(matcore_scalar_expression_adapter_tests PRIVATE cxx_std_20)
+  target_compile_definitions(matcore_scalar_expression_adapter_tests PRIVATE
+    MDSLC_CLOSED_HOST_TESTING MDSLC_CLOSED_HOST_SOURCE_SCALAR MDSLC_TEST_SCALAR_SLOTS)
+  target_include_directories(matcore_scalar_expression_adapter_tests PRIVATE ../../lib/runtime ../../include)
+  target_compile_options(matcore_scalar_expression_adapter_tests PRIVATE
+    -frounding-math -ftrapping-math -ffp-contract=off)
+  target_link_libraries(matcore_scalar_expression_adapter_tests PRIVATE m)
+  mdslc_target_enable_warnings(matcore_scalar_expression_adapter_tests WERROR)
+  add_test(NAME runtime.closed_host.scalar_strong_slot_test_doubles_v1
+    COMMAND matcore_scalar_expression_adapter_tests)
   # Test doubles supply both strong GEMV leaf symbols directly. Not a
   # source/compiler/target qualification and never an installed component.
   add_executable(matcore_ranked_gemv_adapter_tests ranked_gemv_adapter_test.cpp

@@ -69,6 +69,7 @@ endif()
 set(MDSLC_CLOSED_CPU_X86 "${MDSLC_CLOSED_CPU_X86}" PARENT_SCOPE)
 add_library(matcore_cpu_gemm_candidate STATIC ../mlir/MatcoreCpuGemmCandidate.cpp
   ../mlir/MatcoreCpuGemvCandidate.cpp
+  ../mlir/MatcoreCpuScalarCandidate.cpp
   ../mlir/MatcoreGemmOutputPattern.cpp
   ../mlir/MatcoreCpuReassociateGemmCandidate.cpp)
 target_include_directories(matcore_cpu_gemm_candidate PUBLIC ../mlir)
