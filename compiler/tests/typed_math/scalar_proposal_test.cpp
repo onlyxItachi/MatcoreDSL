@@ -20,7 +20,7 @@ namespace fe = matcore::mdslc::frontend;
 namespace cpu = matcore::mdslc::cpu_candidate;
 namespace {
 void require(bool ok, const std::string &why) { if (!ok) throw std::runtime_error(why); }
-void run(const std::filesystem::path &source, bool vector) {
+void run(const std::filesystem::path &source, const std::string &mode) {
   const auto sdk = dr::Installation::pinnedBuildTreeForTesting();
   auto input = fe::admitExperimentalRegionHost(sdk.options(source, {}), source.parent_path().string(),
       {sdk.public_header.path.string(), sdk.storage_header.path.string()}, "pipeline");
@@ -37,7 +37,37 @@ void run(const std::filesystem::path &source, bool vector) {
   context.getOrLoadDialect<mlir::LLVM::LLVMDialect>();
   auto graph = mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(),&context);
   require(bool(graph),"could not parse actual scalar region");
-  if (vector) {
+  if (mode=="--rank3") {
+    auto challenge = [&](const char *label,auto mutation) {
+      mlir::OwningOpRef<mlir::ModuleOp> clone=graph->clone();
+      auto control=clone->lookupSymbol<mlir::func::FuncOp>("__mdsl_native_control_v1");
+      require(bool(control),"missing native control");
+      llvm::SmallVector<mlir::func::CallOp> axes;
+      mlir::func::CallOp add,sum;
+      control.walk([&](mlir::func::CallOp c) {
+        if (c.getCallee()=="__mdsl_native_extent_v1") axes.push_back(c);
+        if (c.getCallee()=="__mdsl_native_checked_rank3_add_v1") add=c;
+        if (c.getCallee()=="__mdsl_native_checked_rank3_sum_v1") sum=c;
+      });
+      require(axes.size()==3 && add && sum,"missing checked rank-three source sites");
+      mutation(axes,add,sum);
+      require(mlir::succeeded(mlir::verify(*clone)),std::string(label)+": invalid MLIR mutation");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*clone),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:"),
+              std::string(label)+": wrong refusal gate: "+error);
+    };
+    challenge("confuse axes with equal runtime extents",[](auto &axes,auto,auto) {
+      axes[2]->setOperand(1,axes[1].getOperand(1));
+    });
+    challenge("use pre-publication snapshot instead of late tensor",[](auto &,auto add,auto sum) {
+      sum->setOperand(3,add.getOperand(3));
+    });
+    challenge("reuse output slot instead of private scalar storage",[](auto &,auto add,auto sum) {
+      sum->setOperand(4,add.getOperand(5));
+    });
+    return;
+  }
+  if (mode=="--vector") {
     auto challenge = [&](const char *label, bool frontier, auto mutation) {
       mlir::OwningOpRef<mlir::ModuleOp> clone = graph->clone();
       llvm::SmallVector<mlir::func::CallOp> sites;
@@ -133,8 +163,8 @@ void run(const std::filesystem::path &source, bool vector) {
 }
 int main(int argc, char **argv) {
   try {
-    if (argc!=2 && !(argc==3 && std::string(argv[2])=="--vector")) return 2;
-    run(std::filesystem::absolute(argv[1]),argc==3);
+    if (argc!=2 && !(argc==3 && (std::string(argv[2])=="--vector" || std::string(argv[2])=="--rank3"))) return 2;
+    run(std::filesystem::absolute(argv[1]),argc==3 ? argv[2] : "");
     return 0;
   } catch (const std::exception &e) { std::cerr << e.what() << '\n'; return 1; }
 }
