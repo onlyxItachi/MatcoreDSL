@@ -67,14 +67,16 @@ set(region_avx2_inputs)
 set(region_math_kit_build "")
 set(region_math_kit_filename "")
 set(region_math_kit_dependency)
-set(region_scalar_kit_build "")
-set(region_scalar_kit_filename "")
-set(region_scalar_kit_dependency)
-if(TARGET matcore_closed_candidates_source_scalar_v1)
-  set(region_scalar_kit_build "$<TARGET_FILE:matcore_closed_candidates_source_scalar_v1>")
-  set(region_scalar_kit_filename "$<TARGET_FILE_NAME:matcore_closed_candidates_source_scalar_v1>")
-  set(region_scalar_kit_dependency matcore_closed_candidates_source_scalar_v1)
-endif()
+foreach(kit IN ITEMS scalar vector)
+  set(region_${kit}_kit_build "")
+  set(region_${kit}_kit_filename "")
+  set(region_${kit}_kit_dependency)
+  if(TARGET matcore_closed_candidates_source_${kit}_v1)
+    set(region_${kit}_kit_build "$<TARGET_FILE:matcore_closed_candidates_source_${kit}_v1>")
+    set(region_${kit}_kit_filename "$<TARGET_FILE_NAME:matcore_closed_candidates_source_${kit}_v1>")
+    set(region_${kit}_kit_dependency matcore_closed_candidates_source_${kit}_v1)
+  endif()
+endforeach()
 if(TARGET matcore_closed_candidates_source_math_v1)
   set(region_math_kit_build "$<TARGET_FILE:matcore_closed_candidates_source_math_v1>")
   set(region_math_kit_filename "$<TARGET_FILE_NAME:matcore_closed_candidates_source_math_v1>")
@@ -105,6 +107,7 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/region_driver_identity.h"
     "-DAVX2_KIT=${region_avx2_kit_build}"
     "-DMATH_KIT=${region_math_kit_build}"
     "-DSCALAR_KIT=${region_scalar_kit_build}"
+    "-DVECTOR_KIT=${region_vector_kit_build}"
     "-DAVX2_IR=${region_avx2_ir}" "-DAVX2_OBJECT=${region_avx2_object}"
     "-DEXPORTS=${region_compiler_dir}/lib/regions/private_runtime_v2.exports"
     "-DRUNTIME=$<TARGET_FILE:matcore_runtime>"
@@ -120,6 +123,7 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/region_driver_identity.h"
     ${region_pair_kit_dependency}
     ${region_math_kit_dependency}
     ${region_scalar_kit_dependency}
+    ${region_vector_kit_dependency}
     ${region_avx2_inputs}
     ${region_provider_path}
     ${MDSLC_CUDA_DRIVER_IDENTITY} ${MDSLC_HIP_RUNTIME_IDENTITY}

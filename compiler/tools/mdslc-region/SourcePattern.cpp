@@ -135,13 +135,15 @@ Exports exportSet(const ElfObject &elf) {
 }
 
 bool isSourceMath(SourcePatternRealizationV1 realization) {
-  return realization == SourcePatternRealizationV1::RankedMath || realization == SourcePatternRealizationV1::ScalarMath;
+  return realization == SourcePatternRealizationV1::RankedMath || realization == SourcePatternRealizationV1::ScalarMath ||
+         realization == SourcePatternRealizationV1::VectorMath;
 }
-bool containsScalar(const std::vector<closed_region::Operation> &ops) {
+bool containsMath(const std::vector<closed_region::Operation> &ops,bool vector) {
   using K = closed_region::Operation::Kind;
-  return llvm::any_of(ops, [](const auto &op) {
-    return op.kind == K::Dot || op.kind == K::ScalarMul || op.kind == K::ScalarAdd || op.kind == K::PublishScalar ||
-           containsScalar(op.then_body) || containsScalar(op.else_body);
+  return llvm::any_of(ops, [vector](const auto &op) {
+    return (vector ? op.kind == K::ElementwiseBinary || op.kind == K::Sum :
+            op.kind == K::Dot || op.kind == K::ScalarMul || op.kind == K::ScalarAdd || op.kind == K::PublishScalar) ||
+           containsMath(op.then_body,vector) || containsMath(op.else_body,vector);
   });
 }
 std::set<std::string> leafSymbols(SourcePatternRealizationV1 realization) {
@@ -152,12 +154,18 @@ std::set<std::string> leafSymbols(SourcePatternRealizationV1 realization) {
       std::string name = candidate::strictGemvSymbolV1(orientation);
       result.insert(name); result.insert("_mlir_ciface_" + name);
     }
-    if (realization == SourcePatternRealizationV1::ScalarMath) {
+    if (realization != SourcePatternRealizationV1::RankedMath) {
       using P = candidate::StrictScalarPrimitiveV1;
       for (auto p : {P::Dot,P::Mul,P::Add}) {
         std::string name = candidate::strictScalarSymbolV1(p);
         result.insert(name);
         if (p==P::Dot) result.insert("_mlir_ciface_"+name);
+      }
+    }
+    if (realization == SourcePatternRealizationV1::VectorMath) {
+      for (auto v : candidate::kStrictVectorPrimitivesV1) {
+        std::string name=candidate::strictVectorSymbolV1(v);
+        result.insert(name); result.insert("_mlir_ciface_"+name);
       }
     }
     return result;
@@ -177,7 +185,8 @@ std::set<std::string> leafSymbols(SourcePatternRealizationV1 realization) {
 void verifyKit(const Artifact &kit, SourcePatternRealizationV1 realization) {
   const auto leaves = leafSymbols(realization);
   const bool math = isSourceMath(realization);
-  const bool scalar = realization == SourcePatternRealizationV1::ScalarMath;
+  const bool vector = realization == SourcePatternRealizationV1::VectorMath;
+  const bool scalar = vector || realization == SourcePatternRealizationV1::ScalarMath;
   std::set<std::string> expectedImports, ownedImports;
   for (const auto &name : leaves)
     if (name.starts_with("_mlir_ciface_")) expectedImports.insert(name);
@@ -234,7 +243,7 @@ void verifyKit(const Artifact &kit, SourcePatternRealizationV1 realization) {
   if (error) reject("cannot traverse relink archive: " + llvm::toString(std::move(error)));
   if (members < 2 || owner != 1 || missing_leaf == 0)
     reject("relink kit lacks its exact adapter owner and missing-leaf closure");
-  if (math && (expectedImports.size() != (scalar ? 6u : 3u) || ownedImports != expectedImports))
+  if (math && (expectedImports.size() != (vector ? 11u : scalar ? 6u : 3u) || ownedImports != expectedImports))
     reject("source mathematics kit lacks the exact strong imports of its private adapter");
 }
 
@@ -375,10 +384,17 @@ const char *sourcePatternOption(SourcePatternRealizationV1 realization) {
   case SourcePatternRealizationV1::StrictAvx2: return "--pipeline mlir-native --candidate generated-strict-avx2";
   case SourcePatternRealizationV1::RankedMath: return "source-derived ranked mathematics";
   case SourcePatternRealizationV1::ScalarMath: return "source-derived scalar mathematics";
+  case SourcePatternRealizationV1::VectorMath: return "source-derived vector mathematics";
   }
   reject("unknown source-pattern realization");
 }
 Artifact captureKit(const Installation &install, SourcePatternRealizationV1 realization) {
+  if (realization == SourcePatternRealizationV1::VectorMath) {
+    if (!*REGION_VECTOR_KIT_SHA || !*REGION_VECTOR_KIT_FILENAME)
+      reject("vector mathematics relink kit is unavailable in this installation");
+    return Artifact::capture(install.installed.build_tree ? fs::path(REGION_BUILD_VECTOR_KIT) :
+        install.installed.candidates.parent_path() / REGION_VECTOR_KIT_FILENAME, REGION_VECTOR_KIT_SHA);
+  }
   if (realization == SourcePatternRealizationV1::ScalarMath) {
     if (!*REGION_SCALAR_KIT_SHA || !*REGION_SCALAR_KIT_FILENAME)
       reject("scalar mathematics relink kit is unavailable in this installation");
@@ -531,7 +547,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     reject("typed mathematics is derived from source, not a submitted schedule");
   const auto &source = evidence.program().regions.front();
   const auto &body = source.body;
-  const bool scalarMath = !source.scalar_parameters.empty() || containsScalar(body) ||
+  const bool vectorMath = containsMath(body,true);
+  const bool scalarMath = vectorMath || !source.scalar_parameters.empty() || containsMath(body,false) ||
       llvm::any_of(source.resources, [](const auto &r) {
         return r.type.kind == closed_region::ValueKind::Tensor && r.type.shape.extents.empty();
       });
@@ -539,9 +556,11 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
       [](const auto &op) { return op.kind == closed_region::Operation::Kind::Gemv; });
   if (math) {
     if (tiles.realization != SourcePatternRealizationV1::ScalarMNK || tiles.m || tiles.n)
-      reject(scalarMath ? "source scalar math is unavailable with tiled, paired or ISA-specific requests" :
+      reject(vectorMath ? "source vector math is unavailable with tiled, paired or ISA-specific requests" :
+             scalarMath ? "source scalar math is unavailable with tiled, paired or ISA-specific requests" :
                           "source GEMV is unavailable with tiled, paired or ISA-specific requests");
-    tiles.realization = scalarMath ? SourcePatternRealizationV1::ScalarMath : SourcePatternRealizationV1::RankedMath;
+    tiles.realization = vectorMath ? SourcePatternRealizationV1::VectorMath :
+                       scalarMath ? SourcePatternRealizationV1::ScalarMath : SourcePatternRealizationV1::RankedMath;
   }
   validateSourcePatternInvocation(policy, optimization, false, tiles.realization, tiles.pipeline);
   kit_ = captureKit(installation, tiles.realization);
@@ -561,7 +580,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     mlir_native_ = codegen::MlirNativeRegion::issue(evidence, optimization,
         bool(REGION_SANITIZED), error, schedule, {tiles.m, tiles.n}, policy);
     if (!mlir_native_) reject(error);
-    if (mlir_native_->hasRankedMath() != math || mlir_native_->hasScalarMath() != scalarMath)
+    if (mlir_native_->hasRankedMath() != math || mlir_native_->hasScalarMath() != scalarMath ||
+        mlir_native_->hasVectorMath() != vectorMath)
       reject("source math derivation and required strong relink slots disagree");
   }
   auto artifact = native ? mlir_native_->leaf() :
@@ -596,6 +616,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
       appendLeaf("scalar-mul.ll", mlir_native_->scalarLeaf(P::Mul));
       appendLeaf("scalar-add.ll", mlir_native_->scalarLeaf(P::Add));
     }
+    if (vectorMath) for (auto v : candidate::kStrictVectorPrimitivesV1)
+      appendLeaf(candidate::strictVectorStageV1(v),mlir_native_->vectorLeaf(v));
     stages.emplace_back("math.ll", mlir_native_->mathLLVM());
     stages.emplace_back("math.leaves.manifest", mlir_native_->mathManifests());
   }
@@ -634,7 +656,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (hooks.after_object) hooks.after_object(bundle.path());
   unchanged();
 
-  std::string manifest = scalarMath ?
+  std::string manifest = vectorMath ?
+      "schema=matcore-source-mlir-native-vector-math-v1\nsource_authority=authenticated_in_process_source_closure\n" : scalarMath ?
       "schema=matcore-source-mlir-native-scalar-math-v1\nsource_authority=authenticated_in_process_source_closure\n" : math ?
       "schema=matcore-source-mlir-native-ranked-math-v1\nsource_authority=authenticated_in_process_source_closure\n" : avx2 ?
       "schema=matcore-source-mlir-native-strict-avx2-v1\nsource_authority=authenticated_in_process_source_closure\n" : pair ?
@@ -653,7 +676,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     add("region_structured_sha256", digest(mlir_native_->structuredRegion()));
     add("region_control_llvm_sha256", digest(mlir_native_->controlLLVM()));
   }
-  if (math) add("realization", scalarMath ? "source-scalar-strict-f32" : "source-ranked-strict-f32");
+  if (math) add("realization",vectorMath ? "source-vector-strict-f32" : scalarMath ? "source-scalar-strict-f32" : "source-ranked-strict-f32");
   else if (avx2) add("realization", "strict-avx2-row-contiguous-mkn");
   else if (pair) add("realization", "strict-fused-pair-row-panel-4");
   else if (peel_n || (native && !scalar)) add("realization", peel_n ? "output-tiled-peel-n-mkn" : "output-tiled-mkn");
@@ -673,7 +696,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   for (std::size_t index = 0; index < installation.accelerators.size(); ++index)
     add("accelerator_" + std::to_string(index) + "_sha256", installation.accelerators[index].sha);
   if (math) {
-    // The kit's three or six private slots form one link-closed object. Actual source
+    // The selected kit's private slots form one link-closed object. Actual source
     // usage remains bound by the checked graph; an unused companion is not
     // presented as an executed source site or as a callable public kernel.
     add("issuer_manifest_sha256", digest(mlir_native_->mathManifests()));
@@ -691,7 +714,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   }
   add("object_sha256", issued_.back().sha);
   std::string binding;
-  boundField(binding, scalarMath ? "matcore-source-mlir-native-scalar-math-binding-v1" :
+  boundField(binding, vectorMath ? "matcore-source-mlir-native-vector-math-binding-v1" :
+                     scalarMath ? "matcore-source-mlir-native-scalar-math-binding-v1" :
                      math ? "matcore-source-mlir-native-ranked-math-binding-v1" :
                      avx2 ? "matcore-source-mlir-native-strict-avx2-binding-v1" :
                      pair ? "matcore-source-mlir-native-fused-pair-binding-v1" :

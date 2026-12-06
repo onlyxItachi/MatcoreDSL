@@ -17,6 +17,9 @@ public:
   static mlir::OwningOpRef<mlir::ModuleOp> seed(mlir::MLIRContext &, StrictScalarPrimitiveV1);
 };
 enum class StrictVectorPrimitiveV1 { AddVV, AddVS, MulVV, MulVS, Sum };
+inline constexpr StrictVectorPrimitiveV1 kStrictVectorPrimitivesV1[]={
+  StrictVectorPrimitiveV1::AddVV,StrictVectorPrimitiveV1::AddVS,StrictVectorPrimitiveV1::MulVV,
+  StrictVectorPrimitiveV1::MulVS,StrictVectorPrimitiveV1::Sum};
 const char *strictVectorSymbolV1(StrictVectorPrimitiveV1);
 const char *strictVectorStageV1(StrictVectorPrimitiveV1);
 bool verifyStrictVectorStructuredV1(mlir::ModuleOp, StrictVectorPrimitiveV1, std::string &error);
