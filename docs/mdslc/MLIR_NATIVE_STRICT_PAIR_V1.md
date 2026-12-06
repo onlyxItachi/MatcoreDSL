@@ -1,8 +1,12 @@
 # Source-derived MLIR-native strict pair
 
-Status: locally qualified implementation candidate; not merged. Independent
-source and measured-artifact reviews are complete. Exact-head hosted qualification
-remains a gate; this document does not promote the route into canonical main.
+Status: source-derived pair qualified and merged in [PR #145](https://github.com/onlyxItachi/MatcoreDSL/pull/145)
+at `14707859ed98a14cfb0393daeae0d1f7bc5e8d99`; private-output facts subsequently
+qualified in [PR #146](https://github.com/onlyxItachi/MatcoreDSL/pull/146) at
+`2e1e48f1235dea430d863b1ebf283745210bb0d2`.
+The [integration ledger](agent-reports/mlir-native-math-integration-20261206.md)
+records exact heads, hosted checks and merge compositions. Retained local
+checkpoints below describe their original producers, not newer qualification.
 
 This increment connects the already qualified [strict pair law](STRICT_FUSED_PAIR_SOURCE_V1.md)
 and row-panel Transform recipe to the actual executable
@@ -110,6 +114,40 @@ prefix publication/owning observation and final publication/observation in all
 four variants. Do not pool with earlier observable-C forwarding/shim experiments.
 Recipe use, less intermediate storage and passing tests are not latency claims.
 
+## PR #148 qualified: interchange both bufferized contractions
+
+Merged at `b00caf568d1753368729cbc519b77dac17d50399` after all 26 exact-head
+checks succeeded; the tested and actual merged whole trees match. See the
+[integration ledger](agent-reports/mlir-native-math-integration-20261206.md).
+
+[PR #148](https://github.com/onlyxItachi/MatcoreDSL/pull/148) changes the
+private baseline x64 pair recipe, not source eligibility. The native issuer
+still starts from the two actual source-bound contractions. The existing outer
+Transform tiles/fuses the four-row tensor panel; One-Shot Bufferization binds
+the panel to checked workspace. Only then does a **second** upstream Transform
+generalize both `linalg.matmul` operations and interchange their iterators by
+`[0,2,1]`. The stock and source-derived CPU pair use the same inner recipe.
+An independent whole-module comparison checks both resulting `linalg.generic`
+maps, scalar bodies, buffers, fills and producer-before-consumer order.
+
+The issuer manifest names `both_postbuffer_generalize_mkn_v1` and records
+`outer_tensor_transform_sha256`, `pre_inner_bufferized_sha256` and
+`postbuffer_inner_transform_sha256`. The scheduled tensor and final bufferized
+payloads have separate hashes. The Transform sidecar records the two programs
+in order; it is not a single program applied across bufferization or authority
+to import either one.
+
+The producer visits panel row/K/output column; the consumer visits panel
+row/N/output column **after** the producer finishes the panel. This keeps
+each output's increasing K or N, +0 seed, separate f32 multiply/add and
+rounded intermediate. Both source/FP frontiers, full logical C extent, private
+E/panel aligned data facts (22/29 only), failure prefixes and E issuance are
+unchanged. This is not an AVX2-plus-pair mode or a GPU schedule change.
+The combined producer passed its own qualification. Its separately registered
+[complete fused/unfused comparison](../performance/cpu/mlir-native-pair-mkn-four-way-20261206.md)
+qualified a larger-cell improvement, not an isolated schedule benefit; the
+old/new schedule comparison remained inconclusive. No default changes.
+
 ## Retained local checkpoint
 
 Clean producer `387b65cb1e0111def6b6904a31cd09f74c38b38f`, coherent 21.1.8
@@ -141,7 +179,7 @@ describe their exact scopes. Exposing the existing private-buffer disjointness t
 LLVM is a separate subsequent experiment, not a result or implementation in this
 checkpoint. Defaults and automatic selection remain unchanged.
 
-## Subsequent private-output fact candidate
+## Subsequently qualified private-output facts
 
 The follow-up issuer verifies the complete raw LLVM graph first, then transfers
 the existing private E/workspace disjoint-range contract to **only** their
@@ -159,5 +197,5 @@ windows and canaries. The private runtime contract and guards are unchanged.
 See [independent contract review](agent-reports/strict-pair-private-output-alias-review-v1.md)
 and [controlled result](../performance/cpu/mlir-native-pair-private-outputs-20261206.md):
 both actual linked reductions lose their per-term stores, but no latency win
-qualified. This subsequent candidate has its own regression and hosted gates;
-the earlier checkpoint's green results do not qualify its modified issuer.
+qualified. This follow-up passed its own regression and hosted gates in #146;
+the earlier checkpoint's green results were not substituted for its modified issuer.
