@@ -69,7 +69,8 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
   // mutable graph, source range, symbol binding or certificate is accepted.
   auto derived = deriveClosedHostPlan(evidence, optimization);
   if (!derived) { result.error = derived.error; return result; }
-  auto closed = emitClosedHostV1(evidence, *derived.plan);
+  auto closed = native ? collectClosedHostFrontiers(evidence, *derived.plan)
+                       : emitClosedHostV1(evidence, *derived.plan);
   if (!closed) {
     result.error = closed.error;
     return result;
@@ -82,9 +83,18 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
     return result;
   }
   using Kind = frontend::ClosedRegionParameterBinding::Kind;
+  const auto vector = closed_region::ValueType::tensor(closed_region::ElementType::F32, 1);
+  const auto matrix = closed_region::ValueType::tensor(closed_region::ElementType::F32, 2);
   std::map<std::uint64_t, Kind> kinds;
-  for (const auto &resource : region.resources)
-    kinds.emplace(resource.parameter_index, Kind::Storage);
+  for (const auto &resource : region.resources) {
+    if (resource.parameter_index >= binding.parameters.size() ||
+        binding.parameters[resource.parameter_index].type != resource.type ||
+        (resource.type != vector && resource.type != matrix)) {
+      result.error = "sealed ABI resource rank/type differs from verified semantic bindings";
+      return result;
+    }
+    kinds.emplace(resource.parameter_index, resource.type == vector ? Kind::TensorView : Kind::Storage);
+  }
   for (const auto &shape : region.shape_parameters)
     kinds.emplace(shape.parameter_index, Kind::Shape);
   for (std::size_t index = 0; index < binding.parameters.size(); ++index) {
@@ -109,12 +119,6 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
     emission.retired_value_helpers.push_back(helper.mangled_name);
 
   std::ostringstream cpp;
-  if (native) {
-    // Keep the immutable semantic/frontier ledger; do not expose the hybrid
-    // implementation as emitted or reachable code for the selected pipeline.
-    emission.contract.declaration.clear();
-    emission.contract.implementation.clear();
-  }
   cpp << "#include <matcore/region.h>\n"
       << (native ? native->shellDeclarations() : emission.contract.implementation)
       // C linkage supplies only the deterministic internal symbol. Both sides
@@ -123,9 +127,13 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
       << "extern \"C\" ::matcore::mdsl::Result " << emission.helper_symbol << '(';
   for (std::size_t index = 0; index < binding.parameters.size(); ++index) {
     if (index) cpp << ", ";
-    cpp << "::matcore::mdsl::"
-        << (binding.parameters[index].kind == Kind::Storage ? "Storage" : "Shape")
-        << " arg_" << index;
+    cpp << "::matcore::mdsl::";
+    switch (binding.parameters[index].kind) {
+    case Kind::Storage: cpp << "Storage"; break;
+    case Kind::Shape: cpp << "Shape"; break;
+    case Kind::TensorView: cpp << "tensor_view<float,1>"; break;
+    }
+    cpp << " arg_" << index;
   }
   cpp << ") noexcept {\n"
       << "  namespace mch = ::matcore::mdslc::runtime::closed_host_v1;\n"

@@ -30,9 +30,32 @@ struct Snapshot {
   std::string host_context_identity;
 };
 
+// These two historical optimizers were qualified only on the original
+// rank-two vocabulary. Refuse an unsupported mixed region wholesale, including
+// dead operations, unused descriptors and both arms of shape control.
+bool legacyOptimizationBody(const std::vector<cr::Operation> &body) {
+  for (const auto &op : body) {
+    switch (op.kind) {
+    case cr::Operation::Kind::Read:
+      if (op.read_extents.size() != 2) return false;
+      break;
+    case cr::Operation::Kind::Gemm:
+    case cr::Operation::Kind::Publish:
+    case cr::Operation::Kind::Observe:
+      break;
+    case cr::Operation::Kind::ShapeIf:
+      if (!legacyOptimizationBody(op.then_body) || !legacyOptimizationBody(op.else_body)) return false;
+      break;
+    case cr::Operation::Kind::Gemv:
+    default: return false;
+    }
+  }
+  return true;
+}
+
 bool authenticatedSnapshot(
     const frontend::AuthenticatedClosedRegionEvidence &evidence,
-    Snapshot &snapshot, std::string &error) {
+    ClosedHostOptimization optimization, Snapshot &snapshot, std::string &error) {
   // This query also rejects a moved-from evidence before payload access.
   if (!evidence.hasHostContext()) {
     error = "closed host derivation requires authenticated real host context";
@@ -50,6 +73,15 @@ bool authenticatedSnapshot(
   if (!witness) { error = witness.error; return false; }
   if (!frontend::verifyClosedRegionMatchesEvidence(evidence, *witness.module, error))
     return false;
+  const auto &region = program.regions.front();
+  if (optimization != ClosedHostOptimization::None &&
+      (!legacyOptimizationBody(region.body) ||
+       !std::all_of(region.resources.begin(), region.resources.end(), [](const auto &resource) {
+         return resource.type == cr::ValueType::tensor(cr::ElementType::F32, 2);
+       }))) {
+    error = "requested closed optimization is not qualified for typed resources or non-GEMM math";
+    return false;
+  }
   snapshot.semantic_sha256 = hash(cr::printModule(*witness.module));
   snapshot.host_context_identity = host;
   return true;
@@ -61,14 +93,12 @@ bool authenticatedSnapshot(
 // straight-line sub-body may establish a fresh local dominating publication.
 class Derivation {
 public:
-  explicit Derivation(ClosedHostOptimization optimization)
-      : enabled_(optimization == ClosedHostOptimization::PublicationReadForwarding) {}
   void body(const std::vector<cr::Operation> &operations) {
     for (const auto &operation : operations) {
       const auto frontier = next_frontier_++;
       switch (operation.kind) {
       case cr::Operation::Kind::Read:
-        if (enabled_ && current_ && current_->resource == operation.resource) {
+        if (current_ && current_->resource == operation.resource) {
           auto forwarding = *current_;
           forwarding.read_frontier = frontier;
           reads_.push_back(forwarding);
@@ -86,6 +116,7 @@ public:
         current_.reset();
         break;
       case cr::Operation::Kind::Gemm:
+      case cr::Operation::Kind::Gemv: // never selected: envelope checked before derivation
       case cr::Operation::Kind::Observe:
         break;
       }
@@ -93,7 +124,6 @@ public:
   }
   std::vector<ClosedHostForwardedRead> take() { return std::move(reads_); }
 private:
-  bool enabled_;
   std::uint64_t next_frontier_ = 1;
   std::optional<ClosedHostForwardedRead> current_;
   std::vector<ClosedHostForwardedRead> reads_;
@@ -101,7 +131,8 @@ private:
 
 std::vector<ClosedHostForwardedRead> deriveReads(
     const cr::Program &program, ClosedHostOptimization optimization) {
-  Derivation derivation(optimization);
+  if (optimization != ClosedHostOptimization::PublicationReadForwarding) return {};
+  Derivation derivation;
   derivation.body(program.regions.front().body);
   return derivation.take();
 }
@@ -109,17 +140,18 @@ std::vector<ClosedHostForwardedRead> deriveReads(
 using UseCounts = std::map<cr::Id, std::uint64_t>;
 void dimensionUse(const cr::Dimension &dimension, UseCounts &uses) {
   if (dimension.kind == cr::Dimension::Kind::ValueRows ||
-      dimension.kind == cr::Dimension::Kind::ValueColumns)
+      dimension.kind == cr::Dimension::Kind::ValueColumns ||
+      dimension.kind == cr::Dimension::Kind::ValueAxis)
     ++uses[dimension.reference];
 }
 void countUses(const std::vector<cr::Operation> &body, UseCounts &uses) {
   for (const auto &operation : body) {
     switch (operation.kind) {
     case cr::Operation::Kind::Read:
-      dimensionUse(operation.rows, uses);
-      dimensionUse(operation.columns, uses);
+      for (const auto &dim : operation.read_extents) dimensionUse(dim, uses);
       break;
     case cr::Operation::Kind::Gemm:
+    case cr::Operation::Kind::Gemv:
       ++uses[operation.lhs];
       ++uses[operation.rhs];
       break;
@@ -262,7 +294,7 @@ ClosedHostDerivedPlanResult deriveClosedHostPlan(
     return result;
   }
   Snapshot snapshot;
-  if (!authenticatedSnapshot(evidence, snapshot, result.error)) return result;
+  if (!authenticatedSnapshot(evidence, optimization, snapshot, result.error)) return result;
   auto reads = deriveReads(evidence.program(), optimization);
   auto pairs = derivePairs(evidence.program(), optimization);
   if (optimization == ClosedHostOptimization::StrictFusedPair && pairs.empty()) {
@@ -290,7 +322,7 @@ bool verifyClosedHostPlan(const frontend::AuthenticatedClosedRegionEvidence &evi
     return false;
   }
   Snapshot snapshot;
-  if (!authenticatedSnapshot(evidence, snapshot, error)) return false;
+  if (!authenticatedSnapshot(evidence, payload.optimization, snapshot, error)) return false;
   const auto reads = deriveReads(evidence.program(), payload.optimization);
   const auto pairs = derivePairs(evidence.program(), payload.optimization);
   if (!payload.evidence.hasHostContext() ||
@@ -317,7 +349,7 @@ bool verifyClosedHostForwardingProposal(
     return false;
   }
   Snapshot snapshot;
-  if (!authenticatedSnapshot(evidence, snapshot, error)) return false;
+  if (!authenticatedSnapshot(evidence, optimization, snapshot, error)) return false;
   if (deriveReads(evidence.program(), optimization) != proposal) {
     error = "forwarding proposal differs from the complete bounded source derivation";
     return false;
@@ -335,7 +367,7 @@ bool verifyClosedHostFusedPairProposal(
     return false;
   }
   Snapshot snapshot;
-  if (!authenticatedSnapshot(evidence, snapshot, error)) return false;
+  if (!authenticatedSnapshot(evidence, optimization, snapshot, error)) return false;
   const auto pairs = derivePairs(evidence.program(), optimization);
   if ((optimization == ClosedHostOptimization::StrictFusedPair && pairs.empty()) ||
       pairs != proposal) {

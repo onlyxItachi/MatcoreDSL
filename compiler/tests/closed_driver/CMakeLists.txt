@@ -131,6 +131,16 @@ if(TARGET mdslc-region)
         --stock-object "${CMAKE_BINARY_DIR}/lib/regions/strict-avx2-normal.o")
     set_tests_properties(driver.mlir_native_avx2 PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77
       ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+    add_test(NAME driver.typed_math_gemv
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/gemv.py"
+        --driver "$<TARGET_FILE:mdslc-region>")
+    set_tests_properties(driver.typed_math_gemv PROPERTIES TIMEOUT 600
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+    add_test(NAME driver.typed_math_gemv_installed_relocated
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/gemv.py"
+        --cmake "${CMAKE_COMMAND}" --install-build "${CMAKE_BINARY_DIR}" --bindir "${CMAKE_INSTALL_BINDIR}")
+    set_tests_properties(driver.typed_math_gemv_installed_relocated PROPERTIES RUN_SERIAL TRUE TIMEOUT 240
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
     add_test(NAME driver.mlir_native_installed_relocated
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../mlir_native/installed.py"
         --cmake "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"

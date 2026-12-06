@@ -1,4 +1,5 @@
 #include "MatcoreClosedRegion.h"
+#include "../ir/ClosedRegionProgramChecks.h"
 #include "MatcoreDialect.h"
 #include "MatcoreRegionBoundaryOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -18,164 +19,14 @@
 namespace matcore::mdslc::closed_region {
 namespace {
 namespace mdsl = mlir_dialect;
-using Shape = std::array<std::int64_t, 2>;
+using detail::digest;
+using detail::extentProduct;
+using detail::fail;
+using detail::filesValid;
+using detail::productType;
+using detail::siteValid;
 constexpr auto dynamic = mlir::ShapedType::kDynamic;
 constexpr auto maximum = std::numeric_limits<std::int64_t>::max();
-
-bool fail(std::string &error, const std::string &message) {
-  error = "closed-region admission: " + message;
-  return false;
-}
-bool digest(const std::string &value) {
-  return value.size() == 64 && std::all_of(value.begin(), value.end(), [](char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-  });
-}
-bool filesValid(const std::vector<SourceFile> &files, const std::string &main_path,
-                const std::string &main_digest) {
-  if (files.empty() || files.size() > 4096 || files.front().path != main_path ||
-      files.front().sha256 != main_digest) return false;
-  std::set<std::string> paths;
-  std::uint64_t bytes = 0;
-  for (std::size_t index = 0; index < files.size(); ++index) {
-    const auto &file = files[index];
-    if (file.id != index + 1 || file.path.empty() || file.path.size() > 4096 ||
-        file.path.find('\0') != std::string::npos || !digest(file.sha256) ||
-        !file.byte_size || file.byte_size > 16U * 1024U * 1024U ||
-        !paths.insert(file.path).second ||
-        (index > 1 && files[index - 1].path >= file.path)) return false;
-    bytes += file.byte_size;
-  }
-  return bytes <= 64U * 1024U * 1024U;
-}
-bool siteValid(const SourceSite &site, const std::vector<SourceFile> &files) {
-  if (!site.file_id || site.file_id > files.size()) return false;
-  const auto size = files[site.file_id - 1].byte_size;
-  return site.length && site.line && site.column && site.offset <= maximum &&
-         site.length <= static_cast<std::uint64_t>(maximum) - site.offset &&
-         site.line <= maximum && site.column <= maximum && site.offset <= size &&
-         site.length <= size - site.offset;
-}
-bool emptyDimension(const Dimension &dim) {
-  return dim.kind == Dimension::Kind::Literal && !dim.literal && !dim.reference;
-}
-bool profileValid(NumericalProfile profile) {
-  return profile == NumericalProfile::StrictF32 ||
-         profile == NumericalProfile::ReassociateF32;
-}
-bool comparisonValid(Comparison comparison) {
-  return comparison >= Comparison::Less && comparison <= Comparison::GreaterEqual;
-}
-bool dimension(const Dimension &dim, const std::set<Id> &parameters,
-               const std::map<Id, Shape> &values, std::int64_t &extent,
-               std::string &error) {
-  switch (dim.kind) {
-  case Dimension::Kind::Literal:
-    if (dim.reference || dim.literal > static_cast<std::uint64_t>(maximum))
-      return fail(error, "literal extent is not a nonnegative signed-index value");
-    extent = static_cast<std::int64_t>(dim.literal);
-    return true;
-  case Dimension::Kind::ShapeParameter:
-    if (dim.literal || !parameters.count(dim.reference))
-      return fail(error, "dimension does not reference a declared shape parameter");
-    extent = dynamic;
-    return true;
-  case Dimension::Kind::ValueRows:
-  case Dimension::Kind::ValueColumns: {
-    auto found = values.find(dim.reference);
-    if (dim.literal || found == values.end())
-      return fail(error, "dimension references a value outside its dominating scope");
-    extent = found->second[dim.kind == Dimension::Kind::ValueRows ? 0 : 1];
-    return true;
-  }
-  }
-  return fail(error, "unknown dimension kind");
-}
-bool extentProduct(Shape shape, std::string &error) {
-  if (shape[0] != dynamic && shape[1] != dynamic && shape[0] &&
-      shape[1] > maximum / shape[0])
-    return fail(error, "static extent product overflows the semantic index domain");
-  return true;
-}
-bool verifyBody(const std::vector<Operation> &body,
-                const std::set<Id> &resources, const std::set<Id> &parameters,
-                std::map<Id, Shape> values, std::set<Id> &allValues,
-                const std::vector<SourceFile> &files, unsigned depth, std::string &error) {
-  if (depth > 16)
-    return fail(error, "shape-control nesting exceeds the bounded admission depth");
-  for (const auto &op : body) {
-    if (!siteValid(op.site, files) ||
-        !std::all_of(op.helper_calls.begin(), op.helper_calls.end(),
-                     [&](const SourceSite &site) { return siteValid(site, files); }))
-      return fail(error, "invalid source or helper-call site");
-    if (!profileValid(op.numerical_profile) || !comparisonValid(op.comparison))
-      return fail(error, "unknown numerical profile or shape comparison");
-    const bool hasControl = !op.then_body.empty() || !op.else_body.empty() ||
-                            !emptyDimension(op.condition_lhs) ||
-                            !emptyDimension(op.condition_rhs) ||
-                            op.comparison != Comparison::Equal;
-    const bool hasShape = !emptyDimension(op.rows) || !emptyDimension(op.columns);
-    auto newValue = [&](Shape shape) {
-      if (!op.result || op.result > maximum || !allValues.insert(op.result).second)
-        return fail(error, "value identity is zero, duplicate or unrepresentable");
-      values.emplace(op.result, shape);
-      return extentProduct(shape, error);
-    };
-    auto knownValue = [&](Id id) { return values.find(id) != values.end(); };
-    switch (op.kind) {
-    case Operation::Kind::Read: {
-      if (!resources.count(op.resource) || op.lhs || op.rhs || hasControl ||
-          op.numerical_profile != NumericalProfile::StrictF32)
-        return fail(error, "read has an invalid resource or unrelated fields");
-      Shape shape;
-      if (!dimension(op.rows, parameters, values, shape[0], error) ||
-          !dimension(op.columns, parameters, values, shape[1], error) ||
-          !newValue(shape))
-        return false;
-      break;
-    }
-    case Operation::Kind::Gemm: {
-      if (!knownValue(op.lhs) || !knownValue(op.rhs) || op.resource ||
-          hasShape || hasControl)
-        return fail(error, "GEMM needs two dominating immutable values only");
-      const auto lhs = values.at(op.lhs), rhs = values.at(op.rhs);
-      if (lhs[1] != dynamic && rhs[0] != dynamic && lhs[1] != rhs[0])
-        return fail(error, "statically incompatible GEMM contraction dimensions");
-      if (!newValue({lhs[0], rhs[1]}))
-        return false;
-      break;
-    }
-    case Operation::Kind::Publish:
-      if (!resources.count(op.resource) || !knownValue(op.lhs) || op.result ||
-          op.rhs || hasShape || hasControl ||
-          op.numerical_profile != NumericalProfile::StrictF32)
-        return fail(error, "publication needs a resource and a dominating value only");
-      break;
-    case Operation::Kind::Observe:
-      if (!resources.count(op.resource) || op.result || op.lhs || op.rhs ||
-          hasShape || hasControl || op.numerical_profile != NumericalProfile::StrictF32)
-        return fail(error, "observation needs a declared resource only");
-      break;
-    case Operation::Kind::ShapeIf: {
-      std::int64_t ignored;
-      if (op.result || op.resource || op.lhs || op.rhs || hasShape ||
-          op.numerical_profile != NumericalProfile::StrictF32)
-        return fail(error, "shape-if cannot export branch-local values or resources");
-      if (!dimension(op.condition_lhs, parameters, values, ignored, error) ||
-          !dimension(op.condition_rhs, parameters, values, ignored, error) ||
-          !verifyBody(op.then_body, resources, parameters, values, allValues, files,
-                      depth + 1, error) ||
-          !verifyBody(op.else_body, resources, parameters, values, allValues, files,
-                      depth + 1, error))
-        return false;
-      break;
-    }
-    default:
-      return fail(error, "unknown operation kind");
-    }
-  }
-  return true;
-}
 
 // Registered private inspection operations. They intentionally provide no
 // lowering, execution interface or speculation permission. Generic MLIR
@@ -200,6 +51,8 @@ ADMISSION_OP(BeginOp, "begin");
 ADMISSION_OP(ReadOp, "read");
 ADMISSION_OP(CheckOp, "check_gemm");
 ADMISSION_OP(GemmOp, "gemm");
+ADMISSION_OP(CheckGemvOp, "check_gemv");
+ADMISSION_OP(GemvOp, "gemv");
 ADMISSION_OP(PublishOp, "publish");
 ADMISSION_OP(ObserveOp, "observe");
 ADMISSION_OP(ShapeIfOp, "shape_if");
@@ -218,7 +71,7 @@ class AdmissionDialect : public mlir::Dialect {
 public:
   explicit AdmissionDialect(mlir::MLIRContext *context)
       : Dialect("mdsl_admission", context, mlir::TypeID::get<AdmissionDialect>()) {
-    addOperations<BeginOp, ReadOp, CheckOp, GemmOp, PublishOp, ObserveOp,
+    addOperations<BeginOp, ReadOp, CheckOp, GemmOp, CheckGemvOp, GemvOp, PublishOp, ObserveOp,
                   ShapeIfOp, DimOp, YieldOp>();
   }
   static llvm::StringRef getDialectNamespace() { return "mdsl_admission"; }
@@ -242,7 +95,7 @@ mlir::DictionaryAttr obligations(mlir::Builder &b, llvm::StringRef kind) {
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", strings(b, {"extent_index_representable", "extent_product_representable", "dense_row_major_f32_view_compatible", "read_access"})),
         b.getNamedAttr("caller_unproven", strings(b, {"initialized_f32_objects", "capacity", "lifetime", "race_freedom"}))});
-  if (kind == "check_gemm")
+  if (kind == "check_gemm" || kind == "check_gemv")
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", strings(b, {"contraction_shape_equal", "result_extent_product_representable", "rounding_nearest_ties_even", "gradual_underflow"})),
         b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
@@ -300,7 +153,7 @@ mlir::Value buildDimension(mlir::OpBuilder &b, const Dimension &dim,
   if (dim.kind == Dimension::Kind::ShapeParameter)
     return state.parameters.at(dim.reference);
   auto *op = create(b, DimOp::getOperationName(), state.values.at(dim.reference), b.getI64Type());
-  op->setAttr("axis", b.getI64IntegerAttr(dim.kind == Dimension::Kind::ValueRows ? 0 : 1));
+  op->setAttr("axis", b.getI64IntegerAttr(dim.valueAxis()));
   return op->getResult(0);
 }
 std::int64_t dimensionExtent(const Dimension &dim, const BuildState &state) {
@@ -309,7 +162,13 @@ std::int64_t dimensionExtent(const Dimension &dim, const BuildState &state) {
   if (dim.kind == Dimension::Kind::ShapeParameter)
     return dynamic;
   return mlir::cast<mlir::RankedTensorType>(state.values.at(dim.reference).getType())
-      .getDimSize(dim.kind == Dimension::Kind::ValueRows ? 0 : 1);
+      .getDimSize(dim.valueAxis());
+}
+ValueType semanticType(mlir::RankedTensorType ranked) {
+  auto type = ValueType::tensor(ElementType::F32, ranked.getRank());
+  for (std::size_t i = 0; i < type.shape.extents.size(); ++i)
+    if (!ranked.isDynamicDim(i)) type.shape.extents[i] = ranked.getDimSize(i);
+  return type;
 }
 void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
                BuildState &state, const std::string &prefix) {
@@ -320,11 +179,14 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
     mlir::Operation *op = nullptr;
     switch (source.kind) {
     case Operation::Kind::Read: {
-      auto rows = buildDimension(b, source.rows, state);
-      auto columns = buildDimension(b, source.columns, state);
-      auto type = mlir::RankedTensorType::get(
-          {dimensionExtent(source.rows, state), dimensionExtent(source.columns, state)}, b.getF32Type());
-      op = create(b, ReadOp::getOperationName(), {state.order, state.resources.at(source.resource), rows, columns}, {type, orderType});
+      llvm::SmallVector<mlir::Value> inputs{state.order, state.resources.at(source.resource)};
+      llvm::SmallVector<std::int64_t> extents;
+      for (const auto &d : source.read_extents) {
+        inputs.push_back(buildDimension(b, d, state));
+        extents.push_back(dimensionExtent(d, state));
+      }
+      auto type = mlir::RankedTensorType::get(extents, b.getF32Type());
+      op = create(b, ReadOp::getOperationName(), inputs, {type, orderType});
       op->setAttr("value_id", b.getI64IntegerAttr(source.result));
       op->setAttr("read_semantics", b.getStringAttr("immutable_contents_at_frontier"));
       op->setAttr("failure", b.getStringAttr("ordered_checked_read_failure_no_write"));
@@ -332,20 +194,32 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
       state.order = op->getResult(1);
       break;
     }
-    case Operation::Kind::Gemm: {
+    case Operation::Kind::Gemm:
+    case Operation::Kind::Gemv: {
+      const bool vector = source.kind == Operation::Kind::Gemv;
+      auto orientation = b.getStringAttr(source.orientation == MatrixOrientation::Normal ? "normal" : "transpose");
       auto lhs = state.values.at(source.lhs), rhs = state.values.at(source.rhs);
-      auto *check = create(b, CheckOp::getOperationName(), {state.order, lhs, rhs}, orderType);
+      auto *check = create(b, vector ? CheckGemvOp::getOperationName() : CheckOp::getOperationName(), {state.order, lhs, rhs}, orderType);
+      if (vector) check->setAttr("matrix_orientation", orientation);
       addSource(check, b, source, path + ".check");
       addNumerics(check, b, source.numerical_profile);
-      check->setAttr("obligations", obligations(b, "check_gemm"));
+      check->setAttr("obligations", obligations(b, vector ? "check_gemv" : "check_gemm"));
       check->setAttr("evidence", b.getStringAttr("required_not_discharged"));
       check->setAttr("failure", b.getStringAttr("ordered_checked_failure_no_write"));
       check->setAttr("resource_epoch", b.getStringAttr(state.epoch));
       auto lhsType = mlir::cast<mlir::RankedTensorType>(lhs.getType());
       auto rhsType = mlir::cast<mlir::RankedTensorType>(rhs.getType());
-      auto type = mlir::RankedTensorType::get({lhsType.getDimSize(0), rhsType.getDimSize(1)}, b.getF32Type());
+      ValueType resultType{};
+      std::string ignored;
+      if (!productType(vector, source.orientation, semanticType(lhsType), semanticType(rhsType), resultType, ignored))
+        llvm_unreachable("verified Program contraction");
+      llvm::SmallVector<std::int64_t> resultShape;
+      for (auto extent : resultType.shape.extents)
+        resultShape.push_back(extent ? static_cast<std::int64_t>(*extent) : dynamic);
+      auto type = mlir::RankedTensorType::get(resultShape, b.getF32Type());
       state.order = check->getResult(0);
-      op = create(b, GemmOp::getOperationName(), {state.order, lhs, rhs}, type);
+      op = create(b, vector ? GemvOp::getOperationName() : GemmOp::getOperationName(), {state.order, lhs, rhs}, type);
+      if (vector) op->setAttr("matrix_orientation", orientation);
       addNumerics(op, b, source.numerical_profile);
       op->setAttr("value_id", b.getI64IntegerAttr(source.result));
       op->setAttr("semantics", b.getStringAttr("immutable_mathematical_result"));
@@ -434,7 +308,7 @@ bool sourceValid(mlir::Attribute attr, const std::vector<SourceFile> &files) {
 }
 bool tensor(mlir::Type type) {
   auto ranked = mlir::dyn_cast<mlir::RankedTensorType>(type);
-  return ranked && ranked.getRank() == 2 && ranked.getElementType().isF32() && !ranked.getEncoding();
+  return ranked && (ranked.getRank() == 1 || ranked.getRank() == 2) && ranked.getElementType().isF32() && !ranked.getEncoding();
 }
 bool numericsValid(mlir::Operation *op) {
   const bool strict = textIs(op, "numerical_profile", "strict_f32");
@@ -460,6 +334,7 @@ struct VerifyState {
   mlir::Value order;
   std::string epoch = "entry";
   std::map<Id, mlir::Value> resources;
+  llvm::DenseMap<mlir::Value, unsigned> resource_ranks;
   llvm::DenseSet<mlir::Value> values;
 };
 std::int64_t knownExtent(mlir::Value value) {
@@ -469,7 +344,7 @@ std::int64_t knownExtent(mlir::Value value) {
   std::int64_t axis;
   if (op && op->getName().getStringRef() == DimOp::getOperationName() &&
       op->getNumOperands() == 1 && tensor(op->getOperand(0).getType()) &&
-      i64(op->getAttr("axis"), axis) && axis >= 0 && axis < 2)
+      i64(op->getAttr("axis"), axis) && axis >= 0 && axis < mlir::cast<mlir::RankedTensorType>(op->getOperand(0).getType()).getRank())
     return mlir::cast<mlir::RankedTensorType>(op->getOperand(0).getType()).getDimSize(axis);
   return dynamic;
 }
@@ -517,7 +392,8 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
       std::int64_t axis;
       if (pendingCheck || op->getNumOperands() != 1 || !state.values.count(op->getOperand(0)) ||
           op->getNumResults() != 1 || !op->getResult(0).getType().isSignlessInteger(64) ||
-          op->getNumRegions() || !i64(op->getAttr("axis"), axis) || axis < 0 || axis > 1 ||
+          op->getNumRegions() || !i64(op->getAttr("axis"), axis) || axis < 0 ||
+          axis >= mlir::cast<mlir::RankedTensorType>(op->getOperand(0).getType()).getRank() ||
           !attrsAre(op, {"axis"}, error))
         return fail(error, "invalid value-dimension query");
       continue;
@@ -529,8 +405,10 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
       state.order = op->getResult(0);
       continue;
     }
-    const bool read = name == ReadOp::getOperationName(), check = name == CheckOp::getOperationName(),
-               gemm = name == GemmOp::getOperationName(), publish = name == PublishOp::getOperationName(),
+    const bool vector = name == CheckGemvOp::getOperationName() || name == GemvOp::getOperationName();
+    const bool read = name == ReadOp::getOperationName(),
+               check = name == CheckOp::getOperationName() || name == CheckGemvOp::getOperationName(),
+               gemm = name == GemmOp::getOperationName() || name == GemvOp::getOperationName(), publish = name == PublishOp::getOperationName(),
                observe = name == ObserveOp::getOperationName(), shapeIf = name == ShapeIfOp::getOperationName();
     if ((!read && !check && !gemm && !publish && !observe && !shapeIf) ||
         op->getNumOperands() == 0 || op->getOperand(0) != state.order)
@@ -556,6 +434,12 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
                         "operation_boundary_rounding", "cross_operation_reassociation", "special_values",
                         "signed_zero", "nan_payload", "fp_status_traps"})
         allowed.push_back(attr);
+      if (vector) {
+        allowed.push_back("matrix_orientation");
+        if (!textIs(op, "numerical_profile", "strict_f32") ||
+            !(textIs(op, "matrix_orientation", "normal") || textIs(op, "matrix_orientation", "transpose")))
+          return fail(error, "GEMV requires canonical orientation and strict profile");
+      }
       if (!numericsValid(op) || op->getNumOperands() != 3 ||
           !state.values.count(op->getOperand(1)) || !state.values.count(op->getOperand(2)))
         return fail(error, "GEMM lost operand values or numerical contract");
@@ -575,7 +459,7 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
     }
     if (read || check || publish || observe) {
       allowed.append({"obligations", "evidence"});
-      const auto kind = read ? "read" : check ? "check_gemm" : publish ? "publish" : "observe";
+      const auto kind = read ? "read" : check ? (vector ? "check_gemv" : "check_gemm") : publish ? "publish" : "observe";
       if (!textIs(op, "evidence", "required_not_discharged") || op->getAttr("obligations") != obligations(b, kind))
         return fail(error, "obligations were dropped, changed or asserted discharged");
     }
@@ -589,20 +473,23 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
     }
     if (read) {
       allowed.append({"read_semantics", "failure"});
-      if (op->getNumOperands() != 4 || !op->getOperand(2).getType().isSignlessInteger(64) ||
-          !op->getOperand(3).getType().isSignlessInteger(64) || op->getResult(1).getType() != orderType ||
+      const auto rank = state.resource_ranks.lookup(op->getOperand(1));
+      if (op->getNumOperands() != 2 + rank ||
+          !llvm::all_of(op->getOperands().drop_front(2), [](mlir::Value v) { return v.getType().isSignlessInteger(64); }) ||
+          op->getResult(1).getType() != orderType ||
           !textIs(op, "read_semantics", "immutable_contents_at_frontier") ||
           !textIs(op, "failure", "ordered_checked_read_failure_no_write"))
         return fail(error, "read is not an immutable value at the current frontier");
       auto type = mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
-      for (unsigned axis = 0; axis != 2; ++axis) {
+      if (type.getRank() != rank) return fail(error, "read rank differs from resource");
+      for (unsigned axis = 0; axis != rank; ++axis) {
         const auto extent = knownExtent(op->getOperand(axis + 2));
         if (extent != dynamic && extent != type.getDimSize(axis))
           return fail(error, "read tensor shape contradicts its explicit extent");
         if (extent == dynamic && !type.isDynamicDim(axis))
           return fail(error, "read invents an unproved static extent");
       }
-      if (!extentProduct({type.getDimSize(0), type.getDimSize(1)}, error))
+      if (!extentProduct(semanticType(type).shape, error))
         return false;
       state.order = op->getResult(1);
     } else if (check) {
@@ -614,7 +501,10 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
       state.order = op->getResult(0);
     } else if (gemm) {
       allowed.push_back("semantics");
-      if (!pendingCheck || pendingCheck->getOperand(1) != op->getOperand(1) ||
+      if (!pendingCheck ||
+          (pendingCheck->getName().getStringRef() == CheckGemvOp::getOperationName()) != vector ||
+          pendingCheck->getAttr("matrix_orientation") != op->getAttr("matrix_orientation") ||
+          pendingCheck->getOperand(1) != op->getOperand(1) ||
           pendingCheck->getOperand(2) != op->getOperand(2) ||
           pendingCheck->getAttr("numerical_profile") != op->getAttr("numerical_profile") ||
           !textIs(op, "semantics", "immutable_mathematical_result"))
@@ -622,11 +512,12 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
       auto lhs = mlir::cast<mlir::RankedTensorType>(op->getOperand(1).getType());
       auto rhs = mlir::cast<mlir::RankedTensorType>(op->getOperand(2).getType());
       auto result = mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
-      if (result.getDimSize(0) != lhs.getDimSize(0) || result.getDimSize(1) != rhs.getDimSize(1) ||
-          (!lhs.isDynamicDim(1) && !rhs.isDynamicDim(0) && lhs.getDimSize(1) != rhs.getDimSize(0)))
-        return fail(error, "GEMM result geometry or contraction is invalid");
-      if (!extentProduct({result.getDimSize(0), result.getDimSize(1)}, error))
-        return false;
+      ValueType expected{};
+      const auto orientation = textIs(op, "matrix_orientation", "transpose") ?
+          MatrixOrientation::Transpose : MatrixOrientation::Normal;
+      if (!productType(vector, orientation, semanticType(lhs), semanticType(rhs), expected, error) ||
+          expected != semanticType(result))
+        return fail(error, "invalid contraction operand/result geometry");
       pendingCheck = nullptr;
     } else if (publish || observe) {
       allowed.push_back("failure");
@@ -635,7 +526,9 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
         return fail(error, "resource effect has invalid operands/results");
       if (publish) {
         allowed.append({"input_epoch", "output_epoch"});
-        if (!state.values.count(op->getOperand(2)) || !textIs(op, "input_epoch", state.epoch) ||
+        if (!state.values.count(op->getOperand(2)) ||
+            mlir::cast<mlir::RankedTensorType>(op->getOperand(2).getType()).getRank() != state.resource_ranks.lookup(op->getOperand(1)) ||
+            !textIs(op, "input_epoch", state.epoch) ||
             !textIs(op, "output_epoch", frontier.getValue()) ||
             !textIs(op, "resource_epoch", frontier.getValue()) ||
             !textIs(op, "failure", "may_partially_mutate_no_rollback"))
@@ -679,34 +572,6 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
 }
 } // namespace
 
-bool verifyProgram(const Program &program, std::string &error) {
-  error.clear();
-  if (program.source_identity.empty() || !digest(program.source_sha256) ||
-      !digest(program.header_sha256) || program.compiler_identity.empty() || program.regions.empty())
-    return fail(error, "missing source/header/compiler identity or region");
-  if (!filesValid(program.source_files, program.source_identity, program.source_sha256))
-    return fail(error, "missing, invalid or nondeterministic semantic source-file table");
-  std::set<std::string> names;
-  for (const auto &region : program.regions) {
-    if (region.name.empty() || !names.insert(region.name).second ||
-        region.site.file_id != 1 || !siteValid(region.site, program.source_files))
-      return fail(error, "duplicate region name or invalid region source site");
-    std::set<Id> resources, parameters, allValues, parameterIndices;
-    for (const auto &resource : region.resources)
-      if (!resource.id || resource.id > maximum || resource.name.empty() ||
-          !resources.insert(resource.id).second || resource.parameter_index > maximum ||
-          !parameterIndices.insert(resource.parameter_index).second)
-        return fail(error, "duplicate or invalid resource parameter");
-    for (const auto &parameter : region.shape_parameters)
-      if (!parameter.id || parameter.id > maximum || parameter.name.empty() ||
-          !parameters.insert(parameter.id).second || parameter.parameter_index > maximum ||
-          !parameterIndices.insert(parameter.parameter_index).second)
-        return fail(error, "duplicate or invalid shape parameter");
-    if (!verifyBody(region.body, resources, parameters, {}, allValues, program.source_files, 0, error))
-      return false;
-  }
-  return true;
-}
 void registerDialects(mlir::MLIRContext &context) {
   context.getOrLoadDialect<mdsl::MatcoreDialect>();
   context.getOrLoadDialect<mlir::func::FuncDialect>();
@@ -721,7 +586,10 @@ Result buildModule(const Program &program, mlir::MLIRContext &context) {
   mlir::OpBuilder b(&context);
   result.module = mlir::ModuleOp::create(b.getUnknownLoc());
   auto module = *result.module;
-  module->setAttr("mdsl_admission.schema", b.getStringAttr("private_closed_region_v1"));
+  const bool typed = llvm::any_of(program.regions, [](const Region &r) {
+    return llvm::any_of(r.resources, [](const Resource &v) { return v.type.shape.extents.size() != 2; });
+  });
+  module->setAttr("mdsl_admission.schema", b.getStringAttr(typed ? "private_closed_region_typed_v1" : "private_closed_region_v1"));
   module->setAttr("mdsl_admission.authority", b.getStringAttr("inspection_only_no_execution"));
   module->setAttr("mdsl_admission.aliasing", b.getStringAttr("all_resources_may_alias"));
   module->setAttr("mdsl_admission.shape_scalar", b.getStringAttr("unsigned_64_no_target_index_narrowing"));
@@ -753,6 +621,8 @@ Result buildModule(const Program &program, mlir::MLIRContext &context) {
     unsigned argument = 0;
     for (const auto &resource : region.resources) {
       state.resources[resource.id] = block->getArgument(argument);
+      if (resource.type.shape.extents.size() == 1)
+        function.setArgAttr(argument, "mdsl_admission.resource_rank", b.getI64IntegerAttr(1));
       function.setArgAttr(argument, "mdsl_admission.resource_id", b.getI64IntegerAttr(resource.id));
       function.setArgAttr(argument, "mdsl_admission.source_parameter", b.getI64IntegerAttr(resource.parameter_index));
       function.setArgAttr(argument++, "mdsl_admission.name", b.getStringAttr(resource.name));
@@ -775,7 +645,8 @@ bool verifyModule(mlir::ModuleOp module, std::string &error) {
   error.clear();
   if (!module || mlir::failed(mlir::verify(module)))
     return fail(error, "invalid registered MLIR");
-  if (!textIs(module, "mdsl_admission.schema", "private_closed_region_v1") ||
+  const bool typed = textIs(module, "mdsl_admission.schema", "private_closed_region_typed_v1");
+  if ((!typed && !textIs(module, "mdsl_admission.schema", "private_closed_region_v1")) ||
       !textIs(module, "mdsl_admission.authority", "inspection_only_no_execution") ||
       !textIs(module, "mdsl_admission.aliasing", "all_resources_may_alias") ||
       !textIs(module, "mdsl_admission.shape_scalar", "unsigned_64_no_target_index_narrowing") ||
@@ -833,17 +704,22 @@ bool verifyModule(mlir::ModuleOp module, std::string &error) {
       auto attrs = function.getArgAttrDict(i);
       std::int64_t id, parameter;
       auto name = attrs ? attrs.getAs<mlir::StringAttr>("mdsl_admission.name") : mlir::StringAttr{};
-      if (!attrs || attrs.size() != 3 || !name || name.getValue().empty() ||
+      const auto rankAttr = attrs ? attrs.get("mdsl_admission.resource_rank") : mlir::Attribute{};
+      if (!attrs || attrs.size() != (rankAttr ? 4u : 3u) || !name || name.getValue().empty() ||
           !i64(attrs.get("mdsl_admission.source_parameter"), parameter) || parameter < 0 ||
           !parameterIds.insert(parameter).second)
         return fail(error, "invalid parameter source binding");
       auto argument = function.getArgument(i);
       if (argument.getType() == mdsl::RegionDescriptorType::get(module.getContext())) {
+        std::int64_t rank = 2;
+        if (rankAttr && (!typed || !i64(rankAttr, rank) || rank != 1))
+          return fail(error, "invalid resource rank or schema");
+        state.resource_ranks[argument] = rank;
         if (!i64(attrs.get("mdsl_admission.resource_id"), id) || id <= 0 ||
             !state.resources.emplace(id, argument).second)
           return fail(error, "invalid resource argument identity");
       } else if (argument.getType().isSignlessInteger(64)) {
-        if (!i64(attrs.get("mdsl_admission.shape_id"), id) || id <= 0 || !shapeIds.insert(id).second)
+        if (rankAttr || !i64(attrs.get("mdsl_admission.shape_id"), id) || id <= 0 || !shapeIds.insert(id).second)
           return fail(error, "invalid shape argument identity");
       } else {
         return fail(error, "unsupported argument type");

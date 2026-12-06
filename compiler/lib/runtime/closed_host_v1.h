@@ -2,6 +2,7 @@
 #define MATCORE_MDSLC_RUNTIME_CLOSED_HOST_V1_H
 
 #include <matcore/region.h>
+#include <cstddef>
 
 namespace matcore::mdslc::runtime::closed_host_v1 {
 
@@ -23,8 +24,10 @@ enum class Implementation : std::uint8_t {
   generated_reassociate = 8, generated_strict_avx = 9, generated_strict_avx2 = 10,
   generated_strict_avx512f = 11, generated_nvvm = 12, generated_rocdl = 13,
   generated_strict_fused_pair = 14, generated_nvvm_fused_pair = 15,
-  generated_rocdl_fused_pair = 16
+  generated_rocdl_fused_pair = 16, generated_strict_gemv_normal = 17,
+  generated_strict_gemv_transpose = 18
 };
+enum class MatrixOrientation : std::uint8_t { Normal, Transpose };
 struct Options { Candidate candidate = Candidate::native_strict; };
 struct CandidateReport {
   Frontier frontier = 0;
@@ -42,7 +45,7 @@ struct CandidateReport {
   bool provider_probe_invoked = false;
   std::uint32_t actual_threads = 0;
 };
-struct ValueStorageAbiV2;
+struct RankedValueStorageV1;
 class ValueAbiV2;
 using Value = ValueAbiV2;
 // Immutable ownership handle only. No standard-library object layout or inline
@@ -56,12 +59,14 @@ public:
   Value &operator=(Value &&) noexcept;
   ~ValueAbiV2() noexcept;
   bool valid() const noexcept;
+  std::uint64_t rank() const noexcept;
+  std::uint64_t extent(std::uint64_t axis) const noexcept;
   std::uint64_t rows() const noexcept;
   std::uint64_t columns() const noexcept;
   const float *data() const noexcept;
 private:
   friend Session;
-  ValueStorageAbiV2 *storage_ = nullptr;
+  RankedValueStorageV1 *storage_ = nullptr;
 };
 
 // Private execution adapter, not a public source API or frozen ABI. This adapter
@@ -136,6 +141,8 @@ public:
   Status read(Frontier, ResourceView, Value &) noexcept;
   Status read(Frontier, ResourceView, std::uint64_t requested_rows,
               std::uint64_t requested_columns, Value &) noexcept;
+  Status readRanked(Frontier, RankedResourceView, std::uint64_t requested_rank,
+                    const std::uint64_t *requested_extents, Value &) noexcept;
   // Compiler-derived same-resource/current-version reuse. This method alone
   // grants no source authority or alias proof. Validate the original read in
   // its original order before retaining the value; never hide a snapshot fallback.
@@ -143,6 +150,10 @@ public:
                        std::uint64_t requested_columns, const Value &published,
                        Value &) noexcept;
   Status gemm(Frontier, const Value &, const Value &, Numeric, Value &) noexcept;
+  // Only the dedicated source kit binds these two strong rank-(2,1,1)
+  // leaves. An ordinary generated-strict GEMM is not a GEMV implementation.
+  Status gemv(Frontier, const Value &matrix, const Value &vector,
+              MatrixOrientation, Numeric, Value &) noexcept;
   // Compiler-derived adjacent C=A*B; E=C*D only, with private single-use C.
   // This entry grants no source authority. f2 must be f1+1 without wrap. It
   // retains full original f1 checks/FP scope before f2 checks and allocations;
@@ -162,9 +173,11 @@ public:
                             const Value &b, const Value &d, Numeric first,
                             Numeric second, Value &result) noexcept;
   Status publish(Frontier, const Value &, ResourceView) noexcept;
+  Status publishRanked(Frontier, const Value &, RankedResourceView) noexcept;
   // Observation captures immutable contents at this frontier. It is not an
   // arbitrary host callback, an external export, or merely a counter increment.
   Status observe(Frontier, ResourceView) noexcept;
+  Status observeRanked(Frontier, RankedResourceView) noexcept;
   Status complete(Frontier) noexcept;
   Status status() const noexcept { return status_; }
   // Value snapshot of the last attempted GEMM, not mutable registry authority.
@@ -194,6 +207,10 @@ private:
   Status succeed(Frontier) noexcept;
   bool allocationAllowed() noexcept;
   Code snapshot(ResourceView, Value &) noexcept;
+  Code snapshotRanked(RankedResourceView, Value &) noexcept;
+  Code allocateRanked(std::uint64_t rank, const std::uint64_t *extents,
+                      std::size_t count, Value &) noexcept;
+  Status appendObservation(Frontier, Value &&) noexcept;
   Code allocate(std::uint64_t rows, std::uint64_t columns,
                 Value &) noexcept;
   Status status_;

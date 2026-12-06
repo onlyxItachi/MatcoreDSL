@@ -47,19 +47,23 @@ namespace matcore::mdslc::runtime::closed_host_v1 {
 static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559 &&
               std::numeric_limits<float>::digits == 24);
 
-struct ValueStorageAbiV2 {
+struct RankedValueStorageV1 {
   std::atomic<std::uint64_t> references{1};
   std::uint64_t rows = 0;
   std::uint64_t columns = 0;
   std::vector<float> elements;
+  // Keep the common first two extents inline. Legacy matrices and vectors
+  // incur no separate allocation for shape; higher ranks own their suffix.
+  std::uint64_t rank = 2;
+  std::unique_ptr<std::uint64_t[]> more_extents;
 };
 
-static void retain(ValueStorageAbiV2 *storage) noexcept {
+static void retain(RankedValueStorageV1 *storage) noexcept {
   if (storage && storage->references.fetch_add(1, std::memory_order_relaxed) ==
                      std::numeric_limits<std::uint64_t>::max())
     std::terminate();
 }
-static void release(ValueStorageAbiV2 *storage) noexcept {
+static void release(RankedValueStorageV1 *storage) noexcept {
   if (storage && storage->references.fetch_sub(1, std::memory_order_acq_rel) == 1)
     delete storage;
 }
@@ -112,6 +116,7 @@ namespace {
 #if defined(MDSLC_CLOSED_HOST_GENERATED_STRICT) || \
     defined(MDSLC_CLOSED_HOST_GENERATED_REASSOCIATE) || \
     defined(MDSLC_CLOSED_HOST_GENERATED_STRICT_ISA) || \
+    defined(MDSLC_CLOSED_HOST_SOURCE_GEMV) || \
     defined(MDSLC_HAS_FUSED_PAIR_CPU_V1)
 // Private pinned MLIR 21 Linux LP64 identity-memref ABI, never an installed type.
 struct GeneratedMemref {
@@ -124,6 +129,26 @@ struct GeneratedMemref {
 static_assert(sizeof(GeneratedMemref) == 56 && alignof(GeneratedMemref) == 8);
 static_assert(offsetof(GeneratedMemref, sizes) == 24 &&
               offsetof(GeneratedMemref, strides) == 40);
+#if defined(MDSLC_CLOSED_HOST_SOURCE_GEMV)
+struct GeneratedVectorMemref {
+  float *allocated;
+  float *aligned;
+  std::int64_t offset;
+  std::int64_t sizes[1];
+  std::int64_t strides[1];
+};
+static_assert(sizeof(GeneratedVectorMemref) == 40 && alignof(GeneratedVectorMemref) == 8 &&
+              offsetof(GeneratedVectorMemref, sizes) == 24 &&
+              offsetof(GeneratedVectorMemref, strides) == 32);
+extern "C" void _mlir_ciface___matcore_strict_gemv_normal_f32_v1(
+    GeneratedMemref *, GeneratedVectorMemref *, GeneratedVectorMemref *);
+extern "C" void _mlir_ciface___matcore_strict_gemv_transpose_f32_v1(
+    GeneratedMemref *, GeneratedVectorMemref *, GeneratedVectorMemref *);
+GeneratedVectorMemref vectorDescriptor(RankedValueStorageV1 &s) noexcept {
+  auto *data = s.elements.data();
+  return {data, data, 0, {static_cast<std::int64_t>(s.rows)}, {1}};
+}
+#endif
 #if defined(MDSLC_CLOSED_HOST_GENERATED_STRICT)
 extern "C" void _mlir_ciface___matcore_strict_gemm_f32_v1(
     GeneratedMemref *, GeneratedMemref *, GeneratedMemref *);
@@ -145,7 +170,7 @@ extern "C" void _mlir_ciface___matcore_strict_gemm_f32_avx512f_v1(
 extern "C" void _mlir_ciface___matcore_reassociate_gemm_f32_avx2_v1(
     GeneratedMemref *, GeneratedMemref *, GeneratedMemref *);
 #endif
-GeneratedMemref descriptor(const ValueStorageAbiV2 &value) noexcept {
+GeneratedMemref descriptor(const RankedValueStorageV1 &value) noexcept {
   auto *data = const_cast<float *>(value.elements.data());
   return {data, data, 0,
           {static_cast<std::int64_t>(value.rows),
@@ -377,29 +402,70 @@ Code extent(std::uint64_t rows, std::uint64_t columns,
   return Code::ok;
 }
 
-Code validate(ResourceView view, bool write, std::size_t &elements) noexcept {
-  if (view.access != Access::read_only && view.access != Access::read_write)
-    return Code::invalid_view;
-  auto code = extent(view.rows, view.columns, elements);
-  if (code != Code::ok) return code;
-  if (view.capacity_elements < elements) return Code::insufficient_capacity;
-  if (write && view.access != Access::read_write) return Code::access_denied;
+Code validateRange(float *data, std::uint64_t capacity, Access access,
+                   bool write, std::size_t elements) noexcept {
+  if (capacity < elements) return Code::insufficient_capacity;
+  if (write && access != Access::read_write) return Code::access_denied;
   if (elements == 0) return Code::ok;
-  const auto address = reinterpret_cast<std::uintptr_t>(view.data);
-  if (view.data == nullptr || address % alignof(float) != 0)
+  const auto address = reinterpret_cast<std::uintptr_t>(data);
+  if (data == nullptr || address % alignof(float) != 0)
     return Code::invalid_view;
   if (elements * sizeof(float) >
       std::numeric_limits<std::uintptr_t>::max() - address)
     return Code::extent_overflow;
   return Code::ok;
 }
+Code validate(ResourceView view, bool write, std::size_t &elements) noexcept {
+  if (view.access != Access::read_only && view.access != Access::read_write)
+    return Code::invalid_view;
+  const auto code = extent(view.rows, view.columns, elements);
+  return code != Code::ok ? code :
+      validateRange(view.data, view.capacity_elements, view.access, write, elements);
+}
+
+Code extentArray(std::uint64_t rank, const std::uint64_t *dims) noexcept {
+  if (rank == 0) return Code::ok;
+  if (rank > std::uint64_t(std::numeric_limits<std::ptrdiff_t>::max()) / sizeof(*dims))
+    return Code::extent_overflow;
+  const auto address = reinterpret_cast<std::uintptr_t>(dims);
+  if (!dims || address % alignof(std::uint64_t) != 0) return Code::invalid_view;
+  return rank * sizeof(*dims) <= std::numeric_limits<std::uintptr_t>::max() - address ?
+      Code::ok : Code::extent_overflow;
+}
+Code rankedExtent(std::uint64_t rank, const std::uint64_t *dims,
+                  std::size_t &elements) noexcept {
+  const auto code = extentArray(rank, dims);
+  if (code != Code::ok) return code;
+  // Inspect every extent even when another is zero. But a trailing zero
+  // legitimately makes the extent product zero, without huge allocations.
+  bool empty = false;
+  for (std::uint64_t i = 0; i < rank; ++i) {
+    if (dims[i] > std::uint64_t(std::numeric_limits<std::int64_t>::max()))
+      return Code::extent_overflow;
+    if (dims[i] == 0) empty = true;
+  }
+  elements = empty ? 0 : 1;
+  if (empty) return Code::ok;
+  constexpr auto max_elements = std::numeric_limits<std::ptrdiff_t>::max() / sizeof(float);
+  for (std::uint64_t i = 0; i < rank; ++i) {
+    if (dims[i] > max_elements / elements) return Code::extent_overflow;
+    elements *= static_cast<std::size_t>(dims[i]);
+  }
+  return Code::ok;
+}
+Code validate(RankedResourceView v, bool write, std::size_t &elements) noexcept {
+  if (v.dtype != DType::F32 || (v.access != Access::read_only && v.access != Access::read_write))
+    return Code::invalid_view;
+  const auto code = rankedExtent(v.rank, v.extents, elements);
+  return code != Code::ok ? code : validateRange(v.data, v.capacity_elements, v.access, write, elements);
+}
 
 // Full thread controls AND sticky status; distinct from the old runtime's
 // intentionally control-only helper. Restoration failure cannot return normally.
 using ScopedFp = platform::ClosedFpEnvironmentV1;
 
-void strictGemm(const ValueStorageAbiV2 &lhs, const ValueStorageAbiV2 &rhs,
-                ValueStorageAbiV2 &result) noexcept {
+void strictGemm(const RankedValueStorageV1 &lhs, const RankedValueStorageV1 &rhs,
+                RankedValueStorageV1 &result) noexcept {
   if (result.elements.empty()) return;
   for (std::uint64_t i = 0; i < lhs.rows; ++i) {
     for (std::uint64_t j = 0; j < rhs.columns; ++j) {
@@ -416,9 +482,16 @@ void strictGemm(const ValueStorageAbiV2 &lhs, const ValueStorageAbiV2 &rhs,
 } // namespace
 
 bool ValueAbiV2::valid() const noexcept { return static_cast<bool>(storage_); }
-std::uint64_t ValueAbiV2::rows() const noexcept { return storage_ ? storage_->rows : 0; }
+std::uint64_t ValueAbiV2::rank() const noexcept { return storage_ ? storage_->rank : 0; }
+std::uint64_t ValueAbiV2::extent(std::uint64_t axis) const noexcept {
+  if (axis >= rank()) return 0;
+  if (axis == 0) return storage_->rows;
+  if (axis == 1) return storage_->columns;
+  return storage_->more_extents[axis - 2];
+}
+std::uint64_t ValueAbiV2::rows() const noexcept { return rank() == 2 ? storage_->rows : 0; }
 std::uint64_t ValueAbiV2::columns() const noexcept {
-  return storage_ ? storage_->columns : 0;
+  return rank() == 2 ? storage_->columns : 0;
 }
 const float *ValueAbiV2::data() const noexcept {
   return storage_ ? storage_->elements.data() : nullptr;
@@ -471,11 +544,23 @@ Code SessionAbiV2::allocate(std::uint64_t rows, std::uint64_t columns,
   std::size_t count = 0;
   const auto code = extent(rows, columns, count);
   if (code != Code::ok) return code;
+  const std::uint64_t dims[2] = {rows, columns};
+  return allocateRanked(2, dims, count, storage);
+}
+Code SessionAbiV2::allocateRanked(std::uint64_t rank, const std::uint64_t *dims,
+                                 std::size_t count, Value &storage) noexcept {
+  // Private only: callers established count and representability first.
   try {
     if (!allocationAllowed()) return Code::allocation_failure;
-    auto fresh = std::make_unique<ValueStorageAbiV2>();
-    fresh->rows = rows;
-    fresh->columns = columns;
+    auto fresh = std::make_unique<RankedValueStorageV1>();
+    fresh->rank = rank;
+    fresh->rows = rank > 0 ? dims[0] : 0;
+    fresh->columns = rank > 1 ? dims[1] : 0;
+    if (rank > 2) {
+      if (!allocationAllowed()) return Code::allocation_failure;
+      fresh->more_extents = std::make_unique<std::uint64_t[]>(rank - 2);
+      std::copy_n(dims + 2, rank - 2, fresh->more_extents.get());
+    }
     if (count != 0) {
       if (!allocationAllowed()) return Code::allocation_failure;
       fresh->elements.resize(count);
@@ -501,6 +586,34 @@ Code SessionAbiV2::snapshot(ResourceView view,
 
 Status SessionAbiV2::read(Frontier frontier, ResourceView view, Value &result) noexcept {
   return read(frontier, view, view.rows, view.columns, result);
+}
+Code SessionAbiV2::snapshotRanked(RankedResourceView view, Value &storage) noexcept {
+  std::size_t count = 0;
+  auto code = validate(view, false, count);
+  if (code != Code::ok) return code;
+  code = allocateRanked(view.rank, view.extents, count, storage);
+  if (code != Code::ok) return code;
+  if (count) std::memcpy(storage.storage_->elements.data(), view.data, count * sizeof(float));
+  return Code::ok;
+}
+Status SessionAbiV2::readRanked(Frontier frontier, RankedResourceView view,
+                                std::uint64_t rank, const std::uint64_t *dims,
+                                Value &result) noexcept {
+  if (!begin(frontier)) return status_;
+  ActiveCall active(*this);
+  std::size_t count = 0;
+  auto code = rankedExtent(rank, dims, count);
+  if (code != Code::ok) return fail(code, frontier);
+  if (view.rank != rank) return fail(Code::shape_mismatch, frontier);
+  code = extentArray(rank, view.extents);
+  if (code != Code::ok) return fail(code, frontier);
+  for (std::uint64_t i = 0; i < rank; ++i)
+    if (dims[i] != view.extents[i]) return fail(Code::shape_mismatch, frontier);
+  Value value;
+  code = snapshotRanked(view, value);
+  if (code != Code::ok) return fail(code, frontier);
+  result = std::move(value);
+  return succeed(frontier);
 }
 Status SessionAbiV2::read(Frontier frontier, ResourceView view,
                      std::uint64_t rows, std::uint64_t columns,
@@ -534,7 +647,7 @@ Status SessionAbiV2::readForwarded(Frontier frontier, ResourceView view,
   // source read predicates above. Copying the ownership handle cannot allocate
   // or inspect host resource bytes. The original result survives every failure.
   if (!published.valid()) return fail(Code::invalid_value, frontier);
-  if (published.rows() != rows || published.columns() != columns)
+  if (published.rank() != 2 || published.rows() != rows || published.columns() != columns)
     return fail(Code::shape_mismatch, frontier);
   result = published;
   return succeed(frontier);
@@ -551,7 +664,8 @@ Status SessionAbiV2::gemm(Frontier frontier, const Value &lhs, const Value &rhs,
   if (!lhs.valid() || !rhs.valid()) return rejected(Code::invalid_value);
   if (numeric != Numeric::strict_f32 && numeric != Numeric::reassociate_f32)
     return rejected(Code::invalid_value);
-  if (lhs.columns() != rhs.rows()) return rejected(Code::shape_mismatch);
+  if (lhs.rank() != 2 || rhs.rank() != 2 || lhs.columns() != rhs.rows())
+    return rejected(Code::shape_mismatch);
   auto code = candidateLegality(options_.candidate, numeric);
   if (code == Code::ok &&
       (options_.candidate == Candidate::generated_nvvm ||
@@ -716,6 +830,70 @@ Status SessionAbiV2::gemm(Frontier frontier, const Value &lhs, const Value &rhs,
   candidate_report_.value_issued = true;
   return succeed(frontier);
 }
+Status SessionAbiV2::gemv(Frontier frontier, const Value &matrix, const Value &vector,
+                           MatrixOrientation orientation, Numeric numeric, Value &result) noexcept {
+  if (!begin(frontier)) return status_;
+  ActiveCall active(*this);
+  candidate_report_ = {frontier, options_.candidate, Implementation::none, numeric};
+  const auto rejected = [&](Code code) noexcept {
+    candidate_report_.code = code;
+    return fail(code, frontier);
+  };
+  if (!matrix.valid() || !vector.valid()) return rejected(Code::invalid_value);
+  if ((orientation != MatrixOrientation::Normal && orientation != MatrixOrientation::Transpose) ||
+      (numeric != Numeric::strict_f32 && numeric != Numeric::reassociate_f32))
+    return rejected(Code::invalid_value);
+  if (matrix.rank() != 2 || vector.rank() != 1) return rejected(Code::shape_mismatch);
+  const bool transpose = orientation == MatrixOrientation::Transpose;
+  const auto reduction = matrix.extent(transpose ? 0 : 1);
+  if (reduction != vector.extent(0)) return rejected(Code::shape_mismatch);
+  if (options_.candidate != Candidate::generated_strict || numeric != Numeric::strict_f32)
+    return rejected(Code::candidate_incompatible);
+#if defined(MDSLC_CLOSED_HOST_TESTING)
+  if (test_candidate_) return rejected(Code::candidate_incompatible);
+#endif
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_GEMV)
+  // Even empty outputs require the requested implementation to be available.
+  (void)result;
+  return rejected(Code::candidate_unavailable);
+#else
+  const auto length = matrix.extent(transpose ? 1 : 0);
+  std::size_t count = 0;
+  auto code = rankedExtent(1, &length, count);
+  if (code != Code::ok) return rejected(code);
+  Value output;
+  code = allocateRanked(1, &length, count, output);
+  if (code != Code::ok) return rejected(code);
+  ScopedFp environment;
+  if (!environment.valid()) return rejected(Code::unsupported_fp_environment);
+  if (length == 0) {
+    candidate_report_.actual = Implementation::empty_output;
+  } else if (reduction == 0) {
+    // Positive zero from value-initialization, without entering a leaf.
+    candidate_report_.actual = Implementation::zero_reduction;
+  } else {
+    auto a = descriptor(*matrix.storage_);
+    auto x = vectorDescriptor(*vector.storage_);
+    auto y = vectorDescriptor(*output.storage_);
+    candidate_report_.invocation_attempted = true;
+    candidate_report_.actual_threads = 1;
+    if (transpose) {
+      candidate_report_.actual = Implementation::generated_strict_gemv_transpose;
+      _mlir_ciface___matcore_strict_gemv_transpose_f32_v1(&a, &x, &y);
+    } else {
+      candidate_report_.actual = Implementation::generated_strict_gemv_normal;
+      _mlir_ciface___matcore_strict_gemv_normal_f32_v1(&a, &x, &y);
+    }
+  }
+  if (!environment.controlsUnchanged()) code = Code::candidate_failure;
+  environment.restore();
+  if (!status_) { candidate_report_.code = status_.code; return status_; }
+  if (code != Code::ok) return rejected(code);
+  result = std::move(output);
+  candidate_report_.value_issued = true;
+  return succeed(frontier);
+#endif
+}
 Status SessionAbiV2::gemmStrictFusedPair(
     Frontier f1, Frontier f2, const Value &a, const Value &b, const Value &d,
     Numeric first, Numeric second, Value &result) noexcept {
@@ -770,7 +948,7 @@ Status SessionAbiV2::gemmStrictFusedPair(
     if (!a.valid() || !b.valid()) return rejected(Code::invalid_value);
     if (first != Numeric::strict_f32 && first != Numeric::reassociate_f32)
       return rejected(Code::invalid_value);
-    if (a.columns() != b.rows()) return rejected(Code::shape_mismatch);
+    if (a.rank() != 2 || b.rank() != 2 || a.columns() != b.rows()) return rejected(Code::shape_mismatch);
     auto code = pairLegality(first);
     if (code != Code::ok) return rejected(code);
     m = a.rows();
@@ -811,7 +989,7 @@ Status SessionAbiV2::gemmStrictFusedPair(
   if (!d.valid()) return rejected(Code::invalid_value);
   if (second != Numeric::strict_f32 && second != Numeric::reassociate_f32)
     return rejected(Code::invalid_value);
-  if (n != d.rows()) return rejected(Code::shape_mismatch);
+  if (d.rank() != 2 || n != d.rows()) return rejected(Code::shape_mismatch);
   auto code = pairLegality(second);
   if (code != Code::ok) return rejected(code);
   if (gpu) {
@@ -897,7 +1075,7 @@ Status SessionAbiV2::publish(Frontier frontier, const Value &value,
   std::size_t count = 0;
   const auto code = validate(destination, true, count);
   if (code != Code::ok) return fail(code, frontier);
-  if (value.rows() != destination.rows || value.columns() != destination.columns)
+  if (value.rank() != 2 || value.rows() != destination.rows || value.columns() != destination.columns)
     return fail(Code::shape_mismatch, frontier);
   // No allocation, callback, numerical operation or recoverable check follows
   // the first write. Snapshots own their storage, independent of all views.
@@ -908,12 +1086,41 @@ Status SessionAbiV2::publish(Frontier frontier, const Value &value,
   status_.completed_effect_frontier = frontier;
   return succeed(frontier);
 }
+Status SessionAbiV2::publishRanked(Frontier frontier, const Value &value,
+                                   RankedResourceView destination) noexcept {
+  if (!begin(frontier)) return status_;
+  ActiveCall active(*this);
+  if (!value.valid()) return fail(Code::invalid_value, frontier);
+  std::size_t count = 0;
+  const auto code = validate(destination, true, count);
+  if (code != Code::ok) return fail(code, frontier);
+  if (value.rank() != destination.rank) return fail(Code::shape_mismatch, frontier);
+  for (std::uint64_t axis = 0; axis < value.rank(); ++axis)
+    if (value.extent(axis) != destination.extents[axis]) return fail(Code::shape_mismatch, frontier);
+  // The shape and full destination range have been checked. No fallible
+  // action follows the first byte of the publish; all external views MAY alias.
+  if (count) std::memmove(destination.data, value.data(), count * sizeof(float));
+  ++status_.publications;
+  status_.completed_effect_frontier = frontier;
+  return succeed(frontier);
+}
 Status SessionAbiV2::observe(Frontier frontier, ResourceView view) noexcept {
   if (!begin(frontier)) return status_;
   ActiveCall active(*this);
   Value storage;
   const auto code = snapshot(view, storage);
   if (code != Code::ok) return fail(code, frontier);
+  return appendObservation(frontier, std::move(storage));
+}
+Status SessionAbiV2::observeRanked(Frontier frontier, RankedResourceView view) noexcept {
+  if (!begin(frontier)) return status_;
+  ActiveCall active(*this);
+  Value storage;
+  const auto code = snapshotRanked(view, storage);
+  if (code != Code::ok) return fail(code, frontier);
+  return appendObservation(frontier, std::move(storage));
+}
+Status SessionAbiV2::appendObservation(Frontier frontier, Value &&storage) noexcept {
   try {
     // Record-growth allocation must complete before the effect is retired.
     if (!observations_) {
@@ -1024,6 +1231,8 @@ const char *implementationName(Implementation implementation) noexcept {
     return "closed.generated.strict_fused_pair_f32.nvvm.sm89.staged.mlir21.row_panel4.v1";
   case Implementation::generated_rocdl_fused_pair:
     return "closed.generated.strict_fused_pair_f32.rocdl.gfx1150.staged.mlir21.row_panel4.v1";
+  case Implementation::generated_strict_gemv_normal: return "closed.generated.strict_gemv_f32.normal.mlir21.v1";
+  case Implementation::generated_strict_gemv_transpose: return "closed.generated.strict_gemv_f32.transpose.mlir21.v1";
   case Implementation::existing_reference: return "cpu.reference.f32.v1";
   case Implementation::authenticated_openblas: return "cpu.external.openblas.f32.v1";
   case Implementation::empty_output: return "closed.semantic.empty_output.v1";
@@ -1069,6 +1278,10 @@ Observation &Observation::operator=(Observation &&other) noexcept {
 Observation::~Observation() noexcept { host::release(block_); }
 bool Observation::valid() const noexcept {
   return block_ && index_ < block_->values.size();
+}
+Shape Observation::rank() const noexcept { return valid() ? block_->values[index_].value.rank() : 0; }
+Shape Observation::extent(Shape axis) const noexcept {
+  return valid() ? block_->values[index_].value.extent(axis) : 0;
 }
 Shape Observation::rows() const noexcept { return valid() ? block_->values[index_].value.rows() : 0; }
 Shape Observation::columns() const noexcept { return valid() ? block_->values[index_].value.columns() : 0; }

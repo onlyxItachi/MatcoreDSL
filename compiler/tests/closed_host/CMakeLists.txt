@@ -33,7 +33,24 @@ mdslc_closed_host_test(matcore_closed_host_tests closed_host_v1_test.cpp
 mdslc_closed_host_test(matcore_closed_host_forwarded_independent_tests
   forwarded_read_independent_test.cpp matcore_closed_host_test_v1
   runtime.closed_host.forwarded_read_independent_v1)
+mdslc_closed_host_test(matcore_ranked_resource_tests ranked_gemv_adapter_test.cpp
+  matcore_closed_host_test_v1 runtime.closed_host.ranked_resources_v1)
 if(MDSLC_CLOSED_CPU_X86)
+  # Test doubles supply both strong GEMV leaf symbols directly. Not a
+  # source/compiler/target qualification and never an installed component.
+  add_executable(matcore_ranked_gemv_adapter_tests ranked_gemv_adapter_test.cpp
+    ../../lib/runtime/closed_host_v1.cpp ../../lib/platform/closed_fp_environment_v1.cpp)
+  target_compile_features(matcore_ranked_gemv_adapter_tests PRIVATE cxx_std_20)
+  target_compile_definitions(matcore_ranked_gemv_adapter_tests PRIVATE
+    MDSLC_CLOSED_HOST_TESTING MDSLC_CLOSED_HOST_SOURCE_GEMV MDSLC_TEST_GEMV_SLOTS)
+  target_include_directories(matcore_ranked_gemv_adapter_tests PRIVATE
+    ../../lib/runtime ../../include)
+  target_compile_options(matcore_ranked_gemv_adapter_tests PRIVATE
+    -frounding-math -ftrapping-math -ffp-contract=off)
+  target_link_libraries(matcore_ranked_gemv_adapter_tests PRIVATE m)
+  mdslc_target_enable_warnings(matcore_ranked_gemv_adapter_tests WERROR)
+  add_test(NAME runtime.closed_host.gemv_strong_slot_test_doubles_v1
+    COMMAND matcore_ranked_gemv_adapter_tests)
   # Preserve native-only test baselines above. This matched registry contains
   # both genuine single-GEMM and pair leaves; injection cannot replace the pair.
   mdslc_add_closed_candidate_runtime(matcore_closed_fused_pair_test_v1 TESTING)
