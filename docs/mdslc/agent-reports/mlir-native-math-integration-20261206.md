@@ -99,8 +99,11 @@ producer `7405e8f` passed 24/24 affected tests without skips, including actual
 normal/ASan, source and relocated execution; its full 368 suite was not run.
 Combined producer `c1f1fcd` passed 28/28 affected tests without skips in 582.19 s
 (log SHA-256 `222da0510f6a5d356067cb80c337791ed2562b3a33a5592fe7736a3b1078af29`);
-its own full 370 and hosted qualification remain pending. Neither producer is
-qualified by borrowing #147's regression result. Both new timings remain unrun.
+its own full 370/370 passed without skips in 1841.79 seconds (log SHA-256
+`7db50e9e093697c345a1a9288574e0557a25783048a2df6fa504cd63e55c4e0e`).
+Hosted qualification remains pending. Neither producer is qualified by borrowing
+#147's regression result. Both new timings remain unrun because unrelated
+compilation occupied the host when the full suite completed.
 The source-neutral semantics, original witness, runtime guards/defaults and
 independent GPU/SPIR-V routes remain authoritative throughout the campaign.
 
@@ -110,3 +113,19 @@ occupied four runners while current main `2e1e48f` had replacement run
 `47581006128`. This historical post-merge run is cancelled, not passed. It is
 distinct from the 26 successful feature-head checks used for #145 integration.
 Current main/#147/#148 gates were left untouched; no other repository was changed.
+After #147 merged, the same independent/root check identified old-main
+`2e1e48f` run `47581006128` as superseded by `47586357805` on current
+`236b1ed`. The old run was normally cancelled, not passed; current canonical
+and #148 gates remain untouched.
+
+## Independent compile-only opportunity
+
+While quiet-host timings were blocked, a single sub-second replay in
+`/var/tmp/mdslc-pair-column-peel-rxv5hnj6` reproduced c1's control LLVM and full
+object before applying fixed output-column tiling/peeling. It changed no frozen
+producer or production issuer. The [independent object review](strict-pair-column-peel-object-review-v1.md)
+finds register retention in both full three-column reductions, not their tails;
+it also records narrower packing, a new wrapper-to-leaf call and code growth.
+The [replay instrument](../../../compiler/experiments/pair_column_peel_v1/README.md)
+and its falsifiers are inspection-only. Neither object was linked or executed;
+this mechanism does not establish source/runtime qualification or speed.
