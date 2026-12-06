@@ -32,5 +32,15 @@ int main() {
   std::string error;
   if (!cr::verifyProgram(p, error)) return 1;
   p.regions[0].body.back().orientation = cr::MatrixOrientation::Transpose;
-  return cr::verifyProgram(p, error) || error.empty() ? 2 : 0;
+  if (cr::verifyProgram(p, error) || error.empty()) return 2;
+  p.regions[0].body.back().orientation = cr::MatrixOrientation::Normal;
+  auto &late = p.regions[0].body.emplace_back(read(2, {0}));
+  late.result = 4;
+  late.read_extents[0] = {cr::Dimension::Kind::ValueAxis, 0, 3, 0};
+  if (!cr::verifyProgram(p, error)) return 3;
+  for (auto kind : {cr::Dimension::Kind::ValueRows, cr::Dimension::Kind::ValueColumns}) {
+    late.read_extents[0].kind = kind;
+    if (cr::verifyProgram(p, error) || error.empty()) return 4;
+  }
+  return 0;
 }

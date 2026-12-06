@@ -76,7 +76,9 @@ static bool dimension(const Dimension &dim, const std::set<Id> &parameters,
     if (dim.literal || found == values.end())
       return fail(error, "dimension references a value outside its dominating scope");
     const auto &type = found->second;
-    if (type.kind != ValueKind::Tensor || dim.valueAxis() >= type.shape.extents.size())
+    if (type.kind != ValueKind::Tensor ||
+        (dim.kind != Dimension::Kind::ValueAxis && type.shape.extents.size() != 2) ||
+        dim.valueAxis() >= type.shape.extents.size())
       return fail(error, "dimension axis is outside the value rank");
     extent = type.shape.extents[dim.valueAxis()];
     return true;
