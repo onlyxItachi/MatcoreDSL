@@ -126,5 +126,20 @@ int main() {
   if (!cr::verifyProgram(p,error,&facts) || facts.regions[0].at(1).shape.extents[0]) return 16;
   r.body[0].read_extents[2].literal=0x8000000000000000ULL;
   if (cr::verifyProgram(p,error)) return 17; // Dynamic/zero never masks an illegal axis.
+  r.resources[0].type=r.resources[1].type=cr::ValueType::tensor(cr::ElementType::F32,2);
+  auto bias=map;
+  bias.elementwise=cr::ElementwiseKind::Add; bias.result=3; bias.lhs=1; bias.rhs=7;
+  map.elementwise=cr::ElementwiseKind::Mul; map.lhs=3; map.rhs=2;
+  r.body={read(1,{2,3}),read(2,{2,3}),bias,map,sum,pub};
+  if (!cr::verifyProgram(p,error,&facts) ||
+      facts.regions[0].at(4).shape!=cr::TensorShape{{2,3}} ||
+      facts.regions[0].at(5)!=cr::ValueType::scalar(cr::ElementType::F32)) return 18;
+  if (!rejected([&](auto &r){r.body[1]=read(2,{3,2});}) ||
+      !rejected([&](auto &r){r.body[0]=read(1,{3,0}); r.body[1]=read(2,{0,3});}) ||
+      !rejected([](auto &r){r.body[2].rhs=2;}) || // matrix + matrix
+      !rejected([](auto &r){r.body[3].rhs=7;}) || // matrix * scalar
+      !rejected([](auto &r){r.body[2].lhs=7;r.body[2].rhs=1;}) ||
+      !rejected([](auto &r){r.body[4].numerical_profile=cr::NumericalProfile::ReassociateF32;}))
+    return 19;
   return 0;
 }
