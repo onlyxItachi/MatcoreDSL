@@ -126,22 +126,26 @@ bool productType(bool vector, MatrixOrientation orientation, const ValueType &lh
 bool arithmeticResultType(Operation::Kind kind, ElementwiseKind elementwise, const ValueType &lhs,
                           const ValueType *rhs, ValueType &result, std::string &error) {
   const auto scalar = ValueType::scalar(ElementType::F32);
-  const auto vector = [](const ValueType &v) {
-    return v.kind == ValueKind::Tensor && v.element == ElementType::F32 && v.shape.extents.size() == 1;
-  };
+  const auto rank = lhs.shape.extents.size();
+  const bool tensor = lhs.kind == ValueKind::Tensor && lhs.element == ElementType::F32;
   const bool map = kind == Operation::Kind::ElementwiseBinary;
   if (elementwise != ElementwiseKind::Add && !(map && elementwise == ElementwiseKind::Mul))
     return fail(error, "unknown or misplaced elementwise operation");
   result = scalar;
   if (kind == Operation::Kind::Sum)
-    return (vector(lhs) && !rhs) || fail(error, "sum requires exactly one f32 vector");
+    return (tensor && (rank == 1 || rank == 3) && !rhs) ||
+           fail(error, "sum requires one qualified f32 tensor");
   if (!rhs) return fail(error, "missing binary operand");
   if (kind == Operation::Kind::Dot || map) {
-    if (!vector(lhs) || !(vector(*rhs) || (map && *rhs == scalar)))
-      return fail(error, "wrong f32 vector or scalar arithmetic operand");
-    if (vector(*rhs)) {
-      const auto a = lhs.shape.extents[0], b = rhs->shape.extents[0];
-      if (a && b && a != b) return fail(error, "statically incompatible vector dimensions");
+    if (!tensor || (rank != 1 && !(map && rank == 3 && elementwise == ElementwiseKind::Add)))
+      return fail(error, "unsupported arithmetic tensor rank or operator");
+    if (!(map && rank == 1 && *rhs == scalar)) {
+      if (rhs->kind != ValueKind::Tensor || rhs->element != ElementType::F32 ||
+          rhs->shape.extents.size() != rank) return fail(error, "wrong arithmetic operand rank or type");
+      for (std::size_t axis = 0; axis < rank; ++axis) {
+        const auto a = lhs.shape.extents[axis], b = rhs->shape.extents[axis];
+        if (a && b && a != b) return fail(error, "statically incompatible tensor dimensions");
+      }
     }
     if (map) result = lhs;
     return true;
@@ -151,7 +155,7 @@ bool arithmeticResultType(Operation::Kind kind, ElementwiseKind elementwise, con
 }
 static bool verifyBody(const std::vector<Operation> &body,
                 const std::map<Id, ValueType> &resources, const std::set<Id> &parameters,
-                std::map<Id, ValueType> values, std::set<Id> &allValues,
+                RegionValueTypes values, RegionValueTypes &allValues,
                 const std::vector<SourceFile> &files, unsigned depth, std::string &error) {
   if (depth > 16)
     return fail(error, "shape-control nesting exceeds the bounded admission depth");
@@ -173,7 +177,7 @@ static bool verifyBody(const std::vector<Operation> &body,
         !(op.kind == Operation::Kind::Gemv && op.orientation == MatrixOrientation::Transpose))
       return fail(error, "invalid operation orientation");
     auto newValue = [&](ValueType type) {
-      if (!op.result || op.result > maximum || !allValues.insert(op.result).second)
+      if (!op.result || op.result > maximum || !allValues.emplace(op.result, type).second)
         return fail(error, "value identity is zero, duplicate or unrepresentable");
       values.emplace(op.result, type);
       return extentProduct(type.shape, error);
@@ -261,9 +265,11 @@ static bool verifyBody(const std::vector<Operation> &body,
 
 } // namespace detail
 
-bool verifyProgram(const Program &program, std::string &error) {
+bool verifyProgram(const Program &program, std::string &error, VerifiedProgramTypes *types) {
   using namespace detail;
   error.clear();
+  if (types) types->regions.clear();
+  VerifiedProgramTypes checked;
   if (program.source_identity.empty() || !digest(program.source_sha256) ||
       !digest(program.header_sha256) || program.compiler_identity.empty() || program.regions.empty())
     return fail(error, "missing source/header/compiler identity or region");
@@ -275,12 +281,14 @@ bool verifyProgram(const Program &program, std::string &error) {
         region.site.file_id != 1 || !siteValid(region.site, program.source_files))
       return fail(error, "duplicate region name or invalid region source site");
     std::map<Id, ValueType> resources;
-    std::set<Id> parameters, allValues, parameterIndices;
+    std::set<Id> parameters, parameterIndices;
+    RegionValueTypes allValues;
     for (const auto &resource : region.resources)
       if (!resource.id || resource.id > maximum || resource.name.empty() ||
           (resource.type != ValueType::tensor(ElementType::F32, 0) &&
            resource.type != ValueType::tensor(ElementType::F32, 1) &&
-           resource.type != ValueType::tensor(ElementType::F32, 2)) ||
+           resource.type != ValueType::tensor(ElementType::F32, 2) &&
+           resource.type != ValueType::tensor(ElementType::F32, 3)) ||
           !resources.emplace(resource.id, resource.type).second || resource.parameter_index > maximum ||
           !parameterIndices.insert(resource.parameter_index).second)
         return fail(error, "duplicate or invalid resource parameter");
@@ -293,7 +301,7 @@ bool verifyProgram(const Program &program, std::string &error) {
     for (const auto &parameter : region.scalar_parameters)
       if (!parameter.id || parameter.id > maximum || parameter.name.empty() ||
           parameter.type != ValueType::scalar(ElementType::F32) ||
-          !allValues.insert(parameter.id).second || parameter.parameter_index > maximum ||
+          !allValues.emplace(parameter.id, parameter.type).second || parameter.parameter_index > maximum ||
           !parameterIndices.insert(parameter.parameter_index).second)
         return fail(error, "duplicate or invalid scalar parameter");
       else imported.emplace(parameter.id, parameter.type);
@@ -303,7 +311,9 @@ bool verifyProgram(const Program &program, std::string &error) {
       return fail(error, "source parameter ordinal exceeds the formal parameter list");
     if (!verifyBody(region.body, resources, parameters, imported, allValues, program.source_files, 0, error))
       return false;
+    if (types) checked.regions.push_back(std::move(allValues));
   }
+  if (types) *types = std::move(checked);
   return true;
 }
 } // namespace matcore::mdslc::closed_region
