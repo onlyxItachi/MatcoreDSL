@@ -92,16 +92,16 @@ head failed a shared-parser diagnostic assertion in hosted ARM; that failure
 was corrected without weakening the original test. Its interrupted local
 full-suite run is not a pass and does not qualify the corrected head.
 
-## #148 — pending combined qualification
+## #148 — combined qualification and normal merge
 
-#148 is a draft postbuffer row-contiguous pair experiment. Frozen timing
+#148 is the qualified postbuffer row-contiguous pair implementation. Frozen timing
 producer `7405e8f` passed 24/24 affected tests without skips, including actual
 normal/ASan, source and relocated execution; its full 368 suite was not run.
 Combined producer `c1f1fcd` passed 28/28 affected tests without skips in 582.19 s
 (log SHA-256 `222da0510f6a5d356067cb80c337791ed2562b3a33a5592fe7736a3b1078af29`);
 its own full 370/370 passed without skips in 1841.79 seconds (log SHA-256
 `7db50e9e093697c345a1a9288574e0557a25783048a2df6fa504cd63e55c4e0e`).
-Hosted qualification remains pending. Neither producer is qualified by borrowing
+All 26 exact-head hosted checks subsequently succeeded. Neither producer is qualified by borrowing
 #147's regression result. Both registered timings are now complete, after the
 host became quiet. The [old/new M/K/N comparison](../../performance/cpu/mlir-native-pair-row-contiguous-20261206.md)
 failed stability in both cells; no latency conclusion. The separately registered
@@ -112,6 +112,23 @@ Its small cell was inconclusive. Neither result isolates SIMD/M/K/N benefit
 or changes a default policy; both were independently reviewed with raw receipts.
 The source-neutral semantics, original witness, runtime guards/defaults and
 independent GPU/SPIR-V routes remain authoritative throughout the campaign.
+
+Both push and PR scalar Release passed 374/374, required OpenBLAS 373/373,
+Debug 363/363, broad ASan/UBSan 237/237 including all ten pair tests, and direct
+native sanitizer scopes 11/11. No selected #148 CTest case was skipped.
+Windows checks passed 53/53, 33/33, 1/1 and 2/2; Windows UBSan was not run.
+ARM scalar/tiled passed 130/130, row-contiguous 132/132, plus 44/44 and 4/4
+in each job. Independent review inspected all 26 completed job logs.
+
+The push head `c1f1fcd2d89fe70229d8913d040072a6421eb96b`, historical PR checkout
+`6c0a16fbfe811f0ad57fa145c20b07a7287dab2f`, prospective integration and actual
+normal merge all have tree `83412968806e8fe82ec835f7d8a5ce59fce1ae3c`.
+Actual canonical merge `b00caf568d1753368729cbc519b77dac17d50399` at
+2026-12-06T20:35:15Z has ordered parents
+`236b1ed757b59a3da281599161f87753747ed42f` and the submitted head. Main was
+fast-forwarded and verified clean. Historical #149 head `6a4810b` also had
+26 successful checks, with 20 explicitly skipped AVX-512 invocations across
+two jobs; those results do not qualify subsequent checkpoint source changes.
 
 At 00:04:47Z, ordinary cancellation was requested and later confirmed for
 superseded post-merge push/main run `47578517584` on #145's `14707859`; it still

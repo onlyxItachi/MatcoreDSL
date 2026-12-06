@@ -114,7 +114,11 @@ prefix publication/owning observation and final publication/observation in all
 four variants. Do not pool with earlier observable-C forwarding/shim experiments.
 Recipe use, less intermediate storage and passing tests are not latency claims.
 
-## PR #148 candidate: interchange both bufferized contractions
+## PR #148 qualified: interchange both bufferized contractions
+
+Merged at `b00caf568d1753368729cbc519b77dac17d50399` after all 26 exact-head
+checks succeeded; the tested and actual merged whole trees match. See the
+[integration ledger](agent-reports/mlir-native-math-integration-20261206.md).
 
 [PR #148](https://github.com/onlyxItachi/MatcoreDSL/pull/148) changes the
 private baseline x64 pair recipe, not source eligibility. The native issuer
@@ -139,8 +143,10 @@ each output's increasing K or N, +0 seed, separate f32 multiply/add and
 rounded intermediate. Both source/FP frontiers, full logical C extent, private
 E/panel aligned data facts (22/29 only), failure prefixes and E issuance are
 unchanged. This is not an AVX2-plus-pair mode or a GPU schedule change.
-The combined candidate requires its own qualification; neither older timings
-nor this schedule establishes a latency improvement or changes a default.
+The combined producer passed its own qualification. Its separately registered
+[complete fused/unfused comparison](../performance/cpu/mlir-native-pair-mkn-four-way-20261206.md)
+qualified a larger-cell improvement, not an isolated schedule benefit; the
+old/new schedule comparison remained inconclusive. No default changes.
 
 ## Retained local checkpoint
 
