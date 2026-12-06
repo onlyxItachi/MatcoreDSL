@@ -141,8 +141,8 @@ static ExperimentalLLVMCompilationResult compileRegion(
     return result;
   }
   if (native && inputs.optimize_native_shims &&
-      std::count_if(evidence.program().regions.front().body.begin(), evidence.program().regions.front().body.end(),
-          [](const auto &op) { return op.kind == closed_region::Operation::Kind::Gemm; }) != 2) {
+      (native->hasRankedMath() || std::count_if(evidence.program().regions.front().body.begin(), evidence.program().regions.front().body.end(),
+          [](const auto &op) { return op.kind == closed_region::Operation::Kind::Gemm; }) != 2)) {
     result.error = "expanded native graph requires baseline private shims";
     return result;
   }
