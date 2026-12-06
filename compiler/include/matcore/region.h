@@ -20,6 +20,7 @@ using Shape = unsigned long long;
 using Access = mdslc::runtime::closed_host_v1::Access;
 using Error = mdslc::runtime::closed_host_v1::Code;
 enum class Numerics { strict_f32, reassociate_f32 };
+enum class Orientation { normal, transpose };
 
 // External resource descriptor, not an allocation or a proof of disjointness.
 // The caller owns valid, initialized float objects and lifetime/race freedom.
@@ -34,6 +35,18 @@ struct Storage {
 // Source-only immutable mathematical value. No buffer ownership, operator
 // overloading, expression templates, or executable proxy representation.
 struct Value { Value() = delete; };
+
+// Explicit dense host view and immutable, source-only mathematical value.
+// Only the concrete overloads below are admitted; naming a specialization
+// does not qualify an element type/rank, layout, or executable backend.
+template<class T, unsigned Rank> struct tensor_view {
+  static_assert(Rank > 0, "rank-zero storage is not in this source contract");
+  T *data = nullptr;
+  Shape extents[Rank] = {};
+  Shape capacity_elements = 0;
+  Access access = Access::read_only;
+};
+template<class T, unsigned Rank> struct tensor_value { tensor_value() = delete; };
 
 struct SourceLocation {
   const char *file = nullptr;
@@ -50,6 +63,8 @@ public:
   Observation &operator=(Observation &&) noexcept;
   ~Observation() noexcept;
   bool valid() const noexcept;
+  Shape rank() const noexcept;
+  Shape extent(Shape axis) const noexcept;
   Shape rows() const noexcept;
   Shape columns() const noexcept;
   const float *data() const noexcept;
@@ -101,12 +116,22 @@ private:
 #if defined(__clang__)
 [[clang::annotate("matcore.experimental.read.v1")]]
 Value read(Storage, Shape, Shape) noexcept;
+[[clang::annotate("matcore.experimental.read.v1")]]
+tensor_value<float,1> read(tensor_view<float,1>, Shape) noexcept;
 [[clang::annotate("matcore.experimental.gemm.v1")]]
 Value gemm(Value, Value, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.gemv.v1")]]
+tensor_value<float,1> gemv(Value, tensor_value<float,1>, Orientation, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.extent.v1")]]
+Shape extent(tensor_value<float,1>, Shape) noexcept;
 [[clang::annotate("matcore.experimental.publish.v1")]]
 void publish(Value, Storage) noexcept;
+[[clang::annotate("matcore.experimental.publish.v1")]]
+void publish(tensor_value<float,1>, tensor_view<float,1>) noexcept;
 [[clang::annotate("matcore.experimental.observe.v1")]]
 void observe(Storage) noexcept;
+[[clang::annotate("matcore.experimental.observe.v1")]]
+void observe(tensor_view<float,1>) noexcept;
 [[clang::annotate("matcore.experimental.rows.v1")]]
 Shape rows(Value) noexcept;
 [[clang::annotate("matcore.experimental.cols.v1")]]
@@ -115,9 +140,14 @@ Shape cols(Value) noexcept;
 Result complete() noexcept;
 #else
 Value read(Storage, Shape, Shape) noexcept;
+tensor_value<float,1> read(tensor_view<float,1>, Shape) noexcept;
 Value gemm(Value, Value, Numerics) noexcept;
+tensor_value<float,1> gemv(Value, tensor_value<float,1>, Orientation, Numerics) noexcept;
+Shape extent(tensor_value<float,1>, Shape) noexcept;
 void publish(Value, Storage) noexcept;
+void publish(tensor_value<float,1>, tensor_view<float,1>) noexcept;
 void observe(Storage) noexcept;
+void observe(tensor_view<float,1>) noexcept;
 Shape rows(Value) noexcept;
 Shape cols(Value) noexcept;
 Result complete() noexcept;
