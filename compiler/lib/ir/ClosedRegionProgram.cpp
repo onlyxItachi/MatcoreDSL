@@ -121,22 +121,33 @@ bool productType(bool vector, MatrixOrientation orientation, const ValueType &lh
   if (!vector) result.shape.extents[1] = b[1];
   return extentProduct(result.shape, error);
 }
-bool scalarResultType(Operation::Kind kind, const ValueType &lhs, const ValueType &rhs,
-                      ValueType &result, std::string &error) {
-  result = ValueType::scalar(ElementType::F32);
-  if (kind == Operation::Kind::Dot) {
-    if (lhs.kind != ValueKind::Tensor || rhs.kind != ValueKind::Tensor ||
-        lhs.element != ElementType::F32 || rhs.element != ElementType::F32 ||
-        lhs.shape.extents.size() != 1 || rhs.shape.extents.size() != 1)
-      return fail(error, "dot requires two f32 vector values");
-    const auto a = lhs.shape.extents[0], b = rhs.shape.extents[0];
-    if (a && b && a != b) return fail(error, "statically incompatible dot dimensions");
+// Tensor maps lift the same strict elementary f32 operations as scalars. Equal
+// dynamic vector lengths remain a checked obligation, never an alias/shape proof.
+bool arithmeticResultType(Operation::Kind kind, ElementwiseKind elementwise, const ValueType &lhs,
+                          const ValueType *rhs, ValueType &result, std::string &error) {
+  const auto scalar = ValueType::scalar(ElementType::F32);
+  const auto vector = [](const ValueType &v) {
+    return v.kind == ValueKind::Tensor && v.element == ElementType::F32 && v.shape.extents.size() == 1;
+  };
+  const bool map = kind == Operation::Kind::ElementwiseBinary;
+  if (elementwise != ElementwiseKind::Add && !(map && elementwise == ElementwiseKind::Mul))
+    return fail(error, "unknown or misplaced elementwise operation");
+  result = scalar;
+  if (kind == Operation::Kind::Sum)
+    return (vector(lhs) && !rhs) || fail(error, "sum requires exactly one f32 vector");
+  if (!rhs) return fail(error, "missing binary operand");
+  if (kind == Operation::Kind::Dot || map) {
+    if (!vector(lhs) || !(vector(*rhs) || (map && *rhs == scalar)))
+      return fail(error, "wrong f32 vector or scalar arithmetic operand");
+    if (vector(*rhs)) {
+      const auto a = lhs.shape.extents[0], b = rhs->shape.extents[0];
+      if (a && b && a != b) return fail(error, "statically incompatible vector dimensions");
+    }
+    if (map) result = lhs;
     return true;
   }
-  if ((kind != Operation::Kind::ScalarMul && kind != Operation::Kind::ScalarAdd) ||
-      lhs != result || rhs != result)
-    return fail(error, "scalar arithmetic requires two f32 SSA values");
-  return true;
+  return ((kind == Operation::Kind::ScalarMul || kind == Operation::Kind::ScalarAdd) &&
+          lhs == scalar && *rhs == scalar) || fail(error, "scalar arithmetic requires two f32 SSA values");
 }
 static bool verifyBody(const std::vector<Operation> &body,
                 const std::map<Id, ValueType> &resources, const std::set<Id> &parameters,
@@ -156,6 +167,8 @@ static bool verifyBody(const std::vector<Operation> &body,
                             !emptyDimension(op.condition_rhs) ||
                             op.comparison != Comparison::Equal;
     const bool hasShape = !op.read_extents.empty();
+    if (op.kind != Operation::Kind::ElementwiseBinary && op.elementwise != ElementwiseKind::Add)
+      return fail(error, "elementwise operator on unrelated operation");
     if (op.orientation != MatrixOrientation::Normal &&
         !(op.kind == Operation::Kind::Gemv && op.orientation == MatrixOrientation::Transpose))
       return fail(error, "invalid operation orientation");
@@ -192,14 +205,19 @@ static bool verifyBody(const std::vector<Operation> &body,
         return false;
       break;
     }
+    case Operation::Kind::ElementwiseBinary:
+    case Operation::Kind::Sum:
     case Operation::Kind::Dot:
     case Operation::Kind::ScalarMul:
     case Operation::Kind::ScalarAdd: {
-      if (!knownValue(op.lhs) || !knownValue(op.rhs) || op.resource || hasShape || hasControl ||
+      const bool unary = op.kind == Operation::Kind::Sum;
+      if (!knownValue(op.lhs) || (unary ? op.rhs != 0 : !knownValue(op.rhs)) ||
+          op.resource || hasShape || hasControl ||
           op.numerical_profile != NumericalProfile::StrictF32)
-        return fail(error, "scalar result requires dominating operands and strict_f32");
+        return fail(error, "arithmetic requires dominating operands and strict_f32");
       ValueType result{};
-      if (!scalarResultType(op.kind, values.at(op.lhs), values.at(op.rhs), result, error) ||
+      if (!arithmeticResultType(op.kind, op.elementwise, values.at(op.lhs),
+                                unary ? nullptr : &values.at(op.rhs), result, error) ||
           !newValue(result)) return false;
       break;
     }

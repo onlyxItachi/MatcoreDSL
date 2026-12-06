@@ -74,6 +74,8 @@ public:
                  dimension(op.read_extents[0]) + ", " + dimension(op.read_extents[1]) + ", " +
                  value(op.result) + ")";
         break;
+      case cr::Operation::Kind::ElementwiseBinary:
+      case cr::Operation::Kind::Sum:
       case cr::Operation::Kind::Gemv:
       case cr::Operation::Kind::Dot:
       case cr::Operation::Kind::ScalarMul:
