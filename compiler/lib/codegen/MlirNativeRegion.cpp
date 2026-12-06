@@ -10,6 +10,7 @@
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
@@ -151,6 +152,11 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     out.ranked |= op.kind == Kind::Gemv;
   }
   if (!products) { error = "MLIR-native v1 requires at least one strict GEMM site or GEMV site"; return false; }
+  if (!out.ranked && llvm::any_of(region.resources, [](const auto &r) {
+        return r.type != cr::ValueType::tensor(cr::ElementType::F32, 2);
+      })) {
+    error = "typed vector descriptors require a source GEMV graph"; return false;
+  }
   if (out.ranked && plan.optimization() != ClosedHostOptimization::None) {
     error = "ranked native math requires optimization none"; return false;
   }
@@ -403,6 +409,9 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
     }
     const bool returnsValue = valueOperation(op.kind);
     const unsigned offset = contraction(op.kind) ? 1 : 0;
+    if (static_cast<unsigned>(std::distance(block->getOps<mlir::func::ConstantOp>().begin(),
+            block->getOps<mlir::func::ConstantOp>().end())) != offset)
+      return reject("extra or missing mathematical symbol reference");
     if (!operation || operation.getNumResults() != 1 ||
         (returnsValue ? !mlir::isa<mlir::LLVM::LLVMPointerType>(operation.getResult(0).getType()) :
                         !operation.getResult(0).getType().isInteger(32)) ||
@@ -778,7 +787,9 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
     gemvApply.erase();
     for (auto orientation : {cr::MatrixOrientation::Normal, cr::MatrixOrientation::Transpose}) {
       auto fn = graph.module->lookupSymbol<mlir::func::FuncOp>(cpu::strictGemvSymbolV1(orientation));
-      if (!fn || !fn->use_empty()) { error = "unconsumed GEMV mathematical references"; return {}; }
+      if (!fn || !mlir::SymbolTable::symbolKnownUseEmpty(fn, *graph.module)) {
+        error = "unconsumed GEMV mathematical references"; return {};
+      }
       mlir::OwningOpRef<mlir::ModuleOp> transported = mlir::ModuleOp::create(fn.getLoc());
       fn->moveBefore(transported->getBody(), transported->getBody()->end());
       auto &artifact = orientation == cr::MatrixOrientation::Normal ? result->gemv_normal_ : result->gemv_transpose_;
