@@ -656,6 +656,13 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
     };
     const unsigned allowedGetters = op.kind == Kind::Read ? llvm::count_if(op.read_extents, isGetter) : 0;
     if (getters != allowedGetters) return reject("extra or missing checked value dimension");
+    for (auto getter : block->getOps<mlir::func::CallOp>()) {
+      if (getter.getCallee()!="__mdsl_native_rows_v1" && getter.getCallee()!="__mdsl_native_columns_v1" &&
+          getter.getCallee()!="__mdsl_native_extent_v1") continue;
+      if (getter.getNumResults()!=1 || !getter.getResult(0).hasOneUse() ||
+          *getter.getResult(0).getUsers().begin()!=operation.getOperation())
+        return reject("dimension getter is not consumed exactly once by its checked read");
+    }
     if (op.kind == Kind::Read) {
       const bool selected = !permissions.empty() && permissions.front().read_frontier == frontier;
       const bool rewritten = selected && !collectForRewrite;
