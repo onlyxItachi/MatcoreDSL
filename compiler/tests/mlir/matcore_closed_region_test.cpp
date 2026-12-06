@@ -383,6 +383,17 @@ int main() {
   check(bool(sm), "DOT, multiply and add produce checked f32 SSA: " + sm.error);
   if (sm) {
     auto m = *sm.module;
+    for (llvm::StringRef attr : {"mdsl_admission.resource_id", "mdsl_admission.shape_id", "mdsl_admission.value_id"}) {
+      reject(scalar, m, [&](mlir::ModuleOp changed) {
+        auto fn = *changed.getOps<mlir::func::FuncOp>().begin();
+        for (unsigned i=0; i<fn.getNumArguments(); ++i) {
+          if (!fn.getArgAttr(i,attr)) continue;
+          fn.setArgAttr(i,"mdsl_admission.source_parameter",
+                        mlir::Builder(&context).getI64IntegerAttr(fn.getNumArguments()));
+          break;
+        }
+      }, "distinct but out-of-range source ordinal for " + attr.str());
+    }
     for (auto name : {"dot", "scalar_mul", "scalar_add"}) {
       auto *op = all(m, name).front();
       check(op->getNumResults() == 2 && op->getResult(0).getType().isF32(),

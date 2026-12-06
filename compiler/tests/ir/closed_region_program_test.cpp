@@ -46,6 +46,7 @@ int main() {
   r.body.resize(2);
   r.resources.push_back({3, "out", 2, cr::ValueType::tensor(cr::ElementType::F32, 0)});
   r.scalar_parameters.push_back({7, "alpha", 3});
+  r.shape_parameters.push_back({1, "unused_extent", 4});
   cr::Operation dot = gemv;
   dot.kind = cr::Operation::Kind::Dot;
   dot.lhs = dot.rhs = 2;
@@ -66,6 +67,9 @@ int main() {
     return !cr::verifyProgram(bad, error) && !error.empty();
   };
   if (!rejected([](auto &r) { r.scalar_parameters[0].id = r.body[0].result; }) ||
+      !rejected([](auto &r) { r.resources[0].parameter_index = 5; }) ||
+      !rejected([](auto &r) { r.shape_parameters[0].parameter_index = 5; }) ||
+      !rejected([](auto &r) { r.scalar_parameters[0].parameter_index = 5; }) ||
       !rejected([](auto &r) { r.scalar_parameters[0].parameter_index = r.resources[0].parameter_index; }) ||
       !rejected([](auto &r) { r.scalar_parameters[0].type = r.resources.back().type; }) ||
       !rejected([](auto &r) { r.body[2].lhs = 7; }) || !rejected([](auto &r) { r.body[3].lhs = 2; }) ||

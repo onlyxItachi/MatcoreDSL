@@ -279,6 +279,10 @@ bool verifyProgram(const Program &program, std::string &error) {
           !parameterIndices.insert(parameter.parameter_index).second)
         return fail(error, "duplicate or invalid scalar parameter");
       else imported.emplace(parameter.id, parameter.type);
+    // Resource/shape/scalar groups may be ordered differently from source;
+    // their unique ordinals must still be a permutation of all formal slots.
+    if (!parameterIndices.empty() && *parameterIndices.rbegin() >= parameterIndices.size())
+      return fail(error, "source parameter ordinal exceeds the formal parameter list");
     if (!verifyBody(region.body, resources, parameters, imported, allValues, program.source_files, 0, error))
       return false;
   }

@@ -767,6 +767,7 @@ bool verifyModule(mlir::ModuleOp module, std::string &error) {
       const auto rankAttr = attrs ? attrs.get("mdsl_admission.resource_rank") : mlir::Attribute{};
       if (!attrs || attrs.size() != (rankAttr ? 4u : 3u) || !name || name.getValue().empty() ||
           !i64(attrs.get("mdsl_admission.source_parameter"), parameter) || parameter < 0 ||
+          static_cast<std::uint64_t>(parameter) >= function.getNumArguments() ||
           !parameterIds.insert(parameter).second)
         return fail(error, "invalid parameter source binding");
       auto argument = function.getArgument(i);
