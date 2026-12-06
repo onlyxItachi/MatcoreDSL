@@ -1,0 +1,21 @@
+#include <matcore/region.h>
+namespace m=matcore::mdsl;
+using V=m::tensor_view<float,1>;
+using S=m::tensor_view<float,0>;
+MATCORE_REGION m::Result pipeline(V X,V Y,V Out,V Late,float scale,S Score,
+                                  m::Shape n,m::Shape p,m::Shape l) noexcept {
+  auto x=m::read(X,n);
+  auto y=m::read(Y,p);
+  auto z=m::add(x,y,m::Numerics::strict_f32);
+  m::publish(z,Out);
+  m::observe(Out);
+  auto late=m::read(Late,l);
+  auto w=m::mul(x,late,m::Numerics::strict_f32);
+  auto v=m::mul(w,scale,m::Numerics::strict_f32);
+  m::publish(v,Out);
+  m::observe(Out);
+  auto s=m::sum(v,m::Numerics::strict_f32);
+  m::publish(s,Score);
+  m::observe(Score);
+  return m::complete();
+}

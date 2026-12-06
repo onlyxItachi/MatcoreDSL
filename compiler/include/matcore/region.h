@@ -128,6 +128,16 @@ tensor_value<float,1> read(tensor_view<float,1>, Shape) noexcept;
 Value gemm(Value, Value, Numerics) noexcept;
 [[clang::annotate("matcore.experimental.gemv.v1")]]
 tensor_value<float,1> gemv(Value, tensor_value<float,1>, Orientation, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.add.v1")]]
+tensor_value<float,1> add(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.add.v1")]]
+tensor_value<float,1> add(tensor_value<float,1>, float, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.mul.v1")]]
+tensor_value<float,1> mul(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.mul.v1")]]
+tensor_value<float,1> mul(tensor_value<float,1>, float, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.sum.v1")]]
+float sum(tensor_value<float,1>, Numerics) noexcept;
 [[clang::annotate("matcore.experimental.dot.v1")]]
 float dot(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
 [[clang::annotate("matcore.experimental.mul.v1")]]
@@ -155,6 +165,11 @@ Shape cols(Value) noexcept;
 [[clang::annotate("matcore.experimental.complete.v1")]]
 Result complete() noexcept;
 #else
+tensor_value<float,1> add(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
+tensor_value<float,1> add(tensor_value<float,1>, float, Numerics) noexcept;
+tensor_value<float,1> mul(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
+tensor_value<float,1> mul(tensor_value<float,1>, float, Numerics) noexcept;
+float sum(tensor_value<float,1>, Numerics) noexcept;
 float dot(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
 float mul(float, float, Numerics) noexcept;
 float add(float, float, Numerics) noexcept;
