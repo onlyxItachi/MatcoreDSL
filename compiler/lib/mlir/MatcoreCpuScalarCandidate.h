@@ -16,5 +16,17 @@ class RegionStrictScalarOutlineV1 {
 public:
   static mlir::OwningOpRef<mlir::ModuleOp> seed(mlir::MLIRContext &, StrictScalarPrimitiveV1);
 };
+enum class StrictVectorPrimitiveV1 { AddVV, AddVS, MulVV, MulVS, Sum };
+const char *strictVectorSymbolV1(StrictVectorPrimitiveV1);
+const char *strictVectorStageV1(StrictVectorPrimitiveV1);
+bool verifyStrictVectorStructuredV1(mlir::ModuleOp, StrictVectorPrimitiveV1, std::string &error);
+GemmArtifactV1 issueStrictVectorArtifactV1(mlir::MLIRContext &, StrictVectorPrimitiveV1, bool asan);
+class RegionStrictVectorOutlineV1 {
+  friend class matcore::mdslc::codegen::MlirNativeRegion;
+  static GemmArtifactV1 lower(mlir::MLIRContext &, mlir::OwningOpRef<mlir::ModuleOp>,
+                             StrictVectorPrimitiveV1, bool asan);
+public:
+  static mlir::OwningOpRef<mlir::ModuleOp> seed(mlir::MLIRContext &, StrictVectorPrimitiveV1);
+};
 } // namespace matcore::mdslc::cpu_candidate
 #endif
