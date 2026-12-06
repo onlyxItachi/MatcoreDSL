@@ -5,7 +5,7 @@ baseline x64 O2 retain three panel/E accumulators across each serial reduction.
 The current reached MKN wrapper writes each term; the [single-GEMM 5×3 precedent](../../../docs/mdslc/PRIVATE_STRICT_OUTPUT_PEEL_V1.md)
 is not evidence about the pair. Reduced stores, even if observed, are not cycles.
 
-Only after the serial build/test/timing queue is released, from this checkout:
+Only while no other MDSLC build/test/timing process is active, from this checkout:
 
 ```sh
 nice -n 10 python3 -B compiler/experiments/pair_column_peel_v1/replay.py ../build-pair-mkn-integration
@@ -41,3 +41,9 @@ Neither object is linked or executed; no new issuer fingerprint, CLI, test
 registration, target, benchmark or default. A positive disassembly would still
 need independent pair-domain/alias/empty/FP/failure, normal/ASan and source/
 installed ownership qualification before any separately authorized timing.
+
+Execution ordering clarification, before any invocation: c1's full 370-test
+suite passed, but unrelated builds still block quiet-host timing. This tiny
+serial compile-only experiment may proceed while those timings remain unrun;
+it neither changes their frozen producers nor relaxes their quiet-host gates.
+The width and falsifiers above remain preregistered before any new MKN sample.
