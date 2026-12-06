@@ -13,6 +13,9 @@ nice -n 10 python3 -B compiler/experiments/pair_column_peel_v1/replay.py ../buil
 
 The only input payload is the pinned normal compiler-issued **postbuffer MKN**
 sidecar of clean `c1f1fcd2d89fe70229d8913d040072a6421eb96b`. The script uses
+that trusted local build's CMake cache and tool paths, not arbitrary submitted
+build directories. Version checks do not authenticate an untrusted executable.
+It uses
 its CMake cache's MLIR/LLVM/Clang 21.1.8 tools and writes only to a fresh
 `/var/tmp/mdslc-pair-column-peel-*`. Before attempting the peel it replays
 `lowerPairStages`'s lowering passes, five-descriptor wrapper and baseline

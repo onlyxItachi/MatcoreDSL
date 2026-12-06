@@ -88,6 +88,7 @@ is historical negative evidence, not pooled into this run.
 **No BLAS parity, faster automatic policy, general fusion, new target or
 MLIR-native-over-hybrid advantage is claimed.** Keep the current defaults.
 The next mechanism worth qualifying is the separately inspected fixed
-output-column peel: it retains full-tile accumulators but adds code and call
-cost. Its [object review](../../mdslc/agent-reports/strict-pair-column-peel-object-review-v1.md)
+output-column peel: it retains full-tile accumulators but increases `.text`
+and adds a wrapper-to-leaf call; their cost is unmeasured. Its
+[object review](../../mdslc/agent-reports/strict-pair-column-peel-object-review-v1.md)
 is compile-only; it has not earned execution or performance authority.
