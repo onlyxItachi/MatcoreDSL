@@ -210,7 +210,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     out.ranked |= op.kind == Kind::Gemv;
   }
   out.ranked |= out.scalar;
-  if (!products) { error = "MLIR-native v1 requires at least one strict GEMM site or GEMV site"; return false; }
+  if (!products) { error = "MLIR-native v1 requires at least one supported strict mathematical operation"; return false; }
   if (!out.ranked && llvm::any_of(region.resources, [](const auto &r) {
         return r.type != cr::ValueType::tensor(cr::ElementType::F32, 2);
       })) {
@@ -621,6 +621,15 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
             load.getOrdering()!=mlir::LLVM::AtomicOrdering::not_atomic ||
             !dominance.dominates(operation,load))
           return reject("scalar is not loaded from its private slot only after checked success");
+        // The slot proves only an ordinary f32 load. Added alignment, alias,
+        // dereferenceability or invariant facts would change its contract.
+        mlir::OpBuilder plainBuilder(load.getContext());
+        mlir::OwningOpRef<mlir::LLVM::LoadOp> plain(
+            mlir::LLVM::LoadOp::create(plainBuilder, load.getLoc(),
+                                     load.getResult().getType(), load.getAddr()));
+        if (load.getProperties() != plain->getProperties() ||
+            !load->getDiscardableAttrDictionary().empty())
+          return reject("scalar success load adds unproven memory properties");
         incomingScalar=load.getOperation();
         issued.emplace(op.result,load.getResult());
       }
