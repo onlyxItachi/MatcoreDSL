@@ -26,12 +26,12 @@ storage, not the representation of the scalar value.
 For example, inside an authenticated region, after reading the inputs:
 
 ```cpp
-auto c = m::gemm(a, b, m::Num::strict_f32);
-auto y = m::gemv(c, x, m::Num::strict_f32);
-auto shifted = m::add(y, bias, m::Num::strict_f32);
-auto squared = m::mul(shifted, shifted, m::Num::strict_f32);
-float energy = m::sum(squared, m::Num::strict_f32);
-float scaled = m::mul(energy, scale, m::Num::strict_f32);
+auto c = m::gemm(a, b, m::Numerics::strict_f32);
+auto y = m::gemv(c, x, m::Orientation::normal, m::Numerics::strict_f32);
+auto shifted = m::add(y, bias, m::Numerics::strict_f32);
+auto squared = m::mul(shifted, shifted, m::Numerics::strict_f32);
+float energy = m::sum(squared, m::Numerics::strict_f32);
+float scaled = m::mul(energy, scale, m::Numerics::strict_f32);
 m::publish(scaled, output);
 ```
 
