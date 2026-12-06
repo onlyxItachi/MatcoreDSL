@@ -4,6 +4,10 @@ This document records the CPU realization and its original qualification. The
 separately qualified [GPU combined realization](GPU_STRICT_FUSED_PAIR_V1.md)
 reuses source eligibility but has its own fallible execution/completion law;
 none of the CPU leaf's no-error arguments automatically apply to it.
+The [source-derived native pair](MLIR_NATIVE_STRICT_PAIR_V1.md) subsequently
+merged in #145, and its private-output LLVM facts in #146. The proposed
+[postbuffer MKN recipe](MLIR_NATIVE_STRICT_PAIR_V1.md#pr-148-candidate-interchange-both-bufferized-contractions)
+changes only the two inner CPU loop orders, not the source or runtime contract below.
 
 ## Scope and authority
 
@@ -131,7 +135,7 @@ and only claims a Value after success. No original-two-invocation/materialized-C
 claim is made. Helper/artifact identity includes the explicit mode and checked
 plan hash; installed header snapshots and intrinsic private DSO ownership remain.
 
-## Acceptance evidence and remaining gates
+## Original acceptance evidence and then-remaining gates
 
 The contract-first independent runtime test was authored before reading this
 adapter implementation. It ran 204 checks with ASan/UBSan and genuine issued
