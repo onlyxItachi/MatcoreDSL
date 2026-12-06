@@ -8,11 +8,14 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/Verifier.h"
 #include "llvm/AsmParser/Parser.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/SourceMgr.h"
 #include <iostream>
+#include <string_view>
 #include <vector>
 
 namespace candidate = matcore::mdslc::cpu_candidate;
@@ -21,8 +24,19 @@ void check(bool condition, const std::string &label) {
   ++checks;
   if (!condition) { ++failures; std::cerr << "FAIL " << label << '\n'; }
 }
-int main() {
+int main(int argc, char **argv) {
   mlir::MLIRContext context;
+  if (argc == 2 && (std::string_view(argv[1]) == "--inspect-mkn-raw-normal" ||
+                    std::string_view(argv[1]) == "--inspect-mkn-raw-asan")) {
+    std::string error;
+    auto raw = candidate::inspectBuiltinPairMknRawLLVMV1(context, std::string_view(argv[1]) == "--inspect-mkn-raw-asan", error);
+    if (raw.empty()) { std::cerr << error << '\n'; return 1; }
+    std::cerr << error << '\n';
+    std::cout << raw;
+    return 0;
+  }
+  const bool stageOnly = argc == 2 && std::string_view(argv[1]) == "--row-contiguous-stage";
+  if (argc != 1 && !stageOnly) return 2;
   auto stages = candidate::buildStrictFusedGemmStagesV1(context);
   check(bool(stages), "closed pair derivation: " + stages.error);
   if (!stages) return 1;
@@ -30,6 +44,81 @@ int main() {
   check(candidate::verifyStrictFusedGemmStructuredV1(*stages.structured, error), "exact structured pair");
   check(candidate::verifyStrictFusedGemmScheduledV1(*stages.scheduled, error), "exact row-panel tensor schedule");
   check(candidate::verifyStrictFusedGemmBufferizedV1(*stages.bufferized, error), "exact caller workspace buffer schedule");
+  auto row = candidate::deriveStrictFusedGemmRowContiguousV1(*stages.bufferized, error);
+  check(bool(row), "postbuffer MKN pair derives: " + error);
+  if (!row) return 1;
+  check(candidate::verifyStrictFusedGemmBufferizedV1(*stages.bufferized, error), "original buffer graph survives intact");
+  check(candidate::verifyStrictFusedGemmRowContiguousV1(*row, error), "exact MKN pair");
+  check(!candidate::verifyStrictFusedGemmRowContiguousV1(*stages.bufferized, error) &&
+        !candidate::verifyStrictFusedGemmBufferizedV1(*row, error) &&
+        !candidate::verifyStrictGemmRowContiguousV1(*row, error), "old pair or single verifiers cannot substitute");
+  auto rejectRow = [&](auto mutate, const std::string &label) {
+    mlir::OwningOpRef<mlir::ModuleOp> bad = row->clone();
+    llvm::SmallVector<mlir::linalg::GenericOp> dots;
+    bad->walk([&](mlir::linalg::GenericOp g) { dots.push_back(g); });
+    if (dots.size() != 2) { check(false, "missing exact pair generics"); return; }
+    mutate(*bad, dots[0], dots[1]);
+    check(mlir::succeeded(mlir::verify(*bad)), label + " (mutation must itself be valid MLIR)");
+    check(!candidate::verifyStrictFusedGemmRowContiguousV1(*bad, error) && !error.empty(), label);
+  };
+  for (bool producer : {true, false}) {
+    auto rejectScalar = [&](auto mutate, const char *label) {
+      rejectRow([&](auto, mlir::linalg::GenericOp a, mlir::linalg::GenericOp b) {
+        (producer ? a : b).walk(mutate);
+      }, std::string(producer ? "producer " : "consumer ") + label);
+    };
+    auto swapOperands = [](mlir::Operation *op) {
+      auto lhs = op->getOperand(0);
+      op->setOperand(0, op->getOperand(1));
+      op->setOperand(1, lhs);
+    };
+    rejectScalar([&](mlir::arith::MulFOp op) { swapOperands(op); }, "swapped f32 product inputs");
+    rejectScalar([&](mlir::arith::AddFOp op) { swapOperands(op); }, "swapped f32 accumulator and product");
+    rejectScalar([](mlir::arith::MulFOp op) { op.setFastmath(mlir::arith::FastMathFlags::contract); },
+                 "f32 product permits contraction");
+    rejectScalar([](mlir::arith::AddFOp op) { op.setFastmath(mlir::arith::FastMathFlags::reassoc); },
+                 "f32 sum permits reassociation");
+    rejectRow([&](auto, auto a, auto b) {
+      auto g = producer ? a : b;
+      auto maps = llvm::to_vector(g.getIndexingMapsAttr().getValue());
+      auto *ctx = g.getContext();
+      maps[0] = mlir::AffineMapAttr::get(mlir::AffineMap::get(3, 0,
+          {mlir::getAffineDimExpr(1, ctx), mlir::getAffineDimExpr(0, ctx)}, ctx));
+      g.setIndexingMapsAttr(mlir::ArrayAttr::get(ctx, maps));
+    }, "transposed actual input map");
+    rejectRow([&](auto, auto a, auto b) {
+      auto g = producer ? a : b;
+      auto it = llvm::to_vector(g.getIteratorTypesAttr().getValue());
+      it[1] = it[2]; // all parallel: well-formed generic, not this reduction
+      g.setIteratorTypesAttr(mlir::ArrayAttr::get(g.getContext(), it));
+    }, "reduction mislabelled parallel");
+  }
+  rejectRow([&](mlir::ModuleOp m, auto, auto) {
+    // E and the panel share one f32 +0 constant. Change only its sign:
+    // no new instruction or redirected SSA edge can explain the refusal.
+    m.walk([&](mlir::arith::ConstantOp op) {
+      if (op.getResult().getType().isF32())
+        op.setValueAttr(mlir::FloatAttr::get(mlir::Float32Type::get(&context), -0.0));
+    });
+  }, "postbuffer E and panel fills use negative zero");
+  rejectRow([&](mlir::ModuleOp m, auto a, auto) {
+    auto fn = *m.getOps<mlir::func::FuncOp>().begin();
+    a->setOperand(2, fn.getArgument(3));
+  }, "producer writes E instead of private panel");
+  rejectRow([&](mlir::ModuleOp m, auto, auto b) {
+    auto fn = *m.getOps<mlir::func::FuncOp>().begin();
+    b->setOperand(0, fn.getArgument(0));
+  }, "consumer does not read completed panel");
+  rejectRow([&](auto, auto a, auto b) { b->setOperand(2, a->getOperand(2)); },
+            "consumer updates panel rather than E row subview");
+  rejectRow([&](auto, auto a, auto) { mlir::OpBuilder builder(a); builder.clone(*a); }, "extra generic");
+  // Buffer operations need no SSA result edge: reversing them is valid MLIR
+  // although the consumer reads the panel before producer completion.
+  rejectRow([&](auto, auto a, auto b) { a->moveAfter(b); }, "consumer before producer completion");
+  rejectRow([&](auto, auto a, auto b) {
+    mlir::OpBuilder builder(b); builder.setInsertionPointAfter(b); builder.clone(*a);
+  }, "consumer interleaved between writes to the panel");
+  if (stageOnly) return failures ? 1 : 0;
   check(!candidate::verifyStrictFusedGemmStructuredV1(*stages.semantic, error), "semantic inspection is not a candidate");
   check(!candidate::verifyStrictGemmStructuredV1(*stages.structured, error), "old single-GEMM verifier is not relaxed");
   check(!candidate::verifyStrictFusedGemmStructuredV1(*stages.scheduled, error), "scheduled graph cannot impersonate original pair");
@@ -82,6 +171,8 @@ int main() {
   auto second = candidate::issueStrictFusedGemmArtifactV1(context, false);
   auto sanitized = candidate::issueStrictFusedGemmArtifactV1(context, true);
   check(bool(first), "LLVM artifact issued: " + first.error);
+  check(first && first.manifest.find("inner_schedule_recipe=both_postbuffer_generalize_mkn_v1\n") != std::string::npos,
+        "issued CPU pair identifies both postbuffer MKN contractions");
   check(second && first.llvm_ir == second.llvm_ir && first.manifest == second.manifest, "deterministic closed issuance");
   check(sanitized && sanitized.llvm_ir.find("sanitize_address") != std::string::npos, "actual generated-function sanitizer attribute");
   check(first.semantic_ir.find("inspection_only_no_execution") != std::string::npos && first.manifest.find("source_authority=none_builtin_primitive_only") != std::string::npos, "no source authority");

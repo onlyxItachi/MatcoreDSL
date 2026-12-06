@@ -51,6 +51,15 @@ StrictFusedGemmStagesV1 buildStrictFusedGemmStagesV1(mlir::MLIRContext &context)
 bool verifyStrictFusedGemmStructuredV1(mlir::ModuleOp module, std::string &error);
 bool verifyStrictFusedGemmScheduledV1(mlir::ModuleOp module, std::string &error);
 bool verifyStrictFusedGemmBufferizedV1(mlir::ModuleOp module, std::string &error);
+// Private research recipe: exact same buffer graph, with both contractions
+// independently interchanged after row-panel fusion/workspace binding.
+bool verifyStrictFusedGemmRowContiguousV1(mlir::ModuleOp module, std::string &error);
+mlir::OwningOpRef<mlir::ModuleOp> deriveStrictFusedGemmRowContiguousV1(
+    mlir::ModuleOp bufferized, std::string &error);
+// Private review only: normalized raw LLVM of the fixed builtin primitive.
+// No supplied payload, no manifest/issued object, no source authority.
+std::string inspectBuiltinPairMknRawLLVMV1(mlir::MLIRContext &context,
+                                         bool address_sanitizer, std::string &error);
 // Issuer-owned preoptimization LLVM only. This verifier is not a general LLVM
 // importer/body theorem or an artifact-derived runtime execution certificate.
 bool verifyStrictFusedGemmLLVMV1(const llvm::Module &module,

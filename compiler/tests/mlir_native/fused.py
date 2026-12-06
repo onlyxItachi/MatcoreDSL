@@ -56,9 +56,25 @@ def check_pair(exe, stock_llvm=None, stock_object=None):
     transform = (bundle / "gemm.ll.transform.mlir").read_text()
     native.require("transform.structured.fuse_into_containing_op" in transform and
                    "transform.structured.tile_using_for" in transform, "upstream fusion recipe missing")
+    native.require("transform.structured.generalize" in transform and
+                   "iterator_interchange = [0, 2, 1]" in transform and
+                   (bundle / "gemm.ll.bufferized.mlir").read_text().count("linalg.generic") == 2,
+                   "missing both postbuffer row-contiguous contractions")
     math = (bundle / "gemm.ll").read_text()
     native.require(not re.search(r"\b(?:fast|reassoc|contract|llvm\.fma)\b", math), "relaxed pair arithmetic")
     issuer = native.fields(bundle / "gemm.ll.manifest")
+    native.require(issuer.get("inner_schedule_recipe") == "both_postbuffer_generalize_mkn_v1",
+                   "wrong inner pair schedule recipe")
+    programs = re.findall(r"\nmodule attributes \{transform\.with_named_sequence\} \{.*?\n\}\n", transform, re.S)
+    native.require(len(programs) == 2 and transform == "module {\n" + "".join(programs) + "}\n" and
+                   "fuse_into_containing_op" in programs[0] and "iterator_interchange = [0, 2, 1]" in programs[1] and
+                   [hashlib.sha256(program.encode()).hexdigest() for program in programs] ==
+                   [issuer.get("outer_tensor_transform_sha256"), issuer.get("postbuffer_inner_transform_sha256")] and
+                   # Both profiles of the preserved 8af58bd producer emitted
+                   # this exact before-inner, five-memref row-panel payload.
+                   issuer.get("pre_inner_bufferized_sha256") ==
+                   "a85e48760d6e68e5c0403d3130afa5b4770f8a6c74b3d74cf6c9a851014e2f43",
+                   "two applied Transform programs are not independently bound in order")
     leaf = re.search(r"^define void @" + LEAF + r"\(([^)]*)\)", math, re.M)
     native.require(issuer.get("llvm_private_data_recipe") == "aligned_E22_workspace29_noalias_v1" and
                    leaf and [arg for arg in leaf[1].split(", ") if "noalias" in arg] ==

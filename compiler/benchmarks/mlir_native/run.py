@@ -151,7 +151,7 @@ def main():
     p.add_argument("--new-revision")
     p.add_argument("--new-driver-sha256")
     p.add_argument("--preflight-only", action="store_true")
-    p.add_argument("--phase", choices=("baseline", "factorial", "shims", "schedules", "fusion", "avx2", "private-outputs"), default="baseline")
+    p.add_argument("--phase", choices=("baseline", "factorial", "shims", "schedules", "fusion", "avx2", "private-outputs", "pair-mkn"), default="baseline")
     p.add_argument("--stock-llvm", type=Path)
     p.add_argument("--stock-object", type=Path)
     p.add_argument("--stock-pair-llvm", type=Path)
@@ -166,7 +166,8 @@ def main():
     if args.cpu not in os.sched_getaffinity(0):
         p.error("requested CPU is not in the allowed affinity mask")
     driver = args.driver.resolve(strict=True)
-    private = args.phase == "private-outputs"
+    mkn = args.phase == "pair-mkn"
+    private = args.phase == "private-outputs" or mkn
     fusion = args.phase == "fusion" or private
     avx2 = args.phase == "avx2"
     if avx2 != bool(args.qualified_avx2_driver_sha256) or (avx2 and sha(driver) != args.qualified_avx2_driver_sha256):
@@ -174,11 +175,11 @@ def main():
     if args.avx2_preflight_only and not avx2:
         p.error("--avx2-preflight-only is only for --phase avx2")
     if args.preflight_only and not private:
-        p.error("--preflight-only requires --phase private-outputs")
+        p.error("--preflight-only requires --phase private-outputs or pair-mkn")
     if any(private != bool(option) for option in (args.new_driver, args.new_revision, args.new_driver_sha256)):
-        p.error("supply --new-driver, --new-revision and --new-driver-sha256 exactly for --phase private-outputs")
+        p.error("supply --new-driver, --new-revision and --new-driver-sha256 exactly for --phase private-outputs or pair-mkn")
     if private == bool(args.stock_llvm) or private == bool(args.stock_object):
-        p.error("supply --stock-llvm and --stock-object except for --phase private-outputs (derived from both builds)")
+        p.error("supply --stock-llvm and --stock-object except for private-outputs or pair-mkn (derived from both builds)")
     if (args.phase == "fusion") != bool(args.stock_pair_llvm) or (args.phase == "fusion") != bool(args.stock_pair_object):
         p.error("supply --stock-pair-llvm and --stock-pair-object exactly for --phase fusion")
     if not private:
@@ -282,7 +283,7 @@ def main():
         if private:
             report["frozen_files"] = snapshots
             new = args.new_driver.resolve(strict=True)
-            po.producer_contrast(sha(driver), sha(new), args.new_driver_sha256, args.new_revision)
+            po.producer_contrast(sha(driver), sha(new), args.new_driver_sha256, args.new_revision, mkn=mkn)
             po.require(sha(source) == po.OLD_SOURCE and sha(source.with_name("measure.h")) == po.OLD_MEASURE,
                        "not the original pure pair and scalar oracle")
             po.require("uninstrumented" in run([new, "--version"]), "instrumented new driver")
@@ -291,7 +292,7 @@ def main():
             builds = report["producer_builds"] = {}
             stocks = {}
             for role, tool, rev in (("old", driver, None), ("new", new, args.new_revision)):
-                builds[role] = po.build_config(tool, run, snapshots, sha, rev)
+                builds[role] = po.build_config(tool, run, snapshots, sha, rev, mkn=mkn)
                 lib = tool.parents[1] / "lib"
                 ll = lib / "regions/strict-fused-pair-normal.ll"
                 obj = ll.with_suffix(".o")
@@ -299,14 +300,26 @@ def main():
                 kit = lib / "libmatcore_closed_candidates_source_pair_v1.a"
                 rt = (lib / "libmatcore_runtime.so.0").resolve(strict=True)
                 snapshots.update({str(f): sha(f) for f in (ll, obj, dso, kit, rt)})
+                if mkn:
+                    sidecars = ("manifest", "semantic.mlir", "structured.mlir", "scheduled.mlir",
+                                "bufferized.mlir", "transform.mlir")
+                    for suffix in sidecars:
+                        path = Path(str(ll) + "." + suffix)
+                        snapshots[str(path)] = sha(path)
                 stocks[role] = (ll, obj, dso.resolve(strict=True), kit, rt, instructions(obj))
             old_ll, old_obj, old_dso, old_kit, old_rt, old_text = stocks["old"]
             new_ll, new_obj, new_dso, new_kit, new_rt, new_text = stocks["new"]
             po.require(builds["old"]["config"] == builds["new"]["config"], "different producer configuration")
-            po.require((sha(old_ll), sha(old_obj), sha(old_dso)) == (po.OLD_LL, po.OLD_OBJ, po.OLD_STOCK)
+            expected_stock = po.MKN_OLD_STOCK if mkn else (po.OLD_LL, po.OLD_OBJ, po.OLD_STOCK)
+            po.require((sha(old_ll), sha(old_obj), sha(old_dso)) == expected_stock
                        and sha(old_rt) == sha(new_rt) == po.OLD_RUNTIME and sha(old_kit) == sha(new_kit),
                        "stale old artifacts or different canonical Runtime/adapter kit")
-            po.ir_contrast(old_ll.read_bytes(), new_ll.read_bytes())
+            if mkn:
+                po.require(sha(old_kit) == po.MKN_OLD_KIT and sha(str(old_ll)+".manifest") == po.MKN_OLD_MANIFEST,
+                           "not the preserved private-output kit and stage manifest")
+                po.mkn_llvm(old_ll.read_bytes(), new_ll.read_bytes())
+            else:
+                po.ir_contrast(old_ll.read_bytes(), new_ll.read_bytes())
         for label in labels:
             pipeline = "hybrid" if label in "ABTV" else "mlir-native"
             optimization = ("strict-fused-pair" if fusion else "publication-read-forwarding") if label in "BD" else "none"
@@ -405,6 +418,9 @@ def main():
                 if private:
                     po.require(sha(bundle / "gemm.o") == sha(stock_pair_object),
                                "stock/source pair full objects differ")
+                    if mkn:
+                        po.require(all((bundle/("gemm.ll."+s)).read_bytes() == Path(str(stock_pair_llvm)+"."+s).read_bytes()
+                                       for s in sidecars), "stock/source pair issuer or mathematical stages differ")
                 if schedule_flags and manifest.get("pattern_parameters") != "M:5,N:3,K:untiled":
                     raise RuntimeError("wrong requested scheduled parameters")
                 if pipeline == "mlir-native":
@@ -510,7 +526,7 @@ def main():
                 if (c/filename).read_bytes() != (d/filename).read_bytes():
                     raise ValueError("candidate selection changed source control/structured graph")
         if private:
-            po.bundles(output/"C.mdslc-private", output/"D.mdslc-private", sha)
+            po.bundles(output/"C.mdslc-private", output/"D.mdslc-private", sha, mkn=mkn)
             def check_private_inputs():
                 po.require(all(sha(f) == digest for f, digest in snapshots.items()), "changed frozen contrast input")
                 roots = {b["source"]: b["head"] for b in builds.values()}
