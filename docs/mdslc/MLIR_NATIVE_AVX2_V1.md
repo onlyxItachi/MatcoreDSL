@@ -1,7 +1,9 @@
 # Source-derived MLIR-native strict AVX2
 
-Status: independently source-reviewed implementation candidate; build, physical
-execution, installed-package and hosted qualification remain separate gates.
+Status: qualified in [PR #147](https://github.com/onlyxItachi/MatcoreDSL/pull/147),
+canonical merge `236b1ed757b59a3da281599161f87753747ed42f`.
+See the [integration ledger](agent-reports/mlir-native-math-integration-20261206.md)
+for exact producer, physical/installed, hosted and skipped-test evidence.
 This connects an existing qualified candidate recipe to the actual source-derived
 structured outline. It does not introduce another backend or numerical profile.
 
