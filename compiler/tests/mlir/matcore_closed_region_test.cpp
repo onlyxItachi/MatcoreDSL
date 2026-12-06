@@ -332,6 +332,51 @@ int main() {
   modelReject(p, [](cr::Program &v) { v.regions[0].body[0].read_extents[0] = literal(std::numeric_limits<std::int64_t>::max()); }, "static product overflow rejects");
   modelReject(p, [](cr::Program &v) { v.regions[0].body[2].numerical_profile = static_cast<cr::NumericalProfile>(99); }, "unknown numerical permission rejects");
   modelReject(p, [](cr::Program &v) { v.regions[0].body[3].result = 42; }, "publication cannot invent a value result");
+  auto vector = p;
+  auto &vr = vector.regions.front();
+  const auto f32vec = cr::ValueType::tensor(cr::ElementType::F32, 1);
+  vr.resources[1].type = vr.resources[2].type = f32vec;
+  vr.body.resize(4);
+  vr.body[1].read_extents = {literal(3)};
+  vr.body[2].kind = cr::Operation::Kind::Gemv;
+  check(cr::ValueType::scalar(cr::ElementType::F32) != cr::ValueType::tensor(cr::ElementType::F32, 0),
+        "immediate scalar SSA is distinct from a zero-rank tensor");
+  for (bool transpose : {false, true}) {
+    auto v = vector;
+    auto &ops = v.regions.front().body;
+    ops[2].orientation = transpose ? cr::MatrixOrientation::Transpose : cr::MatrixOrientation::Normal;
+    ops[1].read_extents[0] = literal(transpose ? 2 : 3);
+    auto m = cr::buildModule(v, context);
+    check(bool(m), "rectangular GEMV N/T witness verifies: " + m.error);
+    if (!m) continue;
+    auto product = all(*m.module, "gemv").front()->getResult(0);
+    check(mlir::cast<mlir::RankedTensorType>(product.getType()).getShape() ==
+              llvm::ArrayRef<std::int64_t>{transpose ? 3 : 2} &&
+          all(*m.module, "check_gemv").size() == 1 && all(*m.module, "gemm").empty(),
+          "GEMV has a rank-one result, orientation-specific extent and distinct guard");
+    reject(v, *m.module, [&](mlir::ModuleOp m) {
+      all(m, "check_gemv").front()->setAttr("matrix_orientation",
+          mlir::StringAttr::get(&context, transpose ? "normal" : "transpose"));
+    }, "GEMV check orientation must match math");
+    reject(v, *m.module, [&](mlir::ModuleOp m) {
+      auto fn = *m.getOps<mlir::func::FuncOp>().begin();
+      fn.removeArgAttr(1, "mdsl_admission.resource_rank");
+    }, "rank-one read cannot bind a rank-two capability");
+    modelReject(v, [=](cr::Program &bad) { bad.regions[0].body[1].read_extents[0] = literal(transpose ? 3 : 2); },
+                "GEMV static inner mismatch rejects");
+  }
+  auto emptyVector = vector;
+  emptyVector.regions[0].body[0].read_extents[1] = literal(0);
+  emptyVector.regions[0].body[1].read_extents[0] = literal(0);
+  check(bool(cr::buildModule(emptyVector, context)), "zero-reduction GEMV has legal nonempty result geometry");
+  modelReject(vector, [](auto &bad) { bad.regions[0].resources[1].type = cr::ValueType::scalar(cr::ElementType::F32); },
+              "scalar cannot substitute as an external resource");
+  modelReject(vector, [](auto &bad) { bad.regions[0].resources[1].type.element = cr::ElementType::I1; },
+              "predicate tensor cannot substitute for an f32 vector");
+  modelReject(vector, [](auto &bad) { bad.regions[0].body[3].resource = 1; },
+              "cannot publish tensor<1> result to a tensor<2> resource");
+  modelReject(vector, [](auto &bad) { bad.regions[0].body[2].numerical_profile = cr::NumericalProfile::ReassociateF32; },
+              "strict-only GEMV cannot acquire reassociation permission");
   auto dead = p;
   dead.regions[0].body.push_back(gemm(9, 4, 3));
   auto deadModule = cr::buildModule(dead, context);
