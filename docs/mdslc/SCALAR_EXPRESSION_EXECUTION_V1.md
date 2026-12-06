@@ -34,8 +34,9 @@ experimental CLI remain the same as GEMV; select `--pipeline mlir-native
 
 The frontend-neutral Program distinguishes scalar/tensor types. The original
 witness remains immutable. Derived MLIR carries f32 SSA through checked success
-edges. Every operation retains its failure frontier and FP restoration before
-issuing a result; zero and NaN are data, never success/failure sentinels. DOT is
+edges. Each checked math operation retains its failure frontier and restores
+the caller's FP state before issuing its result; zero and NaN are data, never
+success/failure sentinels. DOT is
 a +0 initialized, increasing-index reduction with separate f32 multiply/add.
 Scalar multiplication and addition use upstream Arith lowering. DOT uses the
 canonical contraction topology and Tensor/Linalg, then One-Shot Bufferize with

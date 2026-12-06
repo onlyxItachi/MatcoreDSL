@@ -50,7 +50,7 @@ template or executable runtime proxy. Public experimental syntax remains mutable
 Normal GEMV computes `A[M,K] * x[K] -> y[M]`. Transposed GEMV computes
 `transpose(A)[K,M] * x[M] -> y[K]`, without physically transposing the external
 resource. `extent(y,0)` queries a logical vector dimension; matrix `rows` and
-`columns` queries are refused for vectors. GEMM and either GEMV may compose in
+`cols` queries are refused for vectors. GEMM and either GEMV may compose in
 the same straight-line graph. Each product retains a positive-zero accumulator,
 increasing reduction index, separate f32 multiply/add and its checked FP scope.
 
