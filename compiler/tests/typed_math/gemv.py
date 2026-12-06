@@ -171,7 +171,7 @@ def main():
     for index,(src,flags,why) in enumerate([
         (source,["--region","pipeline","--pipeline","hybrid","--candidate","generated-strict"],r"hybrid.*rank-two"),
         (source,[*FLAGS,"--gemm-output-tiles","2,4"],r"(?i)(ranked|gemv|typed|incompatible|cannot combine)"),
-        (source,[*FLAGS,"--native-shims","optimized"],r"(?i)(ranked|gemv|typed|baseline shims|incompatible)"),
+        (source,[*FLAGS,"--native-shims","optimized"],r"(?i)(ranked|gemv|typed|baseline private shims|incompatible)"),
         (forged,FLAGS,r"(?i)(admission rejected|unsupported type|untrusted|unadmitted)")]):
         out=root/f"refused-{index}"
         b1.cmd([driver,src,*flags,"-o",out],refuse=why)
