@@ -48,7 +48,7 @@ def fixture(mode, directory):
     return path
 
 
-def check_artifacts(exe, mode, sdk=None):
+def check_artifacts(exe, mode, sanitized, sdk=None):
     b = Path(str(exe) + ".mdslc-private")
     record = b1.fields(b / "source-pattern.manifest")
     soname = record["candidate_soname"]
@@ -99,25 +99,49 @@ def check_artifacts(exe, mode, sdk=None):
         b1.require("@"+leaf+"(" in body and all(op in body for op in
                    ("linalg.generic","linalg.fill","arith.mulf","arith.addf")), "missing real GEMV "+leaf)
     aggregate=(b/"math.ll").read_text()
+    attrs=dict(re.findall(r"^attributes #(\d+) = \{([^}\n]*)\}$",aggregate,re.M))
+    b1.require(record["address_sanitizer"] == ("function_attributes_and_object" if sanitized else "off"),
+               "ranked record differs from the actual producer sanitizer mode")
     obj=b1.cmd(["nm","--defined-only","--format=posix",b/"math.o"])
     owned=b1.cmd(["nm","--defined-only","--format=posix",dso])
-    for leaf in LEAVES:
+    reports={"__asan_report_load4","__asan_report_store4"}
+    imports={line.split()[0] for line in b1.cmd(["nm","-u","--format=posix",b/"math.o"]).splitlines() if line.strip()}
+    b1.require(reports <= imports if sanitized else not any(i.startswith("__asan_") for i in imports),
+               "aggregate math object does not match producer ASan mode")
+    linked=b1.calls(b1.objdump(dso))
+    for leaf,stem in zip(LEAVES,("gemm.ll","gemv-normal.ll","gemv-transpose.ll")):
+        manifest=b1.fields(b/(stem+".manifest"))
+        b1.require(manifest["address_sanitizer"] == ("function_attributes" if sanitized else "off"),
+                   "wrong instrumented issuer for "+leaf)
         for name in (leaf,"_mlir_ciface_"+leaf):
-            b1.require(re.search(r"^define [^\n@]*@"+name+r"\(",aggregate,re.M) and
+            function=re.search(r"^define [^\n@]*@"+re.escape(name)+r"\([^\n]*\)([^{}\n]*)\{",aggregate,re.M)
+            b1.require(function and
                        len(re.findall("^"+name+r" T ",obj,re.M)) == 1 and
                        len(re.findall("^"+name+r" t ",owned,re.M)) == 1,"missing strongly issued and locally bound "+name)
+            groups=re.findall(r"#(\d+)",function[1])
+            b1.require(all(g in attrs for g in groups),"missing LLVM attribute group for "+name)
+            flags=" ".join([function[1],*(attrs[g] for g in groups)]).split()
+            b1.require(("sanitize_address" in flags) == sanitized,"wrong aggregate LLVM ASan intent: "+name)
+            # A wrapper may inline its core. Follow both entries in the final DSO;
+            # imports on unrelated adapter code do not qualify a generated leaf.
+            reached={s.removesuffix("@plt") for s in b1.reachable(linked,[name])}
+            b1.require(reports <= reached if sanitized else not any(s.startswith("__asan_") for s in reached),
+                       "wrong reachable f32 ASan access instrumentation for "+name)
     deps = b1.needed(exe)
     b1.require([n for n in deps if n.startswith("libmdslc-pattern-")] == [soname] and b1.STOCK not in deps and
-               "(SYMBOLIC)" in b1.cmd(["readelf","-d",dso]),"fallback or incorrect owning DSO")
+               "(SYMBOLIC)" in b1.cmd(["readelf","-d",dso]) and
+               b1.needed(dso).count("libmatcore_runtime.so.0")==1,"fallback or incorrect owning DSO")
     host=b1.calls(b1.objdump(exe))
     roots=[s for s in host if s.startswith("_Z8pipeline") and "." not in s]
     b1.require(len(roots)==1,"missing unique compiled public pipeline")
-    adapters=[s.removesuffix("@plt") for s in b1.reachable(host,roots)
-              if "SessionAbiV24gemvE" in s and s.endswith("@plt")]
-    b1.require(len(adapters)==1,"public source does not reach a checked GEMV adapter")
-    reached=b1.reachable(b1.calls(b1.objdump(dso)),adapters)
-    for leaf in (N,T):
-        b1.require("_mlir_ciface_"+leaf in reached,"owning adapter does not reach "+leaf)
+    public=b1.reachable(host,roots)
+    for method,leaves in (("gemv",(N,T)),("gemm",(G,) if mode==2 else ())):
+        adapters=[s.removesuffix("@plt") for s in public
+                  if "SessionAbiV24"+method+"E" in s and s.endswith("@plt")]
+        b1.require(len(adapters)==int(bool(leaves)),"unexpected checked "+method+" path from public source")
+        reached=b1.reachable(linked,adapters)
+        for leaf in leaves:
+            b1.require("_mlir_ciface_"+leaf in reached,"owning "+method+" adapter does not reach "+leaf)
     if sdk:
         loaded=b1.cmd(["ldd",exe])
         for dep, root in ((soname,b),("libmatcore_runtime.so.0",sdk)):
@@ -131,7 +155,7 @@ def run_case(driver, root, mode, sdk=None):
     b1.cmd([driver, source,*FLAGS,"-o",exe])
     n=4 if mode==2 else 8
     b1.require(b1.cmd([exe]) == f"GEMV mode={mode} cases={n} passed\n","source oracle did not finish")
-    check_artifacts(exe,mode,sdk)
+    check_artifacts(exe,mode,b1.producer_sanitized(b1.cmd([driver,"--version"])),sdk)
     return source
 
 
@@ -165,13 +189,22 @@ def main():
     driver=args.driver.resolve(strict=True)
     for mode in (0,1,2):
         source=run_case(driver,root,mode)
+    # Exactly two GEMMs would qualify for optimized private shims by the older
+    # cardinality rule. Only the ranked-math exclusion rejects this mixed graph.
+    two_gemms=root/"two-gemms-with-gemv.mdsl"
+    anchor="auto c=md::gemm(a,b,md::Numerics::strict_f32);"
+    mixed=source.read_text()
+    transpose="md::gemv(c,late,"
+    b1.require(mixed.count(anchor)==mixed.count(transpose)==1,"lost mixed-math source anchors")
+    two_gemms.write_text(mixed.replace(anchor,anchor+" auto d=md::gemm(a,b,md::Numerics::strict_f32);")
+                         .replace(transpose,"md::gemv(d,late,"))
     forged=root/"unsupported.mdsl"
     forged.write_text(source.read_text().replace(SIG,"namespace matcore::mdsl { template<unsigned R> "
                          "struct tensor_value<float,R> { tensor_value()=delete; }; }\n"+SIG))
     for index,(src,flags,why) in enumerate([
         (source,["--region","pipeline","--pipeline","hybrid","--candidate","generated-strict"],r"hybrid.*rank-two"),
         (source,[*FLAGS,"--gemm-output-tiles","2,4"],r"(?i)(ranked|gemv|typed|incompatible|cannot combine)"),
-        (source,[*FLAGS,"--native-shims","optimized"],r"(?i)(ranked|gemv|typed|baseline private shims|incompatible)"),
+        (two_gemms,[*FLAGS,"--native-shims","optimized"],r"expanded native graph requires baseline private shims"),
         (forged,FLAGS,r"(?i)(admission rejected|unsupported type|untrusted|unadmitted)")]):
         out=root/f"refused-{index}"
         b1.cmd([driver,src,*flags,"-o",out],refuse=why)
