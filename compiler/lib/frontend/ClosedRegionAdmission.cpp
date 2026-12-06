@@ -552,7 +552,8 @@ private:
   }
   bool rankZeroView(clang::QualType type) const {
     if (!view_template_ || type.isNull() || type.isVolatileQualified() || type->isReferenceType()) return false;
-    const auto *record = type->getAsCXXRecordDecl();
+    // Like vectorType, use the package-owned, out-of-line definition lookup.
+    const clang::TagDecl *record = type->getAsCXXRecordDecl();
     const auto *spec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(
         record ? record->getDefinition() : nullptr);
     // Only the full specialization defined in the physically authenticated header.
