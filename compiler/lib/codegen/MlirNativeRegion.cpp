@@ -27,7 +27,6 @@
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/SHA256.h"
 #include <map>
-#include <set>
 #include <sstream>
 
 namespace matcore::mdslc::codegen {
@@ -57,18 +56,19 @@ bool valueOperation(Kind kind) {
 bool contraction(Kind kind) { return kind == Kind::Gemm || kind == Kind::Gemv; }
 bool mathematics(Kind kind) { return contraction(kind) || scalarOperation(kind) || vectorOperation(kind); }
 using VectorPrimitive = cpu::StrictVectorPrimitiveV1;
-constexpr auto &vectorPrimitives = cpu::kStrictVectorPrimitivesV1;
-std::set<cr::Id> scalarValueIds(const cr::Region &region) {
-  // Classification of already verified neutral types, not another type checker.
-  // Dominance/issuance are checked independently at each source frontier.
-  std::set<cr::Id> ids;
-  for (const auto &s : region.scalar_parameters) ids.insert(s.id);
-  for (const auto &op : region.body) if (scalarOperation(op.kind)) ids.insert(op.result);
-  return ids;
+llvm::SmallVector<VectorPrimitive> vectorPrimitives(bool rank3) {
+  llvm::SmallVector<VectorPrimitive> result;
+  for (auto kind : cpu::kStrictVectorPrimitivesV1) result.push_back(kind);
+  if (rank3) for (auto kind : cpu::kStrictRank3PrimitivesV1) result.push_back(kind);
+  return result;
 }
-VectorPrimitive vectorPrimitive(const cr::Operation &op, const std::set<cr::Id> &scalars) {
+VectorPrimitive vectorPrimitive(const cr::Operation &op, const cr::RegionValueTypes &types) {
+  // These facts come from the shared neutral verifier, not C++ spelling or
+  // an independently reconstructed type model. They are not dominance proofs.
+  if (types.at(op.lhs).shape.extents.size()==3)
+    return op.kind == Kind::Sum ? VectorPrimitive::SumRank3 : VectorPrimitive::AddRank3;
   if (op.kind == Kind::Sum) return VectorPrimitive::Sum;
-  const bool scalar = scalars.contains(op.rhs);
+  const bool scalar = types.at(op.rhs).kind == cr::ValueKind::Scalar;
   return op.elementwise == cr::ElementwiseKind::Add ?
       (scalar ? VectorPrimitive::AddVS : VectorPrimitive::AddVV) :
       (scalar ? VectorPrimitive::MulVS : VectorPrimitive::MulVV);
@@ -80,13 +80,19 @@ const char *vectorSuffix(VectorPrimitive p) {
   case VectorPrimitive::MulVV: return "mul_vv";
   case VectorPrimitive::MulVS: return "mul_vs";
   case VectorPrimitive::Sum: return "sum";
+  case VectorPrimitive::AddRank3:
+  case VectorPrimitive::SumRank3: llvm_unreachable("rank-three has a distinct private ABI");
   }
   llvm_unreachable("verified vector primitive");
 }
 std::string vectorChecked(VectorPrimitive p) {
+  if (p==VectorPrimitive::AddRank3) return "__mdsl_native_checked_rank3_add_v1";
+  if (p==VectorPrimitive::SumRank3) return "__mdsl_native_checked_rank3_sum_v1";
   return std::string("__mdsl_native_checked_vector_") + vectorSuffix(p) + "_v1";
 }
 std::string vectorBridge(VectorPrimitive p) {
+  if (p==VectorPrimitive::AddRank3) return "__mdsl_native_rank3_add_v1";
+  if (p==VectorPrimitive::SumRank3) return "__mdsl_native_rank3_sum_v1";
   return std::string("__mdsl_native_vector_") + vectorSuffix(p) + "_v1";
 }
 cpu::StrictScalarPrimitiveV1 scalarPrimitive(Kind kind) {
@@ -206,21 +212,35 @@ extern "C" void *__mdsl_native_read_forwarded_v1(mch::Session *s, std::uint64_t 
 }
 )cpp";
 
-std::string vectorShims() {
+std::string vectorShims(bool rank3) {
   std::ostringstream out;
   out << "extern \"C\" {\n";
-  for (const auto p : vectorPrimitives) {
-    if (p == VectorPrimitive::Sum) continue;
+  for (const auto p : vectorPrimitives(rank3)) {
+    if (p == VectorPrimitive::Sum || p == VectorPrimitive::SumRank3) continue;
     const bool scalar = p == VectorPrimitive::AddVS || p == VectorPrimitive::MulVS;
     const bool add = p == VectorPrimitive::AddVS || p == VectorPrimitive::AddVV;
     out << "void *" << vectorBridge(p) << "(mch::Session *s, std::uint64_t f, const mch::Value *a, "
         << (scalar ? "float b" : "const mch::Value *b") << ", mch::Value *out) noexcept { return s->"
-        << (add ? "elementwiseAdd" : "elementwiseMul") << "(f,*a," << (scalar ? "b" : "*b")
+        << (p==VectorPrimitive::AddRank3 ? "addRank3" : add ? "elementwiseAdd" : "elementwiseMul")
+        << "(f,*a," << (scalar ? "b" : "*b")
         << ",mch::Numeric::strict_f32,*out) ? out : nullptr; }\n";
   }
-  out << "int " << vectorBridge(VectorPrimitive::Sum)
-      << "(mch::Session *s, std::uint64_t f, const mch::Value *a, float *out) noexcept { "
-         "return s->sum(f,*a,mch::Numeric::strict_f32,*out) ? 1 : 0; }\n}\n";
+  for (const auto p : {VectorPrimitive::Sum,VectorPrimitive::SumRank3}) {
+    if (p==VectorPrimitive::SumRank3 && !rank3) continue;
+    out << "int " << vectorBridge(p)
+        << "(mch::Session *s, std::uint64_t f, const mch::Value *a, float *out) noexcept { "
+           "return s->" << (p==VectorPrimitive::Sum ? "sum" : "sumRank3")
+        << "(f,*a,mch::Numeric::strict_f32,*out) ? 1 : 0; }\n";
+  }
+  if (rank3) out << R"cpp(
+void *__mdsl_native_read_rank3_v1(mch::Session *s, std::uint64_t f,
+    const mch::RankedResourceView *r, std::uint64_t n0, std::uint64_t n1,
+    std::uint64_t n2, mch::Value *out) noexcept {
+  const std::uint64_t extents[]{n0,n1,n2};
+  return s->readRanked(f,*r,3,extents,*out) ? out : nullptr;
+}
+)cpp";
+  out << "}\n";
   return out.str();
 }
 
@@ -238,6 +258,8 @@ struct RegionGraph {
   bool ranked = false;
   bool scalar = false;
   bool vector_math = false;
+  bool rank3_math = false;
+  cr::RegionValueTypes types;
   std::string declarations, invocation;
 };
 
@@ -252,7 +274,11 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     return false;
   }
   const auto &region = e.program().regions.front();
-  const auto scalarIds = scalarValueIds(region);
+  cr::VerifiedProgramTypes facts;
+  if (!cr::verifyProgram(e.program(),error,&facts)) return false;
+  out.types = std::move(facts.regions.front());
+  out.rank3_math = llvm::any_of(region.resources,
+      [](const auto &r) { return r.type.shape.extents.size()==3; });
   out.scalar = !region.scalar_parameters.empty() || llvm::any_of(region.resources,
       [](const auto &r) { return r.type == cr::ValueType::tensor(cr::ElementType::F32,0); });
   if (!e.entryBinding()->value_helpers.empty()) {
@@ -269,6 +295,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     out.scalar |= scalarOperation(op.kind) || op.kind == Kind::PublishScalar;
     out.ranked |= op.kind == Kind::Gemv;
   }
+  out.vector_math |= out.rank3_math;
   out.scalar |= out.vector_math;
   out.ranked |= out.scalar;
   if (!products) { error = "MLIR-native v1 requires at least one supported strict mathematical operation"; return false; }
@@ -311,7 +338,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
       fn->moveBefore(out.module->getBody(), out.module->getBody()->end());
     }
   }
-  if (out.vector_math) for (const auto kind : vectorPrimitives) {
+  if (out.vector_math) for (const auto kind : vectorPrimitives(out.rank3_math)) {
     auto seed = cpu::RegionStrictVectorOutlineV1::seed(context, kind);
     if (!seed) { error = "failed to seed vector mathematical body"; return false; }
     auto fn = *seed->getOps<mlir::func::FuncOp>().begin();
@@ -324,7 +351,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   proto << shims;
   if (out.ranked) proto << rankedShims;
   if (out.scalar) proto << scalarShims;
-  if (out.vector_math) proto << vectorShims();
+  if (out.vector_math) proto << vectorShims(out.rank3_math);
   if (!plan.forwardedReads().empty()) proto << forwardingShim;
   if (fused) proto << pairShim;
   proto << "extern \"C\" void " << entryName << "(mch::Session*";
@@ -342,12 +369,17 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
       args << ", &view_" << i;
     } else if (params[i].kind == Param::Kind::TensorView) {
       const auto rank = params[i].type.shape.extents.size();
-      if (rank > 1 || params[i].type != cr::ValueType::tensor(cr::ElementType::F32,rank)) {
-        error = "native typed view requires dense rank-zero or rank-one f32"; return false;
+      if ((rank != 0 && rank != 1 && rank != 3) || params[i].type != cr::ValueType::tensor(cr::ElementType::F32,rank)) {
+        error = "native typed view requires a qualified dense f32 rank"; return false;
       }
       argTypes.push_back(ptr);
       proto << ", const mch::RankedResourceView*";
-      if (rank) setup << "  const std::uint64_t extents_" << i << "[]{" << name << ".extents[0]};\n";
+      if (rank) {
+        setup << "  const std::uint64_t extents_" << i << "[]{";
+        for (std::size_t axis=0; axis<rank; ++axis)
+          setup << (axis ? "," : "") << name << ".extents[" << axis << "]";
+        setup << "};\n";
+      }
       setup << "  const mch::RankedResourceView view_" << i << "{" << name << ".data, " << rank << ", "
             << (rank ? "extents_"+std::to_string(i) : "nullptr")
             << ", " << name << ".capacity_elements, " << name << ".access, mch::DType::F32};\n";
@@ -418,7 +450,8 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
       llvm::SmallVector<Value> arguments{session, at, resources.at(op.resource)};
       for (const auto &extent : op.read_extents) arguments.push_back(dimension(extent));
       arguments.push_back(entry->getArgument(slotIndices.at(op.result)));
-      result = call(rankedResource(region, op.resource) ? "__mdsl_native_read_vector_v1" : "__mdsl_native_read_v1",
+      result = call(resourceRank(region, op.resource)==3 ? "__mdsl_native_read_rank3_v1" :
+                    rankedResource(region, op.resource) ? "__mdsl_native_read_vector_v1" : "__mdsl_native_read_v1",
                     arguments, {ptr}).getResult(0);
       break;
     }
@@ -440,7 +473,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     }
     case Kind::ElementwiseBinary:
     case Kind::Sum: {
-      const auto kind = vectorPrimitive(op, scalarIds);
+      const auto kind = vectorPrimitive(op, out.types);
       auto fn = out.module->lookupSymbol<mlir::func::FuncOp>(cpu::strictVectorSymbolV1(kind));
       auto body = mlir::func::ConstantOp::create(b, loc, fn.getFunctionType(), fn.getName());
       llvm::SmallVector<Value> operands{body, session, at, values.at(op.lhs)};
@@ -504,7 +537,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
 // of operations saved by the builder. Generic verify() checks dominance/types;
 // it does not check these source-specific failure and resource dependencies.
 using ReadBindings = llvm::DenseMap<mlir::Operation *, Value>;
-bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
+bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::RegionValueTypes &types,
                      llvm::ArrayRef<ClosedHostForwardedRead> permissions,
                      std::string &error, ReadBindings *collectForRewrite = nullptr,
                      const ClosedHostStrictFusedPair *pair = nullptr) {
@@ -527,7 +560,6 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
   if (control.getNumArguments() != slot + valueCount - bool(pair) || control.getNumResults() != 0)
     return reject("shell parameter/output-slot ABI");
   std::map<cr::Id, Value> resources, shapes, issued;
-  const auto scalarIds = scalarValueIds(region);
   // Every successful Publish replaces this single version, even to a
   // differently named resource: distinct descriptors may overlap. These
   // facts are recovered from the CFG, not read from a callee attribute.
@@ -609,7 +641,8 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
     if (op.kind == Kind::Read) {
       const bool selected = !permissions.empty() && permissions.front().read_frontier == frontier;
       const bool rewritten = selected && !collectForRewrite;
-      const auto *callee = rewritten ? forwardedName : rankedResource(region,op.resource) ?
+      const auto *callee = rewritten ? forwardedName : resourceRank(region,op.resource)==3 ?
+          "__mdsl_native_read_rank3_v1" : rankedResource(region,op.resource) ?
           "__mdsl_native_read_vector_v1" : "__mdsl_native_read_v1";
       if (operation.getCallee() != callee || args.size() != op.read_extents.size()+2+unsigned(rewritten) ||
           args[0] != resources.at(op.resource))
@@ -657,7 +690,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
           args[1] != issued.at(op.rhs) || !literal(args[2], op.orientation == cr::MatrixOrientation::Normal ? 0 : 1))
         return reject("GEMV mathematical operands/orientation/outline");
     } else if (vectorOperation(op.kind)) {
-      const auto kind = vectorPrimitive(op, scalarIds);
+      const auto kind = vectorPrimitive(op, types);
       const bool sum = op.kind == Kind::Sum;
       auto ref = operation.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
       if (operation.getCallee() != vectorChecked(kind) || args.size() != (sum ? 2u : 3u) ||
@@ -865,11 +898,11 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
   ReadBindings bindings;
   const auto &region = e.program().regions.front();
   const auto &permissions = plan.forwardedReads();
-  if (!sourceFrontiers(*graph.module, region, permissions, error, &bindings)) return false;
+  if (!sourceFrontiers(*graph.module, region, graph.types, permissions, error, &bindings)) return false;
   if (plan.optimization() == ClosedHostOptimization::StrictFusedPair) {
     if (!fuseCheckedSites(graph, error)) return false;
     if (mlir::failed(mlir::verify(*graph.module))) { error = "invalid fused execution graph"; return false; }
-    return sourceFrontiers(*graph.module, region, {}, error, nullptr, &plan.strictFusedPairs().front());
+    return sourceFrontiers(*graph.module, region, graph.types, {}, error, nullptr, &plan.strictFusedPairs().front());
   }
   if (bindings.empty()) return true;
   mlir::OpBuilder b(&context);
@@ -886,7 +919,7 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
   // optimized. No generic folding, dead-effect deletion or fixpoint iteration.
   mlir::walkAndApplyPatterns(graph.module->lookupSymbol<mlir::func::FuncOp>(entryName), frozen);
   if (mlir::failed(mlir::verify(*graph.module))) { error = "invalid forwarded execution graph"; return false; }
-  return sourceFrontiers(*graph.module, region, permissions, error);
+  return sourceFrontiers(*graph.module, region, graph.types, permissions, error);
 }
 } // namespace
 
@@ -936,6 +969,7 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   result->policy_ = policy;
   result->scalar_math_ = graph.scalar;
   result->vector_math_ = graph.vector_math;
+  result->rank3_math_ = graph.rank3_math;
   result->plan_ = plan.plan->identity();
   result->structured_ = cr::printModule(*graph.module);
   result->declarations_ = std::move(graph.declarations);
@@ -1075,10 +1109,9 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
       if (!artifact) { error=artifact.error; return {}; }
     }
     if (graph.vector_math) {
-      const auto scalarIds = scalarValueIds(region);
-      for (const auto kind : vectorPrimitives) {
+      for (const auto kind : vectorPrimitives(graph.rank3_math)) {
         const auto expected = llvm::count_if(region.body, [&](const auto &op) {
-          return vectorOperation(op.kind) && vectorPrimitive(op,scalarIds)==kind;
+          return vectorOperation(op.kind) && vectorPrimitive(op,graph.types)==kind;
         });
         auto transported = takeOutline(cpu::strictVectorSymbolV1(kind), vectorChecked(kind),
             vectorBridge(kind), expected);
@@ -1097,7 +1130,8 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
     if (!combined) { error = "invalid internally issued GEMM LLVM"; return {}; }
     std::vector<const cpu::GemmArtifactV1 *> companions{&result->gemv_normal_,&result->gemv_transpose_};
     if (graph.scalar) for (const auto &artifact : result->scalar_leaves_) companions.push_back(&artifact);
-    if (graph.vector_math) for (const auto &artifact : result->vector_leaves_) companions.push_back(&artifact);
+    if (graph.vector_math) for (const auto kind : vectorPrimitives(graph.rank3_math))
+      companions.push_back(&result->vectorLeaf(kind));
     for (const auto *artifact : companions) {
       auto part = llvm::parseAssemblyString(artifact->llvm_ir, diagnostic, leafContext);
       if (!part || part->getTargetTriple() != combined->getTargetTriple() ||
@@ -1109,7 +1143,8 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
     { llvm::raw_string_ostream out(result->math_llvm_); combined->print(out, nullptr); }
     result->math_manifests_ = result->leaf_.manifest + "\n" + result->gemv_normal_.manifest + "\n" + result->gemv_transpose_.manifest;
     if (graph.scalar) for (const auto &artifact : result->scalar_leaves_) result->math_manifests_ += "\n"+artifact.manifest;
-    if (graph.vector_math) for (const auto &artifact : result->vector_leaves_) result->math_manifests_ += "\n"+artifact.manifest;
+    if (graph.vector_math) for (const auto kind : vectorPrimitives(graph.rank3_math))
+      result->math_manifests_ += "\n"+result->vectorLeaf(kind).manifest;
   }
   (*graph.module)->setAttr("llvm.target_triple", b.getStringAttr(cpu::kCpuTargetV1));
   mlir::PassManager pm(&context);
@@ -1127,7 +1162,8 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   // Unit-N tiling and peeling can produce identical code. A scheduled
   // derivation therefore binds the issuer's exact recipe/parameters as well
   // as the moved body; leave the original scalar domain unchanged.
-  const auto domain = graph.vector_math ? "mdsl-native-vector-math-v1:" + result->math_manifests_ + ":" :
+  const auto domain = graph.rank3_math ? "mdsl-native-rank3-math-v1:" + result->math_manifests_ + ":" :
+      graph.vector_math ? "mdsl-native-vector-math-v1:" + result->math_manifests_ + ":" :
       graph.scalar ? "mdsl-native-scalar-math-v1:" + result->math_manifests_ + ":" :
       graph.ranked ? "mdsl-native-ranked-math-v1:" + result->math_manifests_ + ":" :
       fused ? "mdsl-native-strict-fused-pair-v1:" + result->fused_leaf_.manifest + ":" :
@@ -1166,7 +1202,7 @@ bool verifyMlirNativeRegionProposal(const frontend::AuthenticatedClosedRegionEvi
     error = "invalid MLIR-native proposal"; return false;
   }
   const auto &pairs = plan.plan->strictFusedPairs();
-  if (!sourceFrontiers(*supplied, e.program().regions.front(), plan.plan->forwardedReads(), error,
+  if (!sourceFrontiers(*supplied, e.program().regions.front(), expected.types, plan.plan->forwardedReads(), error,
                        nullptr, pairs.empty() ? nullptr : &pairs.front())) return false;
   if (cr::printModule(*supplied) != cr::printModule(*expected.module)) {
     error = "proposal differs from source-bound checked operations, branches, operands or strict payload";
