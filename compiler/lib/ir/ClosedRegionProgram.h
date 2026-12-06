@@ -1,0 +1,109 @@
+#ifndef MATCORE_MDSLC_IR_CLOSED_REGION_PROGRAM_H
+#define MATCORE_MDSLC_IR_CLOSED_REGION_PROGRAM_H
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace matcore::mdslc::closed_region {
+
+// Private, transient admission records. These are neither a serialized IR nor
+// execution/source authority. Only the frontend's immutable native seal can
+// authenticate their origin. No Clang objects cross this boundary.
+using Id = std::uint64_t;
+struct SourceFile {
+  Id id = 0;
+  std::string path;
+  std::string sha256;
+  std::uint64_t byte_size = 0;
+};
+struct SourceSite {
+  std::uint64_t offset = 0;
+  std::uint64_t length = 0;
+  std::uint64_t line = 0;
+  std::uint64_t column = 0;
+  // Mandatory nonzero reference, never an implicit main-file fallback.
+  Id file_id = 0;
+};
+enum class ElementType { F32, I1 };
+enum class ValueKind { Scalar, Tensor };
+struct TensorShape {
+  using Extent = std::optional<std::uint64_t>; // absent = dynamic, never zero
+  std::vector<Extent> extents;
+  bool operator==(const TensorShape &) const = default;
+};
+struct ValueType {
+  ValueKind kind;
+  ElementType element;
+  TensorShape shape;
+  static ValueType tensor(ElementType element, std::size_t rank) {
+    return {ValueKind::Tensor, element, {std::vector<TensorShape::Extent>(rank)}};
+  }
+  static ValueType scalar(ElementType element) { return {ValueKind::Scalar, element, {}}; }
+  bool operator==(const ValueType &) const = default;
+};
+enum class MatrixOrientation { Normal, Transpose };
+struct Dimension {
+  enum class Kind { Literal, ShapeParameter, ValueRows, ValueColumns, ValueAxis };
+  Kind kind = Kind::Literal;
+  std::uint64_t literal = 0;
+  Id reference = 0;
+  std::uint64_t axis = 0; // explicit ValueAxis only
+  std::uint64_t valueAxis() const { return kind == Kind::ValueRows ? 0 : kind == Kind::ValueColumns ? 1 : axis; }
+};
+enum class NumericalProfile { StrictF32, ReassociateF32 };
+enum class Comparison { Less, LessEqual, Equal, NotEqual, Greater, GreaterEqual };
+struct Operation {
+  enum class Kind { Read, Gemm, Publish, Observe, ShapeIf, Gemv };
+  Kind kind = Kind::Read;
+  SourceSite site;
+  // A helper's own source site remains `site`; its admitted call sites are
+  // retained separately, outermost first. Helpers are expanded, not executed.
+  std::vector<SourceSite> helper_calls;
+  Id result = 0;
+  Id resource = 0;
+  Id lhs = 0;
+  Id rhs = 0;
+  std::vector<Dimension> read_extents; // one requested dimension per logical axis
+  MatrixOrientation orientation = MatrixOrientation::Normal;
+  NumericalProfile numerical_profile = NumericalProfile::StrictF32;
+  Comparison comparison = Comparison::Equal;
+  Dimension condition_lhs;
+  Dimension condition_rhs;
+  std::vector<Operation> then_body;
+  std::vector<Operation> else_body;
+};
+struct Resource {
+  Id id = 0;
+  std::string name;
+  std::uint64_t parameter_index = 0;
+  ValueType type = ValueType::tensor(ElementType::F32, 2);
+};
+struct ShapeParameter {
+  Id id = 0;
+  std::string name;
+  std::uint64_t parameter_index = 0;
+};
+struct Region {
+  std::string name;
+  SourceSite site;
+  std::vector<Resource> resources;
+  std::vector<ShapeParameter> shape_parameters;
+  std::vector<Operation> body;
+};
+struct Program {
+  std::string source_identity;
+  std::string source_sha256;
+  std::string header_sha256;
+  std::string compiler_identity;
+  // Semantic-bearing files only. Main is id 1; additional paths are sorted.
+  // The private host-context seal separately owns the complete input closure.
+  std::vector<SourceFile> source_files;
+  std::vector<Region> regions;
+};
+bool verifyProgram(const Program &program, std::string &error);
+
+} // namespace matcore::mdslc::closed_region
+#endif
