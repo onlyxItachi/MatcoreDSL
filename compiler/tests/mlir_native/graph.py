@@ -73,13 +73,16 @@ bool test(std::size_t M,std::size_t K,std::size_t N,std::size_t P,std::size_t Q,
   const bool restored=std::fegetround()==FE_DOWNWARD && std::fetestexcept(FE_ALL_EXCEPT)==FE_DIVBYZERO;
   std::fesetenv(&saved);
   if(!restored || !equal(c.data(),ec) || !result.observation(0).valid() ||
+      result.observation(0).rows()!=M || result.observation(0).columns()!=N ||
       !equal(result.observation(0).data(),ec))return false;
   if(late) return !result.ok() && result.error()==m::Error::shape_mismatch &&
-      result.failed_frontier()==9 && result.publication_count()==1 &&
+      result.failed_frontier()==9 && result.completed_frontier()==8 &&
+      result.completed_effect_frontier()==5 && result.publication_count()==1 &&
       result.observation_count()==1 && equal(out.data(),untouched);
   if(!result.ok() || result.publication_count()!=(products==1?1:2) ||
       result.observation_count()!=(products==1?1:2)) return false;
-  if(products!=1 && (!equal(out.data(),eo)||!equal(result.observation(1).data(),eo)))return false;
+  if(products!=1 && (!result.observation(1).valid() || result.observation(1).rows()!=M ||
+      result.observation(1).columns()!=W || !equal(out.data(),eo)||!equal(result.observation(1).data(),eo)))return false;
   // Owning observations remain immutable after external storage changes.
   for(auto &x:c)x=103;
   return equal(result.observation(0).data(),ec);
@@ -129,6 +132,21 @@ def main():
                                      guards=5 if products == 1 else products+8, products=products)
         b1.require(results[0] == results[1] and results[0].startswith(f"PASS {products} source-bound"),
                    "independent graph execution/trace mismatch")
+        for index, flags in enumerate([
+                ["--native-shims", "optimized"],
+                ["--optimization", "publication-read-forwarding"],
+                ["--gemm-output-tiles", "5,3"],
+                ["--gemm-output-tiles-peel-n", "5,3"]]):
+            exe = scratch / f"refused-combination-{products}-{index}"
+            b1.cmd([driver, source, "--region", "pipeline", "--pipeline", "mlir-native",
+                    "--candidate", "generated-strict", *flags, "-o", exe], refuse="expanded native graph")
+            b1.require(not exe.exists() and not Path(str(exe)+".mdslc-private").exists(),
+                       "unqualified graph schedule/profile combination published an artifact")
+        exe = scratch / f"refused-avx2-{products}"
+        b1.cmd([driver, source, "--region", "pipeline", "--pipeline", "mlir-native",
+                "--candidate", "generated-strict-avx2", "-o", exe], refuse="expanded native graph")
+        b1.require(not exe.exists() and not Path(str(exe)+".mdslc-private").exists(),
+                   "unqualified graph ISA combination published an artifact")
         if products > 2:
             exe = scratch / f"refuse-general-fusion-{products}"
             b1.cmd([driver, source, "--region", "pipeline", "--pipeline", "mlir-native",
@@ -136,6 +154,24 @@ def main():
                    refuse="strict-fused-pair")
             b1.require(not exe.exists() and not Path(str(exe)+".mdslc-private").exists(),
                        "graph expansion silently enabled general fusion")
+    pure = scratch / "eligible-pair-plus-third.mdsl"
+    pure.write_text('''#include <matcore/region.h>
+namespace m=matcore::mdsl;
+MATCORE_REGION m::Result pipeline(m::Storage A,m::Storage B,m::Storage D,m::Storage F,m::Storage O) noexcept {
+  auto a=m::read(A,2,2); auto b=m::read(B,2,2);
+  auto d=m::read(D,2,2); auto f=m::read(F,2,2);
+  auto c=m::gemm(a,b,m::Numerics::strict_f32);
+  auto e=m::gemm(c,d,m::Numerics::strict_f32);
+  auto g=m::gemm(e,f,m::Numerics::strict_f32);
+  m::publish(g,O); return m::complete();
+}
+''')
+    exe = scratch / "refused-eligible-pair-plus-third"
+    b1.cmd([driver, pure, "--region", "pipeline", "--pipeline", "mlir-native",
+            "--candidate", "generated-strict", "--optimization", "strict-fused-pair", "-o", exe],
+           refuse="strict-fused-pair requires exactly two")
+    b1.require(not exe.exists() and not Path(str(exe)+".mdslc-private").exists(),
+               "eligible subpair escaped the qualified pair-only envelope")
     print("PASS general source-bound GEMM graph cardinality; no new fusion policy")
 
 

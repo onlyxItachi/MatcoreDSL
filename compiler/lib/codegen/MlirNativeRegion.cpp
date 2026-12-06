@@ -605,6 +605,13 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   mlir::MLIRContext context;
   RegionGraph graph;
   if (!deriveExecutionGraph(context, evidence, *plan.plan, graph, error)) return {};
+  const auto sourceProducts = static_cast<std::size_t>(llvm::count_if(evidence.program().regions.front().body,
+      [](const auto &op) { return op.kind == Kind::Gemm; }));
+  if (sourceProducts != 2 && (policy != ClosedCpuPolicy::GeneratedStrict ||
+      schedule != cpu::StrictGemmScheduleV1::ScalarMNK || tiles.tile_m || tiles.tile_n ||
+      optimization != ClosedHostOptimization::None)) {
+    error = "expanded native graph requires baseline scalar generated-strict and optimization none"; return {};
+  }
   auto result = std::shared_ptr<MlirNativeRegion>(new MlirNativeRegion(evidence));
   result->optimization_ = optimization;
   result->sanitized_ = sanitized;
@@ -619,8 +626,6 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   auto apply = graph.module->lookupSymbol<mlir::func::FuncOp>(checked);
   llvm::SmallVector<mlir::func::CallOp> sites;
   graph.module->walk([&](mlir::func::CallOp op) { if (op.getCallee() == checked) sites.push_back(op); });
-  const auto sourceProducts = static_cast<std::size_t>(llvm::count_if(evidence.program().regions.front().body,
-      [](const auto &op) { return op.kind == Kind::Gemm; }));
   if (sites.size() != (fused ? 1U : sourceProducts) || !body || !apply || !apply.isDeclaration()) {
     error = "MLIR-native checked strict applications/outline missing"; return {};
   }
