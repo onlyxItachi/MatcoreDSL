@@ -6,6 +6,7 @@ import hashlib
 import importlib
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 
@@ -65,7 +66,7 @@ def fixture(root, mode):
     return path
 
 
-def artifacts(exe, mode):
+def artifacts(exe, mode, sdk=None):
     bundle = Path(str(exe) + ".mdslc-private")
     record = b1.fields(bundle / "source-pattern.manifest")
     text = (bundle / "source-pattern.manifest").read_text()
@@ -117,6 +118,12 @@ def artifacts(exe, mode):
               len(re.findall("^" + name + " t ", dso, re.M)) == 1, "wrong leaf ownership: " + name)
     check([n for n in b1.needed(exe) if n.startswith("libmdslc-pattern-")] == [soname] and
           b1.STOCK not in b1.needed(exe), "stock fallback or wrong owning DSO")
+    if sdk:
+        loaded = b1.cmd(["ldd", exe])
+        for dep, owner in ((soname, bundle), ("libmatcore_runtime.so.0", sdk)):
+            found = re.search(r"^\s*" + re.escape(dep) + r" => (.+?) \(0x", loaded, re.M)
+            check(found and Path(found[1]).resolve(strict=True).is_relative_to(owner),
+                  "relocated executable did not load its own " + dep)
     host = b1.calls(b1.objdump(exe))
     roots = [name for name in host if name.startswith("_Z8pipeline") and "." not in name]
     check(len(roots) == 1, "missing unique compiled source entry")
@@ -133,16 +140,40 @@ def artifacts(exe, mode):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--driver", required=True, type=Path)
-    driver = parser.parse_args().driver.resolve(strict=True)
+    producer = parser.add_mutually_exclusive_group(required=True)
+    producer.add_argument("--driver", type=Path)
+    producer.add_argument("--install-build", type=Path)
+    parser.add_argument("--cmake", default="cmake")
+    parser.add_argument("--bindir", default="bin")
+    args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="mdslc-scalar-expression-")).resolve()
     print("Retained scalar source/artifacts:", root, flush=True)
-    for mode in SPEC:
+    for key in ("CPATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX",
+                "DESTDIR", "CMAKE_INSTALL_PREFIX", "CMAKE_INSTALL_MODE", "CMAKE_PREFIX_PATH"):
+        b1.ENV.pop(key, None)
+    sdk = None
+    if args.install_build:
+        stage = root / "stage"
+        stage.mkdir()
+        install = subprocess.run([args.cmake, "--install", str(args.install_build.resolve(strict=True)),
+                                  "--prefix", "/scalar-sdk"], env={**b1.ENV, "DESTDIR": str(stage)},
+                                 capture_output=True, text=True, timeout=120)
+        b1.require(install.returncode == 0, install.stderr)
+        sdk = root / "relocated scalar SDK"
+        (stage / "scalar-sdk").rename(sdk)
+        driver = (sdk / args.bindir / "mdslc-region").resolve(strict=True)
+        b1.require(driver.is_relative_to(sdk), "relocated driver escaped the installed prefix")
+    else:
+        driver = args.driver.resolve(strict=True)
+    for mode in (("mixed",) if sdk else SPEC):
         source = fixture(root, mode)
         exe = root / mode
         b1.cmd([driver, source, *FLAGS, "-o", exe])
         b1.require(b1.cmd([exe]) == "scalar oracle passed\n", "independent scalar oracle did not finish")
-        artifacts(exe, mode)
+        artifacts(exe, mode, sdk)
+    if sdk:
+        print("relocated scalar executable: GEMV, two DOTs, checked scalar arithmetic and rank-zero effects")
+        return
     source = root / "pure.mdsl"
     b1.cmd([driver, source, "--region", "pipeline", "--pipeline", "hybrid", "--candidate", "generated-strict",
             "-o", root / "hybrid"], refuse="hybrid.*scalar")

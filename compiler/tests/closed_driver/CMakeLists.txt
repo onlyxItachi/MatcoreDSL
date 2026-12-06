@@ -144,6 +144,11 @@ if(TARGET mdslc-region)
         --driver "$<TARGET_FILE:mdslc-region>")
     set_tests_properties(driver.typed_math_scalar PROPERTIES TIMEOUT 600
       ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+    add_test(NAME driver.typed_math_scalar_installed_relocated
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/scalar.py"
+        --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
+    set_tests_properties(driver.typed_math_scalar_installed_relocated PROPERTIES RUN_SERIAL TRUE TIMEOUT 240
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
     add_test(NAME driver.typed_math_gemv
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/gemv.py"
         --driver "$<TARGET_FILE:mdslc-region>")
