@@ -57,6 +57,21 @@ void run(const std::filesystem::path &source, bool vector) {
       auto a=ops[0].getOperand(3), b=ops[0].getOperand(4);
       ops[0]->setOperand(3,b); ops[0]->setOperand(4,a);
     });
+    challenge("matched callee and mathematical reference swapped across VV sites",true,[](auto, auto &ops) {
+      // Both signatures and the whole-graph count of each recipe stay correct.
+      mlir::func::CallOp add=ops[0], mul=ops[1];
+      auto a=add.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+      auto m=mul.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+      auto addRef=a.getValueAttr(), addCallee=add.getCalleeAttr();
+      a.setValueAttr(m.getValueAttr()); m.setValueAttr(addRef);
+      add.setCalleeAttr(mul.getCalleeAttr()); mul.setCalleeAttr(addCallee);
+    });
+    challenge("unused duplicate mathematical reference",true,[](auto, auto &ops) {
+      mlir::func::CallOp call=ops[0];
+      auto ref=call.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+      mlir::OpBuilder b(ref.getOperation());
+      b.clone(*ref.getOperation());
+    });
     challenge("pre-publication vector substituted for late read",true,[](auto, auto &ops) {
       ops[1]->setOperand(4,ops[0].getOperand(3));
     });
@@ -65,6 +80,10 @@ void run(const std::filesystem::path &source, bool vector) {
     });
     challenge("stale pre-map vector for sum",true,[](auto, auto &ops) {
       ops[3]->setOperand(3,ops[0].getOperand(3));
+    });
+    challenge("different issued map result for sum",true,[](auto, auto &ops) {
+      // w is the dominating VV product, not v=mul_vs(w,scale).
+      ops[3]->setOperand(3,ops[2].getOperand(3));
     });
     challenge("negated reduction initial zero",false,[](mlir::ModuleOp module, auto &) {
       auto fn=module.lookupSymbol<mlir::func::FuncOp>("__matcore_strict_vector_sum_f32_v1");
