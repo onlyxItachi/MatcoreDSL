@@ -178,6 +178,52 @@ int main(int argc, char **argv) {
       const auto refused = f.admit();
       check(refused.syntax_valid && !refused, "valid C++ unsupported scalar semantics refused: " + refused.error);
     }
+    const auto vectorMap = [&](std::string body, std::string prefix = {}) {
+      return preamble + prefix +
+          "MATCORE_REGION Result region(tensor_view<float,1> X,tensor_view<float,1> Y,float bias,"
+          "Shape n,Shape p,tensor_view<float,0> Out) noexcept {auto x=read(X,n);auto y=read(Y,p);" +
+          body + "return complete();}";
+    };
+    {
+      Fixture f(argv[1], argv[2], include, vectorMap(
+          "auto a=add(x,y,Numerics::strict_f32);auto b=mul(a,bias,Numerics::strict_f32);"
+          "auto c=add(b,bias,Numerics::strict_f32);auto d=mul(c,x,Numerics::strict_f32);"
+          "auto v=sum(d,Numerics::strict_f32);publish(v,Out);observe(Out);"));
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "map/ordered sum source and shape contract: " + result.error);
+      if (result) {
+        const auto &r = result.evidence->program().regions.front();
+        const auto &v = r.body;
+        check(v.size()==9 && v[2].kind==cr::Operation::Kind::ElementwiseBinary &&
+              v[2].elementwise==cr::ElementwiseKind::Add && v[2].rhs==v[1].result &&
+              v[3].elementwise==cr::ElementwiseKind::Mul && v[3].rhs==r.scalar_parameters[0].id &&
+              v[4].elementwise==cr::ElementwiseKind::Add && v[5].elementwise==cr::ElementwiseKind::Mul &&
+              v[6].kind==cr::Operation::Kind::Sum && v[6].lhs==v[5].result && !v[6].rhs &&
+              v[7].kind==cr::Operation::Kind::PublishScalar && v[7].lhs==v[6].result,
+              "canonical resolved forms retain operand order, scalar source IDs and reduction use");
+      }
+      paired(result,"vector arithmetic and sum");
+    }
+    for (const auto &source : {
+             vectorMap("auto d=add(x,y,Numerics::reassociate_f32);"),
+             vectorMap("auto d=sum(x,Numerics::reassociate_f32);"),
+             vectorMap("auto d=mul(x,n,Numerics::strict_f32);"),
+             vectorMap("auto d=mul(x,1.0f,Numerics::strict_f32);"),
+             vectorMap("auto d=add(x,bias+bias,Numerics::strict_f32);"),
+             vectorMap("auto d=sum(x,static_cast<Numerics>(0));"),
+             vectorMap("auto d=sum(x,Numerics::strict_f32);",
+                       "namespace matcore::mdsl { float sum(tensor_value<float,1>,Numerics) noexcept; }")}) {
+      Fixture f(argv[1],argv[2],include,source);
+      const auto result=f.admit();
+      check(result.syntax_valid && !result,"valid-C++ unqualified map/reduction rejected: "+result.error);
+    }
+    for (const auto &source : {vectorMap("auto d=add(bias,x,Numerics::strict_f32);"),
+                               vectorMap("auto d=sum(bias,Numerics::strict_f32);"),
+                               vectorMap("auto d=mul(x,Out,Numerics::strict_f32);")}) {
+      Fixture f(argv[1],argv[2],include,source);
+      const auto result=f.admit();
+      check(!result.syntax_valid && !result,"no source overload for reversed splat, scalar sum, or rank-zero resource");
+    }
     const std::vector<std::pair<std::string, std::string>> admitted = {
       {"unpolluted ordinary host spelling", "int mdsl_probe = 9;\n" + program(math + "return complete();")},
       {"rhs carried rectangular", program("auto a=read(A,2,3);auto b=read(B,3,4);auto c=gemm(a,b,Numerics::strict_f32);publish(c,C);auto d=read(A,5,2);auto e=gemm(d,c,Numerics::reassociate_f32);publish(e,C);return complete();")},
