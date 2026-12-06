@@ -23,8 +23,9 @@ future neutral admission cannot silently select an already-existing math leaf.
 Source overloads name `tensor_view<float,3>` and `tensor_value<float,3>` explicitly:
 `read(view,d0,d1,d2)`, `extent(value,literal_axis)`, `add`, `sum`, `publish`, and
 `observe`. The canonical primary template, actual header origin and every resolved
-declaration remain authenticated. Dynamic/converting axes and unqualified
-specializations are rejected. Public C++ descriptor spelling is derived from
+declaration remain authenticated. An axis must be an in-range integer literal;
+its ordinary exact conversion to `Shape` is accepted. A computed or dynamic axis
+and an unqualified specialization are rejected. Public C++ descriptor spelling is derived from
 the sealed frontend binding, not from the neutral mathematical rank. No
 reinterpretation of a typed view as legacy `Storage` is authorized.
 
@@ -37,8 +38,10 @@ reinterpretation of a typed view as legacy `Storage` is authorized.
   row partial sums, reordered axes and reassociation are not this operation.
 - Every extent must fit the semantic index domain. An unknown extent may be
   zero: `[n,MAX,MAX]` needs a runtime total-size check, not a false static
-  rejection. All-known nonempty overflow remains a static error. Every known
-  axis is checked even in an otherwise empty or dynamic shape.
+  rejection. An all-known nonempty **element-count** product outside the signed
+  index domain is a static error. Every known axis is checked even in an
+  otherwise empty or dynamic shape. Byte size, address range and capacity are
+  separate runtime checks.
 - Mathematical shape is not physical strides. An empty valid shape may have
   an unrepresentable hypothetical suffix stride; the runtime must not compute
   or pass that stride to a leaf it never needs to invoke.
@@ -70,14 +73,19 @@ rank-one kit; older routes and default selection remain unchanged.
 
 The [frontend review](agent-reports/rank-three-admission-review-20261207.md) and
 [realization review](agent-reports/rank3-realization-and-independent-source-review-20261207.md)
-record the shape-product and getter-use counterexamples, separate target
-qualification, and adversarial fixtures. The neutral verifier and runtime
-test-double tests passed. Actual generated rank-three execution, relocated
-installation, full regression and hosted sanitizer qualification are pending.
+record the shape-product and getter-use counterexamples and separate target
+qualification. At `ed1e268`, the Linux x64 issuer and source-proposal tests
+passed (2/2), and two actual source programs passed 20 success/failure cases.
+The [retained-artifact audit](agent-reports/rank-three-retained-elf-audit-20261207.md)
+connects their source control graphs to their owning ELF objects. This receipt
+does not establish relocated installation, full regression, hosted sanitizer
+coverage or qualification of later diagnostic edits.
 
-The actual source fixtures distinguish all six three-axis reduction orders,
-rectangular shapes, same-count/empty mismatches, late overlapping reads, IEEE
-values, metadata allocation failures and the dynamic-zero overflow boundary.
+The actual source fixtures distinguish all six three-axis reduction orders
+and cover rectangular shapes, same-count/empty mismatches, late overlapping
+reads, IEEE values and the dynamic-zero overflow boundary. Header, shape-metadata
+and payload allocation failures are exercised separately by the runtime adapter
+test double, not injected into the source executables.
 No stride/view, tensor broadcasting, automatic rank generalization, GPU,
 performance or zero-copy claim follows. Dense matrix Add/Sum through the legacy
 matrix spelling remains useful follow-up work, not impossible or replaced by
