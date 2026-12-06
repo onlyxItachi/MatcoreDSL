@@ -66,7 +66,7 @@ def fixture(root, mode):
     return path
 
 
-def artifacts(exe, mode, sdk=None):
+def artifacts(exe, mode, sanitized, sdk=None):
     bundle = Path(str(exe) + ".mdslc-private")
     record = b1.fields(bundle / "source-pattern.manifest")
     text = (bundle / "source-pattern.manifest").read_text()
@@ -109,13 +109,50 @@ def artifacts(exe, mode, sdk=None):
           "lost ordered scalar status, guarded f32 issue, or completion")
     for stem, token in (("dot", "linalg.dot"), ("scalar-mul", "arith.mulf"), ("scalar-add", "arith.addf")):
         check(token in (bundle / (stem + ".ll.structured.mlir")).read_text(), "missing scalar math " + token)
+        manifest = b1.fields(bundle / (stem + ".ll.manifest"))
+        dot = stem == "dot"
+        check(manifest["bufferization"] == ("one_shot_fixed_scalar_stack" if dot else "identity_scalar_ssa") and
+              manifest["private_f32_stack_scratch"] == ("1" if dot else "0") and
+              manifest["heap_allocations"] == "0", "incorrect scalar storage requirements: " + stem)
+    dot_buffer = (bundle / "dot.ll.bufferized.mlir").read_text()
+    check(all(x in dot_buffer for x in ("memref.alloca", "linalg.fill", "linalg.dot", "memref.load")),
+          "lost DOT private stack initialization, accumulation or return")
     group = [b1.LEAF, SYMBOL["gemv"], "__matcore_strict_gemv_transpose_f32_v1", SYMBOL["dot"]]
     definitions = [*group, *("_mlir_ciface_" + leaf for leaf in group), SYMBOL["mul"], SYMBOL["add"]]
     obj = b1.cmd(["nm", "--defined-only", "--format=posix", bundle / "math.o"])
     dso = b1.cmd(["nm", "--defined-only", "--format=posix", bundle / soname])
+    check(record["address_sanitizer"] == ("function_attributes_and_object" if sanitized else "off"),
+          "source scalar manifest disagrees with producer ASan mode")
+    for stem in stems:
+        attrs = b1.fields(bundle / (stem + ".manifest"))
+        check(attrs["address_sanitizer"] == ("function_attributes" if sanitized else "off"),
+              "wrong per-leaf ASan issuer for " + stem)
+    aggregate = (bundle / "math.ll").read_text()
+    groups = dict(re.findall(r"^attributes #(\d+) = \{([^}\n]*)\}$", aggregate, re.M))
+    imports = {line.split()[0] for line in b1.cmd(["nm", "-u", "--format=posix", bundle / "math.o"]).splitlines() if line.strip()}
+    reports = {"__asan_report_load4", "__asan_report_store4"}
+    check(reports <= imports if sanitized else not any(i.startswith("__asan_") for i in imports),
+          "source math object disagrees with producer ASan mode")
+    linked = b1.calls(b1.objdump(bundle / soname))
     for name in definitions:
         check(len(re.findall("^" + name + " T ", obj, re.M)) == 1 and
               len(re.findall("^" + name + " t ", dso, re.M)) == 1, "wrong leaf ownership: " + name)
+        fn = re.search(r"^define [^\n@]*@" + re.escape(name) + r"\([^\n]*\)([^{}\n]*)\{", aggregate, re.M)
+        check(fn, "missing aggregate LLVM definition for " + name)
+        group_ids = re.findall(r"#(\d+)", fn[1])
+        check(all(index in groups for index in group_ids), "unknown function attribute group for " + name)
+        flags = " ".join([fn[1], *(groups[index] for index in group_ids)]).split()
+        check(("sanitize_address" in flags) == sanitized, "wrong actual LLVM ASan intent for " + name)
+        reached = {s.removesuffix("@plt") for s in b1.reachable(linked, [name])}
+        if not sanitized:
+            check(not any(s.startswith("__asan_") for s in reached), "unexpected reachable ASan report: " + name)
+        elif name in (SYMBOL["dot"], "_mlir_ciface_" + SYMBOL["dot"]):
+            # DOT returns f32 and has no external output buffer. Its fixed f32
+            # scratch may promote into a register before object instrumentation.
+            check("__asan_report_load4" in reached, "DOT's real vector reads lack ASan checks: " + name)
+        elif name not in (SYMBOL["mul"], SYMBOL["add"]):
+            check(reports <= reached, "tensor leaf lacks its own reachable read/write instrumentation: " + name)
+        # Scalar add/mul have no input/output memory accesses to instrument.
     check([n for n in b1.needed(exe) if n.startswith("libmdslc-pattern-")] == [soname] and
           b1.STOCK not in b1.needed(exe), "stock fallback or wrong owning DSO")
     if sdk:
@@ -128,7 +165,6 @@ def artifacts(exe, mode, sdk=None):
     roots = [name for name in host if name.startswith("_Z8pipeline") and "." not in name]
     check(len(roots) == 1, "missing unique compiled source entry")
     public = b1.reachable(host, roots)
-    linked = b1.calls(b1.objdump(bundle / soname))
     for op, method in (("dot","dot"), ("mul","scalarMul"), ("add","scalarAdd"), ("gemv","gemv")):
         adapters = [s.removesuffix("@plt") for s in public if s.endswith("@plt") and
                     "SessionAbiV2" + str(len(method)) + method + "E" in s]
@@ -165,12 +201,13 @@ def main():
         b1.require(driver.is_relative_to(sdk), "relocated driver escaped the installed prefix")
     else:
         driver = args.driver.resolve(strict=True)
+    sanitized = b1.producer_sanitized(b1.cmd([driver, "--version"]))
     for mode in (("mixed",) if sdk else SPEC):
         source = fixture(root, mode)
         exe = root / mode
         b1.cmd([driver, source, *FLAGS, "-o", exe])
         b1.require(b1.cmd([exe]) == "scalar oracle passed\n", "independent scalar oracle did not finish")
-        artifacts(exe, mode, sdk)
+        artifacts(exe, mode, sanitized, sdk)
     if sdk:
         print("relocated scalar executable: GEMV, two DOTs, checked scalar arithmetic and rank-zero effects")
         return
