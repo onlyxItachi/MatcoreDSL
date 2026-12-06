@@ -221,7 +221,9 @@ GemmArtifactV1 lowerOwned(mlir::MLIRContext &ctx,Module actual,P p,bool asan) {
   llvm::raw_string_ostream stream(a.llvm_ir); result->print(stream,nullptr); stream.flush();
   a.manifest="schema=matcore-builtin-strict-scalar-v1\nsource_authority=none_builtin_primitive_only\n"
       "toolchain=21.1.8\nprofile=strict_f32\ntarget="+std::string(kCpuTargetV1)+"\nleaf_symbol="+
-      strictScalarSymbolV1(p)+"\nresult=f32\nheap_allocations=0\nprivate_f32_stack_scratch="+
+      strictScalarSymbolV1(p)+"\nresult=f32\nbufferization="+
+      (p==P::Dot ? "one_shot_fixed_scalar_stack" : "identity_scalar_ssa")+
+      "\nheap_allocations=0\nprivate_f32_stack_scratch="+
       (p==P::Dot ? "1" : "0")+"\naddress_sanitizer="+(asan ? "function_attributes":"off")+
       "\nsemantic_sha256="+digest(a.semantic_ir)+"\nstructured_sha256="+digest(a.structured_ir)+
       "\nbufferized_sha256="+digest(a.bufferized_ir)+"\nscheduled_sha256="+digest(a.scheduled_ir)+
