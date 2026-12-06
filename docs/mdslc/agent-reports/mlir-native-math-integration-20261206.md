@@ -102,8 +102,14 @@ Combined producer `c1f1fcd` passed 28/28 affected tests without skips in 582.19 
 its own full 370/370 passed without skips in 1841.79 seconds (log SHA-256
 `7db50e9e093697c345a1a9288574e0557a25783048a2df6fa504cd63e55c4e0e`).
 Hosted qualification remains pending. Neither producer is qualified by borrowing
-#147's regression result. Both new timings remain unrun because unrelated
-compilation occupied the host when the full suite completed.
+#147's regression result. Both registered timings are now complete, after the
+host became quiet. The [old/new M/K/N comparison](../../performance/cpu/mlir-native-pair-row-contiguous-20261206.md)
+failed stability in both cells; no latency conclusion. The separately registered
+[same-producer four-way comparison](../../performance/cpu/mlir-native-pair-mkn-four-way-20261206.md)
+qualified 38.1–40.0% lower hybrid and 39.0–42.0% lower native latency for the
+complete fused implementation versus unfused scalar math at 33/35/37/31 only.
+Its small cell was inconclusive. Neither result isolates SIMD/M/K/N benefit
+or changes a default policy; both were independently reviewed with raw receipts.
 The source-neutral semantics, original witness, runtime guards/defaults and
 independent GPU/SPIR-V routes remain authoritative throughout the campaign.
 

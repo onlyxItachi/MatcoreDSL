@@ -82,8 +82,10 @@ Old/new normal object hashes:
 `66c9c31a58e7536240ab8abd1f4f1bd775e9d0a3bf47a76841f52de4c4bc2144`.
 
 The separately [preregistered fused/unfused comparison](strict-pair-mkn-four-way-protocol-20261206.md)
-on qualified combined c1 is still unrun pending a quiet host. It answers a
-different question and cannot repair this old/new run. The independent
+on qualified combined c1 is now [complete](mlir-native-pair-mkn-four-way-20261206.md):
+its larger cell qualified lower fused latency in both pipelines; the small
+cell remained inconclusive. It answers a different question and cannot repair
+this old/new run. The independent
 [column-peeling inspection](../../mdslc/agent-reports/strict-pair-column-peel-object-review-v1.md)
 shows another possible compiler mechanism, but has no execution or performance
 authority. No BLAS parity or general target-performance claim follows here.

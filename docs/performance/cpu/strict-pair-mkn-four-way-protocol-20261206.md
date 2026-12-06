@@ -1,5 +1,8 @@
 # New pair versus unfused region: separate preregistered comparison
 
+Subsequent status: the one registered run is [complete](mlir-native-pair-mkn-four-way-20261206.md).
+The original preregistration below is retained unchanged.
+
 Registered before either new MKN timing has run. The old/new pair experiment
 answers whether the inner schedule improves the already fused pair. It cannot
 establish whether that pair beats unfused execution. Answer the latter once,
