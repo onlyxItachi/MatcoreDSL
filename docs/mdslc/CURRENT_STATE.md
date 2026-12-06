@@ -58,8 +58,11 @@ Issue #15 remains partial; #20 remains a design proposal.
 
 ## Exactly one next boundary
 
-**Qualify and measure the pair's postbuffer row-contiguous schedule.**
+**Finish qualifying and integrating the pair's postbuffer row-contiguous schedule.**
 [PR #148](https://github.com/onlyxItachi/MatcoreDSL/pull/148) reuses upstream
 generalization/interchange on both actual contractions. It tests the observed
 strided scalar pair bottleneck without changing reduction order, source effects
-or GPU recipes; its own combined-head qualification and timings remain required.
+or GPU recipes. Its combined head passed 370/370 local tests; hosted gates remain
+pending. [Timing](../performance/cpu/mlir-native-pair-mkn-four-way-20261206.md)
+qualified a larger-cell fused/unfused win, not an isolated M/K/N improvement;
+the separate old/new pair measurement was inconclusive. Neither changes defaults.
