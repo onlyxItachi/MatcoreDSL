@@ -247,13 +247,19 @@ int main(int argc, char **argv) {
       }
       paired(result,"strict matrix polynomial");
     }
-    for (const auto &source : {matrix("auto d=mul(x,b,Numerics::strict_f32);"),
-             matrix("auto d=add(x,y,Numerics::strict_f32);"),matrix("auto d=add(b,x,Numerics::strict_f32);")}) {
+    for (const auto &source : {matrix("auto d=mul(b,x,Numerics::strict_f32);"),
+             matrix("auto d=dot(x,y,Numerics::strict_f32);"),matrix("auto d=add(b,x,Numerics::strict_f32);")}) {
       Fixture f(argv[1],argv[2],include,source);const auto refused=f.admit();
       check(!refused.syntax_valid && !refused,"no unearned matrix overloads");
     }
     for (const auto &source : {matrix("auto d=add(x,b+b,Numerics::strict_f32);"),
              matrix("auto d=add(x,n,Numerics::strict_f32);"),matrix("auto d=sum(x,Numerics::reassociate_f32);"),
+             matrix("auto d=mul(x,1.0F,Numerics::strict_f32);"),
+             matrix("auto d=add(x,y,Numerics::reassociate_f32);"),
+             matrix("auto d=add(x,y,Numerics::strict_f32);",
+                    "namespace matcore::mdsl { Value add(Value,Value,Numerics) noexcept; }"),
+             matrix("auto d=mul(x,b,Numerics::strict_f32);",
+                    "namespace matcore::mdsl { Value mul(Value,float,Numerics) noexcept; }"),
              matrix("auto d=mul(x,y,Numerics::strict_f32);",
                     "namespace matcore::mdsl { Value mul(Value,Value,Numerics) noexcept; }"),
              matrix("auto d=add(x,b,Numerics::strict_f32);",
@@ -267,6 +273,45 @@ int main(int argc, char **argv) {
           "tensor_view<float,0> S,Shape m,Shape n,Shape p) noexcept {auto x=read(X,m,n,p);" +
           body + "return complete();}";
     };
+    // Exercise the same four resolved overload forms on all three source
+    // representations. The projection is a computed f32, not a tensor handle.
+    const std::string dense =
+        "auto v=sum(x,Numerics::strict_f32);auto a=add(x,y,Numerics::strict_f32);"
+        "auto c=mul(a,v,Numerics::strict_f32);auto d=add(c,v,Numerics::strict_f32);"
+        "auto e=mul(d,y,Numerics::strict_f32);";
+    for (const auto &source : {vectorMap(dense+"publish(e,Y);"), matrix(dense+"publish(e,B);"),
+                               rank3("auto y=read(Y,m,n,p);"+dense+"publish(e,Y);")}) {
+      Fixture f(argv[1],argv[2],include,source);
+      auto result=f.admit();
+      check(result.syntax_valid && bool(result),"dense Add/Mul source: "+result.error);
+      if (!result) continue;
+      const auto &ops=result.evidence->program().regions.front().body;
+      using K=cr::Operation::Kind;
+      using E=cr::ElementwiseKind;
+      auto mapAt = [&](unsigned i,E kind,unsigned lhs,unsigned rhs) {
+        return ops[i].kind==K::ElementwiseBinary && ops[i].elementwise==kind &&
+               ops[i].lhs==ops[lhs].result && ops[i].rhs==ops[rhs].result &&
+               ops[i].numerical_profile==cr::NumericalProfile::StrictF32;
+      };
+      check(ops.size()==8 && ops[2].kind==K::Sum && ops[2].lhs==ops[0].result &&
+            mapAt(3,E::Add,0,1) && mapAt(4,E::Mul,3,2) &&
+            mapAt(5,E::Add,4,2) && mapAt(6,E::Mul,5,1) &&
+            ops[7].kind==K::Publish && ops[7].lhs==ops[6].result,
+            "dense map source retains operand order and computed scalar identity");
+      paired(result,"dense tensor and scalar RHS");
+      if (ops.size()!=8) continue;
+      // Rebuild from an independently valid edit that leaves the original
+      // source location and all operand bindings intact. Replay must disagree.
+      auto altered=result.evidence->program();
+      altered.regions.front().body[5].elementwise=E::Mul;
+      mlir::MLIRContext context;
+      auto module=cr::buildModule(altered,context);
+      std::string error;
+      check(module && cr::verifyModule(*module.module,error) &&
+            !fe::verifyClosedRegionMatchesEvidence(*result.evidence,*module.module,error) &&
+            error.find("does not match admitted source evidence")!=std::string::npos,
+            "legal dense operator substitution does not replay the sealed source");
+    }
     {
       Fixture f(argv[1],argv[2],include,rank3("auto a=extent(x,0);auto b=extent(x,1);auto c=extent(x,2);"
           "auto y=read(Y,a,b,c);auto z=add(x,y,Numerics::strict_f32);publish(z,Y);observe(Y);"
@@ -288,6 +333,11 @@ int main(int argc, char **argv) {
     for (auto source : {rank3("auto a=extent(x,n);"),rank3("auto a=extent(x,3);"),
          rank3("auto a=extent(x,1+1);"),rank3("auto y=read(Y,m,n+1,p);"),
          rank3("auto s=sum(x,Numerics::reassociate_f32);"),rank3("auto y=add(x,x,Numerics::reassociate_f32);"),
+         rank3("auto z=add(x,1.0F,Numerics::strict_f32);"),
+         rank3("auto z=mul(x,n,Numerics::strict_f32);"),
+         rank3("auto z=mul(x,x,Numerics::reassociate_f32);"),
+         rank3("auto z=mul(x,x,Numerics::strict_f32);",
+               "namespace matcore::mdsl {tensor_value<float,3> mul(tensor_value<float,3>,tensor_value<float,3>,Numerics) noexcept;}"),
          rank3("","extern template struct matcore::mdsl::tensor_view<float,3>;"),
          rank3("","namespace matcore::mdsl {template<> struct tensor_view<float,3>{float *data;Shape extents[3];Shape capacity_elements;Access access;};}"),
          rank3("","namespace matcore::mdsl {template<unsigned R> struct tensor_value<float,R>{tensor_value()=delete;};}"),
@@ -297,10 +347,10 @@ int main(int argc, char **argv) {
       Fixture f(argv[1],argv[2],include,source);auto result=f.admit();
       check(result.syntax_valid && !result,"valid C++ cannot forge rank-three operations or dimensions: "+result.error);
     }
-    for (auto source : {rank3("auto z=mul(x,x,Numerics::strict_f32);"),rank3("auto z=add(x,1.0F,Numerics::strict_f32);"),
+    for (auto source : {rank3("auto z=mul(1.0F,x,Numerics::strict_f32);"),rank3("auto z=add(S,x,Numerics::strict_f32);"),
                         rank3("auto z=dot(x,x,Numerics::strict_f32);"),rank3("auto z=rows(x);")}) {
       Fixture f(argv[1],argv[2],include,source);auto result=f.admit();
-      check(!result.syntax_valid && !result,"no accidental rank-three mul, scalar projection, DOT or matrix rows overload");
+      check(!result.syntax_valid && !result,"no rank-three scalar lhs, storage operand, DOT or matrix rows overload");
     }
     const std::vector<std::pair<std::string, std::string>> admitted = {
       {"unpolluted ordinary host spelling", "int mdsl_probe = 9;\n" + program(math + "return complete();")},

@@ -110,9 +110,8 @@ int main() {
       types.at(7) != r.scalar_parameters[0].type) return 11;
   if (!rejected([&](auto &r){ r.body[1]=read(2,{4,2,3}); }) ||
       !rejected([&](auto &r){ r.body[0]=read(1,{0,2,3}); r.body[1]=read(2,{2,0,3}); }) ||
-      !rejected([](auto &r){ r.body[2].elementwise=cr::ElementwiseKind::Mul; }) ||
-      !rejected([](auto &r){ r.body[2].rhs=7; }) ||
-      !rejected([](auto &r){ r.body[2].kind=cr::Operation::Kind::Dot; }) ||
+      !rejected([](auto &r){ r.body[2].lhs=7; r.body[2].rhs=1; }) ||
+      !rejected([](auto &r){ r.body.resize(3); r.body[2].kind=cr::Operation::Kind::Dot; }) ||
       !rejected([](auto &r){ r.body[1].read_extents[0]={cr::Dimension::Kind::ValueAxis,0,1,3}; })) return 12;
   r.body[0].read_extents[1]={cr::Dimension::Kind::ShapeParameter,0,1};
   r.body[1].read_extents[2]={cr::Dimension::Kind::ValueAxis,0,1,2};
@@ -136,10 +135,39 @@ int main() {
       facts.regions[0].at(5)!=cr::ValueType::scalar(cr::ElementType::F32)) return 18;
   if (!rejected([&](auto &r){r.body[1]=read(2,{3,2});}) ||
       !rejected([&](auto &r){r.body[0]=read(1,{3,0}); r.body[1]=read(2,{0,3});}) ||
-      !rejected([](auto &r){r.body[2].rhs=2;}) || // matrix + matrix
-      !rejected([](auto &r){r.body[3].rhs=7;}) || // matrix * scalar
+      !rejected([&](auto &r){
+        r.resources[1].type=cr::ValueType::tensor(cr::ElementType::F32,1);
+        r.body[1]=read(2,{6}); // Same element count does not authorize reshaping.
+      }) ||
       !rejected([](auto &r){r.body[2].lhs=7;r.body[2].rhs=1;}) ||
       !rejected([](auto &r){r.body[4].numerical_profile=cr::NumericalProfile::ReassociateF32;}))
     return 19;
+  // The lifting law is independent of the rank and the particular map kind.
+  // No later consumer should be responsible for rejecting a malformed map.
+  map.lhs=1;
+  for (unsigned rank=1; rank<=3; ++rank) {
+    r.resources[0].type=r.resources[1].type=cr::ValueType::tensor(cr::ElementType::F32,rank);
+    auto a=read(1,{2,3,4}), b=read(2,{2,3,4});
+    a.read_extents.resize(rank);
+    b.read_extents.resize(rank);
+    for (auto kind : {cr::ElementwiseKind::Add,cr::ElementwiseKind::Mul}) {
+      map.elementwise=kind;
+      for (cr::Id rhs : {2u,7u}) {
+        map.rhs=rhs;
+        r.body={a,b,map,sum,pub};
+        if (!cr::verifyProgram(p,error,&facts) ||
+            facts.regions[0].at(4)!=facts.regions[0].at(1) ||
+            facts.regions[0].at(5)!=cr::ValueType::scalar(cr::ElementType::F32)) return 20;
+        r.body.resize(3);
+        if (!rejected([](auto &r){ r.body[2].numerical_profile=cr::NumericalProfile::ReassociateF32; }))
+          return 21;
+        if (rhs==2 && !rejected([](auto &r){ r.body[1].read_extents.back().literal=1; })) return 22;
+        if ((rank!=1 || rhs!=2) && !rejected([](auto &r){
+              r.body[2].kind=cr::Operation::Kind::Dot;
+              r.body[2].elementwise=cr::ElementwiseKind::Add;
+            })) return 23;
+      }
+    }
+  }
   return 0;
 }

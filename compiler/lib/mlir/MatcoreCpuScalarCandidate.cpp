@@ -30,6 +30,7 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
+#include <string_view>
 #include <type_traits>
 
 namespace matcore::mdslc::cpu_candidate {
@@ -38,33 +39,47 @@ using V = StrictVectorPrimitiveV1;
 using Module = mlir::OwningOpRef<mlir::ModuleOp>;
 namespace cr = closed_region;
 namespace {
-struct VectorRecipe {
-  const char *symbol;
-  const char *stage;
-  P arithmetic;
-  bool scalar_rhs;
-  unsigned rank=1;
-  bool reduction=false;
+constexpr StrictVectorRecipeV1 vectors[] = {
+  {"__matcore_strict_vector_add_vv_f32_v1","vector-add-vv.ll",P::Add,false,1,false,"vector_add_vv","elementwiseAdd"},
+  {"__matcore_strict_vector_add_vs_f32_v1","vector-add-vs.ll",P::Add,true,1,false,"vector_add_vs","elementwiseAdd"},
+  {"__matcore_strict_vector_mul_vv_f32_v1","vector-mul-vv.ll",P::Mul,false,1,false,"vector_mul_vv","elementwiseMul"},
+  {"__matcore_strict_vector_mul_vs_f32_v1","vector-mul-vs.ll",P::Mul,true,1,false,"vector_mul_vs","elementwiseMul"},
+  {"__matcore_strict_vector_sum_f32_v1","vector-sum.ll",P::Add,false,1,true,"vector_sum","sum"},
+  {"__matcore_strict_rank3_add_f32_v1","rank3-add.ll",P::Add,false,3,false,"rank3_add","addRank3"},
+  {"__matcore_strict_rank3_sum_f32_v1","rank3-sum.ll",P::Add,false,3,true,"rank3_sum","sumRank3"},
+  {"__matcore_strict_matrix_add_vs_f32_v1","matrix-add-vs.ll",P::Add,true,2,false,"matrix_add_vs","matrixAdd"},
+  {"__matcore_strict_matrix_mul_vv_f32_v1","matrix-mul-vv.ll",P::Mul,false,2,false,"matrix_mul_vv","matrixMul"},
+  {"__matcore_strict_matrix_sum_f32_v1","matrix-sum.ll",P::Add,false,2,true,"matrix_sum","matrixSum"},
+  {"__matcore_strict_matrix_add_vv_f32_v1","matrix-add-vv.ll",P::Add,false,2,false,"matrix_add_vv","matrixAdd"},
+  {"__matcore_strict_matrix_mul_vs_f32_v1","matrix-mul-vs.ll",P::Mul,true,2,false,"matrix_mul_vs","matrixMul"},
+  {"__matcore_strict_rank3_add_vs_f32_v1","rank3-add-vs.ll",P::Add,true,3,false,"rank3_add_vs","addRank3"},
+  {"__matcore_strict_rank3_mul_vv_f32_v1","rank3-mul-vv.ll",P::Mul,false,3,false,"rank3_mul_vv","mulRank3"},
+  {"__matcore_strict_rank3_mul_vs_f32_v1","rank3-mul-vs.ll",P::Mul,true,3,false,"rank3_mul_vs","mulRank3"}
 };
-constexpr VectorRecipe vectors[] = {
-  {"__matcore_strict_vector_add_vv_f32_v1","vector-add-vv.ll",P::Add,false},
-  {"__matcore_strict_vector_add_vs_f32_v1","vector-add-vs.ll",P::Add,true},
-  {"__matcore_strict_vector_mul_vv_f32_v1","vector-mul-vv.ll",P::Mul,false},
-  {"__matcore_strict_vector_mul_vs_f32_v1","vector-mul-vs.ll",P::Mul,true},
-  {"__matcore_strict_vector_sum_f32_v1","vector-sum.ll",P::Add,false,1,true},
-  {"__matcore_strict_rank3_add_f32_v1","rank3-add.ll",P::Add,false,3,false},
-  {"__matcore_strict_rank3_sum_f32_v1","rank3-sum.ll",P::Add,false,3,true},
-  {"__matcore_strict_matrix_add_vs_f32_v1","matrix-add-vs.ll",P::Add,true,2},
-  {"__matcore_strict_matrix_mul_vv_f32_v1","matrix-mul-vv.ll",P::Mul,false,2},
-  {"__matcore_strict_matrix_sum_f32_v1","matrix-sum.ll",P::Add,false,2,true}
-};
-const VectorRecipe *recipe(V v) {
+// Exactly one target realization per rank and signature. A reduction is
+// unary, with a strict Add body; it is not the tensor-tensor Add overload.
+static_assert(std::size(vectors)==kStrictVectorPrimitiveCountV1 && std::size(vectors)==3*5);
+static_assert([] {
+  for (std::size_t i=0; i<std::size(vectors); ++i) {
+    const auto &a=vectors[i];
+    if (a.rank<1 || a.rank>3 || (a.arithmetic!=P::Add && a.arithmetic!=P::Mul) ||
+        (a.reduction && (a.scalar_rhs || a.arithmetic!=P::Add))) return false;
+    for (std::size_t j=0; j<i; ++j) {
+      const auto &b=vectors[j];
+      if ((a.rank==b.rank && a.arithmetic==b.arithmetic && a.scalar_rhs==b.scalar_rhs &&
+           a.reduction==b.reduction) || std::string_view(a.symbol)==b.symbol ||
+          std::string_view(a.stage)==b.stage || std::string_view(a.bridge)==b.bridge) return false;
+    }
+  }
+  return true;
+}());
+}
+const StrictVectorRecipeV1 *strictVectorRecipeV1(V v) {
   auto i=static_cast<unsigned>(v);
   return i<std::size(vectors) ? &vectors[i] : nullptr;
 }
-}
-const char *strictVectorSymbolV1(V v) { auto *r=recipe(v); return r ? r->symbol : nullptr; }
-const char *strictVectorStageV1(V v) { auto *r=recipe(v); return r ? r->stage : nullptr; }
+const char *strictVectorSymbolV1(V v) { auto *r=strictVectorRecipeV1(v); return r ? r->symbol : nullptr; }
+const char *strictVectorStageV1(V v) { auto *r=strictVectorRecipeV1(v); return r ? r->stage : nullptr; }
 const char *strictScalarSymbolV1(P p) {
   switch (p) {
   case P::Dot: return "__matcore_strict_dot_f32_v1";
@@ -104,7 +119,7 @@ cr::Program primitive(P p) {
 }
 cr::Program primitive(V v) {
   cr::Program p;
-  const auto &spec=*recipe(v);
+  const auto &spec=*strictVectorRecipeV1(v);
   p.source_identity=std::string("matcore-builtin:")+strictVectorSymbolV1(v);
   auto contract=p.source_identity+(spec.rank==1?":strict-f32-rank-one":
                                    spec.rank==2?":strict-f32-dense-matrix":":strict-f32-dense-rank-three");
@@ -124,7 +139,7 @@ cr::Program primitive(V v) {
   if (spec.reduction) op.kind=cr::Operation::Kind::Sum;
   else {
     op.kind=cr::Operation::Kind::ElementwiseBinary;
-    op.elementwise=recipe(v)->arithmetic==P::Add ? cr::ElementwiseKind::Add : cr::ElementwiseKind::Mul;
+    op.elementwise=spec.arithmetic==P::Add ? cr::ElementwiseKind::Add : cr::ElementwiseKind::Mul;
     op.rhs=2;
     if (spec.scalar_rhs) r.scalar_parameters={{2,"s",spec.rank+1}};
     else {
@@ -160,7 +175,7 @@ Module canonical(mlir::MLIRContext &ctx, P p) {
 // Wrap the compiler's actual strict scalar function body in a structured
 // iterator. The scalar RHS has an empty indexing map and remains a true f32.
 Module canonical(mlir::MLIRContext &ctx,V v,bool buffers=false) {
-  const auto *r=recipe(v); if (!r) return {};
+  const auto *r=strictVectorRecipeV1(v); if (!r) return {};
   auto scalar=canonical(ctx,r->arithmetic); if (!scalar) return {};
   auto scalarFn=*scalar->getOps<mlir::func::FuncOp>().begin();
   mlir::OpBuilder b(&ctx); auto loc=b.getUnknownLoc(); auto f32=b.getF32Type();
@@ -214,7 +229,7 @@ bool orderedVectorUses(mlir::ModuleOp m,V v) {
   auto g=*fn.front().getOps<mlir::linalg::GenericOp>().begin();
   auto &bb=g.getRegion().front();
   auto &arith=bb.front();
-  bool sum=recipe(v)->reduction;
+  bool sum=strictVectorRecipeV1(v)->reduction;
   return arith.getOperand(0)==bb.getArgument(sum?1:0) && arith.getOperand(1)==bb.getArgument(sum?0:1);
 }
 template<class Kind>
@@ -301,7 +316,7 @@ struct ABI {
 };
 ABI abi(P p) { return {strictScalarSymbolV1(p),p==P::Dot?"vv":"ss",p==P::Dot,true,p==P::Dot,p!=P::Add,p!=P::Mul}; }
 ABI abi(V v) {
-  auto *r=recipe(v);
+  auto *r=strictVectorRecipeV1(v);
   bool reduce=r && r->reduction;
   return {strictVectorSymbolV1(v),reduce?"v":r && r->scalar_rhs?"vsv":"vvv",
           true,reduce,reduce,r && r->arithmetic==P::Mul,r && r->arithmetic==P::Add,r?r->rank:0};
@@ -535,7 +550,7 @@ bool verifyStrictRank3LoopFootprintV1(mlir::ModuleOp m,V v,std::string &error) {
 }
 bool verifyStrictRankedLoopFootprintV1(mlir::ModuleOp m,V v,std::string &error) {
   error.clear();
-  auto *r=recipe(v);
+  auto *r=strictVectorRecipeV1(v);
   if (!r || r->rank<2 || !m || mlir::failed(mlir::verify(m)) ||
       !llvm::hasSingleElement(m.getBody()->getOperations())) return fail(error,"wrong ranked loop module");
   auto fn=m.lookupSymbol<mlir::func::FuncOp>(strictVectorSymbolV1(v));

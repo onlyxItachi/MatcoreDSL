@@ -90,6 +90,23 @@ void modelReject(cr::Program p, const std::function<void(cr::Program &)> &mutati
   std::string error;
   check(!cr::verifyProgram(p, error) && !error.empty(), message);
 }
+// Both operators are valid with either RHS. Self-consistency therefore
+// cannot substitute for pairing against the original semantic record.
+void checkMapPairing(const cr::Program &p, mlir::ModuleOp original) {
+  const auto count = all(original, "elementwise_binary").size();
+  check(count == 2, "one tensor and one scalar RHS map per rank");
+  for (std::size_t i = 0; i < count; ++i) {
+    mlir::OwningOpRef<mlir::ModuleOp> changed = original.clone();
+    auto *map = all(*changed, "elementwise_binary")[i];
+    auto op = map->getAttrOfType<mlir::StringAttr>("elementwise").getValue();
+    map->setAttr("elementwise", mlir::StringAttr::get(map->getContext(), op == "add" ? "mul" : "add"));
+    std::string error;
+    check(cr::verifyModule(*changed, error), "alternative dense arithmetic is well typed");
+    check(!cr::verifyModuleMatchesProgram(p, *changed, error) &&
+          error.find("does not match admitted source evidence") != std::string::npos,
+          "a legal operation substitution must still fail exact source pairing");
+  }
+}
 } // namespace
 
 int main() {
@@ -428,6 +445,7 @@ int main() {
   check(bool(mapWitness),"source-independent checked map/sum witness: "+mapWitness.error);
   if (mapWitness) {
     auto m=*mapWitness.module;
+    checkMapPairing(mapProgram,m);
     auto vv=all(m,"elementwise_binary").front(), vs=all(m,"elementwise_binary").back();
     check(vv->getResult(0).getType() == vv->getOperand(1).getType() &&
           vv->getOperand(1).getType() == vv->getOperand(2).getType() && vs->getOperand(2).getType().isF32() &&
@@ -461,6 +479,7 @@ int main() {
   check(bool(matrixWitness),"legacy matrix shares map/sum witness: "+matrixWitness.error);
   if (matrixWitness) {
     auto m=*matrixWitness.module;
+    checkMapPairing(matrix,m);
     auto maps=all(m,"elementwise_binary");
     check(maps.size()==2 && maps.front()->getOperand(2).getType().isF32() &&
           maps.back()->getOperand(1).getType()==maps.back()->getOperand(2).getType() &&
@@ -473,22 +492,20 @@ int main() {
     reject(matrix,m,[](mlir::ModuleOp c) {auto maps=all(c,"elementwise_binary");
       maps.back()->setAttr("obligations",maps.front()->getAttr("obligations"));
     },"matrix product requires both logical extents equal, not the scalar projection law");
-    reject(matrix,m,[&](mlir::ModuleOp c) {
-      all(c,"elementwise_binary").front()->setAttr("elementwise",mlir::StringAttr::get(&context,"mul"));
-    },"matrix scalar multiplication is not qualified");
   }
   auto rank3 = mapProgram;
   auto &r3 = rank3.regions.front();
   r3.resources[0].type = r3.resources[1].type = cr::ValueType::tensor(cr::ElementType::F32,3);
   r3.body[0].read_extents = r3.body[1].read_extents = {literal(2),literal(3),literal(4)};
-  r3.body.erase(r3.body.begin()+3); // no rank-three scalar projection
-  r3.body[3].lhs = r3.body[2].result;
   auto r3Witness = cr::buildModule(rank3,context);
   check(bool(r3Witness),"all axes survive neutral-to-witness derivation: "+r3Witness.error);
   if (r3Witness) {
     auto m=*r3Witness.module;
-    auto *map=all(m,"elementwise_binary").front();
-    check(mlir::cast<mlir::RankedTensorType>(map->getResult(0).getType()).getShape() ==
+    checkMapPairing(rank3,m);
+    auto maps=all(m,"elementwise_binary");
+    check(maps.size()==2 && maps.back()->getOperand(2).getType().isF32() &&
+          maps.front()->getResult(0).getType()==maps.back()->getResult(0).getType() &&
+          mlir::cast<mlir::RankedTensorType>(maps.front()->getResult(0).getType()).getShape() ==
               llvm::ArrayRef<std::int64_t>{2,3,4} && all(m,"sum").front()->getResult(0).getType().isF32(),
           "rank-three map preserves logical axes; ordered all-axis reduction yields scalar SSA");
     reject(rank3,m,[&](mlir::ModuleOp c) {
@@ -498,9 +515,13 @@ int main() {
       all(c,"elementwise_binary").front()->setAttr("obligations",
           all(*mapWitness.module,"elementwise_binary").front()->getAttr("obligations"));
     },"equal vector length cannot discharge per-axis agreement");
+    reject(rank3,m,[](mlir::ModuleOp c) {
+      auto maps=all(c,"elementwise_binary");
+      maps.back()->setAttr("obligations",maps.front()->getAttr("obligations"));
+    },"rank-three scalar projection cannot borrow tensor-pair obligations");
     reject(rank3,m,[&](mlir::ModuleOp c) {
-      all(c,"elementwise_binary").front()->setAttr("elementwise",mlir::StringAttr::get(&context,"mul"));
-    },"unqualified rank-three operation fails standalone witness verification");
+      all(c,"elementwise_binary").front()->setAttr("elementwise",mlir::StringAttr::get(&context,"sub"));
+    },"an unsupported dense operation fails standalone witness verification");
   }
   auto conditionalEmpty=rank3;
   auto &only=conditionalEmpty.regions.front().body;

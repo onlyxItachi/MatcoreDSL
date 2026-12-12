@@ -512,7 +512,7 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
       if (map) {
         allowed.append({"elementwise", "domain"});
         if ((!textIs(op, "elementwise", "add") && !textIs(op, "elementwise", "mul")) || !textIs(op, "domain", "all"))
-          return fail(error, "invalid whole-vector arithmetic or domain");
+          return fail(error, "invalid whole-tensor arithmetic or domain");
       }
       if (sum) {
         allowed.push_back("initial_accumulator");

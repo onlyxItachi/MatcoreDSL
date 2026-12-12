@@ -67,13 +67,15 @@ def fixture(root, mode):
 
 
 VECTOR_OPS = ("add_vv", "add_vs", "mul_vv", "mul_vs", "sum")
+DENSE_OPS = ("matrix_add_vv", "matrix_mul_vs", "rank3_add_vs", "rank3_mul_vv", "rank3_mul_vs")
 MATRIX_OPS = ("matrix_add_vs", "matrix_mul_vv", "matrix_sum")
 
 
-def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontiers=None, rank3=False, matrix=False):
+def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontiers=None, rank3=False, matrix=False, dense=False):
+    matrix = matrix or dense  # The dense closure has all rank 1–3 signatures.
     vector = vector_operations is not None
     rank3 = rank3 or matrix  # Matrix kit includes the rank-three companions; source references need not.
-    family = "matrix" if matrix else "rank3" if rank3 else "vector" if vector else "scalar"
+    family = "dense" if dense else "matrix" if matrix else "rank3" if rank3 else "vector" if vector else "scalar"
     symbol = dict(SYMBOL)
     bridge = dict(BRIDGE)
     if vector:
@@ -85,8 +87,9 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
         for op in ("rank3_add", "rank3_sum"):
             symbol[op] = "__matcore_strict_" + op + "_f32_v1"
             bridge[op] = op
+    matrix_ops = MATRIX_OPS + DENSE_OPS if dense else MATRIX_OPS
     if matrix:
-        for op in MATRIX_OPS:
+        for op in matrix_ops:
             symbol[op] = "__matcore_strict_" + op + "_f32_v1"
             bridge[op] = op
     bundle = Path(str(exe) + ".mdslc-private")
@@ -107,7 +110,7 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
     if rank3:
         stems += ("rank3-add.ll", "rank3-sum.ll")
     if matrix:
-        stems += tuple(op.replace("_", "-") + ".ll" for op in MATRIX_OPS)
+        stems += tuple(op.replace("_", "-") + ".ll" for op in matrix_ops)
     required = {stem + ext for stem in stems for ext in ("", ".manifest", ".semantic.mlir", ".structured.mlir",
                                                          ".bufferized.mlir", ".scheduled.mlir", ".transform.mlir")}
     required.update(("math.ll", "math.leaves.manifest", "region.control.ll", "region.executable.mlir"))
@@ -152,7 +155,7 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
     if rank3:
         group.extend((symbol["rank3_add"], symbol["rank3_sum"]))
     if matrix:
-        group.extend(symbol[op] for op in MATRIX_OPS)
+        group.extend(symbol[op] for op in matrix_ops)
     definitions = [*group, *("_mlir_ciface_" + leaf for leaf in group), SYMBOL["mul"], SYMBOL["add"]]
     obj = b1.cmd(["nm", "--defined-only", "--format=posix", bundle / "math.o"])
     dso = b1.cmd(["nm", "--defined-only", "--format=posix", bundle / soname])
@@ -172,7 +175,7 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
     if rank3:
         sized_stores.add(symbol["rank3_add"])
     if matrix:
-        sized_stores.update(symbol[op] for op in MATRIX_OPS if op != "matrix_sum")
+        sized_stores.update(symbol[op] for op in matrix_ops if op != "matrix_sum")
     check(("__asan_report_store_n" in imports) == (sanitized and bool(sized_stores)),
           "unexpected sized ASan store imports for " + family)
     linked = b1.calls(b1.objdump(bundle / soname))
@@ -218,6 +221,9 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
         methods.update({"rank3_add": "addRank3", "rank3_sum": "sumRank3"})
     if matrix:
         methods.update({"matrix_add_vs": "matrixAdd", "matrix_mul_vv": "matrixMul", "matrix_sum": "matrixSum"})
+    if dense:
+        methods.update({"matrix_add_vv": "matrixAdd", "matrix_mul_vs": "matrixMul", "rank3_add_vs": "addRank3",
+                        "rank3_mul_vv": "mulRank3", "rank3_mul_vs": "mulRank3"})
     for op, method in methods.items():
         adapters = [s.removesuffix("@plt") for s in public if s.endswith("@plt") and
                     "SessionAbiV2" + str(len(method)) + method + "E" in s]
