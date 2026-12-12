@@ -70,6 +70,42 @@ checks, reorder effects or fuse reductions. See [gates](agent-reports/reuse-gati
 and [paired measurements](../performance/cpu/last-use-mse-20261212.md).
 For separate host compilation use [the shared SDK](REGION_SHARED_SDK_V1.md).
 
+## Checked projection instead of an expanded temporary
+
+Use `--optimization project-broadcast` with a CPU-only scalar installation
+and baseline MLIR-native generated-strict. It is separate from last-use
+reuse. This is a source-derived indexing choice, not a new mathematical op:
+
+```cpp
+auto expanded = m::broadcast<1>(v, x, m::Numerics::strict_f32);
+auto result = m::sub(x, expanded, m::Numerics::strict_f32);
+```
+
+For shape [P,N,D] and a length-N vector, the derived Linalg map reads
+`x[p,n,d]` and `v[n]` directly. The second input map is `(p,n,d) -> (n)`.
+This also works for addition, multiplication and division, with an adjacent
+RHS broadcast of any admitted lower rank and offset. No operand exchange,
+algebraic cancellation or floating-point relaxation.
+
+The original Program and witness keep *both* operations. Only a single-use
+broadcast whose shape source is the very same SSA value as the binary lhs
+is eligible. No other uses, including shape-only references. The first
+checked branch validates shape, footprint, candidate and FP environment.
+It creates no dense output, does no replication and cannot fail to allocate
+a nonexistent temporary. The second revalidates the axes, allocates a fresh
+checked result and calls the exact projected body. Both retain their
+source locations and sticky failure order. No intermediate can escape.
+At least one eligible pair is required. Other sites retain their ordinary
+lowering; there is no fallback from a refused request.
+
+[Guard tests](agent-reports/projected-map-adapter-v1.md) ·
+[Admission and substitution tests](agent-reports/project-broadcast-gating-v1.md) ·
+[Example](../../compiler/tests/typed_math/projected.mdsl).
+In packed attention 9→10, 15→16 and 19→20 qualify. Site 11 uses a different
+shape source and site 21 feeds the left operand. Logical output storage
+avoided is `4*S*B*T*(D+2)` bytes of dense elements for this expression.
+That is not a measurement of allocator overhead, memory traffic or latency.
+
 ## Runnable compositions
 
 Replace the source path in the command above with any of:
