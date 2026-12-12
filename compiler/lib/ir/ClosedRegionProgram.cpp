@@ -138,6 +138,24 @@ static bool denseTensor(const ValueType &type) {
   return type.kind == ValueKind::Tensor && type.element == ElementType::F32 &&
          !type.shape.extents.empty() && type.shape.extents.size() <= maxDenseRank;
 }
+bool selectResultType(const ValueType &lhs, const ValueType &rhs, const ValueType &onTrue,
+                      const ValueType &onFalse, ValueType &result, std::string &error) {
+  // A dynamic lhs must not hide conflicting known extents in the other
+  // operands. Keep the lhs type: equality at runtime is still required.
+  auto known = lhs.shape.extents;
+  for (const auto *operand : {&lhs, &rhs, &onTrue, &onFalse}) {
+    if (!denseTensor(*operand) || operand->shape.extents.size() != known.size())
+      return fail(error, "select_cmp requires four equal-rank dense f32 tensors");
+    for (std::size_t i = 0; i < known.size(); ++i) {
+      const auto extent = operand->shape.extents[i];
+      if (known[i] && extent && known[i] != extent)
+        return fail(error, "select_cmp requires equal shapes on all four operands");
+      if (extent) known[i] = extent;
+    }
+  }
+  result = lhs;
+  return true;
+}
 // Equal dynamic extents remain a checked obligation, never an alias/shape
 // proof. Result products are checked separately: an empty reduction domain
 // does not imply an empty or even representable output.
@@ -235,11 +253,14 @@ static bool verifyBody(const std::vector<Operation> &body,
                      [&](const SourceSite &site) { return siteValid(site, files); }))
       return fail(error, "invalid source or helper-call site");
     if (!profileValid(op) || !comparisonValid(op.comparison))
-      return fail(error, "unsupported numerical profile for operation or unknown shape comparison");
+      return fail(error, "unsupported numerical profile for operation or unknown comparison");
+    const bool select = op.kind == Operation::Kind::SelectCmp;
+    if (!select && (op.on_true || op.on_false))
+      return fail(error, "selection operand on unrelated operation");
     const bool hasControl = !op.then_body.empty() || !op.else_body.empty() ||
                             !emptyDimension(op.condition_lhs) ||
                             !emptyDimension(op.condition_rhs) ||
-                            op.comparison != Comparison::Equal;
+                            (!select && op.comparison != Comparison::Equal);
     const bool hasShape = !op.read_extents.empty();
     if (op.kind != Operation::Kind::ElementwiseBinary && op.elementwise != ElementwiseKind::Add)
       return fail(error, "elementwise operator on unrelated operation");
@@ -292,6 +313,7 @@ static bool verifyBody(const std::vector<Operation> &body,
       break;
     }
     case Operation::Kind::ElementwiseBinary:
+    case Operation::Kind::SelectCmp:
     case Operation::Kind::ReduceAxis:
     case Operation::Kind::MaxAxis:
     case Operation::Kind::Max:
@@ -312,10 +334,15 @@ static bool verifyBody(const std::vector<Operation> &body,
       if (!knownValue(op.lhs) || (unary ? op.rhs != 0 : !knownValue(op.rhs)) ||
           op.resource || hasShape || hasControl)
         return fail(error, "arithmetic requires dominating operands only");
+      if (select && (!knownValue(op.on_true) || !knownValue(op.on_false) || !op.helper_calls.empty()))
+        return fail(error, "select_cmp requires two dominating selection operands in a region");
       ValueType result{};
-      if (!arithmeticResultType(op, values.at(op.lhs),
-                                unary ? nullptr : &values.at(op.rhs), result, error)) {
-        if (op.kind == Operation::Kind::SwapAxes || op.kind == Operation::Kind::ReshapeLike)
+      const bool valid = select ?
+          selectResultType(values.at(op.lhs), values.at(op.rhs), values.at(op.on_true),
+                           values.at(op.on_false), result, error) :
+          arithmeticResultType(op, values.at(op.lhs), unary ? nullptr : &values.at(op.rhs), result, error);
+      if (!valid) {
+        if (select || op.kind == Operation::Kind::SwapAxes || op.kind == Operation::Kind::ReshapeLike)
           error = files[op.site.file_id - 1].path + ":" + std::to_string(op.site.line) + ":" +
                   std::to_string(op.site.column) + ": " + error;
         return false;

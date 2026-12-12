@@ -101,8 +101,9 @@ public:
                       "preprocessing altered the compiler-owned declaration buffer");
     discover(anchor_->getTranslationUnitDecl());
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
-        ops_.size() != (policy_.experimental ? 35 : 6) ||
-        (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ || !orientation_type_)))
+        ops_.size() != (policy_.experimental ? 36 : 6) ||
+        (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ ||
+                                  !orientation_type_ || !predicate_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
     if (entries_.size() != 1 || selected_declarations_.size() != 1)
       return reject({}, "select exactly one non-overloaded region definition");
@@ -517,6 +518,9 @@ private:
         if (inHeader(enumeration->getLocation()) &&
             enumeration->getQualifiedNameAsString() == prefix + "Orientation")
           orientation_type_ = enumeration->getCanonicalDecl();
+        if (inHeader(enumeration->getLocation()) &&
+            enumeration->getQualifiedNameAsString() == prefix + "Predicate")
+          predicate_type_ = enumeration->getCanonicalDecl();
       } else if (const auto *function =
                      llvm::dyn_cast<clang::FunctionDecl>(declaration)) {
         if (policy_.experimental &&
@@ -911,6 +915,37 @@ private:
     else return reject(expression->getExprLoc(), "unsupported numerical profile");
     return true;
   }
+  bool predicate(const clang::TemplateArgumentLoc &written, const clang::FunctionDecl *callee,
+                 cr::Comparison &comparison) {
+    // The folded template value alone would also accept casts, user-defined
+    // conversions or arbitrary constant expressions. Bind the enumerator
+    // itself and cross-check the selected specialization.
+    const auto kind = written.getArgument().getKind();
+    const clang::Expr *expr = kind == clang::TemplateArgument::Expression ? written.getSourceExpression() :
+                              kind == clang::TemplateArgument::Integral ? written.getSourceIntegralExpression() : nullptr;
+    while (expr) {
+      if (!sourceNode(expr)) return false;
+      if (const auto *c = llvm::dyn_cast<clang::ConstantExpr>(expr)) expr = c->getSubExpr();
+      else if (const auto *p = llvm::dyn_cast<clang::ParenExpr>(expr)) expr = p->getSubExpr();
+      else break;
+    }
+    const auto *ref = llvm::dyn_cast_or_null<clang::DeclRefExpr>(expr);
+    const auto *constant = ref ? llvm::dyn_cast<clang::EnumConstantDecl>(ref->getDecl()) : nullptr;
+    const auto *args = callee->getTemplateSpecializationArgs();
+    if (!constant || !inHeader(constant->getLocation()) || constant->getDeclContext() != predicate_type_ ||
+        !args || args->size() != 2 || (*args)[0].getKind() != clang::TemplateArgument::Integral ||
+        !llvm::APSInt::isSameValue((*args)[0].getAsIntegral(), constant->getInitVal()))
+      return reject(written.getLocation(), "select_cmp requires a canonical explicit Predicate enumerator");
+    const auto name = constant->getName();
+    if (name == "less") comparison = cr::Comparison::Less;
+    else if (name == "less_equal") comparison = cr::Comparison::LessEqual;
+    else if (name == "equal") comparison = cr::Comparison::Equal;
+    else if (name == "not_equal") comparison = cr::Comparison::NotEqual;
+    else if (name == "greater") comparison = cr::Comparison::Greater;
+    else if (name == "greater_equal") comparison = cr::Comparison::GreaterEqual;
+    else return reject(written.getLocation(), "unsupported select_cmp predicate");
+    return true;
+  }
   bool call(const clang::CallExpr *call, Environment &environment,
             std::vector<cr::Operation> &operations, bool helper, Binding &result) {
     if (!sourceNode(call) || llvm::isa<clang::CXXMemberCallExpr>(call) ||
@@ -939,10 +974,13 @@ private:
     const bool reduceAxis = name == "sum_axis" || name == "max_axis";
     const unsigned axes = (name == "contract" || name == "swap_axes") ? 2 :
                           (reduceAxis || name == "broadcast") ? 1 : 0;
-    if (reference->getNumTemplateArgs() != axes ||
+    const bool select = name == "select_cmp";
+    if (reference->getNumTemplateArgs() != (select ? 1u : axes) ||
         (primary && (callee->getTemplateSpecializationKind() != clang::TSK_ImplicitInstantiation ||
                      !authenticateOwnedFunction(callee, true))))
-      return reject(call->getExprLoc(), "ranked primitives require implicit instantiation with explicit axes only");
+      return reject(call->getExprLoc(), select ?
+                    "select_cmp requires implicit instantiation with only the predicate explicit" :
+                    "ranked primitives require implicit instantiation with explicit axes only");
     if (name == "complete")
       return reject(call->getExprLoc(), "completion is permitted only as the terminal region return");
     if (helper && (name == "read" || name == "publish" || name == "observe"))
@@ -1000,6 +1038,25 @@ private:
       operation.result = next_value_++;
       operation.lhs = first.id;
       operation.rhs = second.id;
+      result = {BindingKind::Value, operation.result, {}};
+    } else if (select) {
+      if (helper || !primary || call->getNumArgs() != 5)
+        return reject(call->getExprLoc(), "select_cmp requires a region and four tensor operands");
+      if (!predicate(reference->getTemplateArgs()[0], callee, operation.comparison) ||
+          !numerical(call->getArg(4), operation.numerical_profile)) return false;
+      if (operation.numerical_profile != cr::NumericalProfile::StrictF32)
+        return reject(call->getExprLoc(), "select_cmp requires strict_f32");
+      const auto rank = valueRank(call->getType());
+      unsigned i = 0;
+      for (auto *edge : {&operation.lhs, &operation.rhs, &operation.on_true, &operation.on_false}) {
+        if (!rank || valueRank(call->getArg(i)->getType()) != rank)
+          return reject(call->getExprLoc(), "select_cmp requires equal-rank dense tensors");
+        Binding operand;
+        if (!argument(call, i++, BindingKind::Value, environment, operand)) return false;
+        *edge = operand.id;
+      }
+      operation.kind = cr::Operation::Kind::SelectCmp;
+      operation.result = next_value_++;
       result = {BindingKind::Value, operation.result, {}};
     } else if (name == "dot" || name == "mul" || name == "add" || name == "sum" ||
                name == "sub" || name == "div" || name == "sqrt" || name == "exp" || name == "max" ||
@@ -1302,7 +1359,7 @@ private:
   const clang::CXXRecordDecl *value_type_ = nullptr;
   const clang::CXXRecordDecl *storage_type_ = nullptr;
   const clang::CXXRecordDecl *result_type_ = nullptr;
-  const clang::EnumDecl *numerics_type_ = nullptr, *orientation_type_ = nullptr;
+  const clang::EnumDecl *numerics_type_ = nullptr, *orientation_type_ = nullptr, *predicate_type_ = nullptr;
   const clang::ClassTemplateDecl *view_template_ = nullptr, *value_template_ = nullptr;
   std::map<const clang::FunctionDecl *, std::string> ops_;
   std::set<const clang::FunctionDecl *> entries_;

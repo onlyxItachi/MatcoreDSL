@@ -765,6 +765,73 @@ int main() {
       }, "same-shape substitution still loses the authenticated RHS identity", false);
     }
   }
+  {
+    using C = cr::Comparison;
+    auto selection = program();
+    auto &body = selection.regions.front().body;
+    body = {read(1,1,2,3), read(2,2,2,3), read(3,3,2,3), read(4,4,2,3), read(5,5,3,2)};
+    for (auto cmp : {C::Less, C::LessEqual, C::Equal, C::NotEqual, C::Greater, C::GreaterEqual}) {
+      auto op = operation(cr::Operation::Kind::SelectCmp, body.size() + 1);
+      op.result = body.size() + 1; op.lhs = 1; op.rhs = 2;
+      op.on_true = 3; op.on_false = 4; op.comparison = cmp;
+      body.push_back(op);
+    }
+    auto witness = cr::buildModule(selection, context);
+    check(witness && cr::verifyModuleMatchesProgram(selection, *witness.module, error),
+          "eager selection pairs with the neutral model: " + witness.error);
+    if (witness) {
+      auto m = *witness.module;
+      auto reads = all(m, "read");
+      auto choices = all(m, "select_cmp");
+      const auto text = [&](const char *s) { return mlir::StringAttr::get(&context, s); };
+      const auto printed = cr::printModule(m);
+      check(choices.size() == 6 && all(m, "shape_if").empty() &&
+            printed.find("eager_operands") != std::string::npos &&
+            printed.find("all_four_shapes_equal") != std::string::npos &&
+            printed.find("preserve_selected_f32_object_representation") != std::string::npos,
+            "selection has no branch and retains all eager shape and representation obligations");
+      unsigned i = 0;
+      mlir::Value order = reads.back()->getResult(1);
+      for (auto pred : {"olt", "ole", "oeq", "une", "ogt", "oge"}) {
+        auto *op = choices[i++];
+        check(op->getNumOperands() == 5 && op->getOperand(0) == order &&
+              op->getOperand(1) == reads[0]->getResult(0) && op->getOperand(2) == reads[1]->getResult(0) &&
+              op->getOperand(3) == reads[2]->getResult(0) && op->getOperand(4) == reads[3]->getResult(0) &&
+              op->getNumResults() == 2 && op->getResult(0).getType() == op->getOperand(1).getType() &&
+              op->getAttr("predicate") == text(pred) && op->getAttr("domain") == text("all") &&
+              op->getAttr("numerical_profile") == text("strict_f32") &&
+              op->getAttr("operation_boundary_rounding") == text("none") &&
+              op->getAttr("nan_payload") == text("preserved") && op->getAttr("signed_zero") == text("preserved"),
+              std::string("exact eager comparison and selected f32 bits: ") + pred);
+        order = op->getResult(1);
+      }
+      for (unsigned edge = 1; edge <= 4; ++edge) {
+        reject(selection, m, [&](mlir::ModuleOp c) {
+          all(c, "select_cmp").front()->setOperand(edge, all(c, "read").back()->getResult(0));
+        }, "every operand requires the exact same shape, not just element count");
+        reject(selection, m, [&](mlir::ModuleOp c) {
+          auto *op = all(c, "select_cmp").front();
+          op->setOperand(edge, op->getOperand(edge % 4 + 1));
+          check(cr::verifyModule(c, error), "same-shape alternate operand remains well formed");
+        }, "changing an individual operand must break pairing", false);
+      }
+      reject(selection, m, [&](mlir::ModuleOp c) {
+        all(c, "select_cmp").front()->setAttr("predicate", text("une"));
+        check(cr::verifyModule(c, error), "another admitted predicate is well formed");
+      }, "another legal predicate cannot replace the admitted predicate", false);
+      for (auto pred : {"one", "ult", "ueq", "uno", "less"})
+        reject(selection, m, [&](mlir::ModuleOp c) {
+          all(c, "select_cmp").front()->setAttr("predicate", text(pred));
+        }, "unadmitted or wrong unordered semantics rejected");
+      for (auto key : {"predicate", "domain", "obligations", "nan_payload", "signed_zero", "numerical_profile"})
+        reject(selection, m, [&](mlir::ModuleOp c) {
+          all(c, "select_cmp").front()->removeAttr(key);
+        }, std::string("select_cmp requires ") + key);
+      reject(selection, m, [](mlir::ModuleOp c) {
+        all(c, "select_cmp").front()->eraseOperand(4);
+      }, "missing false operand rejected before access");
+    }
+  }
   auto conditionalEmpty=rank3;
   auto &only=conditionalEmpty.regions.front().body;
   only.resize(1);

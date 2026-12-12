@@ -397,6 +397,61 @@ int main(int argc, char **argv) {
           body + "return complete();}";
     };
     {
+      Fixture f(argv[1], argv[2], include, matrix(
+          "auto t=read(A,n,n);auto f=read(B,n,n);"
+          "Value a=m::select_cmp<m::Predicate::less>(x,y,t,f,m::Numerics::strict_f32);"
+          "auto c=select_cmp<Predicate::less_equal>(x,y,t,f,Numerics::strict_f32);"
+          "auto d=select_cmp<Predicate::equal>(x,y,t,f,Numerics::strict_f32);"
+          "auto e=select_cmp<Predicate::not_equal>(x,y,t,f,Numerics::strict_f32);"
+          "auto g=select_cmp<Predicate::greater>(x,y,t,f,Numerics::strict_f32);"
+          "auto h=select_cmp<Predicate::greater_equal>(x,y,t,f,Numerics::strict_f32);publish(h,A);",
+          "namespace m=matcore::mdsl;"));
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "canonical selection predicates: " + result.error);
+      paired(result, "eager four-tensor selection");
+      if (result) {
+        using C = cr::Comparison;
+        const auto &body = result.evidence->program().regions.front().body;
+        unsigned i = 4;
+        for (auto cmp : {C::Less, C::LessEqual, C::Equal, C::NotEqual, C::Greater, C::GreaterEqual}) {
+          const auto &op = body.at(i++);
+          check(body.size() == 11 && op.kind == cr::Operation::Kind::SelectCmp && op.comparison == cmp &&
+                op.lhs == body[0].result && op.rhs == body[1].result &&
+                op.on_true == body[2].result && op.on_false == body[3].result,
+                "selection captures the explicit predicate and all four operand identities");
+        }
+        auto altered = result.evidence->program();
+        auto &op = altered.regions.front().body.at(4);
+        std::swap(op.on_true, op.on_false);
+        mlir::MLIRContext context;
+        auto module = cr::buildModule(altered, context);
+        std::string error;
+        check(module && cr::verifyModule(*module.module, error) &&
+              !fe::verifyClosedRegionMatchesEvidence(*result.evidence, *module.module, error),
+              "legal true/false exchange fails exact source pairing");
+      }
+    }
+    for (const auto &source : {
+        vectorMap("auto z=select_cmp<Predicate::not_equal>(x,y,x,y,Numerics::strict_f32);publish(z,X);"),
+        preamble + "MATCORE_REGION Result region(tensor_view<float,8> X,Shape n) noexcept {"
+                   "auto x=read(X,n,2,3,4,5,6,7,8);"
+                   "auto z=select_cmp<Predicate::equal>(x,x,x,x,Numerics::strict_f32);"
+                   "publish(z,X);return complete();}"}) {
+      Fixture f(argv[1], argv[2], include, source);
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "selection accepts repeated operands: " + result.error);
+      paired(result, "dense selection at lower and upper rank bounds");
+    }
+    {
+      Fixture f(argv[1], argv[2], include, matrix(
+          "auto t=read(A,2,3);auto f=read(B,3,2);"
+          "auto d=select_cmp<Predicate::less>(x,y,t,f,Numerics::strict_f32);"));
+      auto result = f.admit();
+      check(result.syntax_valid && !result && result.error.find("source.mdsl:") != std::string::npos &&
+            result.error.find("select_cmp requires equal shapes") != std::string::npos,
+            "dynamic comparison cannot hide mismatched selection shapes: " + result.error);
+    }
+    {
       Fixture f(argv[1], argv[2], include, ranked(
           "auto p=broadcast<2>(v,x,Numerics::strict_f32);"
           "auto s=sub(x,p,Numerics::strict_f32);auto q=div(s,b,Numerics::strict_f32);"
@@ -511,6 +566,24 @@ int main(int argc, char **argv) {
         ranked("auto d=max(x,Numerics::host_libm_f32);"),
         ranked("auto d=sum(x,Numerics::host_libm_f32);"),
         ranked("auto d=sqrt(x,Numerics::host_libm_f32);"),
+        matrix("auto d=select_cmp<Predicate::less>(x,y,y,x,Numerics::host_libm_f32);"),
+        matrix("auto d=select_cmp<Predicate::less>(x,y,y,x,Numerics::reassociate_f32);"),
+        matrix("auto d=select_cmp<Predicate::less,Value>(x,y,y,x,Numerics::strict_f32);"),
+        matrix("auto d=select_cmp<static_cast<Predicate>(0)>(x,y,y,x,Numerics::strict_f32);"),
+        matrix("auto d=select_cmp<static_cast<Predicate>(99)>(x,y,y,x,Numerics::strict_f32);"),
+        matrix("auto d=select_cmp<alias>(x,y,y,x,Numerics::strict_f32);",
+               "constexpr Predicate alias=Predicate::less;"),
+        matrix("auto d=select_cmp<Proxy{}>(x,y,y,x,Numerics::strict_f32);",
+               "struct Proxy{constexpr operator Predicate() const {return Predicate::less;}};"),
+        matrix("auto d=select_cmp<Predicate::less>(x,y,y,x,Numerics::strict_f32);",
+               "namespace matcore::mdsl {enum class Predicate;}"),
+        matrix("auto d=select_cmp<Predicate::less>(x,y,y,x,Numerics::strict_f32);",
+               "namespace matcore::mdsl {template<> Value select_cmp<Predicate::less,Value>("
+               "Value,Value,Value,Value,Numerics) noexcept;}"),
+        matrix("auto d=select_cmp<Predicate::less>(x,y,y,x,Numerics::strict_f32);",
+               "namespace matcore::mdsl {extern template Value select_cmp<Predicate::less,Value>("
+               "Value,Value,Value,Value,Numerics) noexcept;}"),
+        matrix("auto d=select_cmp<Predicate::less>(x,y,add(x,y,Numerics::strict_f32),x,Numerics::strict_f32);"),
         ranked("auto d=swap_axes<3,0>(x,Numerics::host_libm_f32);"),
         ranked("auto d=swap_axes<1,2>(x,Numerics::reassociate_f32);"),
         ranked("auto d=reshape_like(v,x,Numerics::host_libm_f32);"),
@@ -565,6 +638,10 @@ int main(int argc, char **argv) {
          ranked("auto d=swap_axes<0,1>(v,Numerics::strict_f32);"),
          ranked("auto d=reshape_like(x,b,Numerics::strict_f32);"),
          ranked("auto d=reshape_like(b,x,Numerics::strict_f32);"),
+         ranked("auto d=select_cmp<Predicate::less>(x,x,v,x,Numerics::strict_f32);"),
+         ranked("auto d=select_cmp<Predicate::less>(x,x,x,b,Numerics::strict_f32);"),
+         ranked("auto d=select_cmp<Predicate::less>(b,b,b,b,Numerics::strict_f32);"),
+         ranked("auto d=select_cmp(x,x,x,x,Numerics::strict_f32);"),
          ranked("auto d=read(X,1,2,3);")}) {
       Fixture f(argv[1], argv[2], include, source);
       const auto refused = f.admit();

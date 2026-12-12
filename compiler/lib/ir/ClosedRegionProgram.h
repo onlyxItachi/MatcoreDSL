@@ -64,7 +64,7 @@ enum class Comparison { Less, LessEqual, Equal, NotEqual, Greater, GreaterEqual 
 struct Operation {
   enum class Kind { Read, Gemm, Publish, Observe, ShapeIf, Gemv, Dot, ScalarMul, ScalarAdd, PublishScalar,
                     ElementwiseBinary, Sum, ReadScalar, ReduceAxis, Broadcast, Contract, Sqrt,
-                    Max, MaxAxis, Exp, SwapAxes, ReshapeLike };
+                    Max, MaxAxis, Exp, SwapAxes, ReshapeLike, SelectCmp };
   Kind kind = Kind::Read;
   SourceSite site;
   // A helper's own source site remains `site`; its admitted call sites are
@@ -95,6 +95,11 @@ struct Operation {
   // Both preserve f32 object representations, including NaN payloads.
   std::uint64_t axis = 0;
   std::uint64_t axis2 = 0;
+  // SelectCmp only: eager, equal-shape immutable tensors. Compare lhs and
+  // rhs pointwise (unordered is true only for NotEqual); copy the selected
+  // f32 representation without arithmetic or a control-flow branch.
+  Id on_true = 0;
+  Id on_false = 0;
 };
 struct Resource {
   Id id = 0;

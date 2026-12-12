@@ -363,5 +363,50 @@ int main() {
   r.resources[1].type = cr::ValueType::tensor(cr::ElementType::F32, 1);
   r.body[1] = read(2,{0});
   if (!cr::verifyProgram(p, error, &facts) || facts.regions[0].at(4).shape != cr::TensorShape{{0}}) return 51;
+  using Cmp = cr::Comparison;
+  auto choose = gemv;
+  choose.kind = K::SelectCmp;
+  choose.on_true = 3; choose.on_false = 4; choose.result = 5;
+  for (unsigned rank = 1; rank <= cr::maxDenseRank; ++rank) {
+    r.resources[0].type = r.resources[1].type = cr::ValueType::tensor(cr::ElementType::F32, rank);
+    auto x = read(1, {0,2,3,4,5,6,7,8});
+    x.read_extents.resize(rank);
+    auto y = x; y.result = y.resource = 2;
+    auto t = x; t.result = 3;
+    auto f = y; f.result = 4;
+    for (auto cmp : {Cmp::Less, Cmp::LessEqual, Cmp::Equal, Cmp::NotEqual, Cmp::Greater, Cmp::GreaterEqual}) {
+      choose.comparison = cmp;
+      r.body = {x, y, t, f, choose};
+      if (!cr::verifyProgram(p, error, &facts) || facts.regions[0].at(5) != facts.regions[0].at(1))
+        return 52;
+    }
+    for (unsigned i = 0; i < 4; ++i)
+      if (!rejected([&](auto &r) { r.body[i].read_extents.back().literal = 9; })) return 53;
+    for (auto edge : {&cr::Operation::lhs, &cr::Operation::rhs,
+                      &cr::Operation::on_true, &cr::Operation::on_false})
+      for (cr::Id id : {0, 5, 7, 99}) // absent, self, scalar, unknown
+        if (!rejected([&](auto &r) { r.body.back().*edge = id; })) return 54;
+  }
+  if (!rejected([](auto &r) { r.body.back().comparison = static_cast<Cmp>(99); }) ||
+      !rejected([](auto &r) { r.body.back().numerical_profile = P::ReassociateF32; }) ||
+      !rejected([](auto &r) { r.body.back().numerical_profile = P::HostLibmF32; }) ||
+      !rejected([](auto &r) { r.body.back().elementwise = cr::ElementwiseKind::Mul; }) ||
+      !rejected([](auto &r) { r.body.back().axis = 1; }) ||
+      !rejected([](auto &r) { r.body.back().condition_rhs.literal = 1; }) ||
+      !rejected([](auto &r) { r.body.back().then_body.push_back(r.body.front()); }) ||
+      !rejected([](auto &r) { r.body.back().helper_calls.push_back(r.site); }) ||
+      !rejected([](auto &r) { r.body[1].on_true = 1; }) ||
+      !rejected([](auto &r) { r.body[1].on_false = 1; }) ||
+      !rejected([](auto &r) { r.body[1].comparison = Cmp::NotEqual; })) return 55;
+  r.body[0].read_extents[1] = r.body[1].read_extents[1] = {cr::Dimension::Kind::ShapeParameter,0,1};
+  if (!cr::verifyProgram(p, error, &facts) || facts.regions[0].at(5).shape.extents[1] ||
+      !rejected([](auto &r) { r.body[3].read_extents[1].literal = 3; })) return 56;
+  // Distinct ranks are never made compatible by equal (even zero) counts.
+  r.resources[1].type = cr::ValueType::tensor(cr::ElementType::F32, 1);
+  r.body[1] = read(2, {0});
+  r.body[3] = r.body[1]; r.body[3].result = 4;
+  if (cr::verifyProgram(p, error, &facts) || !facts.regions.empty()) return 57;
+  r.body.back().lhs = r.body.back().rhs = r.body.back().on_true = r.body.back().on_false = 2;
+  if (!cr::verifyProgram(p, error, &facts) || facts.regions[0].at(5) != facts.regions[0].at(2)) return 58;
   return 0;
 }

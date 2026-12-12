@@ -22,6 +22,7 @@ using Access = mdslc::runtime::closed_host_v1::Access;
 using Error = mdslc::runtime::closed_host_v1::Code;
 enum class Numerics { strict_f32, reassociate_f32, host_libm_f32 };
 enum class Orientation { normal, transpose };
+enum class Predicate { less, less_equal, equal, not_equal, greater, greater_equal };
 
 // External resource descriptor, not an allocation or a proof of disjointness.
 // The caller owns valid, initialized float objects and lifetime/race freedom.
@@ -216,6 +217,14 @@ template<detail::DenseValue X>
 [[clang::annotate("matcore.experimental.div.v1")]]
 #endif
 X div(X, float, Numerics) noexcept;
+// Eager, pointwise selection on four equal-shape tensors with strict_f32.
+// Only not_equal is true for unordered comparisons. The chosen f32 bits
+// are preserved, including NaN payloads and the sign of zero.
+template<Predicate P, detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.select_cmp.v1")]]
+#endif
+X select_cmp(X lhs, X rhs, X on_true, X on_false, Numerics) noexcept;
 template<detail::DenseValue X>
 #if defined(__clang__)
 [[clang::annotate("matcore.experimental.sqrt.v1")]]
