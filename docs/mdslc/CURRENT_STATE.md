@@ -1,65 +1,35 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: `b00caf568d1753368729cbc519b77dac17d50399`,
-normal merge of [PR #148](https://github.com/onlyxItachi/MatcoreDSL/pull/148).
-It extends the [B1 route](MLIR_NATIVE_REGION_V1.md) and #143's source schedules
-under the [owner direction](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md).
+Latest canonical engineering checkpoint: [#150](https://github.com/onlyxItachi/MatcoreDSL/pull/150),
+normal merge `2642e287f61a7e21cc903e7031940da4218bcce6`.
 
 ## Architecture
 
-```text
-Ordinary C++ host + explicit closed mathematical regions
-  -> Clang/Sema + authenticated frozen source/header/toolchain closure
-  -> backend-independent Program: immutable Values, MAY-alias Storage
-  -> numerical permissions, ordered checks/publications/observations/failures
-Original exact Matcore MLIR witness stays immutable and non-executable.
-Compiler pipeline selection is separate from hardware/candidate selection.
-Default hybrid -> compiler-emitted C++ orchestration + qualified candidates.
-Opt-in mlir-native -> real func/cf control and immutable-value handle SSA
-  -> actual Tensor/Linalg GEMM outline -> scalar or requested output tile/peel
-  -> separately forced strict AVX2 outline with original CPU/OS guards
-  -> eligible private lhs-chain pair -> upstream row-panel tile/fuse
-  -> One-Shot -> both strict M/K/N contractions -> LLVM -> owning math DSO.
-Thin checked ABI shell: baseline by default; optimized private helpers opt-in.
-Both source GEMM sites retain their own guards, FP scopes and failure frontiers.
-Opt-in MLIR forwarding reuses a published Value without dropping read guards.
-Runtime owns checked allocation, publication, owning observations and completion.
-Existing native/provider, CPU ISA/ARM and staged NVVM/ROCDL routes remain.
-Legacy per-call/2–8 TU paths and their contracts remain separate.
-Matcore owns meaning/legality; selected compiler infrastructures own lowering.
-```
+- Clang/Sema authenticates closed mathematical regions and source/toolchain closure.
+- Backend-independent Program owns typed immutable values, MAY-alias resources,
+  numerical permissions, checks, publication, observation and failure order.
+- The original semantic witness is immutable, never execution input.
+- Pipeline selection is independent of target selection. Hybrid stays the default.
+- Opt-in [MLIR-native](MLIR_NATIVE_REGION_V1.md) derives actual control and
+  dataflow, structured math, bufferization as needed, LLVM and an owning DSO.
+- Runtime owns checked storage, FP scopes, guarded issuance and completion.
+- Baseline admits one or more strict GEMMs with source-derived dependencies.
+- Existing two-GEMM schedules, forwarding, AVX2, bounded pair fusion and shims
+  retain their specific gates. Other CPU, provider and GPU routes are separate.
 
-## Material change and evidence
+## Material change
 
-Both actual pair contractions now reuse upstream postbuffer generalization and
-interchange while preserving strict reductions and source frontiers.
-[Four-way timing](../performance/cpu/mlir-native-pair-mkn-four-way-20261206.md)
-qualified 38.1–40.0% lower hybrid and 39.0–42.0% lower native whole-region latency
-versus unfused scalar math at 33/35/37/31 on one host. Small cell inconclusive;
-no native-over-hybrid, isolated M/K/N benefit, BLAS parity or default-policy claim.
-The separate old/new pair timing was inconclusive; previous negative results remain.
-
-Local producer passed 370/370; all 26 exact-head hosted checks succeeded.
-Both direct native sanitizer scopes passed 11/11, broad scopes 237/237; scalar
-Release 374/374, required OpenBLAS 373/373. No selected #148 CTest skips.
-[Integration ledger](agent-reports/mlir-native-math-integration-20261206.md)
-preserves exact heads, composed trees and qualified checks. No default change.
+Baseline MLIR-native graphs no longer require exactly two products. One-, three-
+and four-site graphs exercise fan-out and independent failure frontiers.
 
 ## Unsupported or unproven
 
-Native v1 is single-TU Linux x64, exactly two straight-line strict-f32 GEMMs,
-coherent 21.1.8 and a scalar-stock installation. Defaults remain hybrid, `--optimization none`,
-scalar math and baseline shims. No source helpers/shape control, program mode,
-general DAG fusion, imported IR or automatic fallback
-in this route. Pair optimization cannot remove an observable intermediate.
-Native AVX2 cannot combine with tile, pair, forwarding or optimized-shim requests.
-No new GPU, residency, rank-N/view, zero-copy or ABI claim.
-Issue #15 remains partial; #20 remains a design proposal.
+New math: experimental single-TU, straight-line, Linux x86-64, coherent 21.1.8,
+scalar installation, generated-strict, baseline shims, optimization none.
+No general strided views, automatic fusion, imported execution or new target,
+ABI, speed or BLAS-parity claim. [Prior timings and limitations](../performance/cpu/mlir-native-pair-mkn-four-way-20261206.md) stand.
 
 ## Exactly one next boundary
 
-**Executable typed mathematical expansion of the existing region pipeline.**
-The [new owner direction](MATHEMATICAL_EXPANSION_DIRECTION_V1.md) authorizes
-removing fixed two-GEMM/rank-two assumptions through real typed, source-bound
-execution, starting with small composable slices. It follows the proven execution
-foundation; further column-peeling research is independent, not a prerequisite.
+Admit rank-one GEMV with explicit orientation: graph cardinality alone cannot
+express vector operands. See [mathematical expansion](MATHEMATICAL_EXPANSION_DIRECTION_V1.md).
