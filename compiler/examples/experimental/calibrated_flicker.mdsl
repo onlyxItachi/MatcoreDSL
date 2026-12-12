@@ -1,0 +1,179 @@
+#include <matcore/region.h>
+
+namespace mc = matcore::mdsl;
+using mc::Shape;
+using Burst = mc::tensor_view<float,4>;
+using Table = mc::tensor_view<float,2>;
+using Metric = mc::tensor_view<float,0>;
+
+// Measure temporal flicker in signed spectral projections of a multiband burst.
+// Calibration gives the quiet variance of each (filter, pixel) detector.
+// Clip only the samples used to estimate global noise drift: a flashing
+// source should not raise every detector's floor in proportion to its power.
+// Supply frame_count = float(frames) > 0 and pixels = height * width.
+MATCORE_REGION mc::Result pipeline(Burst Samples, Table Filters, Table Calibration,
+                                   Metric Drift, Table Amplitude,
+                                   Shape frames, Shape height, Shape bands, Shape width,
+                                   Shape filters, Shape pixels, float frame_count,
+                                   float clip, float ridge, float blend) noexcept {
+  auto burst = mc::read(Samples,frames,height,bands,width);
+  auto weights = mc::read(Filters,filters,bands);
+  auto noise = mc::read(Calibration,filters,pixels);
+  auto response = mc::contract<2,1>(burst,weights,mc::Numerics::strict_f32);
+  auto tracks = mc::swap_axes<0,3>(response,mc::Numerics::strict_f32);
+  auto totals = mc::sum_axis<3>(tracks,mc::Numerics::strict_f32);
+  auto means = mc::div(totals,frame_count,mc::Numerics::strict_f32);
+  auto background = mc::broadcast<0>(means,tracks,mc::Numerics::strict_f32);
+  auto ac = mc::sub(tracks,background,mc::Numerics::strict_f32);
+  auto squares = mc::mul(ac,ac,mc::Numerics::strict_f32);
+  auto energy = mc::sum_axis<3>(squares,mc::Numerics::strict_f32);
+  auto variance = mc::div(energy,frame_count,mc::Numerics::strict_f32);
+  auto power = mc::reshape_like(variance,noise,mc::Numerics::strict_f32);
+
+  auto ceiling = mc::mul(noise,clip,mc::Numerics::strict_f32);
+  auto clipped = mc::select_cmp<mc::Predicate::less>(power,ceiling,power,ceiling,mc::Numerics::strict_f32);
+  auto measured = mc::sum(clipped,mc::Numerics::strict_f32);
+  auto nominal = mc::sum(noise,mc::Numerics::strict_f32);
+  auto change = mc::sub(measured,nominal,mc::Numerics::strict_f32);
+  auto reference = mc::add(nominal,ridge,mc::Numerics::strict_f32);
+  auto drift = mc::div(change,reference,mc::Numerics::strict_f32);
+  mc::publish(drift,Drift);
+  auto correction = mc::mul(blend,drift,mc::Numerics::strict_f32);
+  auto shift = mc::mul(noise,correction,mc::Numerics::strict_f32);
+  auto floor = mc::add(noise,shift,mc::Numerics::strict_f32);
+  auto excess = mc::sub(power,floor,mc::Numerics::strict_f32);
+  auto zero = mc::sub(noise,noise,mc::Numerics::strict_f32);
+  auto signal = mc::select_cmp<mc::Predicate::greater>(power,floor,excess,zero,mc::Numerics::strict_f32);
+  auto amplitude = mc::sqrt(signal,mc::Numerics::strict_f32);
+  mc::publish(amplitude,Amplitude);
+  return mc::complete();
+}
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+using Data = std::vector<float>;
+
+// Round the result of each product before accumulating. The reference
+// walks detector tracks directly in the original sensor coordinates.
+static float rounded(float v) {
+  volatile float single = v;
+  return single;
+}
+
+struct Geometry {
+  Shape frames, height, bands, width, filters;
+};
+struct Estimate {
+  float drift;
+  Data amplitude;
+  Shape clipped, detected;
+};
+static constexpr float clip = 3.5F, ridge = 0.25F, blend = 0.6F;
+
+static Estimate reference(Geometry g, const Data &raw, const Data &bank, const Data &quiet) {
+  const auto [frames, height, bands, width, filters] = g;
+  Data power, series(frames);
+  float measured = 0, nominal = 0;
+  Shape clipped = 0;
+  for (Shape k = 0; k < filters; ++k)
+    for (Shape y = 0; y < height; ++y)
+      for (Shape x = 0; x < width; ++x) {
+        float total = 0;
+        for (Shape t = 0; t < frames; ++t) {
+          float projection = 0;
+          for (Shape b = 0; b < bands; ++b) {
+            const Shape offset = ((t*height+y)*bands+b)*width+x;
+            const float term = rounded(raw[offset]*bank[k*bands+b]);
+            projection = rounded(projection+term);
+          }
+          series[t] = projection;
+          total = rounded(total+projection);
+        }
+        const float mean = rounded(total/float(frames));
+        float sum = 0;
+        for (float sample : series) {
+          const float delta = rounded(sample-mean);
+          sum = rounded(sum+rounded(delta*delta));
+        }
+        const float variance = rounded(sum/float(frames));
+        const float base = quiet[power.size()];
+        power.push_back(variance);
+        const float bound = rounded(clip*base);
+        if (variance > bound) ++clipped;
+        measured = rounded(measured+std::min(variance,bound));
+        nominal = rounded(nominal+base);
+      }
+  const float drift = rounded(rounded(measured-nominal)/rounded(nominal+ridge));
+  const float relative = rounded(blend*drift);
+  Shape detected = 0;
+  for (Shape i = 0; i < power.size(); ++i) {
+    const float corrected = rounded(quiet[i]+rounded(relative*quiet[i]));
+    const float excess = rounded(power[i]-corrected);
+    if (excess > 0) ++detected;
+    power[i] = std::sqrt(std::max(0.F,excess));
+  }
+  return {drift,power,clipped,detected};
+}
+
+static bool run(Geometry g, bool overwrite_calibration) {
+  const auto [frames, height, bands, width, filters] = g;
+  const Shape pixels = height*width;
+  Data raw, bank, quiet;
+  // Alternating steady, faint and flashing pixels under a bright DC level.
+  for (Shape t = 0; t < frames; ++t)
+    for (Shape y = 0; y < height; ++y)
+      for (Shape b = 0; b < bands; ++b)
+        for (Shape x = 0; x < width; ++x) {
+          const Shape p = y*width+x;
+          const float level = 35.F+float(b)+0.125F*float(p);
+          const float swing = p%3 == 0 ? 0.F : p%3 == 1 ? 0.1875F : 3.F;
+          const int pattern = int((t*3+b*7+p)%11)-5;
+          raw.push_back(level+swing*float(pattern));
+        }
+  for (Shape k = 0; k < filters; ++k) {
+    for (Shape b = 0; b < bands; ++b) {
+      const float magnitude = float(2+(k*5+b*3)%7)/float(b+3);
+      bank.push_back((k+b)%2 ? -magnitude : magnitude);
+    }
+    for (Shape p = 0; p < pixels; ++p)
+      quiet.push_back(float(3+(p+3*k)%7)/5.F);
+  }
+
+  const auto expected = reference(g,raw,bank,quiet);
+  if (frames == 1) {
+    if (expected.clipped || expected.detected) return false;
+  } else if (!expected.clipped || expected.clipped == quiet.size() ||
+             !expected.detected || expected.detected == quiet.size()) return false;
+
+  Data separate(quiet.size(),-1.F);
+  auto &out = overwrite_calibration ? quiet : separate;
+  float drift = -1.F;
+  constexpr auto rw = mc::Access::read_write;
+  const auto result = pipeline({raw.data(),{frames,height,bands,width},raw.size()},
+                               {bank.data(),{filters,bands},bank.size()},
+                               {quiet.data(),{filters,pixels},quiet.size()},
+                               {&drift,1,rw}, {out.data(),{filters,pixels},out.size(),rw},
+                               frames,height,bands,width,filters,pixels,float(frames),clip,ridge,blend);
+  if (!result.ok()) {
+    std::fprintf(stderr,"Flicker detector failed: %s\n",result.message());
+    return false;
+  }
+  if (std::bit_cast<unsigned>(drift) != std::bit_cast<unsigned>(expected.drift)) return false;
+  for (Shape i = 0; i < out.size(); ++i)
+    if (std::bit_cast<unsigned>(out[i]) != std::bit_cast<unsigned>(expected.amplitude[i])) {
+      std::fprintf(stderr,"Filter %llu, pixel %llu differs from reference\n",i/pixels,i%pixels);
+      return false;
+    }
+  return true;
+}
+
+int main() {
+  if (!run({3,2,2,5,4},false)) return 1;
+  if (!run({7,3,5,4,2},true)) return 2;
+  if (!run({1,2,3,3,2},false)) return 3;
+  std::puts("PASS");
+}
