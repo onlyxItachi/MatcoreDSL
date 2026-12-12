@@ -311,9 +311,80 @@ int main(int argc, char **argv) {
                     "namespace matcore::mdsl { Value mul(Value,Value,Numerics) noexcept; }"),
              matrix("auto d=add(x,b,Numerics::strict_f32);",
                     "namespace matcore::mdsl { Value add(Value,float,Numerics) noexcept; }"),
-             preamble+"MATCORE_REGION Result region(tensor_view<float,2> X) noexcept {return complete();}"}) {
+             preamble+"MATCORE_REGION Result region(tensor_view<double,2> X) noexcept {return complete();}"}) {
       Fixture f(argv[1],argv[2],include,source);const auto refused=f.admit();
       check(refused.syntax_valid && !refused,"valid C++ cannot expand matrix authority: "+refused.error);
+    }
+    const auto matrixView = [&](std::string body, std::string prefix = {}) {
+      return preamble + prefix + "MATCORE_REGION Result region(tensor_view<float,2> X,Shape m,"
+          "Storage Y,Shape n) noexcept {" + body + "return complete();}";
+    };
+    {
+      Fixture f(argv[1], argv[2], include, matrixView(
+          "Value x=read(X,m,n);auto r=rows(x);auto c=cols(x);publish(x,Y);observe(Y);"
+          "auto y=read(Y,r,c);auto z=mul(x,y,Numerics::strict_f32);publish(z,X);observe(X);read(X,m,n);"));
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "mixed matrix views: " + result.error);
+      paired(result, "typed and legacy matrix resources");
+      if (result) {
+        using P = fe::ClosedRegionParameterBinding::Kind;
+        using K = cr::Operation::Kind;
+        const auto &entry = *result.evidence->entryBinding();
+        const auto &region = result.evidence->program().regions.front();
+        const auto type = cr::ValueType::tensor(cr::ElementType::F32, 2);
+        const auto &x = region.resources.at(0), &y = region.resources.at(1);
+        check(x.type == type && y.type == type && x.id != y.id &&
+              x.parameter_index == 0 && y.parameter_index == 2 &&
+              entry.parameters.at(0).kind == P::TensorView && entry.parameters.at(0).type == type &&
+              entry.parameters.at(2).kind == P::Storage && entry.parameters.at(2).type == type,
+              "matrix resources share a semantic type, not an identity or C++ binding");
+        auto forged = entry;
+        forged.parameters.at(0).kind = P::Storage;
+        check(!fe::detail::sameClosedRegionEntryBinding(entry, forged),
+              "matching semantic rank cannot substitute a different descriptor ABI");
+        const auto &ops = region.body;
+        check(ops.size() == 8 && ops[0].kind == K::Read && ops[0].resource == x.id &&
+              ops[0].read_extents.at(0).reference == region.shape_parameters.at(0).id &&
+              ops[0].read_extents.at(1).reference == region.shape_parameters.at(1).id &&
+              ops[1].kind == K::Publish && ops[1].lhs == ops[0].result && ops[1].resource == y.id &&
+              ops[2].kind == K::Observe && ops[2].resource == y.id &&
+              ops[3].kind == K::Read && ops[3].resource == y.id &&
+              ops[3].read_extents.at(0).kind == cr::Dimension::Kind::ValueRows &&
+              ops[3].read_extents.at(1).kind == cr::Dimension::Kind::ValueColumns &&
+              ops[4].kind == K::ElementwiseBinary && ops[4].lhs == ops[0].result && ops[4].rhs == ops[3].result &&
+              ops[5].kind == K::Publish && ops[5].lhs == ops[4].result && ops[5].resource == x.id &&
+              ops[6].kind == K::Observe && ops[6].resource == x.id &&
+              ops[7].kind == K::Read && ops[7].resource == x.id && ops[7].result != ops[0].result,
+              "both spellings preserve ordered resources, matrix axes, snapshots and dead reads");
+      }
+    }
+    for (const auto &source : {
+             matrixView("auto x=read(X,m,n);",
+                        "extern template struct matcore::mdsl::tensor_view<float,2>;"),
+             matrixView("observe(X);",
+                        "namespace matcore::mdsl {template<> struct tensor_view<float,2>{"
+                        "float *data;Shape extents[2];Shape capacity_elements;Access access;};}"),
+             matrixView("auto x=read(X,m,n);",
+                        "namespace matcore::mdsl {Value read(tensor_view<float,2>,Shape,Shape) noexcept;}"),
+             matrixView("auto y=read(Y,m,n);publish(y,X);",
+                        "namespace matcore::mdsl {void publish(Value,tensor_view<float,2>) noexcept;}"),
+             matrixView("observe(X);",
+                        "namespace matcore::mdsl {void observe(tensor_view<float,2>) noexcept;}"),
+             matrixView("auto x=read(X,X.extents[0],n);"),
+             matrixView("auto x=read(tensor_view<float,2>{Y.data,{m,n},Y.capacity_elements,Y.access},m,n);"),
+             matrixView("observe(reinterpret_cast<Storage&>(X));"),
+             preamble + "MATCORE_REGION Result region(tensor_value<float,2> X) noexcept {return complete();}"}) {
+      Fixture f(argv[1], argv[2], include, source);
+      const auto result = f.admit();
+      check(result.syntax_valid && !result, "valid C++ cannot forge matrix resource authority: " + result.error);
+    }
+    for (const auto &source : {matrixView("auto x=read(X,m);"), matrixView("auto x=read(X,m,n,m);"),
+                               matrixView("auto x=read(X,m,n);auto k=extent(x,0);"),
+                               matrixView("tensor_value<float,2> x=read(X,m,n);"),
+                               matrixView("auto x=read(X,m,n);publish(X,x);")}) {
+      Fixture f(argv[1], argv[2], include, source);
+      const auto result = f.admit();
+      check(!result.syntax_valid && !result, "rank-two views expose only the checked matrix signatures");
     }
     const auto rank3 = [&](std::string body, std::string prefix = {}) {
       return preamble + prefix + "using T=tensor_view<float,3>;MATCORE_REGION Result region(T X,T Y,"
@@ -390,7 +461,7 @@ int main(int argc, char **argv) {
          rank3("","namespace matcore::mdsl {template<unsigned R> struct tensor_value<float,R>{tensor_value()=delete;};}"),
          rank3("auto z=add(x,x,Numerics::strict_f32);","namespace matcore::mdsl {tensor_value<float,3> add(tensor_value<float,3>,tensor_value<float,3>,Numerics) noexcept;}"),
          preamble+"MATCORE_REGION Result region(tensor_view<double,3> X) noexcept {return complete();}",
-         preamble+"MATCORE_REGION Result region(tensor_view<float,2> X) noexcept {return complete();}"}) {
+         preamble+"MATCORE_REGION Result region(tensor_view<float,4> X) noexcept {return complete();}"}) {
       Fixture f(argv[1],argv[2],include,source);auto result=f.admit();
       check(result.syntax_valid && !result,"valid C++ cannot forge rank-three operations or dimensions: "+result.error);
     }

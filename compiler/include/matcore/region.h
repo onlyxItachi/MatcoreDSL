@@ -128,6 +128,10 @@ float read(tensor_view<float,0>) noexcept;
 tensor_value<float,3> read(tensor_view<float,3>, Shape, Shape, Shape) noexcept;
 [[clang::annotate("matcore.experimental.read.v1")]]
 Value read(Storage, Shape, Shape) noexcept;
+// A dense rank-two view uses the same immutable matrix Value as Storage.
+// Requested rows and columns remain explicit and checked at the read site.
+[[clang::annotate("matcore.experimental.read.v1")]]
+Value read(tensor_view<float,2>, Shape, Shape) noexcept;
 [[clang::annotate("matcore.experimental.read.v1")]]
 tensor_value<float,1> read(tensor_view<float,1>, Shape) noexcept;
 [[clang::annotate("matcore.experimental.gemm.v1")]]
@@ -187,9 +191,13 @@ Shape extent(tensor_value<float,1>, Shape) noexcept;
 [[clang::annotate("matcore.experimental.publish.v1")]]
 void publish(Value, Storage) noexcept;
 [[clang::annotate("matcore.experimental.publish.v1")]]
+void publish(Value, tensor_view<float,2>) noexcept;
+[[clang::annotate("matcore.experimental.publish.v1")]]
 void publish(tensor_value<float,1>, tensor_view<float,1>) noexcept;
 [[clang::annotate("matcore.experimental.observe.v1")]]
 void observe(Storage) noexcept;
+[[clang::annotate("matcore.experimental.observe.v1")]]
+void observe(tensor_view<float,2>) noexcept;
 [[clang::annotate("matcore.experimental.observe.v1")]]
 void observe(tensor_view<float,1>) noexcept;
 [[clang::annotate("matcore.experimental.rows.v1")]]
@@ -225,13 +233,16 @@ float add(float, float, Numerics) noexcept;
 void publish(float, tensor_view<float,0>) noexcept;
 void observe(tensor_view<float,0>) noexcept;
 Value read(Storage, Shape, Shape) noexcept;
+Value read(tensor_view<float,2>, Shape, Shape) noexcept;
 tensor_value<float,1> read(tensor_view<float,1>, Shape) noexcept;
 Value gemm(Value, Value, Numerics) noexcept;
 tensor_value<float,1> gemv(Value, tensor_value<float,1>, Orientation, Numerics) noexcept;
 Shape extent(tensor_value<float,1>, Shape) noexcept;
 void publish(Value, Storage) noexcept;
+void publish(Value, tensor_view<float,2>) noexcept;
 void publish(tensor_value<float,1>, tensor_view<float,1>) noexcept;
 void observe(Storage) noexcept;
+void observe(tensor_view<float,2>) noexcept;
 void observe(tensor_view<float,1>) noexcept;
 Shape rows(Value) noexcept;
 Shape cols(Value) noexcept;
