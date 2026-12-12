@@ -92,7 +92,11 @@ def main():
         source.write_text(example.read_text().replace("Orientation::normal", "Orientation::transpose")
                                             .replace("-11.5F", "-169.0F"))
         b1.cmd([driver, source, *scalar.FLAGS, "-o", transposed])
-        b1.require(b1.cmd([transposed]) == "score = -169.0\\n", "transpose discriminator failed")
+        b1.require(b1.cmd([transposed]) == "score = -169.0\n", "transpose discriminator failed")
+        for program, orientation in ((exe, 0), (transposed, 1)):
+            control = (bundle(program) / "region.control.ll").read_text()
+            b1.require(re.findall(r"call ptr @__mdsl_native_gemv_v1\(ptr %0, i64 11, ptr %\d+, ptr %\d+, i64 (\d+),",
+                                  control) == [str(orientation)], "wrong GEMV orientation in issued control")
         pair_controls(driver, root, sanitized)
     print("checked rank-two matrix views passed")
 
