@@ -101,7 +101,7 @@ public:
                       "preprocessing altered the compiler-owned declaration buffer");
     discover(anchor_->getTranslationUnitDecl());
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
-        ops_.size() != (policy_.experimental ? 36 : 6) ||
+        ops_.size() != (policy_.experimental ? 37 : 6) ||
         (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ || !orientation_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
     if (entries_.size() != 1 || selected_declarations_.size() != 1)
@@ -918,15 +918,18 @@ private:
     operation.helper_calls = helper_sites_;
     Binding first, second;
     if (name == "read") {
+      if (!call->getNumArgs()) return reject(call->getExprLoc(), "read requires a storage argument");
       const auto rank = storageRank(call->getArg(0)->getType());
-      if (!rank || *rank == 0 || call->getNumArgs() != *rank + 1 ||
-          !argument(call, 0, BindingKind::Storage, environment, first)) return false;
+      if (!rank || call->getNumArgs() != *rank + 1 ||
+          (*rank == 0 ? !scalarType(callee->getReturnType()) : !valueType(callee->getReturnType())))
+        return reject(call->getExprLoc(), "read requires a canonical storage rank and result type");
+      if (!argument(call, 0, BindingKind::Storage, environment, first)) return false;
       for (unsigned i = 0; i < *rank; ++i) {
         Binding dim;
         if (!argument(call, i + 1, BindingKind::Shape, environment, dim)) return false;
         operation.read_extents.push_back(dim.dimension);
       }
-      operation.kind = cr::Operation::Kind::Read;
+      operation.kind = *rank == 0 ? cr::Operation::Kind::ReadScalar : cr::Operation::Kind::Read;
       operation.result = next_value_++;
       operation.resource = first.id;
       result = {BindingKind::Value, operation.result, {}};

@@ -120,6 +120,10 @@ private:
 };
 
 #if defined(__clang__)
+// Snapshot one external f32 object at this checked read frontier. The scalar
+// result preserves the object's bits and does not alias the view.
+[[clang::annotate("matcore.experimental.read.v1")]]
+float read(tensor_view<float,0>) noexcept;
 [[clang::annotate("matcore.experimental.read.v1")]]
 tensor_value<float,3> read(tensor_view<float,3>, Shape, Shape, Shape) noexcept;
 [[clang::annotate("matcore.experimental.read.v1")]]
@@ -195,6 +199,7 @@ Shape cols(Value) noexcept;
 [[clang::annotate("matcore.experimental.complete.v1")]]
 Result complete() noexcept;
 #else
+float read(tensor_view<float,0>) noexcept;
 Value add(Value, Value, Numerics) noexcept;
 Value add(Value, float, Numerics) noexcept;
 Value mul(Value, Value, Numerics) noexcept;

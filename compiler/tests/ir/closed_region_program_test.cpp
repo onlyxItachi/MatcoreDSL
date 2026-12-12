@@ -169,5 +169,34 @@ int main() {
       }
     }
   }
+  // Resource 3 is a one-element external tensor, not a scalar SSA value.
+  // Two snapshots remain usable simultaneously across a publication.
+  auto first = read(3, {});
+  first.kind = cr::Operation::Kind::ReadScalar;
+  auto second = first;
+  second.result = 6;
+  auto overwrite = pub;
+  overwrite.lhs = 7;
+  auto combine = add;
+  combine.lhs = first.result;
+  combine.rhs = second.result;
+  r.body = {first, overwrite, second, combine, pub};
+  const auto scalar = cr::ValueType::scalar(cr::ElementType::F32);
+  if (!cr::verifyProgram(p, error, &facts) || facts.regions[0].at(3) != scalar ||
+      facts.regions[0].at(6) != scalar || facts.regions[0].at(3) == r.resources[2].type)
+    return 24;
+  r.body = {first}; // No consumer can mask an invalid read.
+  if (!cr::verifyProgram(p, error) ||
+      !rejected([](auto &r) { r.body[0].kind = cr::Operation::Kind::Read; }) ||
+      !rejected([](auto &r) { r.body[0].resource = 1; }) ||
+      !rejected([](auto &r) { r.body[0].resource = 0; }) ||
+      !rejected([](auto &r) { r.body[0].read_extents.emplace_back(); }) ||
+      !rejected([](auto &r) { r.body[0].result = 7; }) ||
+      !rejected([](auto &r) { r.body[0].result = 0; }) ||
+      !rejected([](auto &r) { r.body[0].lhs = 7; }) ||
+      !rejected([](auto &r) { r.body[0].rhs = 7; }) ||
+      !rejected([](auto &r) { r.body[0].helper_calls.push_back(r.site); }) ||
+      !rejected([](auto &r) { r.body[0].numerical_profile = cr::NumericalProfile::ReassociateF32; }))
+    return 25;
   return 0;
 }

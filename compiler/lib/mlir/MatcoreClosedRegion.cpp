@@ -49,6 +49,7 @@ public:
   }
 ADMISSION_OP(BeginOp, "begin");
 ADMISSION_OP(ReadOp, "read");
+ADMISSION_OP(ReadScalarOp, "read_scalar");
 ADMISSION_OP(CheckOp, "check_gemm");
 ADMISSION_OP(GemmOp, "gemm");
 ADMISSION_OP(CheckGemvOp, "check_gemv");
@@ -77,7 +78,7 @@ class AdmissionDialect : public mlir::Dialect {
 public:
   explicit AdmissionDialect(mlir::MLIRContext *context)
       : Dialect("mdsl_admission", context, mlir::TypeID::get<AdmissionDialect>()) {
-    addOperations<BeginOp, ReadOp, CheckOp, GemmOp, CheckGemvOp, GemvOp, PublishOp, ObserveOp,
+    addOperations<BeginOp, ReadOp, ReadScalarOp, CheckOp, GemmOp, CheckGemvOp, GemvOp, PublishOp, ObserveOp,
                   ShapeIfOp, DimOp, YieldOp, DotOp, ScalarMulOp, ScalarAddOp, PublishScalarOp, ElementwiseBinaryOp, SumOp>();
   }
   static llvm::StringRef getDialectNamespace() { return "mdsl_admission"; }
@@ -102,6 +103,11 @@ llvm::StringRef mapObligation(mlir::Value lhs, mlir::Value rhs) {
   return t && t.getRank() > 1 ? "map_tt" : "map_vv";
 }
 mlir::DictionaryAttr obligations(mlir::Builder &b, llvm::StringRef kind) {
+  if (kind == "read_scalar")
+    return b.getDictionaryAttr({
+        b.getNamedAttr("runtime_required", strings(b, {"rank_zero_f32_view_compatible", "declared_capacity_at_least_one", "read_access"})),
+        b.getNamedAttr("caller_unproven", strings(b, {"initialized_f32_objects", "capacity", "lifetime", "race_freedom"})),
+        b.getNamedAttr("realization_required", strings(b, {"preserve_f32_object_representation", "fp_status_traps_preservation"}))});
   if (kind == "read")
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", strings(b, {"extent_index_representable", "extent_product_representable", "dense_row_major_f32_view_compatible", "read_access"})),
@@ -211,17 +217,20 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
     const std::string path = prefix + "." + std::to_string(i);
     mlir::Operation *op = nullptr;
     switch (source.kind) {
+    case Operation::Kind::ReadScalar:
     case Operation::Kind::Read: {
+      const bool scalar = source.kind == Operation::Kind::ReadScalar;
       llvm::SmallVector<mlir::Value> inputs{state.order, state.resources.at(source.resource)};
       llvm::SmallVector<std::int64_t> extents;
       for (const auto &d : source.read_extents) {
         inputs.push_back(buildDimension(b, d, state));
         extents.push_back(dimensionExtent(d, state));
       }
-      auto type = mlir::RankedTensorType::get(extents, b.getF32Type());
-      op = create(b, ReadOp::getOperationName(), inputs, {type, orderType});
+      mlir::Type type = b.getF32Type();
+      if (!scalar) type = mlir::RankedTensorType::get(extents, b.getF32Type());
+      op = create(b, scalar ? ReadScalarOp::getOperationName() : ReadOp::getOperationName(), inputs, {type, orderType});
       op->setAttr("value_id", b.getI64IntegerAttr(source.result));
-      op->setAttr("read_semantics", b.getStringAttr("immutable_contents_at_frontier"));
+      op->setAttr("read_semantics", b.getStringAttr(scalar ? "immutable_f32_bits_at_frontier" : "immutable_contents_at_frontier"));
       op->setAttr("failure", b.getStringAttr("ordered_checked_read_failure_no_write"));
       state.values[source.result] = op->getResult(0);
       state.order = op->getResult(1);
@@ -335,10 +344,12 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
     }
     addSource(op, b, source, path);
     op->setAttr("resource_epoch", b.getStringAttr(state.epoch));
-    if (source.kind == Operation::Kind::Read || source.kind == Operation::Kind::Publish ||
-        source.kind == Operation::Kind::PublishScalar || source.kind == Operation::Kind::Observe) {
+    if (source.kind == Operation::Kind::Read || source.kind == Operation::Kind::ReadScalar ||
+        source.kind == Operation::Kind::Publish || source.kind == Operation::Kind::PublishScalar ||
+        source.kind == Operation::Kind::Observe) {
       op->setAttr("resource_id", b.getI64IntegerAttr(source.resource));
-      auto kind = source.kind == Operation::Kind::Read ? "read" :
+      auto kind = source.kind == Operation::Kind::ReadScalar ? "read_scalar" :
+                  source.kind == Operation::Kind::Read ? "read" :
                   source.kind == Operation::Kind::Observe ? "observe" : "publish";
       op->setAttr("obligations", obligations(b, kind));
       op->setAttr("evidence", b.getStringAttr("required_not_discharged"));
@@ -475,7 +486,8 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
                map = name == ElementwiseBinaryOp::getOperationName(), sum = name == SumOp::getOperationName(),
                arithmetic = map || sum || dot || scalarMul || name == ScalarAddOp::getOperationName(),
                scalarPublish = name == PublishScalarOp::getOperationName();
-    const bool read = name == ReadOp::getOperationName(),
+    const bool scalarRead = name == ReadScalarOp::getOperationName(),
+               read = scalarRead || name == ReadOp::getOperationName(),
                check = name == CheckOp::getOperationName() || name == CheckGemvOp::getOperationName(),
                gemm = name == GemmOp::getOperationName() || name == GemvOp::getOperationName(), publish = scalarPublish || name == PublishOp::getOperationName(),
                observe = name == ObserveOp::getOperationName(), shapeIf = name == ShapeIfOp::getOperationName();
@@ -541,39 +553,43 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
     if (read || check || arithmetic || publish || observe) {
       allowed.append({"obligations", "evidence"});
       const auto kind = map ? mapObligation(op->getOperand(1), op->getOperand(2)) :
-          arithmetic ? (sum ? "sum" : dot ? "dot" : "scalar") : read ? "read" : check ? (vector ? "check_gemv" : "check_gemm") : publish ? "publish" : "observe";
+          arithmetic ? (sum ? "sum" : dot ? "dot" : "scalar") : scalarRead ? "read_scalar" : read ? "read" :
+          check ? (vector ? "check_gemv" : "check_gemm") : publish ? "publish" : "observe";
       if (!textIs(op, "evidence", "required_not_discharged") || op->getAttr("obligations") != obligations(b, kind))
         return fail(error, "obligations were dropped, changed or asserted discharged");
     }
     if (read || gemm || arithmetic) {
       allowed.push_back("value_id");
+      const bool scalarResult = scalarRead || (arithmetic && !map);
       std::int64_t id;
       if (!i64(op->getAttr("value_id"), id) || id <= 0 || !ids.insert(id).second ||
           op->getNumResults() != (gemm ? 1u : 2u) ||
-          (arithmetic && !map ? !op->getResult(0).getType().isF32() : !tensor(op->getResult(0).getType())))
-        return fail(error, "immutable value identity or tensor type is invalid");
+          (scalarResult ? !op->getResult(0).getType().isF32() : !tensor(op->getResult(0).getType())))
+        return fail(error, "immutable value identity or result type is invalid");
       state.values.insert(op->getResult(0));
     }
     if (read) {
       allowed.append({"read_semantics", "failure"});
       const auto rank = state.resource_ranks.lookup(op->getOperand(1));
-      if (op->getNumOperands() != 2 + rank ||
+      if (scalarRead != (rank == 0) || (scalarRead && !calls.empty()) || op->getNumOperands() != 2 + rank ||
           !llvm::all_of(op->getOperands().drop_front(2), [](mlir::Value v) { return v.getType().isSignlessInteger(64); }) ||
           op->getResult(1).getType() != orderType ||
-          !textIs(op, "read_semantics", "immutable_contents_at_frontier") ||
+          !textIs(op, "read_semantics", scalarRead ? "immutable_f32_bits_at_frontier" : "immutable_contents_at_frontier") ||
           !textIs(op, "failure", "ordered_checked_read_failure_no_write"))
         return fail(error, "read is not an immutable value at the current frontier");
-      auto type = mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
-      if (type.getRank() != rank) return fail(error, "read rank differs from resource");
-      for (unsigned axis = 0; axis != rank; ++axis) {
-        const auto extent = knownExtent(op->getOperand(axis + 2));
-        if (extent != dynamic && extent != type.getDimSize(axis))
-          return fail(error, "read tensor shape contradicts its explicit extent");
-        if (extent == dynamic && !type.isDynamicDim(axis))
-          return fail(error, "read invents an unproved static extent");
+      if (!scalarRead) {
+        auto type = mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
+        if (type.getRank() != rank) return fail(error, "read rank differs from resource");
+        for (unsigned axis = 0; axis != rank; ++axis) {
+          const auto extent = knownExtent(op->getOperand(axis + 2));
+          if (extent != dynamic && extent != type.getDimSize(axis))
+            return fail(error, "read tensor shape contradicts its explicit extent");
+          if (extent == dynamic && !type.isDynamicDim(axis))
+            return fail(error, "read invents an unproved static extent");
+        }
+        if (!extentProduct(semanticType(type).shape, error))
+          return false;
       }
-      if (!extentProduct(semanticType(type).shape, error))
-        return false;
       state.order = op->getResult(1);
     } else if (arithmetic) {
       allowed.push_back("failure");

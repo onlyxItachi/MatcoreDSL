@@ -189,11 +189,18 @@ static bool verifyBody(const std::vector<Operation> &body,
     };
     auto knownValue = [&](Id id) { return values.find(id) != values.end(); };
     switch (op.kind) {
+    case Operation::Kind::ReadScalar:
     case Operation::Kind::Read: {
       if (!resources.count(op.resource) || op.lhs || op.rhs || hasControl ||
           op.numerical_profile != NumericalProfile::StrictF32)
         return fail(error, "read has an invalid resource or unrelated fields");
       auto type = resources.at(op.resource);
+      if (op.kind == Operation::Kind::ReadScalar) {
+        if (hasShape || !op.helper_calls.empty() || type != ValueType::tensor(ElementType::F32, 0))
+          return fail(error, "scalar read requires one rank-zero f32 resource, no extents and no helper calls");
+        if (!newValue(ValueType::scalar(ElementType::F32))) return false;
+        break;
+      }
       if (type.shape.extents.empty() || op.read_extents.size() != type.shape.extents.size())
         return fail(error, "read extent count differs from resource rank");
       for (std::size_t i = 0; i < op.read_extents.size(); ++i)
