@@ -79,5 +79,24 @@ int main() {
       !rejected([](auto &r) { r.body[0].read_extents[0] = {cr::Dimension::Kind::ValueAxis, 0, 7, 0}; }) ||
       !rejected([](auto &r) { r.body[0].resource = 3; r.body[0].read_extents.clear(); }))
     return 6;
+  // Existing r has scalar parameter 7, matrix 1, vector 2, rank-zero output 3.
+  r.body.resize(2);
+  auto map = mul;
+  map.kind = cr::Operation::Kind::ElementwiseBinary;
+  map.elementwise = cr::ElementwiseKind::Mul;
+  map.lhs = 2; map.rhs = 7;
+  auto sum = add;
+  sum.kind = cr::Operation::Kind::Sum; sum.rhs = 0;
+  r.body.insert(r.body.end(), {map,sum,pub});
+  if (!cr::verifyProgram(p,error)) return 8;
+  if (!rejected([](auto &r) { r.body[2].lhs = 7; r.body[2].rhs = 2; }) ||
+      !rejected([](auto &r) { r.body[2].rhs = 1; }) ||
+      !rejected([](auto &r) { r.body[2].elementwise = static_cast<cr::ElementwiseKind>(42); }) ||
+      !rejected([](auto &r) { r.body[0].elementwise = cr::ElementwiseKind::Mul; }) ||
+      !rejected([](auto &r) { r.body[3].elementwise = cr::ElementwiseKind::Mul; }) ||
+      !rejected([](auto &r) { r.body[3].rhs = 7; }) ||
+      !rejected([](auto &r) { r.body[3].lhs = 7; }) ||
+      !rejected([](auto &r) { r.body[3].numerical_profile = cr::NumericalProfile::ReassociateF32; }))
+    return 9;
   return 0;
 }

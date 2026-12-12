@@ -4,6 +4,7 @@
 #include "MatcoreContractionModel.h"
 #include "mlir/Conversion/Passes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Bufferization/Transforms/Bufferize.h"
 #include "mlir/Dialect/Bufferization/Transforms/OneShotAnalysis.h"
 #include "mlir/Dialect/Bufferization/Transforms/OneShotModuleBufferize.h"
@@ -11,6 +12,8 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/Passes.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
@@ -26,11 +29,34 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
+#include <type_traits>
 
 namespace matcore::mdslc::cpu_candidate {
 using P = StrictScalarPrimitiveV1;
+using V = StrictVectorPrimitiveV1;
 using Module = mlir::OwningOpRef<mlir::ModuleOp>;
 namespace cr = closed_region;
+namespace {
+struct VectorRecipe {
+  const char *symbol;
+  const char *stage;
+  P arithmetic;
+  bool scalar_rhs;
+};
+constexpr VectorRecipe vectors[] = {
+  {"__matcore_strict_vector_add_vv_f32_v1","vector-add-vv.ll",P::Add,false},
+  {"__matcore_strict_vector_add_vs_f32_v1","vector-add-vs.ll",P::Add,true},
+  {"__matcore_strict_vector_mul_vv_f32_v1","vector-mul-vv.ll",P::Mul,false},
+  {"__matcore_strict_vector_mul_vs_f32_v1","vector-mul-vs.ll",P::Mul,true},
+  {"__matcore_strict_vector_sum_f32_v1","vector-sum.ll",P::Add,false}
+};
+const VectorRecipe *recipe(V v) {
+  auto i=static_cast<unsigned>(v);
+  return i<std::size(vectors) ? &vectors[i] : nullptr;
+}
+}
+const char *strictVectorSymbolV1(V v) { auto *r=recipe(v); return r ? r->symbol : nullptr; }
+const char *strictVectorStageV1(V v) { auto *r=recipe(v); return r ? r->stage : nullptr; }
 const char *strictScalarSymbolV1(P p) {
   switch (p) {
   case P::Dot: return "__matcore_strict_dot_f32_v1";
@@ -68,6 +94,34 @@ cr::Program primitive(P p) {
   }
   r.body.push_back(result); program.regions.push_back(std::move(r)); return program;
 }
+cr::Program primitive(V v) {
+  cr::Program p;
+  p.source_identity=std::string("matcore-builtin:")+strictVectorSymbolV1(v);
+  auto contract=p.source_identity+":strict-f32-rank-one";
+  p.source_sha256=digest(contract); p.source_files={{1,p.source_identity,p.source_sha256,contract.size()}};
+  p.header_sha256=digest("no-source-header:compiler-owned-primitive");
+  p.compiler_identity="matcore-vector:LLVM-" LLVM_VERSION_STRING;
+  cr::Region r; r.name="strict_vector_primitive"; r.site={0,1,1,1,1};
+  auto vector=cr::ValueType::tensor(cr::ElementType::F32,1);
+  r.resources={{1,"x",0,vector}}; r.shape_parameters={{1,"n",1}};
+  cr::Operation x; x.site={1,1,1,2,1}; x.resource=x.result=1;
+  x.read_extents={{cr::Dimension::Kind::ShapeParameter,0,1}}; r.body.push_back(x);
+  cr::Operation op; op.lhs=1; op.result=3;
+  if (v==V::Sum) op.kind=cr::Operation::Kind::Sum;
+  else {
+    op.kind=cr::Operation::Kind::ElementwiseBinary;
+    op.elementwise=recipe(v)->arithmetic==P::Add ? cr::ElementwiseKind::Add : cr::ElementwiseKind::Mul;
+    op.rhs=2;
+    if (recipe(v)->scalar_rhs) r.scalar_parameters={{2,"s",2}};
+    else {
+      r.resources.push_back({2,"w",2,vector}); x.resource=x.result=2;
+      x.site={2,1,1,3,1}; r.body.push_back(x);
+    }
+  }
+  auto n=r.body.size()+1;
+  op.site={n,1,1,n+1,1};
+  r.body.push_back(op); p.regions.push_back(std::move(r)); return p;
+}
 // Fixed compiler-owned literals, never an input IR, filename or callback.
 // This DOT has two vector inputs and an f32 result: the zero-dimensional
 // accumulator is internal DPS storage, not a user tensor or return descriptor.
@@ -89,12 +143,74 @@ Module canonical(mlir::MLIRContext &ctx, P p) {
       (p==P::Mul ? "mulf" : "addf")+" %a, %b : f32 return %r : f32 } }";
   return mlir::parseSourceString<mlir::ModuleOp>(text,&ctx);
 }
-bool exact(mlir::ModuleOp m,P p,std::string &error) {
+// Wrap the compiler's actual strict scalar function body in a structured
+// iterator. The scalar RHS has an empty indexing map and remains a true f32.
+Module canonical(mlir::MLIRContext &ctx,V v,bool buffers=false) {
+  const auto *r=recipe(v); if (!r) return {};
+  auto scalar=canonical(ctx,r->arithmetic); if (!scalar) return {};
+  auto scalarFn=*scalar->getOps<mlir::func::FuncOp>().begin();
+  mlir::OpBuilder b(&ctx); auto loc=b.getUnknownLoc(); auto f32=b.getF32Type();
+  auto shaped=[&](llvm::ArrayRef<int64_t> shape)->mlir::Type {
+    if (buffers) return mlir::MemRefType::get(shape,f32);
+    return mlir::RankedTensorType::get(shape,f32);
+  };
+  auto vec=shaped({mlir::ShapedType::kDynamic});
+  const bool reduce=v==V::Sum;
+  llvm::SmallVector<mlir::Type> inputs{vec};
+  if (!reduce) { inputs.push_back(r->scalar_rhs ? mlir::Type(f32) : vec); inputs.push_back(vec); }
+  Module m=mlir::ModuleOp::create(loc);
+  auto fn=mlir::func::FuncOp::create(loc,r->symbol,b.getFunctionType(inputs,{reduce?mlir::Type(f32):vec}));
+  m->push_back(fn); auto *entry=fn.addEntryBlock(); b.setInsertionPointToStart(entry);
+  mlir::Value dst;
+  if (reduce) {
+    if (buffers) return {}; // Actual stack lifetime is verified after One-Shot.
+    auto zero=mlir::arith::ConstantOp::create(b,loc,b.getF32FloatAttr(0.0));
+    auto type=mlir::RankedTensorType::get({},f32);
+    auto acc=mlir::bufferization::AllocTensorOp::create(b,loc,type,mlir::ValueRange{});
+    auto fill=mlir::linalg::FillOp::create(b,loc,mlir::ValueRange{zero},mlir::ValueRange{acc.getResult()});
+    dst=fill->getResult(0);
+  } else dst=entry->getArgument(2);
+  auto id=b.getMultiDimIdentityMap(1);
+  auto empty=mlir::AffineMap::get(1,0,{},&ctx);
+  llvm::SmallVector<mlir::AffineMap> maps{id};
+  llvm::SmallVector<mlir::Value> args{entry->getArgument(0)};
+  if (!reduce) { args.push_back(entry->getArgument(1)); maps.push_back(r->scalar_rhs?empty:id); }
+  maps.push_back(reduce?empty:id);
+  llvm::SmallVector<mlir::Type> results; if (!buffers) results.push_back(dst.getType());
+  auto generic=mlir::linalg::GenericOp::create(b,loc,mlir::TypeRange(results),mlir::ValueRange(args),
+      mlir::ValueRange{dst},maps,llvm::ArrayRef<mlir::utils::IteratorType>{
+        reduce?mlir::utils::IteratorType::reduction:mlir::utils::IteratorType::parallel},"","",
+      [&](mlir::OpBuilder &at,mlir::Location l,mlir::ValueRange bb) {
+        mlir::IRMapping mapping;
+        mapping.map(scalarFn.getArgument(0),bb[reduce ? 1 : 0]); // accumulator first
+        mapping.map(scalarFn.getArgument(1),bb[reduce ? 0 : 1]);
+        auto *body=at.clone(scalarFn.front().front(),mapping);
+        mlir::linalg::YieldOp::create(at,l,mlir::ValueRange{body->getResult(0)});
+      });
+  mlir::Value result=buffers ? dst : generic->getResult(0);
+  if (reduce) result=mlir::tensor::ExtractOp::create(b,loc,result,mlir::ValueRange{});
+  mlir::func::ReturnOp::create(b,loc,mlir::ValueRange{result});
+  return m;
+}
+// OperationEquivalence may exploit a commutative trait. The source contract
+// additionally pins operand identity, including accumulator-before-element.
+bool orderedVectorUses(mlir::ModuleOp m,V v) {
+  auto fn=*m.getOps<mlir::func::FuncOp>().begin();
+  auto g=*fn.front().getOps<mlir::linalg::GenericOp>().begin();
+  auto &bb=g.getRegion().front();
+  auto &arith=bb.front();
+  bool sum=v==V::Sum;
+  return arith.getOperand(0)==bb.getArgument(sum?1:0) && arith.getOperand(1)==bb.getArgument(sum?0:1);
+}
+template<class Kind>
+bool exact(mlir::ModuleOp m,Kind p,std::string &error) {
   if (!m || mlir::failed(mlir::verify(m))) return fail(error,"invalid structured primitive");
   auto ref=canonical(*m.getContext(),p);
   if (!ref || !mlir::OperationEquivalence::isEquivalentTo(m,*ref,mlir::OperationEquivalence::IgnoreLocations))
     return fail(error,"transported entry differs from canonical types, operand use or strict arithmetic");
-  if (p==P::Dot) {
+  if constexpr (std::is_same_v<Kind,V>) if (!orderedVectorUses(m,p))
+    return fail(error,"strict vector operands are not in source order");
+  if constexpr (std::is_same_v<Kind,P>) if (p==P::Dot) {
     auto fn=*m.getOps<mlir::func::FuncOp>().begin();
     auto dot=*fn.front().getOps<mlir::linalg::DotOp>().begin();
     auto shape=mlir_bridge::buildCanonicalContractionTopologyV1(*m.getContext(),
@@ -105,7 +221,7 @@ bool exact(mlir::ModuleOp m,P p,std::string &error) {
   }
   return true;
 }
-bool bufferizeDot(mlir::ModuleOp module,std::string &error) {
+bool bufferizeReduction(mlir::ModuleOp module,bool dot,std::string &error) {
   auto &ctx=*module.getContext();
   mlir::OpBuilder b(&ctx);
   auto f32=b.getF32Type();
@@ -124,44 +240,76 @@ bool bufferizeDot(mlir::ModuleOp module,std::string &error) {
   mlir::bufferization::BufferizationState state; mlir::bufferization::BufferizationStatistics stats;
   if (mlir::failed(mlir::bufferization::runOneShotModuleBufferize(module,opts,state,&stats)) ||
       allocations!=1 || stats.numBufferDealloc || stats.numTensorOutOfPlace || mlir::failed(mlir::verify(module)))
-    return fail(error,"DOT requires only one fixed local f32 scratch and no copies");
+    return fail(error,"reduction requires only one fixed local f32 scratch and no copies");
   auto fn=*module.getOps<mlir::func::FuncOp>().begin();
-  if (fn.getFunctionType()!=b.getFunctionType({vec,vec},{f32}) || !llvm::hasSingleElement(fn.getBody()))
+  llvm::SmallVector<mlir::Type> args{vec}; if (dot) args.push_back(vec);
+  if (fn.getFunctionType()!=b.getFunctionType(args,{f32}) || !llvm::hasSingleElement(fn.getBody()))
     return fail(error,"One-Shot changed scalar return or vector descriptor ABI");
   auto &block=fn.front();
   auto stacks=block.getOps<mlir::memref::AllocaOp>(); auto constants=block.getOps<mlir::arith::ConstantOp>();
   auto fills=block.getOps<mlir::linalg::FillOp>(); auto dots=block.getOps<mlir::linalg::DotOp>();
+  auto sums=block.getOps<mlir::linalg::GenericOp>();
   auto loads=block.getOps<mlir::memref::LoadOp>();
   if (block.getOperations().size()!=6 || !llvm::hasSingleElement(stacks) || !llvm::hasSingleElement(constants) ||
-      !llvm::hasSingleElement(fills) || !llvm::hasSingleElement(dots) || !llvm::hasSingleElement(loads))
-    return fail(error,"unexpected allocation, copy or operation in bufferized DOT");
-  auto stack=*stacks.begin(); auto z=*constants.begin(); auto fill=*fills.begin(); auto dot=*dots.begin();
+      !llvm::hasSingleElement(fills) || !(dot ? llvm::hasSingleElement(dots) : llvm::hasSingleElement(sums)) ||
+      !llvm::hasSingleElement(loads)) return fail(error,"unexpected allocation, copy or operation in bufferized reduction");
+  auto stack=*stacks.begin(); auto z=*constants.begin(); auto fill=*fills.begin();
+  mlir::Operation *reduce=dot ? (*dots.begin()).getOperation() : (*sums.begin()).getOperation();
+  if (!dot) {
+    auto expected=canonical(ctx,V::Sum);
+    auto expectedFn=*expected->getOps<mlir::func::FuncOp>().begin();
+    auto ref=*expectedFn.front().getOps<mlir::linalg::GenericOp>().begin();
+    auto sum=*sums.begin();
+    auto &body=sum.getRegion().front();
+    auto add=mlir::dyn_cast<mlir::arith::AddFOp>(body.front());
+    if (sum.getIndexingMapsArray()!=ref.getIndexingMapsArray() ||
+        sum.getIteratorTypesArray()!=ref.getIteratorTypesArray() || body.getOperations().size()!=2 ||
+        !add || add.getFastmath()!=mlir::arith::FastMathFlags::none ||
+        add.getLhs()!=body.getArgument(1) || add.getRhs()!=body.getArgument(0) ||
+        body.getTerminator()->getOperand(0)!=add.getResult()) return fail(error,"bufferized ordered sum changed");
+  }
   auto load=*loads.begin(); auto ret=mlir::dyn_cast<mlir::func::ReturnOp>(block.getTerminator());
   auto zero=mlir::dyn_cast<mlir::FloatAttr>(z.getValue());
   return (stack.getType()==scratch && zero && zero.getValue().isZero() && !zero.getValue().isNegative() &&
       fill->getOperand(0)==z.getResult() && fill->getOperand(1)==stack.getResult() &&
-      dot->getOperand(0)==block.getArgument(0) && dot->getOperand(1)==block.getArgument(1) &&
-      dot->getOperand(2)==stack.getResult() && fill->isBeforeInBlock(dot) && dot->isBeforeInBlock(load) &&
+      reduce->getOperand(0)==block.getArgument(0) && (!dot || reduce->getOperand(1)==block.getArgument(1)) &&
+      reduce->getOperand(dot?2:1)==stack.getResult() && fill->isBeforeInBlock(reduce) && reduce->isBeforeInBlock(load) &&
       load.getMemRef()==stack.getResult() && ret && ret.getOperand(0)==load.getResult()) ||
-      fail(error,"DOT scratch initialization, accumulation, final load or SSA return changed");
+      fail(error,"reduction scratch initialization, accumulation, final load or SSA return changed");
 }
-bool checkedLLVM(llvm::Module &m,P p,bool asan,std::string &error) {
-  const auto *name=strictScalarSymbolV1(p); const bool dot=p==P::Dot;
+struct ABI {
+  const char *symbol;
+  const char *arguments; // v = dense rank-one descriptor; s = plain f32
+  bool wrapped, scalar_result, reduction, multiply, add;
+};
+ABI abi(P p) { return {strictScalarSymbolV1(p),p==P::Dot?"vv":"ss",p==P::Dot,true,p==P::Dot,p!=P::Add,p!=P::Mul}; }
+ABI abi(V v) {
+  auto *r=recipe(v);
+  return {strictVectorSymbolV1(v),v==V::Sum?"v":r && r->scalar_rhs?"vsv":"vvv",
+          true,v==V::Sum,v==V::Sum,r && r->arithmetic==P::Mul,r && r->arithmetic==P::Add};
+}
+bool checkedLLVM(llvm::Module &m,ABI a,bool asan,std::string &error) {
+  const auto *name=a.symbol;
   auto *fn=m.getFunction(name), *wrap=m.getFunction(std::string("_mlir_ciface_")+name);
-  if (!fn || fn->isDeclaration() || fn->isVarArg() || !fn->getReturnType()->isFloatTy() ||
-      fn->arg_size()!=(dot?10u:2u) || m.size()!=(dot?2u:1u) || !m.global_empty() ||
+  std::string expanded, wrapper;
+  for (char t : llvm::StringRef(a.arguments)) {
+    expanded += t=='v' ? "ppiii" : "s"; wrapper += t=='v' ? "p" : "s";
+  }
+  auto legalReturn=[&](llvm::Function *f){return a.scalar_result?f->getReturnType()->isFloatTy():f->getReturnType()->isVoidTy();};
+  if (!fn || fn->isDeclaration() || fn->isVarArg() || !legalReturn(fn) ||
+      fn->arg_size()!=expanded.size() || m.size()!=(a.wrapped?2u:1u) || !m.global_empty() ||
       !m.alias_empty() || !m.ifunc_empty() || m.getTargetTriple().str()!=kCpuTargetV1 ||
-      (dot && (!wrap || wrap->isDeclaration() || wrap->isVarArg() || wrap->arg_size()!=2 ||
-               !wrap->getReturnType()->isFloatTy()))) return fail(error,"private scalar LLVM ABI mismatch");
+      (a.wrapped && (!wrap || wrap->isDeclaration() || wrap->isVarArg() || wrap->arg_size()!=wrapper.size() ||
+               !legalReturn(wrap)))) return fail(error,"private arithmetic LLVM ABI mismatch");
   unsigned products=0,sums=0,calls=0,floatScratch=0,indexScratch=0;
   for (auto &f : m) {
     if (asan) f.addFnAttr(llvm::Attribute::SanitizeAddress);
     for (auto &arg : f.args()) {
       auto *type=arg.getType();
-      const bool pointer=dot && (&f==wrap || arg.getArgNo()%5<2);
+      const char field=(&f==wrap ? wrapper : expanded)[arg.getArgNo()];
       if (f.getAttributes().getParamAttrs(arg.getArgNo()).hasAttributes() ||
-          (pointer ? !type->isPointerTy() || type->getPointerAddressSpace()!=0 :
-           dot ? !type->isIntegerTy(64) : !type->isFloatTy())) return fail(error,"private scalar argument mismatch");
+          (field=='p' ? !type->isPointerTy() || type->getPointerAddressSpace()!=0 :
+           field=='i' ? !type->isIntegerTy(64) : !type->isFloatTy())) return fail(error,"private arithmetic argument mismatch");
     }
     for (auto &block : f) for (auto &i : block) {
       if (auto *alloc=llvm::dyn_cast<llvm::AllocaInst>(&i)) {
@@ -169,7 +317,7 @@ bool checkedLLVM(llvm::Module &m,P p,bool asan,std::string &error) {
         // index array. Neither user extents nor strides size either alloca.
         auto *n=llvm::dyn_cast<llvm::ConstantInt>(alloc->getArraySize());
         auto *t=alloc->getAllocatedType();
-        if (!dot || &f!=fn || !n || !n->isOne()) return fail(error,"unbounded scalar-stack allocation");
+        if (!a.wrapped || &f!=fn || !n || !n->isOne()) return fail(error,"unbounded scalar-stack allocation");
         if (t->isFloatTy()) ++floatScratch;
         else if (auto *array=llvm::dyn_cast<llvm::ArrayType>(t); array && array->getNumElements()==1 &&
                  array->getElementType()->isIntegerTy(64)) ++indexScratch;
@@ -187,26 +335,48 @@ bool checkedLLVM(llvm::Module &m,P p,bool asan,std::string &error) {
       }
     }
   }
-  return (floatScratch==unsigned(dot) && indexScratch<=unsigned(dot) &&
-          products==unsigned(p!=P::Add) && sums==unsigned(p!=P::Mul) && calls==unsigned(dot) &&
+  return (floatScratch==unsigned(a.reduction) && indexScratch<=unsigned(a.wrapped) &&
+          products==unsigned(a.multiply) && sums==unsigned(a.add) && calls==unsigned(a.wrapped) &&
           !llvm::verifyModule(m)) || fail(error,"strict outlined LLVM footprint changed");
 }
-GemmArtifactV1 lowerOwned(mlir::MLIRContext &ctx,Module actual,P p,bool asan) {
+bool bufferizeMap(mlir::ModuleOp m,V v,std::string &error) {
+  mlir::bufferization::OneShotBufferizationOptions opts;
+  opts.allowUnknownOps=false; opts.bufferizeFunctionBoundaries=true; opts.copyBeforeWrite=false;
+  opts.setFunctionBoundaryTypeConversion(mlir::bufferization::LayoutMapOption::IdentityLayoutMap);
+  mlir::bufferization::BufferizationState state; mlir::bufferization::BufferizationStatistics stats;
+  if (mlir::failed(mlir::bufferization::runOneShotModuleBufferize(m,opts,state,&stats)) ||
+      stats.numBufferAlloc || stats.numBufferDealloc || stats.numTensorOutOfPlace || mlir::failed(mlir::verify(m)))
+    return fail(error,"One-Shot did not preserve caller-owned map destination");
+  auto ref=canonical(*m.getContext(),v,true);
+  return (ref && mlir::OperationEquivalence::isEquivalentTo(m,*ref,mlir::OperationEquivalence::IgnoreLocations) &&
+      orderedVectorUses(m,v)) ||
+      fail(error,"bufferized map destination, operand or arithmetic changed");
+}
+template<class Kind>
+GemmArtifactV1 lowerOwned(mlir::MLIRContext &ctx,Module actual,Kind p,bool asan) {
   GemmArtifactV1 a;
+  const auto contract=abi(p);
   if (llvm::StringRef(LLVM_VERSION_STRING)!="21.1.8" || !actual || actual->getContext()!=&ctx ||
-      !strictScalarSymbolV1(p)) { fail(a.error,"requires coherent LLVM 21.1.8 and a compiler-owned primitive"); return a; }
+      !contract.symbol) { fail(a.error,"requires coherent LLVM 21.1.8 and a compiler-owned primitive"); return a; }
   if (!exact(*actual,p,a.error)) return a;
   auto semantic=cr::buildModule(primitive(p),ctx);
   if (!semantic) { a.error=semantic.error; return a; }
   a.semantic_ir=cr::printModule(*semantic.module); a.structured_ir=cr::printModule(*actual);
-  if (p==P::Dot && !bufferizeDot(*actual,a.error)) return a;
+  if (contract.reduction && !bufferizeReduction(*actual,std::is_same_v<Kind,P>,a.error)) return a;
+  if constexpr (std::is_same_v<Kind,V>)
+    if (!contract.scalar_result && !bufferizeMap(*actual,p,a.error)) return a;
   a.scheduled_ir=a.bufferized_ir=cr::printModule(*actual);
   auto fn=*actual->getOps<mlir::func::FuncOp>().begin();
   mlir::OpBuilder b(&ctx);
-  if (p==P::Dot) fn->setAttr("llvm.emit_c_interface",b.getUnitAttr());
+  if (!contract.scalar_result) {
+    // Proven to return the caller's last argument, by exact One-Shot replay.
+    fn.front().getTerminator()->setOperands({});
+    fn.setType(b.getFunctionType(fn.getArgumentTypes(),{}));
+  }
+  if (contract.wrapped) fn->setAttr("llvm.emit_c_interface",b.getUnitAttr());
   (*actual)->setAttr("llvm.target_triple",b.getStringAttr(kCpuTargetV1));
   mlir::PassManager pm(&ctx);
-  if (p==P::Dot) {
+  if (contract.wrapped) {
     pm.addNestedPass<mlir::func::FuncOp>(mlir::createConvertLinalgToLoopsPass());
     pm.addPass(mlir::createLowerAffinePass()); pm.addPass(mlir::createSCFToControlFlowPass());
   }
@@ -217,14 +387,15 @@ GemmArtifactV1 lowerOwned(mlir::MLIRContext &ctx,Module actual,P p,bool asan) {
   mlir::registerBuiltinDialectTranslation(ctx); mlir::registerLLVMDialectTranslation(ctx);
   llvm::LLVMContext llvmContext; auto result=mlir::translateModuleToLLVMIR(*actual,llvmContext);
   if (!result) { fail(a.error,"LLVM translation failed"); return a; }
-  if (!checkedLLVM(*result,p,asan,a.error)) return a;
+  if (!checkedLLVM(*result,contract,asan,a.error)) return a;
   llvm::raw_string_ostream stream(a.llvm_ir); result->print(stream,nullptr); stream.flush();
-  a.manifest="schema=matcore-builtin-strict-scalar-v1\nsource_authority=none_builtin_primitive_only\n"
+  a.manifest=std::string(std::is_same_v<Kind,P> ? "schema=matcore-builtin-strict-scalar-v1" :
+      "schema=matcore-builtin-strict-vector-v1")+"\nsource_authority=none_builtin_primitive_only\n"
       "toolchain=21.1.8\nprofile=strict_f32\ntarget="+std::string(kCpuTargetV1)+"\nleaf_symbol="+
-      strictScalarSymbolV1(p)+"\nresult=f32\nbufferization="+
-      (p==P::Dot ? "one_shot_fixed_scalar_stack" : "identity_scalar_ssa")+
+      contract.symbol+"\nresult="+(contract.scalar_result?"f32":"caller_owned_vector")+"\nbufferization="+
+      (contract.reduction ? "one_shot_fixed_scalar_stack" : contract.wrapped ? "one_shot_in_place_dps" : "identity_scalar_ssa")+
       "\nheap_allocations=0\nprivate_f32_stack_scratch="+
-      (p==P::Dot ? "1" : "0")+"\naddress_sanitizer="+(asan ? "function_attributes":"off")+
+      (contract.reduction ? "1" : "0")+"\naddress_sanitizer="+(asan ? "function_attributes":"off")+
       "\nsemantic_sha256="+digest(a.semantic_ir)+"\nstructured_sha256="+digest(a.structured_ir)+
       "\nbufferized_sha256="+digest(a.bufferized_ir)+"\nscheduled_sha256="+digest(a.scheduled_ir)+
       "\nllvm_sha256="+digest(a.llvm_ir)+"\n";
@@ -240,5 +411,15 @@ GemmArtifactV1 RegionStrictScalarOutlineV1::lower(mlir::MLIRContext &ctx,Module 
 }
 GemmArtifactV1 issueStrictScalarArtifactV1(mlir::MLIRContext &ctx,P p,bool asan) {
   return lowerOwned(ctx,canonical(ctx,p),p,asan);
+}
+Module RegionStrictVectorOutlineV1::seed(mlir::MLIRContext &ctx,V v) { return canonical(ctx,v); }
+bool verifyStrictVectorStructuredV1(mlir::ModuleOp m,V v,std::string &error) {
+  error.clear(); return exact(m,v,error);
+}
+GemmArtifactV1 RegionStrictVectorOutlineV1::lower(mlir::MLIRContext &ctx,Module actual,V v,bool asan) {
+  return lowerOwned(ctx,std::move(actual),v,asan);
+}
+GemmArtifactV1 issueStrictVectorArtifactV1(mlir::MLIRContext &ctx,V v,bool asan) {
+  return lowerOwned(ctx,canonical(ctx,v),v,asan);
 }
 } // namespace matcore::mdslc::cpu_candidate

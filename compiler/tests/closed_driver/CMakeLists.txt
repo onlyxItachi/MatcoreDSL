@@ -63,6 +63,9 @@ if(TARGET mdslc-region)
     add_test(NAME frontend.mlir_native_scalar_proposal
       COMMAND matcore_scalar_proposal_test "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/scalar_only.mdsl")
     set_tests_properties(frontend.mlir_native_scalar_proposal PROPERTIES TIMEOUT 180)
+    add_test(NAME frontend.mlir_native_vector_proposal
+      COMMAND matcore_scalar_proposal_test "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/vector_alias.mdsl" --vector)
+    set_tests_properties(frontend.mlir_native_vector_proposal PROPERTIES TIMEOUT 180)
     add_executable(matcore_mlir_native_fused_proposal_test ../mlir_native/fused_proposal_test.cpp)
     target_link_libraries(matcore_mlir_native_fused_proposal_test PRIVATE
       matcore_region_driver_support matcore_experimental_region_compiler)
@@ -138,6 +141,16 @@ if(TARGET mdslc-region)
         --stock-llvm "${CMAKE_BINARY_DIR}/lib/regions/strict-avx2-normal.ll"
         --stock-object "${CMAKE_BINARY_DIR}/lib/regions/strict-avx2-normal.o")
     set_tests_properties(driver.mlir_native_avx2 PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+    add_test(NAME driver.typed_math_vector
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/vector.py"
+        --driver "$<TARGET_FILE:mdslc-region>")
+    set_tests_properties(driver.typed_math_vector PROPERTIES TIMEOUT 600
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+    add_test(NAME driver.typed_math_vector_installed_relocated
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/vector.py"
+        --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
+    set_tests_properties(driver.typed_math_vector_installed_relocated PROPERTIES RUN_SERIAL TRUE TIMEOUT 240
       ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
     add_test(NAME driver.typed_math_scalar
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/scalar.py"
