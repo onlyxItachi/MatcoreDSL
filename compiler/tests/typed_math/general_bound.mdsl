@@ -1,0 +1,114 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Tensor = m::tensor_view<float,8>;
+using Matrix = m::tensor_view<float,2>;
+using m::Shape;
+
+// Both differences share a kernel signature, not operand order or a result.
+// The second site needs the original X; the contraction needs the first
+// difference even after a different value has replaced it in external X.
+MATCORE_REGION m::Result pipeline(Tensor X, Tensor Y, Matrix W, Tensor P,
+                                  Shape a, Shape b, Shape c, Shape d, Shape e,
+                                  Shape f, Shape g, Shape k, Shape q, Shape n) noexcept {
+  auto x = m::read(X,a,b,c,d,e,f,g,k);
+  auto y = m::read(Y,a,b,c,d,e,f,g,k);
+  auto w = m::read(W,q,n);
+  auto forward = m::sub(x,y,m::Numerics::strict_f32);
+  m::publish(forward,X);
+  m::observe(X);
+  auto reverse = m::sub(y,x,m::Numerics::strict_f32);
+  m::publish(reverse,X);
+  m::observe(X);
+  auto projection = m::contract<7,0>(forward,w,m::Numerics::strict_f32);
+  m::publish(projection,P);
+  m::observe(P);
+  return m::complete();
+}
+
+#include <bit>
+#include <cstdio>
+#include <vector>
+
+using Floats = std::vector<float>;
+static bool same(float x, float y) {
+  return std::bit_cast<unsigned>(x) == std::bit_cast<unsigned>(y);
+}
+
+static bool exercise(Shape a, Shape b, Shape c, Shape d, Shape e, Shape f, Shape g,
+                     Shape k, Shape q, Shape n) {
+  // Treat each seven-axis prefix as an independent row. The oracle only
+  // needs two flat matrices, not the compiler's axis maps or dispatch table.
+  const Shape rows = a*b*c*d*e*f*g;
+  Floats x(rows*k), y(rows*k), w(q*n), forward(rows*k), reverse(rows*k);
+  Floats projected(rows*n), output(rows*n+2,-773.F);
+  for (Shape i=0; i<x.size(); ++i) {
+    x[i] = float(int(i%97)-43)/11.F;
+    y[i] = float(int(i%73)-19)/7.F;
+  }
+  for (Shape i=0; i<w.size(); ++i) w[i] = float(int(i%29)-9)/13.F;
+  if (rows && k==q && k>=3 && n) {
+    // The first dot distinguishes an increasing f32 fold from regrouping.
+    for (Shape i=0; i<k; ++i) {
+      x[i] = i==0 ? 0x1p24F : i==1 ? 1.F : i==2 ? -0x1p24F : -0.F;
+      y[i] = 0.F;
+      w[i*n] = 1.F;
+    }
+  }
+  for (Shape i=0; i<x.size(); ++i) {
+    forward[i] = x[i]-y[i];
+    reverse[i] = y[i]-x[i];
+  }
+  if (q==k) {
+    for (Shape row=0; row<rows; ++row)
+      for (Shape j=0; j<n; ++j) {
+        volatile float acc = 0.F;
+        for (Shape i=0; i<k; ++i) {
+          volatile float product = forward[row*k+i]*w[i*n+j];
+          acc = acc+product;
+        }
+        projected[row*n+j] = acc;
+      }
+  }
+
+  constexpr auto rw = m::Access::read_write, ro = m::Access::read_only;
+  auto result = pipeline({x.data(),{a,b,c,d,e,f,g,k},x.size(),rw},
+                         {y.data(),{a,b,c,d,e,f,g,k},y.size(),ro},
+                         {w.data(),{q,n},w.size(),ro},
+                         {output.data()+1,{a,b,c,d,e,f,g,n},rows*n,rw},
+                         a,b,c,d,e,f,g,k,q,n);
+  const bool success = q==k;
+  if (success ? (!result.ok() || result.failed_frontier()) :
+                (result.ok() || result.error()!=m::Error::shape_mismatch ||
+                 result.failed_frontier()!=10)) return false;
+  if (result.completed_frontier()!=(success ? 13 : 9) ||
+      result.completed_effect_frontier()!=(success ? 12 : 9) ||
+      result.publication_count()!=(success ? 3 : 2) ||
+      result.observation_count()!=result.publication_count()) return false;
+  for (Shape i=0; i<x.size(); ++i)
+    if (!same(x[i],reverse[i])) return false;
+  if (output.front()!=-773.F || output.back()!=-773.F) return false;
+  for (Shape i=0; i<rows*n; ++i)
+    if (!same(output[i+1],success ? projected[i] : -773.F)) return false;
+
+  auto observed = [&](Shape index, Shape width, const Floats &expected) {
+    const auto o = result.observation(index);
+    if (!o.valid() || o.rank()!=8 || (!expected.empty() && !o.data())) return false;
+    const Shape dims[]{a,b,c,d,e,f,g,width};
+    for (Shape axis=0; axis<8; ++axis)
+      if (o.extent(axis)!=dims[axis]) return false;
+    for (Shape i=0; i<expected.size(); ++i)
+      if (!same(o.data()[i],expected[i])) return false;
+    return true;
+  };
+  return observed(0,k,forward) && observed(1,k,reverse) &&
+         (!success || observed(2,n,projected));
+}
+
+int main() {
+  if (!exercise(2,3,4,1,5,6,7,8,8,9)) return 1;
+  if (!exercise(3,1,2,4,2,3,2,5,5,2)) return 2;
+  if (!exercise(1,2,1,3,2,1,1,0,0,4)) return 3;
+  if (!exercise(2,1,3,1,1,2,1,4,5,3)) return 4;
+  if (!exercise(2,3,1,0,2,1,4,3,2,5)) return 5;
+  std::puts("bound oracle passed");
+}

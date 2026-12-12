@@ -22,9 +22,26 @@ admission, semantic verification and inspection, not execution qualification.
   produce a nonempty or overflowing output. The witness keeps its immutable
   inspection marker, order tokens, checked failures and exact pairing.
 
-The integration owner ran the initial Release trio
+The integration owner's initial and final Release runs of
 (`ir.closed_region_program`, `mlir.closed_region_semantics`,
-`frontend.experimental_region_admission`): three passed. This first run
-predates the final witness mutation cases; final revalidation belongs to
-integration. This agent made no separate build, execution, performance,
-hosted CI or platform-support claim.
+`frontend.experimental_region_admission`) each passed all three tests. The
+second run included the final witness mutations.
+
+## Native review and independent boundary fixture
+
+Review of the integration worktree found a missing matrix-only `extent`
+shim and a count-only check on the association of tensor kernels to ordered
+source sites. The integration owner moved the shim and compared each literal
+frontier during extraction. A separate indexing model agreed with the
+free-axis formulas for 476 contractions, 35 one-axis reductions and 112
+broadcasts. This is not execution of those signatures.
+
+[`general_bound.mdsl`](../../../compiler/tests/typed_math/general_bound.mdsl)
+uses the same rank-eight subtraction signature at sites 4 and 7 with reversed
+operands. Both overwrite X; the contraction at site 10 uses the first
+immutable result. A flat independent row-by-matrix oracle checks the two
+snapshots, output, order-sensitive dot, zero reduction and failure prefixes
+including a mismatch with zero output volume. The fixture is a standalone
+translation unit for `--region pipeline --pipeline mlir-native --candidate
+generated-strict`. Compilation and execution remain with integration. This
+agent ran no build and makes no performance, hosted CI or target claim.
