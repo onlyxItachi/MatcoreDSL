@@ -47,6 +47,7 @@ if(MDSLC_CLOSED_CPU_X86)
   target_include_directories(matcore_general_adapter_tests PRIVATE ../../lib/runtime ../../include)
   target_compile_options(matcore_general_adapter_tests PRIVATE -frounding-math -ftrapping-math -ffp-contract=off)
   target_link_libraries(matcore_general_adapter_tests PRIVATE m)
+  target_link_options(matcore_general_adapter_tests PRIVATE "LINKER:--wrap=fegetenv")
   mdslc_target_enable_warnings(matcore_general_adapter_tests WERROR)
   add_test(NAME runtime.closed_host.general_strong_slot_test_doubles_v1 COMMAND matcore_general_adapter_tests)
   mdslc_closed_host_test(matcore_matrix_unavailable_tests matrix_adapter_test.cpp
