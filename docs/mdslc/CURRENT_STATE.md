@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#151](https://github.com/onlyxItachi/MatcoreDSL/pull/151),
-normal merge `5630048a642b00575f8a31df3790f0603eeb5500`.
+Latest canonical engineering checkpoint: [#152](https://github.com/onlyxItachi/MatcoreDSL/pull/152),
+normal merge `d579203d85c225d5d306d7b61b05449671358082`.
 
 ## Architecture
 
@@ -14,14 +14,15 @@ normal merge `5630048a642b00575f8a31df3790f0603eeb5500`.
   dataflow, structured math, bufferization as needed, LLVM and an owning DSO.
 - Runtime owns checked storage, FP scopes, guarded issuance and completion.
 - Baseline admits one or more strict GEMMs with source-derived dependencies.
-- The shared neutral verifier checks rank-one values and oriented GEMV.
+- Typed dense rank-one GEMV (normal/transpose), DOT and f32 SSA share this path.
 - Existing two-GEMM schedules, forwarding, AVX2, bounded pair fusion and shims
   retain their specific gates. Other CPU, provider and GPU routes are separate.
 
 ## Material change
 
-Rank-one dense f32 reads, GEMV, publication and owning observations now run
-through the source-bound pipeline. Normal and transpose are explicit.
+By-value scalar parameters, strict add/multiply and ordered DOT now compose
+with GEMV. Scalar SSA is not rank-zero storage; only explicit publication and
+observation cross that boundary.
 
 ## Unsupported or unproven
 
@@ -32,5 +33,5 @@ ABI, speed or BLAS-parity claim. [Prior timings and limitations](../performance/
 
 ## Exactly one next boundary
 
-Admit scalar SSA and DOT: vectors need to contract to a number without
-confusing a by-value parameter with mutable output storage. See [mathematical expansion](MATHEMATICAL_EXPANSION_DIRECTION_V1.md).
+Add vector elementwise maps and ordered sum: GEMV outputs can then feed
+nonlinear expressions before contraction to a scalar. See [mathematical expansion](MATHEMATICAL_EXPANSION_DIRECTION_V1.md).
