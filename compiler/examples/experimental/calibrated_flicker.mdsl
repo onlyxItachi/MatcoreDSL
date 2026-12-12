@@ -49,7 +49,7 @@ MATCORE_REGION mc::Result pipeline(Burst Samples, Table Filters, Table Calibrati
   return mc::complete();
 }
 
-#include <algorithm>
+#include <limits>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -104,7 +104,9 @@ static Estimate reference(Geometry g, const Data &raw, const Data &bank, const D
         power.push_back(variance);
         const float bound = rounded(clip*base);
         if (variance > bound) ++clipped;
-        measured = rounded(measured+std::min(variance,bound));
+        // Ordered less-than chooses the ceiling on an unordered comparison.
+        // std::min(variance,bound) would instead keep a NaN variance.
+        measured = rounded(measured+(variance < bound ? variance : bound));
         nominal = rounded(nominal+base);
       }
   const float drift = rounded(rounded(measured-nominal)/rounded(nominal+ridge));
@@ -113,13 +115,14 @@ static Estimate reference(Geometry g, const Data &raw, const Data &bank, const D
   for (Shape i = 0; i < power.size(); ++i) {
     const float corrected = rounded(quiet[i]+rounded(relative*quiet[i]));
     const float excess = rounded(power[i]-corrected);
-    if (excess > 0) ++detected;
-    power[i] = std::sqrt(std::max(0.F,excess));
+    const bool active = power[i] > corrected;
+    if (active) ++detected;
+    power[i] = std::sqrt(active ? excess : 0.F);
   }
   return {drift,power,clipped,detected};
 }
 
-static bool run(Geometry g, bool overwrite_calibration) {
+static bool run(Geometry g, bool overwrite_calibration, bool overflow = false) {
   const auto [frames, height, bands, width, filters] = g;
   const Shape pixels = height*width;
   Data raw, bank, quiet;
@@ -143,7 +146,14 @@ static bool run(Geometry g, bool overwrite_calibration) {
       quiet.push_back(float(3+(p+3*k)%7)/5.F);
   }
 
+  if (overflow) {
+    // Finite inputs give +inf, then inf-inf gives unordered variance.
+    raw[0] = std::numeric_limits<float>::max();
+    bank[0] = 2.F;
+    quiet[0] = 1.F;
+  }
   const auto expected = reference(g,raw,bank,quiet);
+  if (overflow && (expected.drift != 2.F || expected.amplitude[0] != 0.F)) return false;
   if (frames == 1) {
     if (expected.clipped || expected.detected) return false;
   } else if (!expected.clipped || expected.clipped == quiet.size() ||
@@ -175,5 +185,6 @@ int main() {
   if (!run({3,2,2,5,4},false)) return 1;
   if (!run({7,3,5,4,2},true)) return 2;
   if (!run({1,2,3,3,2},false)) return 3;
+  if (!run({1,1,1,1,1},false,true)) return 4;
   std::puts("PASS");
 }
