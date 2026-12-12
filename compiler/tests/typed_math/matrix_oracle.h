@@ -27,7 +27,7 @@ template<class C> static void matrixChain(C call,unsigned gemmLine,unsigned publ
   test({},{},2,0,0,3,1.5F);       // nonempty zero-K GEMM, then six biased squares
   test({},{},0,0,0,0x7fffffffffffffffULL,1.5F); // valid huge empty logical result
   test({-1,1.0F+0x1p-23F},{1,1.0F-0x1p-23F},1,2,2,1,0.0F); // FMA would survive the square
-  test({std::numeric_limits<float>::infinity()},{0},1,1,1,2.0F);
+  test({std::numeric_limits<float>::infinity()},{0},1,1,1,1,2.0F);
   test({1,2},{1},1,2,1,1,2,1);
   test({1},{1},1,1,1,1,2,2);
 }
