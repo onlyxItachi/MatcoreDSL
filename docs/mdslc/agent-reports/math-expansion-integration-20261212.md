@@ -44,3 +44,15 @@ sanitizer groups 29/35/41, broad 247/250/253 on both events in order. No
 blanket ISA claim: #153 recorded 40 AVX-512 skips on push/PR scalar or
 row/MLIR-off jobs combined plus one additional occurrence; #154 19 on PR;
 #155 19 on PR Debug plus three isolated packed AVX-512 skips.
+
+## Complete dense rank-one to rank-three arithmetic
+
+| PR, head | Tested synthetic → landed merge | Common tree | Native runs (PR / push) |
+|---|---|---|---|
+| #156 `d4be1ad7e840075ffaaabbf8f8eb77b57860010d` | `82d820368de845f5decd725a36b0d0860ecc1eaa` → `1a52c35141bd1ce96011d262b6a3d143e30f43ae` | `1fb3fd9a9d0764df911a4fd7070e9bf060086d8d` | 49000602145 / 49000571212 |
+
+26/26 checks, all checkout hashes verified. Both events: 411 scalar Release,
+410 OpenBLAS Release, ASan+UBSan groups 256 broad and 47 direct each.
+Push Debug skipped 19 AVX-512 tests, one additional packed AVX-512 skip
+on a separate push job. Retargeting changed the base commit, not either
+tree. No manual result promotion. Experimental Linux execution only.
