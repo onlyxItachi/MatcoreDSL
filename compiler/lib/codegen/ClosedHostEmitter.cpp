@@ -80,6 +80,7 @@ public:
       case cr::Operation::Kind::Dot:
       case cr::Operation::Kind::ScalarMul:
       case cr::Operation::Kind::ScalarAdd:
+      case cr::Operation::Kind::ReadScalar:
       case cr::Operation::Kind::PublishScalar:
         return false; // only the separately qualified typed native route owns this math
       case cr::Operation::Kind::Gemm:

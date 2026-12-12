@@ -52,6 +52,7 @@ bool legacyOptimizationBody(const std::vector<cr::Operation> &body) {
     case cr::Operation::Kind::Dot:
     case cr::Operation::Kind::ScalarMul:
     case cr::Operation::Kind::ScalarAdd:
+    case cr::Operation::Kind::ReadScalar:
     case cr::Operation::Kind::PublishScalar:
     default: return false;
     }
@@ -132,6 +133,7 @@ public:
       case cr::Operation::Kind::Dot:
       case cr::Operation::Kind::ScalarMul:
       case cr::Operation::Kind::ScalarAdd: // never selected: envelope checked before derivation
+      case cr::Operation::Kind::ReadScalar:
       case cr::Operation::Kind::Observe:
         break;
       }
@@ -179,6 +181,7 @@ void countUses(const std::vector<cr::Operation> &body, UseCounts &uses) {
     case cr::Operation::Kind::Sum:
       ++uses[operation.lhs];
       break;
+    case cr::Operation::Kind::ReadScalar:
     case cr::Operation::Kind::Observe:
       break;
     case cr::Operation::Kind::ShapeIf:
