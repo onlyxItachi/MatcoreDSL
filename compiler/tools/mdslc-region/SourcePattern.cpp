@@ -247,27 +247,28 @@ void verifyKit(const Artifact &kit, SourcePatternRealizationV1 realization) {
     reject("source mathematics kit lacks the exact strong imports of its private adapter");
 }
 
-constexpr bool peeledSanitizerStoreReport(bool sanitized,
+constexpr bool allowsSizedStoreReport(bool sanitized,
     SourcePatternRealizationV1 realization, std::string_view symbol) {
-  // Pinned Clang's unaligned output-lane SLP uses the fatal sized reporter.
-  // This is not a wildcard sanitizer namespace or an old-recipe policy change.
-  return sanitized && realization == SourcePatternRealizationV1::OutputTiledPeelNMKN &&
-         symbol == "__asan_report_store_n";
+  // Clang 21 instruments unaligned packed stores in the peeled output and
+  // independent map lanes with this exact fatal report. Not a namespace rule.
+  using R = SourcePatternRealizationV1;
+  return sanitized && symbol == "__asan_report_store_n" &&
+         (realization == R::OutputTiledPeelNMKN || realization == R::VectorMath);
 }
-static_assert(peeledSanitizerStoreReport(true,
-    SourcePatternRealizationV1::OutputTiledPeelNMKN, "__asan_report_store_n"));
-static_assert(!peeledSanitizerStoreReport(false,
-    SourcePatternRealizationV1::OutputTiledPeelNMKN, "__asan_report_store_n") &&
-    !peeledSanitizerStoreReport(true,
-        SourcePatternRealizationV1::OutputTiledMKN, "__asan_report_store_n") &&
-    !peeledSanitizerStoreReport(true,
-        static_cast<SourcePatternRealizationV1>(-1), "__asan_report_store_n") &&
-    !peeledSanitizerStoreReport(true,
-        SourcePatternRealizationV1::OutputTiledPeelNMKN, "__asan_report_store8") &&
-    !peeledSanitizerStoreReport(true,
-        SourcePatternRealizationV1::OutputTiledPeelNMKN, "__asan_report_store_n_noabort") &&
-    !peeledSanitizerStoreReport(true,
-        SourcePatternRealizationV1::OutputTiledPeelNMKN, "untrusted_external_effect"));
+static_assert([] {
+  using R = SourcePatternRealizationV1;
+  constexpr auto report = "__asan_report_store_n";
+  for (auto r : {R::OutputTiledPeelNMKN, R::VectorMath})
+    if (!allowsSizedStoreReport(true, r, report) || allowsSizedStoreReport(false, r, report) ||
+        allowsSizedStoreReport(true, r, "__asan_report_store_n_noabort") ||
+        allowsSizedStoreReport(true, r, "__asan_report_store8") ||
+        allowsSizedStoreReport(true, r, "untrusted_external_effect"))
+      return false;
+  for (auto r : {R::OutputTiledMKN, R::ScalarMNK, R::StrictFusedPair, R::StrictAvx2,
+                 R::RankedMath, R::ScalarMath, static_cast<R>(-1)})
+    if (allowsSizedStoreReport(true, r, report)) return false;
+  return true;
+}());
 
 void verifyLeafObject(const Artifact &object, bool sanitized,
                       SourcePatternRealizationV1 realization) {
@@ -293,7 +294,7 @@ void verifyLeafObject(const Artifact &object, bool sanitized,
           !(*name == "_GLOBAL_OFFSET_TABLE_" && realization != SourcePatternRealizationV1::StrictFusedPair) &&
           !(sanitized && sanitizer_imports.contains(name->str()) &&
             (realization != SourcePatternRealizationV1::StrictFusedPair || *name != "__asan_report_load_n")) &&
-          !peeledSanitizerStoreReport(sanitized, realization, name->str()))
+          !allowsSizedStoreReport(sanitized, realization, name->str()))
         reject("source-pattern leaf has an unknown external effect/import: " + name->str());
       continue;
     }
