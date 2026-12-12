@@ -103,6 +103,14 @@ def exercise(driver, root, sdk, checked_binding):
     # replace like's dimensions with an unrelated operand's dimensions.
     case = root / "invalid-plan.mdsl"
     dest = root / "must-not-exist"
+    # No schedule stacking or implicit fallback to a different candidate.
+    for invalid in (["-c"], ["--native-shims", "optimized"], ["--gemm-output-tiles", "2,3"]):
+        b1.cmd([driver, src, *FLAGS, *invalid, "-o", dest], refuse="project-broadcast requires")
+    b1.cmd([driver, src, *FLAGS, "--optimization", "reuse-last-use", "-o", dest],
+           refuse="duplicate --optimization")
+    b1.cmd([driver, "--program", *FLAGS[-2:], "-o", dest], refuse="unavailable for --program")
+    b1.require(not dest.exists() and not Path(str(dest) + ".mdslc-private").exists(),
+               "unsupported projected mode published artifacts")
     prefix = scalar.PRE + """using M=m::tensor_view<float,2>;
 MATCORE_REGION m::Result pipeline(V X,M Y,M Z,M Out) noexcept {
   auto x=m::read(X,3);
