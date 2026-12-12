@@ -12,6 +12,8 @@ bool filesValid(const std::vector<SourceFile> &files, const std::string &main_pa
                 const std::string &main_digest);
 bool siteValid(const SourceSite &site, const std::vector<SourceFile> &files);
 bool extentProduct(const TensorShape &shape, std::string &error);
+bool scalarResultType(Operation::Kind kind, const ValueType &lhs, const ValueType &rhs,
+                      ValueType &result, std::string &error);
 bool productType(bool vector, MatrixOrientation orientation, const ValueType &matrix,
                  const ValueType &rhs, ValueType &result, std::string &error);
 } // namespace matcore::mdslc::closed_region::detail

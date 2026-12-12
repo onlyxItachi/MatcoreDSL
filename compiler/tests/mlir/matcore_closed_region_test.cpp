@@ -365,6 +365,59 @@ int main() {
     modelReject(v, [=](cr::Program &bad) { bad.regions[0].body[1].read_extents[0] = literal(transpose ? 3 : 2); },
                 "GEMV static inner mismatch rejects");
   }
+  auto scalar = vector;
+  auto &sr = scalar.regions.front();
+  sr.resources[0].type = f32vec;
+  sr.resources[2].type = cr::ValueType::tensor(cr::ElementType::F32, 0);
+  sr.scalar_parameters = {{10, "alpha", 8}};
+  sr.body[0].read_extents = {literal(3)};
+  sr.body[2].kind = cr::Operation::Kind::Dot;
+  auto scale = gemm(4, 10, 3);
+  scale.kind = cr::Operation::Kind::ScalarMul;
+  auto bias = gemm(5, 4, 10);
+  bias.kind = cr::Operation::Kind::ScalarAdd;
+  sr.body.insert(sr.body.begin() + 3, {scale, bias});
+  sr.body.back().kind = cr::Operation::Kind::PublishScalar;
+  sr.body.back().lhs = 5;
+  auto sm = cr::buildModule(scalar, context);
+  check(bool(sm), "DOT, multiply and add produce checked f32 SSA: " + sm.error);
+  if (sm) {
+    auto m = *sm.module;
+    for (llvm::StringRef attr : {"mdsl_admission.resource_id", "mdsl_admission.shape_id", "mdsl_admission.value_id"}) {
+      reject(scalar, m, [&](mlir::ModuleOp changed) {
+        auto fn = *changed.getOps<mlir::func::FuncOp>().begin();
+        for (unsigned i=0; i<fn.getNumArguments(); ++i) {
+          if (!fn.getArgAttr(i,attr)) continue;
+          fn.setArgAttr(i,"mdsl_admission.source_parameter",
+                        mlir::Builder(&context).getI64IntegerAttr(fn.getNumArguments()));
+          break;
+        }
+      }, "distinct but out-of-range source ordinal for " + attr.str());
+    }
+    for (auto name : {"dot", "scalar_mul", "scalar_add"}) {
+      auto *op = all(m, name).front();
+      check(op->getNumResults() == 2 && op->getResult(0).getType().isF32(),
+            "scalar math retains a true f32 value and order token");
+    }
+    reject(scalar, m, [](mlir::ModuleOp m) {
+      all(m, "scalar_mul").front()->setOperand(1, all(m, "read").front()->getResult(0));
+    }, "tensor cannot substitute for f32 multiply operand");
+    reject(scalar, m, [](mlir::ModuleOp m) {
+      all(m, "scalar_add").front()->setOperand(0, all(m, "dot").front()->getResult(1));
+    }, "even a dead multiply retains its checked frontier");
+    reject(scalar, m, [](mlir::ModuleOp m) {
+      all(m, "publish_scalar").front()->setOperand(2, all(m, "read").front()->getResult(0));
+    }, "rank-zero publication requires a real f32 SSA operand");
+    reject(scalar, m, [](mlir::ModuleOp m) {
+      auto fn = *m.getOps<mlir::func::FuncOp>().begin();
+      fn.removeArgAttr(2, "mdsl_admission.resource_rank");
+    }, "rank-zero destination cannot become a matrix");
+    reject(scalar, m, [](mlir::ModuleOp m) {
+      all(m, "dot").front()->removeAttr("obligations");
+    }, "DOT shape and strict FP requirements cannot be discarded");
+  }
+  modelReject(scalar, [](auto &bad) { bad.regions[0].body[0].read_extents = {literal(2)}; },
+              "known mismatched vector lengths reject DOT");
   auto emptyVector = vector;
   emptyVector.regions[0].body[0].read_extents[1] = literal(0);
   emptyVector.regions[0].body[1].read_extents[0] = literal(0);

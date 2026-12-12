@@ -5,6 +5,8 @@
 #include "../mlir/MatcoreCpuGemmCandidate.h"
 #include "../mlir/MatcoreCpuFusedGemmCandidate.h"
 #include "../mlir/MatcoreCpuGemvCandidate.h"
+#include "../mlir/MatcoreCpuScalarCandidate.h"
+#include <array>
 
 namespace matcore::mdslc::codegen {
 // Immutable in-process issuance. There is no from-IR or from-manifest
@@ -19,6 +21,10 @@ public:
       ClosedCpuPolicy policy = ClosedCpuPolicy::GeneratedStrict);
   const cpu_candidate::StrictGemmArtifactV1 &leaf() const { return leaf_; }
   bool hasRankedMath() const { return !math_llvm_.empty(); }
+  bool hasScalarMath() const { return scalar_math_; }
+  const cpu_candidate::GemmArtifactV1 &scalarLeaf(cpu_candidate::StrictScalarPrimitiveV1 kind) const {
+    return scalar_leaves_.at(static_cast<std::size_t>(kind));
+  }
   const std::string &mathLLVM() const { return math_llvm_; }
   const std::string &mathManifests() const { return math_manifests_; }
   const cpu_candidate::GemmArtifactV1 &gemvLeaf(closed_region::MatrixOrientation o) const {
@@ -51,6 +57,8 @@ private:
   cpu_candidate::StrictGemmArtifactV1 leaf_;
   cpu_candidate::StrictFusedGemmArtifactV1 fused_leaf_;
   cpu_candidate::GemmArtifactV1 gemv_normal_, gemv_transpose_;
+  bool scalar_math_ = false;
+  std::array<cpu_candidate::GemmArtifactV1,3> scalar_leaves_;
   std::string structured_, llvm_, identity_, plan_, declarations_, invocation_;
   std::string math_llvm_, math_manifests_;
 };

@@ -181,8 +181,9 @@ void graphCardinality(const dr::Installation &installation) {
     constexpr auto none = cg::ClosedHostOptimization::None;
     auto issued = cg::MlirNativeRegion::issue(*admitted.evidence, none, false, error);
     if (!products) {
-      require(!issued && error.find("at least one strict GEMM") != std::string::npos,
-              "zero-product admission acquired unqualified execution authority: " + error);
+      require(!issued, "zero-product admission acquired unqualified execution authority");
+      require(error == "MLIR-native v1 requires at least one supported strict mathematical operation",
+              "zero-product admission returned the wrong refusal diagnostic: " + error);
       continue;
     }
     require(bool(issued), error);

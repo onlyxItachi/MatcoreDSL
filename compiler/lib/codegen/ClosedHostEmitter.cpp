@@ -75,6 +75,10 @@ public:
                  value(op.result) + ")";
         break;
       case cr::Operation::Kind::Gemv:
+      case cr::Operation::Kind::Dot:
+      case cr::Operation::Kind::ScalarMul:
+      case cr::Operation::Kind::ScalarAdd:
+      case cr::Operation::Kind::PublishScalar:
         return false; // only the separately qualified typed native route owns this math
       case cr::Operation::Kind::Gemm:
         if (const auto selected = pairs_.find(frontier); selected != pairs_.end()) {
@@ -185,6 +189,8 @@ ClosedHostEmissionResult emitClosedHostV1(
   // must not prevent an earlier required publication from occurring.
   std::map<std::uint64_t, std::string> parameters;
   const auto &region = program.regions.front();
+  if (!region.scalar_parameters.empty())
+    return {{}, "hybrid execution does not admit scalar SSA parameters"};
   for (const auto &item : region.resources) {
     if (item.type != cr::ValueType::tensor(cr::ElementType::F32, 2))
       return {{}, "hybrid execution supports only rank-two f32 resources"};

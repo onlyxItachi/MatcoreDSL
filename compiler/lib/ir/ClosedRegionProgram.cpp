@@ -121,6 +121,23 @@ bool productType(bool vector, MatrixOrientation orientation, const ValueType &lh
   if (!vector) result.shape.extents[1] = b[1];
   return extentProduct(result.shape, error);
 }
+bool scalarResultType(Operation::Kind kind, const ValueType &lhs, const ValueType &rhs,
+                      ValueType &result, std::string &error) {
+  result = ValueType::scalar(ElementType::F32);
+  if (kind == Operation::Kind::Dot) {
+    if (lhs.kind != ValueKind::Tensor || rhs.kind != ValueKind::Tensor ||
+        lhs.element != ElementType::F32 || rhs.element != ElementType::F32 ||
+        lhs.shape.extents.size() != 1 || rhs.shape.extents.size() != 1)
+      return fail(error, "dot requires two f32 vector values");
+    const auto a = lhs.shape.extents[0], b = rhs.shape.extents[0];
+    if (a && b && a != b) return fail(error, "statically incompatible dot dimensions");
+    return true;
+  }
+  if ((kind != Operation::Kind::ScalarMul && kind != Operation::Kind::ScalarAdd) ||
+      lhs != result || rhs != result)
+    return fail(error, "scalar arithmetic requires two f32 SSA values");
+  return true;
+}
 static bool verifyBody(const std::vector<Operation> &body,
                 const std::map<Id, ValueType> &resources, const std::set<Id> &parameters,
                 std::map<Id, ValueType> values, std::set<Id> &allValues,
@@ -155,7 +172,7 @@ static bool verifyBody(const std::vector<Operation> &body,
           op.numerical_profile != NumericalProfile::StrictF32)
         return fail(error, "read has an invalid resource or unrelated fields");
       auto type = resources.at(op.resource);
-      if (op.read_extents.size() != type.shape.extents.size())
+      if (type.shape.extents.empty() || op.read_extents.size() != type.shape.extents.size())
         return fail(error, "read extent count differs from resource rank");
       for (std::size_t i = 0; i < op.read_extents.size(); ++i)
         if (!dimension(op.read_extents[i], parameters, values, type.shape.extents[i], error))
@@ -175,12 +192,27 @@ static bool verifyBody(const std::vector<Operation> &body,
         return false;
       break;
     }
+    case Operation::Kind::Dot:
+    case Operation::Kind::ScalarMul:
+    case Operation::Kind::ScalarAdd: {
+      if (!knownValue(op.lhs) || !knownValue(op.rhs) || op.resource || hasShape || hasControl ||
+          op.numerical_profile != NumericalProfile::StrictF32)
+        return fail(error, "scalar result requires dominating operands and strict_f32");
+      ValueType result{};
+      if (!scalarResultType(op.kind, values.at(op.lhs), values.at(op.rhs), result, error) ||
+          !newValue(result)) return false;
+      break;
+    }
+    case Operation::Kind::PublishScalar:
     case Operation::Kind::Publish:
       if (!resources.count(op.resource) || !knownValue(op.lhs) || op.result ||
           op.rhs || hasShape || hasControl ||
           op.numerical_profile != NumericalProfile::StrictF32)
         return fail(error, "publication needs a resource and a dominating value only");
-      if (values.at(op.lhs).shape.extents.size() != resources.at(op.resource).shape.extents.size())
+      if ((op.kind == Operation::Kind::PublishScalar
+               ? values.at(op.lhs) != ValueType::scalar(ElementType::F32)
+               : values.at(op.lhs).kind != ValueKind::Tensor) ||
+          values.at(op.lhs).shape.extents.size() != resources.at(op.resource).shape.extents.size())
         return fail(error, "publication value and destination ranks differ");
       break;
     case Operation::Kind::Observe:
@@ -228,7 +260,8 @@ bool verifyProgram(const Program &program, std::string &error) {
     std::set<Id> parameters, allValues, parameterIndices;
     for (const auto &resource : region.resources)
       if (!resource.id || resource.id > maximum || resource.name.empty() ||
-          (resource.type != ValueType::tensor(ElementType::F32, 1) &&
+          (resource.type != ValueType::tensor(ElementType::F32, 0) &&
+           resource.type != ValueType::tensor(ElementType::F32, 1) &&
            resource.type != ValueType::tensor(ElementType::F32, 2)) ||
           !resources.emplace(resource.id, resource.type).second || resource.parameter_index > maximum ||
           !parameterIndices.insert(resource.parameter_index).second)
@@ -238,7 +271,19 @@ bool verifyProgram(const Program &program, std::string &error) {
           !parameters.insert(parameter.id).second || parameter.parameter_index > maximum ||
           !parameterIndices.insert(parameter.parameter_index).second)
         return fail(error, "duplicate or invalid shape parameter");
-    if (!verifyBody(region.body, resources, parameters, {}, allValues, program.source_files, 0, error))
+    std::map<Id, ValueType> imported;
+    for (const auto &parameter : region.scalar_parameters)
+      if (!parameter.id || parameter.id > maximum || parameter.name.empty() ||
+          parameter.type != ValueType::scalar(ElementType::F32) ||
+          !allValues.insert(parameter.id).second || parameter.parameter_index > maximum ||
+          !parameterIndices.insert(parameter.parameter_index).second)
+        return fail(error, "duplicate or invalid scalar parameter");
+      else imported.emplace(parameter.id, parameter.type);
+    // Resource/shape/scalar groups may be ordered differently from source;
+    // their unique ordinals must still be a permutation of all formal slots.
+    if (!parameterIndices.empty() && *parameterIndices.rbegin() >= parameterIndices.size())
+      return fail(error, "source parameter ordinal exceeds the formal parameter list");
+    if (!verifyBody(region.body, resources, parameters, imported, allValues, program.source_files, 0, error))
       return false;
   }
   return true;
