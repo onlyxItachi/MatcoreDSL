@@ -78,22 +78,32 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
   const auto &binding = *evidence.entryBinding();
   const auto &region = evidence.program().regions.front();
   if (binding.mangled_name.empty() || binding.signature_sha256.size() != 64 ||
-      binding.parameters.size() != region.resources.size() + region.shape_parameters.size()) {
+      binding.parameters.size() != region.resources.size() + region.shape_parameters.size() + region.scalar_parameters.size()) {
     result.error = "sealed named entry is missing its complete ABI/parameter binding";
     return result;
   }
   using Kind = frontend::ClosedRegionParameterBinding::Kind;
+  const auto rankZero = closed_region::ValueType::tensor(closed_region::ElementType::F32, 0);
   const auto vector = closed_region::ValueType::tensor(closed_region::ElementType::F32, 1);
   const auto matrix = closed_region::ValueType::tensor(closed_region::ElementType::F32, 2);
   std::map<std::uint64_t, Kind> kinds;
   for (const auto &resource : region.resources) {
     if (resource.parameter_index >= binding.parameters.size() ||
         binding.parameters[resource.parameter_index].type != resource.type ||
-        (resource.type != vector && resource.type != matrix)) {
+        (resource.type != rankZero && resource.type != vector && resource.type != matrix)) {
       result.error = "sealed ABI resource rank/type differs from verified semantic bindings";
       return result;
     }
-    kinds.emplace(resource.parameter_index, resource.type == vector ? Kind::TensorView : Kind::Storage);
+    kinds.emplace(resource.parameter_index, resource.type == matrix ? Kind::Storage : Kind::TensorView);
+  }
+  for (const auto &scalar : region.scalar_parameters) {
+    if (scalar.parameter_index >= binding.parameters.size() ||
+        binding.parameters[scalar.parameter_index].type != scalar.type ||
+        scalar.type != closed_region::ValueType::scalar(closed_region::ElementType::F32)) {
+      result.error = "sealed ABI scalar type differs from verified semantic bindings";
+      return result;
+    }
+    kinds.emplace(scalar.parameter_index, Kind::Scalar);
   }
   for (const auto &shape : region.shape_parameters)
     kinds.emplace(shape.parameter_index, Kind::Shape);
@@ -127,11 +137,14 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
       << "extern \"C\" ::matcore::mdsl::Result " << emission.helper_symbol << '(';
   for (std::size_t index = 0; index < binding.parameters.size(); ++index) {
     if (index) cpp << ", ";
-    cpp << "::matcore::mdsl::";
-    switch (binding.parameters[index].kind) {
-    case Kind::Storage: cpp << "Storage"; break;
-    case Kind::Shape: cpp << "Shape"; break;
-    case Kind::TensorView: cpp << "tensor_view<float,1>"; break;
+    const auto &param = binding.parameters[index];
+    switch (param.kind) {
+    case Kind::Storage: cpp << "::matcore::mdsl::Storage"; break;
+    case Kind::Shape: cpp << "::matcore::mdsl::Shape"; break;
+    case Kind::Scalar: cpp << "float"; break;
+    case Kind::TensorView:
+      cpp << "::matcore::mdsl::tensor_view<float," << param.type.shape.extents.size() << '>';
+      break;
     }
     cpp << " arg_" << index;
   }
@@ -148,9 +161,12 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
       cpp << ", ";
       if (binding.parameters[index].kind == Kind::Shape) {
         cpp << arg;
-      } else {
+      } else if (binding.parameters[index].kind == Kind::Storage) {
         cpp << "mch::ResourceView{" << arg << ".data, " << arg << ".rows, "
             << arg << ".columns, " << arg << ".capacity_elements, " << arg << ".access}";
+      } else {
+        result.error = "hybrid execution cannot emit a typed scalar or tensor-view parameter";
+        return result;
       }
     }
     cpp << ");\n";

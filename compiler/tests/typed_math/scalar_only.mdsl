@@ -1,0 +1,10 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+MATCORE_REGION m::Result pipeline(float a, float b, float bias, m::tensor_view<float,0> out) noexcept {
+  auto p = m::mul(a,b,m::Numerics::strict_f32);
+  auto q = m::add(p,bias,m::Numerics::strict_f32);
+  m::publish(q,out);
+  m::observe(out);
+  m::mul(a,b,m::Numerics::strict_f32);
+  return m::complete();
+}

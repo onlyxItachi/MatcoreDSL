@@ -40,9 +40,15 @@ struct Value { Value() = delete; };
 // Only the concrete overloads below are admitted; naming a specialization
 // does not qualify an element type/rank, layout, or executable backend.
 template<class T, unsigned Rank> struct tensor_view {
-  static_assert(Rank > 0, "rank-zero storage is not in this source contract");
+  static_assert(Rank > 0, "only the explicit f32 specialization admits rank zero");
   T *data = nullptr;
   Shape extents[Rank] = {};
+  Shape capacity_elements = 0;
+  Access access = Access::read_only;
+};
+// A one-element external resource, not an SSA scalar. Rank zero has no axes.
+template<> struct tensor_view<float,0> {
+  float *data = nullptr;
   Shape capacity_elements = 0;
   Access access = Access::read_only;
 };
@@ -122,6 +128,16 @@ tensor_value<float,1> read(tensor_view<float,1>, Shape) noexcept;
 Value gemm(Value, Value, Numerics) noexcept;
 [[clang::annotate("matcore.experimental.gemv.v1")]]
 tensor_value<float,1> gemv(Value, tensor_value<float,1>, Orientation, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.dot.v1")]]
+float dot(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.mul.v1")]]
+float mul(float, float, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.add.v1")]]
+float add(float, float, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.publish.v1")]]
+void publish(float, tensor_view<float,0>) noexcept;
+[[clang::annotate("matcore.experimental.observe.v1")]]
+void observe(tensor_view<float,0>) noexcept;
 [[clang::annotate("matcore.experimental.extent.v1")]]
 Shape extent(tensor_value<float,1>, Shape) noexcept;
 [[clang::annotate("matcore.experimental.publish.v1")]]
@@ -139,6 +155,11 @@ Shape cols(Value) noexcept;
 [[clang::annotate("matcore.experimental.complete.v1")]]
 Result complete() noexcept;
 #else
+float dot(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
+float mul(float, float, Numerics) noexcept;
+float add(float, float, Numerics) noexcept;
+void publish(float, tensor_view<float,0>) noexcept;
+void observe(tensor_view<float,0>) noexcept;
 Value read(Storage, Shape, Shape) noexcept;
 tensor_value<float,1> read(tensor_view<float,1>, Shape) noexcept;
 Value gemm(Value, Value, Numerics) noexcept;

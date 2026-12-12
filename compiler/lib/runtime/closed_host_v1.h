@@ -25,7 +25,8 @@ enum class Implementation : std::uint8_t {
   generated_strict_avx512f = 11, generated_nvvm = 12, generated_rocdl = 13,
   generated_strict_fused_pair = 14, generated_nvvm_fused_pair = 15,
   generated_rocdl_fused_pair = 16, generated_strict_gemv_normal = 17,
-  generated_strict_gemv_transpose = 18
+  generated_strict_gemv_transpose = 18, generated_strict_dot = 19,
+  generated_strict_scalar_mul = 20, generated_strict_scalar_add = 21
 };
 enum class MatrixOrientation : std::uint8_t { Normal, Transpose };
 struct Options { Candidate candidate = Candidate::native_strict; };
@@ -154,6 +155,11 @@ public:
   // leaves. An ordinary generated-strict GEMM is not a GEMV implementation.
   Status gemv(Frontier, const Value &matrix, const Value &vector,
               MatrixOrientation, Numeric, Value &) noexcept;
+  // The bool-convertible status, not an f32 bit pattern, carries success.
+  // On failure the caller's scalar out-slot retains its preceding value.
+  Status dot(Frontier, const Value &, const Value &, Numeric, float &) noexcept;
+  Status scalarMul(Frontier, float, float, Numeric, float &) noexcept;
+  Status scalarAdd(Frontier, float, float, Numeric, float &) noexcept;
   // Compiler-derived adjacent C=A*B; E=C*D only, with private single-use C.
   // This entry grants no source authority. f2 must be f1+1 without wrap. It
   // retains full original f1 checks/FP scope before f2 checks and allocations;
@@ -174,6 +180,7 @@ public:
                             Numeric second, Value &result) noexcept;
   Status publish(Frontier, const Value &, ResourceView) noexcept;
   Status publishRanked(Frontier, const Value &, RankedResourceView) noexcept;
+  Status publishScalar(Frontier, float, RankedResourceView) noexcept;
   // Observation captures immutable contents at this frontier. It is not an
   // arbitrary host callback, an external export, or merely a counter increment.
   Status observe(Frontier, ResourceView) noexcept;
@@ -202,6 +209,8 @@ public:
 
 private:
   struct ActiveCall;
+  template<Implementation P>
+  Status checkedScalar(Frontier, Numeric, float &, float, float, const Value *, const Value *) noexcept;
   bool begin(Frontier) noexcept;
   Status fail(Code, Frontier) noexcept;
   Status succeed(Frontier) noexcept;

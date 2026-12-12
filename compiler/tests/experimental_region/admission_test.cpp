@@ -134,6 +134,50 @@ int main(int argc, char **argv) {
       const auto refused = f.admit();
       check(refused.syntax_valid && !refused, "valid C++ ranked impostor/unsupported contract refused: " + refused.error);
     }
+    const auto scalarSource = [&](std::string body, std::string prefix = {}) {
+      return preamble + prefix + "MATCORE_REGION Result region(tensor_view<float,1> X, float a, "
+          "tensor_view<float,0> Y, Shape k, float b) noexcept {" + body + "return complete();}";
+    };
+    {
+      Fixture f(argv[1], argv[2], include, scalarSource(
+          "auto x=read(X,k); float d=dot(x,x,Numerics::strict_f32); "
+          "auto scaled=mul(d,a,Numerics::strict_f32); auto y=add(scaled,b,Numerics::strict_f32); "
+          "publish(y,Y); observe(Y);"));
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "strict DOT with scalar imports and rank-zero publication: " + result.error);
+      if (result) {
+        const auto &r = result.evidence->program().regions.front();
+        const auto &params = result.evidence->entryBinding()->parameters;
+        const auto scalar = cr::ValueType::scalar(cr::ElementType::F32);
+        const auto rankZero = cr::ValueType::tensor(cr::ElementType::F32, 0);
+        check(r.scalar_parameters.size() == 2 && r.scalar_parameters[0].parameter_index == 1 &&
+              r.scalar_parameters[1].parameter_index == 4 && r.body.size() == 6 &&
+              r.scalar_parameters[0].id == r.body[2].rhs && r.scalar_parameters[1].id == r.body[3].rhs &&
+              r.body[1].kind == cr::Operation::Kind::Dot && r.body[2].kind == cr::Operation::Kind::ScalarMul &&
+              r.body[3].kind == cr::Operation::Kind::ScalarAdd && r.body[4].kind == cr::Operation::Kind::PublishScalar &&
+              r.body[4].lhs == r.body[3].result && params.at(1).kind == fe::ClosedRegionParameterBinding::Kind::Scalar &&
+              params.at(2).kind == fe::ClosedRegionParameterBinding::Kind::TensorView &&
+              params.at(1).type == scalar && params.at(2).type == rankZero && r.resources.at(1).type == rankZero,
+              "scalar parameter identity and tensor resource remain distinct through typed staging");
+      }
+      paired(result, "scalar frozen source and witness");
+    }
+    for (const auto &source : {
+             scalarSource("auto d=add(a,1.0f,Numerics::strict_f32);"),
+             scalarSource("auto d=add(a,1.0,Numerics::strict_f32);"),
+             scalarSource("auto d=mul(a,k,Numerics::strict_f32);"),
+             scalarSource("auto d=add(a,b,Numerics::reassociate_f32);"),
+             scalarSource("auto x=read(X,k); auto d=dot(x,x,static_cast<Numerics>(0));"),
+             scalarSource("float d=a+b;publish(d,Y);"),
+             scalarSource("auto d=mul(a,add(a,b,Numerics::strict_f32),Numerics::strict_f32);"),
+             scalarSource("float d=static_cast<float>(k);publish(d,Y);"),
+             scalarSource("float d=substitute(a,b,Numerics::strict_f32);",
+                 "[[clang::annotate(\"matcore.experimental.add.v1\")]] float substitute(float,float,Numerics) noexcept;"),
+             scalarSource("observe(Y);", "namespace matcore::mdsl { template<> struct tensor_view<float,0>; }")}) {
+      Fixture f(argv[1], argv[2], include, source);
+      const auto refused = f.admit();
+      check(refused.syntax_valid && !refused, "valid C++ unsupported scalar semantics refused: " + refused.error);
+    }
     const std::vector<std::pair<std::string, std::string>> admitted = {
       {"unpolluted ordinary host spelling", "int mdsl_probe = 9;\n" + program(math + "return complete();")},
       {"rhs carried rectangular", program("auto a=read(A,2,3);auto b=read(B,3,4);auto c=gemm(a,b,Numerics::strict_f32);publish(c,C);auto d=read(A,5,2);auto e=gemm(d,c,Numerics::reassociate_f32);publish(e,C);return complete();")},
