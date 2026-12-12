@@ -58,6 +58,7 @@ int main() {
   exercise(0,0,3,2,1,2); // empty contraction feeding a nonempty matrix
   exercise(0,2,2,0,-0.0F,1);
   exercise(0,2,3,5,std::numeric_limits<float>::infinity(),1);
-  exercise(0,1,1,1,0.25F,std::numeric_limits<float>::denorm_min());
+  // (-0.75 - 1.25) * -0.75 = 1.5; ties-even gives two subnormal units, not zero.
+  exercise(0,1,1,1,-1.25F,std::numeric_limits<float>::denorm_min());
   std::puts("dense oracle passed");
 }
