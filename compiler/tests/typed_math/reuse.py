@@ -154,9 +154,43 @@ int main() {
     b1.cmd([app])
 
 
+def reshape_roundtrip(driver, root):
+    source = root / "roundtrip.mdsl"
+    output = root / "roundtrip"
+    source.write_text(scalar.PRE + """using Vec=m::tensor_view<float,1>;
+using High=m::tensor_view<float,8>;
+MATCORE_REGION m::Result pipeline(Vec Input,High Layout,Vec Out,float k) noexcept {
+  auto x=m::read(Input,6);
+  auto layout=m::read(Layout,1,1,2,1,1,3,1,1);
+  auto y=m::mul(x,k,m::Numerics::strict_f32);
+  auto z=m::add(y,k,m::Numerics::strict_f32);
+  auto a=m::reshape_like(z,layout,m::Numerics::strict_f32);
+  auto b=m::reshape_like(a,x,m::Numerics::strict_f32);
+  auto c=m::reshape_like(b,b,m::Numerics::strict_f32);
+  m::publish(c,Out);
+  return m::complete();
+}
+int main() {
+  float x[]={0,-1,4,-5,1,2}, out[6]={};
+  High h{x,{1,1,2,1,1,3,1,1},5};
+  Vec src{x,{6},6},dst{out,{6},6,m::Access::read_write};
+  auto bad=pipeline(src,h,dst,2);
+  if(bad || bad.failed_frontier()!=2 || bad.publication_count()) return 1;
+  h.capacity_elements=6;
+  if(!pipeline(src,h,dst,2)) return 2;
+  for(int i=0;i<6;++i) if(out[i]!=2*x[i]+2) return 3;
+}
+""")
+    b1.cmd([driver, source, *scalar.FLAGS, "--optimization", "reuse-last-use", "-o", output])
+    b1.cmd([output])
+    receipt = b1.fields(Path(str(output) + ".mdslc-private") / "source-pattern.manifest")
+    b1.require(receipt["reuse_lhs_frontiers"] == "4", "consumed a later shape-only input")
+
+
 def main():
     driver, root, sdk = scalar.producer("reuse")
     refusals(driver, root)
+    reshape_roundtrip(driver, root)
     # Same sub signature at f4/f7; f4 may not destroy the x still needed by
     # f7, despite its publication to X. The later contraction stays fresh.
     for opt in ([], OPT):
