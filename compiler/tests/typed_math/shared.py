@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Two independently issued libraries, two ordinary Clang TUs and no compiler internals."""
+import os
+from pathlib import Path
+import re
+
+import scalar
+
+b1 = scalar.b1
+API = """#pragma once
+#include <matcore/region.h>
+namespace m=matcore::mdsl;
+using T=m::tensor_view<float,4>;
+m::Result shift(T,float,T) noexcept;
+m::Result scale(T,T,float) noexcept;
+"""
+TU = """#include "api.h"
+m::Observation step(T in, T out) {
+  auto result = shift(in,2.0f,out);
+  if (!result || result.publication_count()!=1 || result.observation_count()!=1) return {};
+  return result.observation(0);
+}
+"""
+APP = """#include "api.h"
+#include <utility>
+m::Observation step(T,T);
+int main() {
+  float a[]={3,4}, b[]={0,0};
+  T input={a,{1,1,1,2},2}, out={b,{1,1,1,2},2,m::Access::read_write};
+  auto before=step(input,out);
+  if (!before.valid() || b[0]!=1 || b[1]!=2) return 1;
+  auto copy=before;
+  before={};
+  auto current=scale(out,out,4.0f);
+  auto moved=std::move(current);
+  if (!moved || b[0]!=4 || b[1]!=8 || moved.observation(0).data()[1]!=8) return 2;
+  if (copy.rank()!=4 || copy.extent(3)!=2 || copy.data()[0]!=1 || copy.data()[1]!=2) return 3;
+  out.capacity_elements=1;
+  auto bad=scale(input,out,9.0f);
+  if (bad || bad.error()!=m::Error::insufficient_capacity || !bad.message() ||
+      bad.failed_frontier()!=3 || !bad.failure_location().file || bad.publication_count()!=0 ||
+      b[0]!=4 || b[1]!=8) return 4;
+}
+"""
+
+
+def produce(driver, root, name, op, args):
+    source = root / (name + ".mdsl")
+    source.write_text(f"""#include "api.h"
+#if !defined(__PIC__) || defined(__PIE__)
+#error missing shared profile in frozen producer
+#endif
+MATCORE_REGION m::Result {name}({args}) noexcept {{
+  auto x=m::read(Input,1,1,1,2);
+  auto y=m::{op}(x,value,m::Numerics::strict_f32);
+  m::publish(y,Output);
+  m::observe(Output);
+  return m::complete();
+}}
+""")
+    dest = root / ("lib" + name + ".so")
+    argv = [driver, source, "--region", name, *scalar.FLAGS[2:], "--shared-region", "-o", dest]
+    b1.cmd(argv)
+    bundle = Path(str(dest) + ".mdslc-private")
+    fields = b1.fields(bundle / "shared-region.manifest")
+    check = b1.require
+    check(fields["library_sha256"] == b1.sha(dest) and fields["soname"] == dest.name
+          and fields["source_candidate_sha256"] == b1.fields(bundle / "source-pattern.manifest")["dso_sha256"],
+          "wrong library receipt")
+    symbols = b1.cmd(["nm", "-D", "--defined-only", dest])
+    check(fields["entry"] in symbols and "SessionAbi" not in symbols and "__matcore" not in symbols,
+          "missing source entry or leaked private symbols")
+    check(not any(x.startswith("libmdslc-") for x in b1.needed(dest)), "candidate interposition")
+    b1.cmd(argv, refuse="(?i)exist")
+    check(fields["library_sha256"] == b1.sha(dest), "clobbered issued DSO")
+    return dest, argv
+
+
+def main():
+    driver, root, sdk = scalar.producer("shared")
+    (root / "api.h").write_text(API)
+    shift, argv = produce(driver, root, "shift", "sub", "T Input,float value,T Output")
+    scale, _ = produce(driver, root, "scale", "mul", "T Input,T Output,float value")
+    include = sdk / "include" if sdk else scalar.HERE.parents[1] / "include"
+    clang = [os.environ["MDSLC_TEST_CXX"], "--no-default-config", "-std=c++20", "-I", include]
+    if b1.producer_sanitized(b1.cmd([driver, "--version"])):
+        clang.append("-fsanitize=address,undefined")
+    objects = []
+    for name, body in (("step", TU), ("main", APP)):
+        path = root / (name + ".cpp")
+        path.write_text(body)
+        objects.append(path.with_suffix(".o"))
+        b1.cmd([*clang, "-O2", "-c", path, "-o", objects[-1]])
+    for first, second in ((shift, scale), (scale, shift)):
+        app = root / ("app-" + first.stem)
+        b1.cmd([*clang, *objects, first, second, "-Xlinker", "-rpath", "-Xlinker", root, "-o", app])
+        b1.cmd([app])
+        if sdk:
+            loaded = b1.cmd(["ldd", app])
+            dependency = re.search(r"libmatcore_runtime\.so\.0 => (.+?) \(0x", loaded)
+            b1.require(dependency and Path(dependency[1]).resolve(strict=True).is_relative_to(sdk),
+                       "application did not load relocated runtime")
+    output = root / "librefused.so"
+    argv[-1] = output
+    for flag in ("-c", "--shared-region"):
+        b1.cmd([*argv, flag], refuse="shared-region")
+    source = argv[1]
+    original = source.read_text()
+    source.write_text(original + "\nint extra(){return 7;}\n")
+    b1.cmd(argv, refuse="other functions")
+    source.write_text(original)
+    (root / "api.h").write_text(API.replace("m::Result shift", "int shift"))
+    b1.cmd(argv, refuse="(?i)(return type|overload|conflict|source|declaration)")
+    b1.require(not output.exists(), "refused shared region was published")
+
+
+if __name__ == "__main__":
+    main()

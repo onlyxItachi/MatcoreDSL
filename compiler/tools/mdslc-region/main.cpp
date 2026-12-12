@@ -13,6 +13,7 @@ struct Invocation {
   codegen::ClosedHostOptimization optimization = codegen::ClosedHostOptimization::None;
   std::vector<std::string> host_options;
   bool compile_only = false;
+  bool shared_region = false;
   bool optimization_seen = false;
   bool pipeline_seen = false;
   bool mlir_native = false;
@@ -32,6 +33,10 @@ Invocation parse(int argc, char **argv) {
     if (argument == "-o") { if (!args.output.empty()) reject("duplicate -o"); args.output = value(); }
     else if (argument == "--region") { if (!args.region.empty()) reject("duplicate --region"); args.region = value(); }
     else if (argument == "-c") args.compile_only = true;
+    else if (argument == "--shared-region") {
+      if (args.shared_region) reject("duplicate --shared-region");
+      args.shared_region = true;
+    }
     else if (argument == "--pipeline") {
       if (args.pipeline_seen) reject("duplicate --pipeline");
       args.pipeline_seen = true;
@@ -73,7 +78,11 @@ Invocation parse(int argc, char **argv) {
     else reject("unknown or unsupported argument: " + argument);
   }
   if (args.source.empty() || args.output.empty() || args.region.empty())
-    reject(std::string("usage: mdslc-region source.mdsl --region qualified_name [-c] [--pipeline hybrid|mlir-native] [--native-shims baseline|optimized] [--candidate ") + candidatePolicyUsage() + "] [--optimization " + optimizationUsage() + "] [--gemm-output-tiles M,N | --gemm-output-tiles-peel-n M,N] -o NEW_OUTPUT [-- bounded C++ include/macro options]");
+    reject(std::string("usage: mdslc-region source.mdsl --region qualified_name [-c | --shared-region] [--pipeline hybrid|mlir-native] [--native-shims baseline|optimized] [--candidate ") + candidatePolicyUsage() + "] [--optimization " + optimizationUsage() + "] [--gemm-output-tiles M,N | --gemm-output-tiles-peel-n M,N] -o NEW_OUTPUT [-- bounded C++ include/macro options]");
+  if (args.shared_region && (!args.mlir_native || args.compile_only || args.output_tiles ||
+      args.policy!=codegen::ClosedCpuPolicy::GeneratedStrict || args.optimize_native_shims ||
+      args.optimization!=codegen::ClosedHostOptimization::None))
+    reject("--shared-region requires the baseline MLIR-native generated-strict profile without -c");
   if (args.native_shims_seen && !args.mlir_native)
     reject("--native-shims requires --pipeline mlir-native");
   if (args.mlir_native) {
@@ -122,6 +131,7 @@ int run(int argc, char **argv) {
   write(staging.path / "host.ll", ""); write(staging.path / "result", "");
   const Installation installation;
   auto options = installation.options(args.source, args.host_options);
+  options.region_library = args.shared_region;
   auto admitted = frontend::admitExperimentalRegionHost(options, cwd.string(),
       {installation.public_header.path.string(), installation.storage_header.path.string()}, args.region);
   if (!admitted) reject(admitted.error);
@@ -140,7 +150,9 @@ int run(int argc, char **argv) {
     std::string error;
     if (!compilation.compilation->inputsUnchanged(error)) reject(error);
   };
-  if (source_pattern)
+  if (args.shared_region)
+    source_pattern->publishLibrary(staging, *compilation.compilation);
+  else if (source_pattern)
     compileSourcePatternAndPublish(installation, staging, args.output,
         *compilation.compilation, *source_pattern);
   else

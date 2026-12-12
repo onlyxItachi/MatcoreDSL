@@ -240,6 +240,13 @@ if(TARGET mdslc-region)
         --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
     set_tests_properties(driver.typed_math_general_installed_relocated PROPERTIES RUN_SERIAL TRUE TIMEOUT 240
       ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+    if(NOT MDSLC_ENABLE_EXPERIMENTAL_NVVM AND NOT MDSLC_ENABLE_EXPERIMENTAL_ROCDL)
+      add_test(NAME driver.typed_math_shared_installed_relocated
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/shared.py"
+          --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
+      set_tests_properties(driver.typed_math_shared_installed_relocated PROPERTIES RUN_SERIAL TRUE TIMEOUT 360
+        ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1;MDSLC_TEST_CXX=${MDSLC_CLANGXX_EXECUTABLE}")
+    endif()
     add_test(NAME driver.typed_math_scalar
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/scalar.py"
         --driver "$<TARGET_FILE:mdslc-region>")
