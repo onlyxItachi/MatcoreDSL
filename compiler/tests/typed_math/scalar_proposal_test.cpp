@@ -38,7 +38,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   auto seed = cpu::RegionStrictOutlineV1::seed(context); require(bool(seed.structured),seed.error);
   context.getOrLoadDialect<mlir::cf::ControlFlowDialect>();
   context.getOrLoadDialect<mlir::LLVM::LLVMDialect>();
-  if (mode=="--general" || mode=="--reuse") context.getOrLoadDialect<mlir::math::MathDialect>();
+  if (mode=="--general" || mode=="--reuse" || mode=="--closure") context.getOrLoadDialect<mlir::math::MathDialect>();
   if (mode=="--reindex") context.getOrLoadDialect<mlir::memref::MemRefDialect>();
   auto graph = mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(),&context);
   require(bool(graph),"could not parse actual scalar region");
@@ -62,6 +62,21 @@ void run(const std::filesystem::path &source, const std::string &mode) {
     require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*clone),error) &&
             error.starts_with("MLIR-native source frontier verification failed:"),
             "orphan opaque-pointer getters did not fail at the source frontier: "+error);
+    return;
+  }
+  if (mode=="--closure") {
+    llvm::SmallVector<mlir::func::CallOp> divides;
+    graph->walk([&](mlir::func::CallOp op) {
+      if (op.getCallee()=="__mdsl_native_checked_tensor_17") divides.push_back(op);
+    });
+    require(divides.size()==2,"missing scalar divisions");
+    // The divisor parameter is a perfectly valid dominating f32. It cannot
+    // substitute for the temperature loaded after the RMS publication.
+    divides[1]->setOperand(4,divides[0].getOperand(4));
+    require(mlir::succeeded(mlir::verify(*graph)),"invalid scalar divisor probe");
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*graph),error) &&
+            error.starts_with("MLIR-native source frontier verification failed:"),
+            "different dominating scalar replaced late snapshot");
     return;
   }
   if (mode=="--select") {
@@ -400,6 +415,8 @@ int main(int argc, char **argv) {
       run(source.parent_path()/"general_unseen_reindex.mdsl","--reindex");
     if (argc==3 && std::string(argv[2])=="--general")
       run(source.parent_path()/"general_unseen_select.mdsl","--select");
+    if (argc==3 && std::string(argv[2])=="--general")
+      run(source.parent_path()/"general_unseen_scalar.mdsl","--closure");
     if (argc==3 && std::string(argv[2])=="--rank3")
       run(source.parent_path()/"rank3_repeated_axis.mdsl","--repeated-axis");
     return 0;

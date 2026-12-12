@@ -45,6 +45,14 @@ bool required(const cr::Region &region, const cr::RegionValueTypes &types) {
 }
 
 std::uint64_t signature(const cr::Operation &op, const cr::RegionValueTypes &types) {
+  if (types.at(op.lhs).kind==cr::ValueKind::Scalar) {
+    if (op.kind==K::Sqrt) return abi::tensorSpec(T::ScalarSqrt,0);
+    if (op.kind==K::Exp) return abi::tensorSpec(T::ScalarExp,0);
+    if (op.kind!=K::ElementwiseBinary) return 0;
+    if (op.elementwise==cr::ElementwiseKind::Sub) return abi::tensorSpec(T::ScalarSub,0);
+    if (op.elementwise==cr::ElementwiseKind::Div) return abi::tensorSpec(T::ScalarDiv,0);
+    return 0;
+  }
   T kind;
   switch (op.kind) {
   case K::SelectCmp: {
@@ -90,6 +98,8 @@ std::uint64_t signature(const cr::Operation &op, const cr::RegionValueTypes &typ
 static bool binary(Sig s) {
   return s.op == T::Add || s.op == T::Sub || s.op == T::Mul || s.op == T::Div;
 }
+static bool scalarBinary(Sig s) { return s.op==T::ScalarSub || s.op==T::ScalarDiv; }
+static bool hostExp(Sig s) { return s.op==T::Exp || s.op==T::ScalarExp; }
 static bool full(Sig s) { return s.op==T::Sum || s.op==T::Max; }
 static bool maximum(Sig s) { return s.op==T::MaxAxis || s.op==T::Max; }
 static bool reduction(Sig s) {
@@ -114,6 +124,12 @@ std::string shim(Recipe recipe) {
   const auto spec=recipe.spec;
   const bool take=recipe.dst!=Destination::Fresh;
   Sig s(spec);
+  if (s.scalarValid()) {
+    const bool pair=scalarBinary(s);
+    return "int "+bridge(recipe)+"(mch::Session *session,std::uint64_t f,float x,"+
+           (pair ? "float y," : "")+"float *out) noexcept {return session->strictScalarMap(f,"+
+           std::to_string(spec)+"ULL,x,"+(pair ? "y" : "0.0F")+",*out)?1:0;}\n";
+  }
   bool scalar = full(s);
   std::string text = scalar ? "int " : "void *";
   text += bridge(recipe) + "(mch::Session *session,std::uint64_t f,";
@@ -143,6 +159,24 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
   using It=mlir::utils::IteratorType;
   for (const auto &[spec,sites] : recipes) {
     Sig s(spec.spec);
+    if (s.scalarValid() && !sites.empty() && spec.dst==Destination::Fresh) {
+      llvm::SmallVector<mlir::Type> params(scalarBinary(s) ? 2 : 1,b.getF32Type());
+      auto fn=mlir::func::FuncOp::create(loc,name(spec),b.getFunctionType(params,{b.getF32Type()}));
+      module.push_back(fn);
+      auto *entry=fn.addEntryBlock();
+      b.setInsertionPointToStart(entry);
+      auto x=entry->getArgument(0);
+      mlir::Value z;
+      switch (s.op) {
+      case T::ScalarSub: z=mlir::arith::SubFOp::create(b,loc,x,entry->getArgument(1)); break;
+      case T::ScalarDiv: z=mlir::arith::DivFOp::create(b,loc,x,entry->getArgument(1)); break;
+      case T::ScalarSqrt: z=mlir::math::SqrtOp::create(b,loc,x); break;
+      case T::ScalarExp: z=mlir::math::ExpOp::create(b,loc,x); break;
+      default: error="unsupported scalar signature"; return false;
+      }
+      mlir::func::ReturnOp::create(b,loc,mlir::ValueRange{z});
+      continue;
+    }
     if (!s.valid() || sites.empty()) { error="invalid source tensor signature"; return false; }
     auto buffer=[&](unsigned rank) {
       return mlir::MemRefType::get(llvm::SmallVector<int64_t>(rank,mlir::ShapedType::kDynamic),b.getF32Type());
@@ -225,6 +259,10 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
           mlir::Value z=take ? args.back() : args.front();
           auto rhs=[&] { return self ? args.back() : args[take ? 0 : 1]; };
           switch(s.op) {
+          case T::ScalarSub:
+          case T::ScalarDiv:
+          case T::ScalarSqrt:
+          case T::ScalarExp: llvm_unreachable("scalar arithmetic is not a tensor indexing map");
           case T::SelectCmp: {
             using P=mlir::arith::CmpFPredicate;
             constexpr P predicates[]{P::OLT,P::OLE,P::OEQ,P::UNE,P::OGT,P::OGE};
@@ -319,7 +357,9 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
   for(const auto &[spec,sites]:recipes) {
     Sig s(spec.spec);
     auto *kernel=m.getFunction(name(spec));
-    if (!kernel || kernel->isDeclaration() || !kernel->getReturnType()->isVoidTy()) return false;
+    if (!kernel || kernel->isDeclaration() ||
+        !(s.scalarValid() ? kernel->getReturnType()->isFloatTy() : kernel->getReturnType()->isVoidTy()))
+      return false;
     kernel->setLinkage(llvm::GlobalValue::InternalLinkage);
     if (maximum(s)) {
       if (!orderMaximum(*kernel,full(s)?s.rank:1)) return false;
@@ -344,6 +384,16 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
     valid=b.CreateAnd(valid,choose ? b.CreateIsNotNull(extra) : b.CreateIsNull(extra));
     b.CreateCondBr(valid,apply,invalid);
     b.SetInsertPoint(apply);
+    if (s.scalarValid()) {
+      // The private scalar adapter owns both slots. Keep actual arithmetic
+      // in typed f32 SSA, with no descriptor or rank-zero tensor fiction.
+      List operands{b.CreateLoad(b.getFloatTy(),fn->getArg(2))};
+      if (scalarBinary(s)) operands.push_back(fn->getArg(7));
+      if (kernel->arg_size()!=operands.size()) return false;
+      b.CreateStore(b.CreateCall(kernel,operands),fn->getArg(4));
+      b.CreateRet(b.getInt32(1));
+      continue;
+    }
     auto dimensions=[&](unsigned arg,unsigned rank) {
       List result;
       for (unsigned i=0;i<rank;++i)
@@ -387,7 +437,7 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
     if (f.getIntrinsicID()==llvm::Intrinsic::maximum)
       return llvm::any_of(recipes,[](const auto &r){return maximum(Sig(r.first.spec));});
     return f.getIntrinsicID()==llvm::Intrinsic::exp &&
-           llvm::any_of(recipes,[](const auto &r){return Sig(r.first.spec).op==T::Exp;});
+           llvm::any_of(recipes,[](const auto &r){return hostExp(Sig(r.first.spec));});
   };
   for(auto &f:m) {
     if(f.isDeclaration()) {
@@ -450,10 +500,12 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   auto digest=[](const std::string &s) {
     return llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(s)),true);
   };
-  const bool libm=llvm::any_of(recipes,[](const auto &r){return Sig(r.first.spec).op==T::Exp;});
+  const bool libm=llvm::any_of(recipes,[](const auto &r){return hostExp(Sig(r.first.spec));});
+  const bool scalarMap=llvm::any_of(recipes,[](const auto &r){return Sig(r.first.spec).scalarValid();});
   a.manifest=std::string("schema=matcore-general-tensor-v1\nprofile=")+
-    (libm ? "strict_f32+explicit_host_libm_f32_exp" : "strict_f32")+"\nstorage=checked_memref_dps\n"
-    "toolchain=21.1.8\ntarget="+std::string(cpu_candidate::kCpuTargetV1)+
+    (libm ? "strict_f32+explicit_host_libm_f32_exp" : "strict_f32")+"\nstorage="+
+    (scalarMap ? "checked_scalar_ssa_and_optional_memref_dps" : "checked_memref_dps")+
+    "\ntoolchain=21.1.8\ntarget="+std::string(cpu_candidate::kCpuTargetV1)+
     "\naddress_sanitizer="+(sanitized ? "function_attributes" : "off")+
     "\nsemantic_sha256="+digest(a.semantic_ir)+"\nstructured_sha256="+digest(a.structured_ir)+
     "\nscheduled_sha256="+digest(a.scheduled_ir)+"\nllvm_sha256="+digest(a.llvm_ir)+"\n";

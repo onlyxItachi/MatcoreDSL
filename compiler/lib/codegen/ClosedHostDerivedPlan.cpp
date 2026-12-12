@@ -9,12 +9,14 @@
 #include <utility>
 
 namespace matcore::mdslc::codegen {
-bool mayConsumeLhs(const closed_region::Region &region, std::uint64_t frontier) {
+bool mayConsumeLhs(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
+                   std::uint64_t frontier) {
   using namespace closed_region;
   if (!frontier || frontier > region.body.size()) return false;
   const auto &site = region.body[frontier - 1];
   if (site.kind != Operation::Kind::ElementwiseBinary ||
-      site.numerical_profile != NumericalProfile::StrictF32 || !site.lhs)
+      site.numerical_profile != NumericalProfile::StrictF32 || !site.lhs ||
+      !types.contains(site.lhs) || types.at(site.lhs).kind != ValueKind::Tensor)
     return false;
   const auto usesLhs = [&](const Dimension &dim) {
     return (dim.kind == Dimension::Kind::ValueRows || dim.kind == Dimension::Kind::ValueColumns ||
@@ -123,8 +125,10 @@ bool authenticatedSnapshot(
       error = "reuse-last-use requires one named straight-line region without helpers";
       return false;
     }
+    cr::VerifiedProgramTypes facts;
+    if (!cr::verifyProgram(program,error,&facts)) return false;
     for (std::size_t i = 0; i < region.body.size(); ++i)
-      if (mayConsumeLhs(region, i + 1)) snapshot.consumed_lhs_frontiers.push_back(i + 1);
+      if (mayConsumeLhs(region, facts.regions.front(), i + 1)) snapshot.consumed_lhs_frontiers.push_back(i + 1);
     if (snapshot.consumed_lhs_frontiers.empty()) {
       error = "reuse-last-use requires at least one eligible last-use binary lhs";
       return false;

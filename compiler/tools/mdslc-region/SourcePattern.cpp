@@ -822,7 +822,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (reuse) {
     std::string frontiers;
     for (std::size_t i = 0; i < body.size(); ++i)
-      if (codegen::mayConsumeLhs(source, i + 1))
+      if (codegen::mayConsumeLhs(source, facts.regions.front(), i + 1))
         frontiers += (frontiers.empty() ? "" : ",") + std::to_string(i + 1);
     if (frontiers.empty()) reject("reuse-last-use has no source-bound consumption sites");
     add("reuse_lhs_frontiers", frontiers);
