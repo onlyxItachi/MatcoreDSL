@@ -34,6 +34,20 @@ struct ResourceView {
   std::uint64_t capacity_elements = 0;
   Access access = Access::read_only;
 };
+enum class DType : std::uint8_t { F32 };
+// Dense, contiguous, caller-owned f32 objects. Extents are borrowed only for
+// the synchronous operation. Both the array (rank entries) and the declared
+// initialized element range must be live; integer/address checks cannot prove
+// a caller's object lifetime. Rank zero denotes a one-element tensor, not
+// a scalar SSA value and not an empty vector. No strides or broadcasting.
+struct RankedResourceView {
+  float *data = nullptr;
+  std::uint64_t rank = 0;
+  const std::uint64_t *extents = nullptr;
+  std::uint64_t capacity_elements = 0;
+  Access access = Access::read_only;
+  DType dtype = DType::F32;
+};
 // Ownership implementation is deliberately opaque: host standard-library
 // debug/ABI configuration cannot alter the public result layout or destructor.
 struct ObservationBlock;

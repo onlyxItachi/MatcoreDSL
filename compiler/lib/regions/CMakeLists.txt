@@ -6,7 +6,7 @@ add_library(matcore_closed_region_semantics STATIC ../mlir/MatcoreClosedRegion.c
 target_compile_features(matcore_closed_region_semantics PUBLIC cxx_std_20)
 target_include_directories(matcore_closed_region_semantics PUBLIC ../mlir)
 target_link_libraries(matcore_closed_region_semantics PUBLIC
-  matcore_mlir_semantics PRIVATE MLIRParser MLIRArithDialect MLIRFuncDialect)
+  matcore_closed_region_program matcore_mlir_semantics PRIVATE MLIRParser MLIRArithDialect MLIRFuncDialect)
 mdslc_target_enable_warnings(matcore_closed_region_semantics)
 mdslc_target_match_llvm_rtti(matcore_closed_region_semantics)
 
@@ -68,6 +68,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
 endif()
 set(MDSLC_CLOSED_CPU_X86 "${MDSLC_CLOSED_CPU_X86}" PARENT_SCOPE)
 add_library(matcore_cpu_gemm_candidate STATIC ../mlir/MatcoreCpuGemmCandidate.cpp
+  ../mlir/MatcoreCpuGemvCandidate.cpp
   ../mlir/MatcoreGemmOutputPattern.cpp
   ../mlir/MatcoreCpuReassociateGemmCandidate.cpp)
 target_include_directories(matcore_cpu_gemm_candidate PUBLIC ../mlir)
@@ -194,11 +195,11 @@ set(MDSLC_CLOSED_CANDIDATES_HAS_OPENBLAS "${MDSLC_CLOSED_CANDIDATES_HAS_OPENBLAS
 include(GpuCandidates.cmake)
 include(SpirvIssuer.cmake)
 function(mdslc_add_closed_candidate_runtime target)
-  cmake_parse_arguments(REGION "TESTING;NATIVE_ONLY;SHARED;SOURCE_PATTERN_KIT;SOURCE_PAIR_KIT;SOURCE_AVX2_KIT" "" "" ${ARGN})
+  cmake_parse_arguments(REGION "TESTING;NATIVE_ONLY;SHARED;SOURCE_PATTERN_KIT;SOURCE_PAIR_KIT;SOURCE_AVX2_KIT;SOURCE_MATH_KIT" "" "" ${ARGN})
   if(REGION_UNPARSED_ARGUMENTS)
     message(FATAL_ERROR "Unknown closed candidate runtime option: ${REGION_UNPARSED_ARGUMENTS}")
   endif()
-  if((REGION_SOURCE_PATTERN_KIT OR REGION_SOURCE_PAIR_KIT OR REGION_SOURCE_AVX2_KIT) AND
+  if((REGION_SOURCE_PATTERN_KIT OR REGION_SOURCE_PAIR_KIT OR REGION_SOURCE_AVX2_KIT OR REGION_SOURCE_MATH_KIT) AND
      (REGION_TESTING OR REGION_NATIVE_ONLY OR REGION_SHARED))
     message(FATAL_ERROR "A source-pattern relink kit is a production-only PIC archive")
   endif()
@@ -207,6 +208,9 @@ function(mdslc_add_closed_candidate_runtime target)
   endif()
   if(REGION_SOURCE_AVX2_KIT AND (REGION_SOURCE_PATTERN_KIT OR REGION_SOURCE_PAIR_KIT OR NOT MDSLC_CLOSED_CPU_X86))
     message(FATAL_ERROR "A source AVX2 kit requires its single qualified x64 AVX2 slot")
+  endif()
+  if(REGION_SOURCE_MATH_KIT AND (REGION_SOURCE_PATTERN_KIT OR REGION_SOURCE_PAIR_KIT OR REGION_SOURCE_AVX2_KIT OR NOT MDSLC_CLOSED_CPU_X86))
+    message(FATAL_ERROR "The source mathematics kit is a separate x64 GEMM and two-GEMV composition")
   endif()
   set(compiler_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../..")
   set(library_kind STATIC)
@@ -218,7 +222,7 @@ function(mdslc_add_closed_candidate_runtime target)
   target_include_directories(${target} PUBLIC
     "${compiler_dir}/lib/runtime" "${compiler_dir}/include")
   target_compile_features(${target} PUBLIC cxx_std_20)
-  if(REGION_SOURCE_PATTERN_KIT OR REGION_SOURCE_PAIR_KIT OR REGION_SOURCE_AVX2_KIT)
+  if(REGION_SOURCE_PATTERN_KIT OR REGION_SOURCE_PAIR_KIT OR REGION_SOURCE_AVX2_KIT OR REGION_SOURCE_MATH_KIT)
     set_property(TARGET ${target} PROPERTY POSITION_INDEPENDENT_CODE ON)
   endif()
   target_compile_options(${target} PRIVATE -fno-fast-math -ffp-contract=off -frounding-math)
@@ -226,6 +230,10 @@ function(mdslc_add_closed_candidate_runtime target)
   mdslc_target_enable_warnings(${target})
   if(NOT REGION_NATIVE_ONLY)
     target_compile_definitions(${target} PRIVATE MDSLC_CLOSED_HOST_GENERATED_STRICT)
+    if(REGION_SOURCE_MATH_KIT)
+      # Strong references to both oriented GEMV leaves, never present in stock.
+      target_compile_definitions(${target} PRIVATE MDSLC_CLOSED_HOST_SOURCE_GEMV)
+    endif()
     if(MDSLC_CLOSED_CPU_X86)
       target_compile_definitions(${target} PRIVATE MDSLC_CLOSED_HOST_LEGACY_CANDIDATES
         MDSLC_CLOSED_HOST_GENERATED_REASSOCIATE MDSLC_CLOSED_HOST_GENERATED_STRICT_ISA
@@ -239,7 +247,7 @@ function(mdslc_add_closed_candidate_runtime target)
     # A source invocation replaces only this primitive. The kit retains the
     # same adapter/configuration and other already-DSO-qualified isolated leaf
     # objects; it never embeds the canonical Runtime/provider policy owner.
-    if(NOT REGION_SOURCE_PATTERN_KIT)
+    if(NOT REGION_SOURCE_PATTERN_KIT AND NOT REGION_SOURCE_MATH_KIT)
       target_sources(${target} PRIVATE "${MDSLC_CLOSED_GEMM_NORMAL_OBJECT}")
     endif()
     if(MDSLC_CLOSED_CPU_X86)

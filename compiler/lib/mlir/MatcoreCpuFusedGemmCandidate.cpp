@@ -174,7 +174,7 @@ closed_region::Program primitive() {
   auto read = [&](cr::Id id, cr::Id rows, cr::Id cols) {
     cr::Operation op;
     op.site = {id - 1, 1, id, 1, 1}; op.result = id; op.resource = id;
-    op.rows = shape(rows); op.columns = shape(cols); return op;
+    op.read_extents = {shape(rows), shape(cols)}; return op;
   };
   cr::Operation first, second;
   first.kind = second.kind = cr::Operation::Kind::Gemm;

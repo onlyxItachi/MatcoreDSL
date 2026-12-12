@@ -25,50 +25,63 @@ std::string dimension(const cr::Dimension &dim) {
     return value(dim.reference) + ".rows()";
   case cr::Dimension::Kind::ValueColumns:
     return value(dim.reference) + ".columns()";
+  case cr::Dimension::Kind::ValueAxis:
+    return value(dim.reference) + ".extent(" + std::to_string(dim.valueAxis()) + ")";
   }
   return {}; // Unreachable after the authoritative verifier.
 }
 
+// The source preorder (both shape arms, no optimized elisions) is the single
+// frontier numbering authority for this ledger and the hybrid implementation.
+using FrontierIds = std::map<const cr::Operation *, std::uint64_t>;
+void collect(const std::vector<cr::Operation> &operations, ClosedHostEmission &out, FrontierIds *ids) {
+  for (const auto &op : operations) {
+    const auto id = out.frontiers.size() + 1;
+    if (ids) ids->emplace(&op, id);
+    out.frontiers.push_back({id, op.kind, op.site, op.helper_calls});
+    collect(op.then_body, out, ids);
+    collect(op.else_body, out, ids);
+  }
+}
+
 class Emitter {
 public:
-  Emitter(ClosedHostEmission &result, const ClosedHostDerivedPlan &plan)
-      : result_(result) {
+  Emitter(const FrontierIds &ids, const ClosedHostDerivedPlan &plan) : ids_(ids) {
     for (const auto &read : plan.forwardedReads())
       forwarding_.emplace(read.read_frontier, read.value);
     for (const auto &pair : plan.strictFusedPairs())
       pairs_.emplace(pair.first_frontier, pair);
   }
 
-  void body(const std::vector<cr::Operation> &operations, unsigned depth) {
+  bool body(const std::vector<cr::Operation> &operations, unsigned depth) {
     const std::string indent(depth * 2, ' ');
     for (std::size_t index = 0; index < operations.size(); ++index) {
       const auto &op = operations[index];
-      const auto frontier = next_frontier_++;
-      result_.frontiers.push_back(
-          {frontier, op.kind, op.site, op.helper_calls});
+      const auto frontier = ids_.at(&op);
       const auto at = std::to_string(frontier);
       std::string call;
       switch (op.kind) {
       case cr::Operation::Kind::Read:
+        if (op.read_extents.size() != 2) return false;
         output_ << indent << "mch::Value " << value(op.result) << ";\n";
         if (const auto forwarded = forwarding_.find(frontier);
             forwarded != forwarding_.end())
           call = "readForwarded(" + at + ", " + resource(op.resource) + ", " +
-                 dimension(op.rows) + ", " + dimension(op.columns) + ", " +
+                 dimension(op.read_extents[0]) + ", " + dimension(op.read_extents[1]) + ", " +
                  value(forwarded->second) + ", " + value(op.result) + ")";
         else
           call = "read(" + at + ", " + resource(op.resource) + ", " +
-                 dimension(op.rows) + ", " + dimension(op.columns) + ", " +
+                 dimension(op.read_extents[0]) + ", " + dimension(op.read_extents[1]) + ", " +
                  value(op.result) + ")";
         break;
+      case cr::Operation::Kind::Gemv:
+        return false; // only the separately qualified typed native route owns this math
       case cr::Operation::Kind::Gemm:
         if (const auto selected = pairs_.find(frontier); selected != pairs_.end()) {
           const auto &pair = selected->second;
           // The verified canonical plan selects the immediately following
           // operation, but BOTH unchanged original source ledgers survive.
-          const auto &consumer = operations.at(++index);
-          result_.frontiers.push_back(
-              {next_frontier_++, consumer.kind, consumer.site, consumer.helper_calls});
+          if (ids_.at(&operations.at(++index)) != pair.second_frontier) return false;
           output_ << indent << "mch::Value " << value(pair.result) << ";\n";
           call = "gemmStrictFusedPair(" + at + ", " +
                  std::to_string(pair.second_frontier) + ", " + value(pair.a) + ", " +
@@ -98,44 +111,32 @@ public:
         output_ << indent << "if (" << dimension(op.condition_lhs) << " "
                 << comparisons[static_cast<unsigned>(op.comparison)] << " "
                 << dimension(op.condition_rhs) << ") {\n";
-        body(op.then_body, depth + 1);
+        if (!body(op.then_body, depth + 1)) return false;
         output_ << indent << "} else {\n";
-        body(op.else_body, depth + 1);
+        if (!body(op.else_body, depth + 1)) return false;
         output_ << indent << "}\n";
-        break;
+        continue;
       }
       }
-      if (!call.empty())
-        output_ << indent << "if (!session." << call
-                << ") return session.status();\n";
+      if (call.empty()) return false;
+      output_ << indent << "if (!session." << call << ") return session.status();\n";
     }
+    return true;
   }
 
-  std::string takeBody() {
-    result_.completion_frontier = next_frontier_;
-    output_ << "  return session.complete(" << next_frontier_ << ");\n";
+  std::string takeBody(std::uint64_t complete) {
+    output_ << "  return session.complete(" << complete << ");\n";
     return output_.str();
   }
 
 private:
-  ClosedHostEmission &result_;
+  const FrontierIds &ids_;
   std::map<std::uint64_t, cr::Id> forwarding_;
   std::map<std::uint64_t, ClosedHostStrictFusedPair> pairs_;
   std::ostringstream output_;
-  std::uint64_t next_frontier_ = 1;
 };
-} // namespace
-
-ClosedHostEmissionResult emitClosedHostV1(
-    const frontend::AuthenticatedClosedRegionEvidence &evidence) {
-  auto derived = deriveClosedHostPlan(evidence, ClosedHostOptimization::None);
-  if (!derived) return {{}, std::move(derived.error)};
-  return emitClosedHostV1(evidence, *derived.plan);
-}
-
-ClosedHostEmissionResult emitClosedHostV1(
-    const frontend::AuthenticatedClosedRegionEvidence &evidence,
-    const ClosedHostDerivedPlan &plan) {
+ClosedHostEmissionResult ledger(const frontend::AuthenticatedClosedRegionEvidence &evidence,
+                                const ClosedHostDerivedPlan &plan, FrontierIds *ids) {
   ClosedHostEmissionResult result;
   if (!verifyClosedHostPlan(evidence, plan, result.error)) return result;
   const auto &program = evidence.program();
@@ -152,14 +153,43 @@ ClosedHostEmissionResult emitClosedHostV1(
   emission.optimization = plan.optimization();
   emission.symbol = "region_" + emission.semantic_sha256 + "_" + emission.plan_sha256;
 
+  collect(program.regions.front().body, emission, ids);
+  emission.completion_frontier = emission.frontiers.size() + 1;
+  result.emission = std::move(emission);
+  return result;
+}
+} // namespace
+
+ClosedHostEmissionResult collectClosedHostFrontiers(
+    const frontend::AuthenticatedClosedRegionEvidence &evidence, const ClosedHostDerivedPlan &plan) {
+  return ledger(evidence, plan, nullptr);
+}
+
+ClosedHostEmissionResult emitClosedHostV1(
+    const frontend::AuthenticatedClosedRegionEvidence &evidence) {
+  auto derived = deriveClosedHostPlan(evidence, ClosedHostOptimization::None);
+  if (!derived) return {{}, std::move(derived.error)};
+  return emitClosedHostV1(evidence, *derived.plan);
+}
+
+ClosedHostEmissionResult emitClosedHostV1(
+    const frontend::AuthenticatedClosedRegionEvidence &evidence,
+    const ClosedHostDerivedPlan &plan) {
+  FrontierIds ids;
+  auto result = ledger(evidence, plan, &ids);
+  if (!result) return result;
+  auto &emission = *result.emission;
+  const auto &program = evidence.program();
   // By-value descriptor bindings match the source parameter boundary. Resource
   // validity is deliberately NOT checked here: a late or untaken-arm resource
   // must not prevent an earlier required publication from occurring.
   std::map<std::uint64_t, std::string> parameters;
   const auto &region = program.regions.front();
-  for (const auto &item : region.resources)
-    parameters.emplace(item.parameter_index,
-                       "mch::ResourceView " + resource(item.id));
+  for (const auto &item : region.resources) {
+    if (item.type != cr::ValueType::tensor(cr::ElementType::F32, 2))
+      return {{}, "hybrid execution supports only rank-two f32 resources"};
+    parameters.emplace(item.parameter_index, "mch::ResourceView " + resource(item.id));
+  }
   for (const auto &item : region.shape_parameters)
     parameters.emplace(item.parameter_index,
                        "std::uint64_t " + shape(item.id));
@@ -195,11 +225,11 @@ ClosedHostEmissionResult emitClosedHostV1(
     unused_bindings += "  (void)" + resource(item.id) + ";\n";
   for (const auto &item : region.shape_parameters)
     unused_bindings += "  (void)" + shape(item.id) + ";\n";
-  Emitter emitter(emission, plan);
-  emitter.body(region.body, 1);
+  Emitter emitter(ids, plan);
+  if (!emitter.body(region.body, 1))
+    return {{}, "hybrid execution cannot emit this mathematical operation or frontier mapping"};
   emission.implementation = prefix + signature + " {\n" + pristine + unused_bindings +
-                            emitter.takeBody() + "}\n}\n";
-  result.emission = std::move(emission);
+                            emitter.takeBody(emission.completion_frontier) + "}\n}\n";
   return result;
 }
 } // namespace matcore::mdslc::codegen

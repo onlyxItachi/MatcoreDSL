@@ -206,9 +206,73 @@ void graphCardinality(const dr::Installation &installation) {
   }
 }
 
+void rankedProposals(const dr::Installation &installation) {
+  std::string error;
+  auto dir = dr::support::create_temp_directory_v1("mdslc-ranked-proposal", error);
+  require(bool(dir),error);
+  const auto source = dir->path()/"ranked.mdsl";
+  const std::string header = "#include <matcore/region.h>\nnamespace m=matcore::mdsl;\n";
+  dr::write(source, header + R"cpp(
+MATCORE_REGION m::Result pipeline(m::Storage A, m::tensor_view<float,1> X,
+                                  m::tensor_view<float,1> Y) noexcept {
+  auto a=m::read(A,2,3);
+  auto x=m::read(X,3);
+  auto y=m::gemv(a,x,m::Orientation::normal,m::Numerics::strict_f32);
+  auto z=m::gemv(a,y,m::Orientation::transpose,m::Numerics::strict_f32);
+  m::publish(z,Y); m::observe(Y); return m::complete();
+})cpp");
+  auto admit = [&] {
+    return fe::admitExperimentalRegionHost(installation.options(source,{}),source.parent_path().string(),
+        {installation.public_header.path.string(),installation.storage_header.path.string()},"pipeline");
+  };
+  auto admitted = admit(); require(bool(admitted),admitted.error);
+  constexpr auto none = cg::ClosedHostOptimization::None;
+  auto native = cg::MlirNativeRegion::issue(*admitted.evidence,none,false,error);
+  require(bool(native),error);
+  require(native->hasRankedMath() && cg::verifyMlirNativeRegionProposal(*admitted.evidence,none,
+      native->structuredRegion(),error),"source GEMV graph rejected: "+error);
+  mlir::MLIRContext context;
+  matcore::mdslc::mlir_bridge::registerBufferizedGemmHandoffDialectsV1(context);
+  context.getOrLoadDialect<mlir::cf::ControlFlowDialect>();
+  context.getOrLoadDialect<mlir::LLVM::LLVMDialect>();
+  for (unsigned mutation=0;mutation<4;++mutation) {
+    auto module = mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(),&context);
+    require(bool(module),"ranked graph parse failed");
+    auto sites = calls(*module,"__mdsl_native_checked_gemv_v1",2);
+    mlir::OpBuilder builder(&context);
+    builder.setInsertionPoint(sites.back());
+    if (mutation == 0) { // well-typed N/T function identity is not interchangeable
+      auto reference = sites.back().getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+      reference.setValueAttr(mlir::FlatSymbolRefAttr::get(&context,cpu::strictGemvSymbolV1(cr::MatrixOrientation::Normal)));
+    } else if (mutation == 1) {
+      auto zero = mlir::arith::ConstantOp::create(builder,sites.back().getLoc(),builder.getI64IntegerAttr(0));
+      sites.back()->setOperand(5,zero);
+    } else if (mutation == 2) {
+      sites.back()->setOperand(4,sites.front().getOperand(4)); // stale but dominating vector handle
+    } else {
+      builder.clone(*sites.back().getOperand(0).getDefiningOp()); // unconsumed typed function reference
+    }
+    require(mlir::succeeded(mlir::verify(*module)),"ranked counterexample must be upstream-valid");
+    require(!cg::verifyMlirNativeRegionProposal(*admitted.evidence,none,cr::printModule(*module),error) &&
+        error.find("source frontier verification failed") != std::string::npos,
+        "ranked counterexample escaped source-frontier checks: "+error);
+  }
+  for (bool used : {false,true}) {
+    dr::write(source,header +
+        "MATCORE_REGION m::Result pipeline(m::Storage A,m::tensor_view<float,1> X) noexcept {\n" +
+        (used ? "auto x=m::read(X,2); m::observe(X);\n" : "") +
+        "auto a=m::read(A,2,2); auto b=m::gemm(a,a,m::Numerics::strict_f32);\n"
+        "auto c=m::gemm(b,a,m::Numerics::strict_f32); m::publish(c,A); return m::complete();}\n");
+    auto vectorOnly = admit(); require(bool(vectorOnly),vectorOnly.error);
+    require(!cg::MlirNativeRegion::issue(*vectorOnly.evidence,none,false,error) &&
+        error.find("typed vector descriptors require a source GEMV graph") != std::string::npos,
+        "unqualified vector descriptor borrowed legacy graph authority: "+error);
+  }
+}
 int run(const std::filesystem::path &source, const std::filesystem::path &forwardSource) {
   const auto installation = dr::Installation::pinnedBuildTreeForTesting();
   graphCardinality(installation);
+  rankedProposals(installation);
   shimIsolation(installation);
   auto options = installation.options(source, {});
   auto admission = fe::admitExperimentalRegionHost(options, source.parent_path().string(),

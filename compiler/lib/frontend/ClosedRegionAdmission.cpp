@@ -101,8 +101,8 @@ public:
                       "preprocessing altered the compiler-owned declaration buffer");
     discover(anchor_->getTranslationUnitDecl());
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
-        ops_.size() != (policy_.experimental ? 7 : 6) ||
-        (policy_.experimental && !result_type_))
+        ops_.size() != (policy_.experimental ? 12 : 6) ||
+        (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ || !orientation_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
     if (entries_.size() != 1 || selected_declarations_.size() != 1)
       return reject({}, "select exactly one non-overloaded region definition");
@@ -117,11 +117,12 @@ public:
     for (const clang::ParmVarDecl *parameter : entry->parameters()) {
       if (!validateParameter(parameter)) return false;
       Binding binding;
-      if (isRecord(parameter->getType(), storage_type_)) {
+      if (storageType(parameter->getType())) {
         binding.kind = BindingKind::Storage;
         binding.id = next_resource_++;
         region.resources.push_back(
-            {binding.id, parameter->getNameAsString(), index});
+            {binding.id, parameter->getNameAsString(), index,
+             cr::ValueType::tensor(cr::ElementType::F32, vectorType(parameter->getType(), view_template_) ? 1 : 2)});
       } else if (isShape(parameter->getType())) {
         binding.kind = BindingKind::Shape;
         binding.dimension.kind = cr::Dimension::Kind::ShapeParameter;
@@ -283,10 +284,13 @@ private:
     if (!parent->isTranslationUnit())
       return reject(function->getLocation(), "entry requires ordinary namespace linkage");
     std::reverse(entry_binding_->namespaces.begin(), entry_binding_->namespaces.end());
-    for (const auto *parameter : function->parameters())
+    for (const auto *parameter : function->parameters()) {
+      using Kind = ClosedRegionParameterBinding::Kind;
+      const bool vector = vectorType(parameter->getType(), view_template_);
       entry_binding_->parameters.push_back({parameter->getNameAsString(),
-          isShape(parameter->getType()) ? ClosedRegionParameterBinding::Kind::Shape
-                                       : ClosedRegionParameterBinding::Kind::Storage});
+          isShape(parameter->getType()) ? Kind::Shape : vector ? Kind::TensorView : Kind::Storage,
+          cr::ValueType::tensor(cr::ElementType::F32, vector ? 1 : 2)});
+    }
     return error_.empty();
   }
   bool reject(clang::SourceLocation location, const std::string &reason) {
@@ -418,6 +422,30 @@ private:
     for (const clang::Decl *declaration : context->decls()) {
       if (const auto *space = llvm::dyn_cast<clang::NamespaceDecl>(declaration)) {
         discover(space);
+      } else if (const auto *primary = llvm::dyn_cast<clang::ClassTemplateDecl>(declaration)) {
+        if (!policy_.experimental || !inHeader(primary->getLocation())) continue;
+        const auto name = primary->getQualifiedNameAsString();
+        if (name != prefix + "tensor_view" && name != prefix + "tensor_value") continue;
+        const clang::Decl *canonical = primary->getCanonicalDecl();
+        for (const auto *redeclaration : canonical->redecls())
+          if (!inHeader(redeclaration->getLocation()) || redeclaration->hasAttrs()) {
+            reject(redeclaration->getLocation(), "untrusted ranked template redeclaration");
+            return;
+          }
+        auto *pattern = primary->getTemplatedDecl();
+        if (!authenticateOwnedTag(pattern) || pattern->hasAttrs()) {
+          reject(pattern->getLocation(), "untrusted ranked template definition");
+          return;
+        }
+        for (const auto *member : pattern->decls()) {
+          if (member->hasAttrs()) {
+            reject(member->getLocation(), "untrusted ranked template member attribute");
+            return;
+          }
+          if (auto *method = llvm::dyn_cast<clang::FunctionDecl>(member))
+            if (!authenticateOwnedFunction(method)) return;
+        }
+        (name == prefix + "tensor_view" ? view_template_ : value_template_) = primary->getCanonicalDecl();
       } else if (const auto *record =
                      llvm::dyn_cast<clang::CXXRecordDecl>(declaration)) {
         if (policy_.experimental &&
@@ -462,6 +490,9 @@ private:
         if (inHeader(enumeration->getLocation()) &&
             enumeration->getQualifiedNameAsString() == prefix + "Numerics")
           numerics_type_ = enumeration->getCanonicalDecl();
+        if (inHeader(enumeration->getLocation()) &&
+            enumeration->getQualifiedNameAsString() == prefix + "Orientation")
+          orientation_type_ = enumeration->getCanonicalDecl();
       } else if (const auto *function =
                      llvm::dyn_cast<clang::FunctionDecl>(declaration)) {
         if (policy_.experimental &&
@@ -472,7 +503,7 @@ private:
           const std::string name = function->getNameAsString();
           if (name == "read" || name == "gemm" || name == "publish" ||
               name == "observe" || name == "rows" || name == "cols" ||
-              (policy_.experimental && name == "complete"))
+              (policy_.experimental && (name == "complete" || name == "gemv" || name == "extent")))
             ops_[function->getCanonicalDecl()] = name;
         }
         if (inMain(function->getLocation()) &&
@@ -490,12 +521,40 @@ private:
     const auto *actual = type->getAsCXXRecordDecl();
     return actual && actual->getCanonicalDecl() == record;
   }
+  bool vectorType(clang::QualType type, const clang::ClassTemplateDecl *primary) const {
+    if (!primary || type.isNull() || type.isVolatileQualified() || type->isReferenceType()) return false;
+    // Resolve the real definition in pinned Clang. The derived inline query
+    // would emit a competing LLVM bump allocator into this instrumented TU.
+    const clang::TagDecl *record = type->getAsCXXRecordDecl();
+    const auto *spec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(
+        record ? record->getDefinition() : nullptr);
+    if (!spec || spec->getSpecializationKind() != clang::TSK_ImplicitInstantiation ||
+        spec->getInstantiatedFrom().dyn_cast<clang::ClassTemplateDecl *>() != primary ||
+        !inHeader(spec->getLocation()) || spec->hasAttrs() ||
+        spec->getTemplateArgs().size() != 2) return false;
+    const auto *canonical = static_cast<const clang::Decl *>(spec->getCanonicalDecl());
+    for (auto *raw : canonical->redecls()) {
+      const auto *redecl = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(raw);
+      if (!redecl || !inHeader(redecl->getLocation()) || redecl->hasAttrs() ||
+          redecl->isExplicitInstantiationOrSpecialization()) return false;
+    }
+    const auto &element = spec->getTemplateArgs()[0], &rank = spec->getTemplateArgs()[1];
+    return element.getKind() == clang::TemplateArgument::Type &&
+           context_.hasSameType(element.getAsType(), context_.FloatTy) &&
+           rank.getKind() == clang::TemplateArgument::Integral && rank.getAsIntegral() == 1;
+  }
+  bool storageType(clang::QualType type) const {
+    return isRecord(type, storage_type_) || vectorType(type, view_template_);
+  }
+  bool valueType(clang::QualType type) const {
+    return isRecord(type, value_type_) || vectorType(type, value_template_);
+  }
   bool isShape(clang::QualType type) const {
     return !type.isNull() && !type.isVolatileQualified() &&
            context_.hasSameType(type.getUnqualifiedType(), context_.UnsignedLongLongTy);
   }
   bool admittedType(clang::QualType type) const {
-    return isRecord(type, value_type_) || isRecord(type, storage_type_) || isShape(type);
+    return valueType(type) || storageType(type) || isShape(type);
   }
   bool validateTypeLocation(const clang::TypeSourceInfo *information, clang::FileID owner = {}) {
     if (owner.isInvalid()) owner = active_file_;
@@ -727,8 +786,8 @@ private:
       } else if (const auto *construction =
                      llvm::dyn_cast<clang::CXXConstructExpr>(expression)) {
         const clang::CXXConstructorDecl *constructor = construction->getConstructor();
-        if ((!isRecord(expression->getType(), value_type_) &&
-             !isRecord(expression->getType(), storage_type_)) ||
+        if ((!valueType(expression->getType()) &&
+             !storageType(expression->getType())) ||
             !constructor->isImplicit() || !constructor->isTrivial() ||
             !constructor->isCopyOrMoveConstructor() ||
             construction->getNumArgs() != 1 ||
@@ -821,23 +880,37 @@ private:
     operation.helper_calls = helper_sites_;
     Binding first, second;
     if (name == "read") {
-      Binding rows, columns;
-      if (call->getNumArgs() != 3 ||
-          !argument(call, 0, BindingKind::Storage, environment, first) ||
-          !argument(call, 1, BindingKind::Shape, environment, rows) ||
-          !argument(call, 2, BindingKind::Shape, environment, columns)) return false;
+      const unsigned rank = vectorType(call->getArg(0)->getType(), view_template_) ? 1 : 2;
+      if (call->getNumArgs() != rank + 1 ||
+          !argument(call, 0, BindingKind::Storage, environment, first)) return false;
+      for (unsigned i = 0; i < rank; ++i) {
+        Binding dim;
+        if (!argument(call, i + 1, BindingKind::Shape, environment, dim)) return false;
+        operation.read_extents.push_back(dim.dimension);
+      }
       operation.kind = cr::Operation::Kind::Read;
       operation.result = next_value_++;
       operation.resource = first.id;
-      operation.rows = rows.dimension;
-      operation.columns = columns.dimension;
       result = {BindingKind::Value, operation.result, {}};
-    } else if (name == "gemm") {
-      if (call->getNumArgs() != 3 ||
+    } else if (name == "gemm" || name == "gemv") {
+      const bool vector = name == "gemv";
+      if (call->getNumArgs() != (vector ? 4u : 3u) ||
           !argument(call, 0, BindingKind::Value, environment, first) ||
           !argument(call, 1, BindingKind::Value, environment, second) ||
-          !numerical(call->getArg(2), operation.numerical_profile)) return false;
-      operation.kind = cr::Operation::Kind::Gemm;
+          !numerical(call->getArg(vector ? 3 : 2), operation.numerical_profile)) return false;
+      if (vector) {
+        auto *argument = unwrap(call->getArg(2));
+        const auto *ref = llvm::dyn_cast_or_null<clang::DeclRefExpr>(argument);
+        const auto *orientation = ref ? llvm::dyn_cast<clang::EnumConstantDecl>(ref->getDecl()) : nullptr;
+        if (!orientation || !inHeader(orientation->getLocation()) ||
+            orientation->getDeclContext() != orientation_type_ ||
+            (orientation->getName() != "normal" && orientation->getName() != "transpose") ||
+            operation.numerical_profile != cr::NumericalProfile::StrictF32)
+          return reject(call->getExprLoc(), "GEMV requires a canonical matrix orientation and strict_f32");
+        operation.orientation = orientation->getName() == "normal"
+            ? cr::MatrixOrientation::Normal : cr::MatrixOrientation::Transpose;
+      }
+      operation.kind = vector ? cr::Operation::Kind::Gemv : cr::Operation::Kind::Gemm;
       operation.result = next_value_++;
       operation.lhs = first.id;
       operation.rhs = second.id;
@@ -855,10 +928,16 @@ private:
       operation.kind = cr::Operation::Kind::Observe;
       operation.resource = first.id;
     } else {
-      if (call->getNumArgs() != 1 ||
+      const bool axis = name == "extent";
+      if (call->getNumArgs() != (axis ? 2u : 1u) ||
           !argument(call, 0, BindingKind::Value, environment, first)) return false;
+      if (axis) {
+        auto *literal = llvm::dyn_cast_or_null<clang::IntegerLiteral>(unwrap(call->getArg(1)));
+        if (!literal || !literal->getValue().isZero())
+          return reject(call->getExprLoc(), "rank-one extent requires the literal axis zero");
+      }
       result.kind = BindingKind::Shape;
-      result.dimension.kind = name == "rows" ? cr::Dimension::Kind::ValueRows
+      result.dimension.kind = axis ? cr::Dimension::Kind::ValueAxis : name == "rows" ? cr::Dimension::Kind::ValueRows
                                               : cr::Dimension::Kind::ValueColumns;
       result.dimension.reference = first.id;
       return true;
@@ -970,8 +1049,8 @@ private:
       Binding binding;
       if (!expression(variable->getInit(), environment, operations, helper, binding)) return false;
       const bool compatible =
-          (binding.kind == BindingKind::Value && isRecord(variable->getType(), value_type_)) ||
-          (binding.kind == BindingKind::Storage && isRecord(variable->getType(), storage_type_)) ||
+          (binding.kind == BindingKind::Value && valueType(variable->getType())) ||
+          (binding.kind == BindingKind::Storage && storageType(variable->getType())) ||
           (binding.kind == BindingKind::Shape && isShape(variable->getType()));
       if (!compatible) return reject(variable->getLocation(), "local semantic type mismatch");
       environment[variable] = binding;
@@ -1084,7 +1163,8 @@ private:
   const clang::CXXRecordDecl *value_type_ = nullptr;
   const clang::CXXRecordDecl *storage_type_ = nullptr;
   const clang::CXXRecordDecl *result_type_ = nullptr;
-  const clang::EnumDecl *numerics_type_ = nullptr;
+  const clang::EnumDecl *numerics_type_ = nullptr, *orientation_type_ = nullptr;
+  const clang::ClassTemplateDecl *view_template_ = nullptr, *value_template_ = nullptr;
   std::map<const clang::FunctionDecl *, std::string> ops_;
   std::set<const clang::FunctionDecl *> entries_;
   std::set<const clang::FunctionDecl *> selected_declarations_;
