@@ -127,12 +127,19 @@ struct Arithmetic {
   bool preservesBits() const { return kind == K::SwapAxes || kind == K::ReshapeLike || select(); }
   bool unary() const { return full() || selectedAxis() || kind == K::Sqrt || kind == K::Exp || kind == K::SwapAxes; }
   bool reduction() const { return full() || selectedAxis() || kind == K::Contract || kind == K::Dot; }
-  bool scalar() const { return full() || kind == K::Dot || kind == K::ScalarMul || kind == K::ScalarAdd; }
+  bool scalarInput(mlir::Operation *op) const {
+    return (kind == K::ElementwiseBinary || kind == K::Sqrt || kind == K::Exp) &&
+           op->getOperand(1).getType().isF32();
+  }
+  bool scalar(mlir::Operation *op) const {
+    return full() || kind == K::Dot || kind == K::ScalarMul || kind == K::ScalarAdd || scalarInput(op);
+  }
   const char *identity() const { return maximumf() ? "negative_infinity_f32" : "positive_zero_f32"; }
   unsigned axes() const {
     return (kind == K::Contract || kind == K::SwapAxes) ? 2 : (selectedAxis() || kind == K::Broadcast) ? 1 : 0;
   }
   llvm::StringRef obligation(mlir::Operation *op) const {
+    if (scalarInput(op)) return kind == K::Exp ? "scalar_exp" : "scalar";
     if (kind == K::ElementwiseBinary) return mapObligation(op->getOperand(1), op->getOperand(2));
     if (kind == K::ScalarAdd || kind == K::ScalarMul) return "scalar";
     return name.drop_front(llvm::StringRef("mdsl_admission.").size());
@@ -182,9 +189,11 @@ mlir::DictionaryAttr obligations(mlir::Builder &b, llvm::StringRef kind) {
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", strings(b, {"contraction_shape_equal", "result_extent_product_representable", "rounding_nearest_ties_even", "gradual_underflow"})),
         b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
-  if (kind == "exp")
+  if (kind == "exp" || kind == "scalar_exp")
     return b.getDictionaryAttr({
-        b.getNamedAttr("runtime_required", strings(b, {"immutable_result_allocation", "rounding_nearest_ties_even", "gradual_underflow"})),
+        b.getNamedAttr("runtime_required", kind == "exp" ?
+            strings(b, {"immutable_result_allocation", "rounding_nearest_ties_even", "gradual_underflow"}) :
+            strings(b, {"rounding_nearest_ties_even", "gradual_underflow"})),
         b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "host_expf_f32", "errno_preservation", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
   if (kind == "select_cmp")
     return b.getDictionaryAttr({
@@ -411,7 +420,7 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
       op = create(b, math.name, inputs, {witnessType(b, result), orderType});
       addNumerics(op, b, source.numerical_profile, &math);
       if (source.kind == Operation::Kind::ElementwiseBinary) {
-        op->setAttr("domain", b.getStringAttr("all"));
+        op->setAttr("domain", b.getStringAttr(math.scalarInput(op) ? "scalar" : "all"));
         op->setAttr("elementwise", b.getStringAttr(mapNames[static_cast<unsigned>(source.elementwise)]));
       } else if (math.select()) {
         op->setAttr("domain", b.getStringAttr("all"));
@@ -649,6 +658,14 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
     Operation math;
     if (arithmetic) math.kind = arithmetic->kind;
     if (check || gemm || arithmetic) {
+      if (op->getNumOperands() != operands || !numericsValid(op, arithmetic) ||
+          !llvm::all_of(op->getOperands().drop_front(), [&](mlir::Value value) {
+            return state.values.count(value) &&
+                   (tensor(value.getType()) || (arithmetic && value.getType().isF32()));
+          }))
+        return fail(error, "math lost operand values or numerical contract");
+      if (arithmetic && arithmetic->scalarInput(op) && !calls.empty())
+        return fail(error, "scalar elementwise operations require a region");
       for (auto attr : {"numerical_profile", "accumulator", "reduction_order", "multiply_add_contraction",
                         "operation_boundary_rounding", "cross_operation_reassociation", "special_values",
                         "signed_zero", "nan_payload", "fp_status_traps"})
@@ -663,8 +680,8 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
         allowed.append({"elementwise", "domain"});
         const auto found = std::find_if(mapNames.begin(), mapNames.end(),
             [&](llvm::StringRef value) { return textIs(op, "elementwise", value); });
-        if (found == mapNames.end() || !textIs(op, "domain", "all"))
-          return fail(error, "invalid whole-tensor arithmetic or domain");
+        if (found == mapNames.end() || !textIs(op, "domain", arithmetic->scalarInput(op) ? "scalar" : "all"))
+          return fail(error, "invalid elementwise operation or domain");
         math.elementwise = static_cast<ElementwiseKind>(found - mapNames.begin());
       } else if (select) {
         allowed.append({"predicate", "domain"});
@@ -687,12 +704,6 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
         if (!textIs(op, "initial_accumulator", arithmetic->identity()))
           return fail(error, "reduction lost the required f32 identity");
       }
-      if (op->getNumOperands() != operands || !numericsValid(op, arithmetic) ||
-          !llvm::all_of(op->getOperands().drop_front(), [&](mlir::Value value) {
-            return state.values.count(value) &&
-                   (tensor(value.getType()) || (arithmetic && value.getType().isF32()));
-          }))
-        return fail(error, "math lost operand values or numerical contract");
     }
     if (read || publish || observe) {
       allowed.push_back("resource_id");
@@ -716,7 +727,7 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
     }
     if (read || gemm || arithmetic) {
       allowed.push_back("value_id");
-      const bool scalarResult = scalarRead || (arithmetic && arithmetic->scalar());
+      const bool scalarResult = scalarRead || (arithmetic && arithmetic->scalar(op));
       std::int64_t id;
       if (!i64(op->getAttr("value_id"), id) || id <= 0 || !ids.insert(id).second ||
           op->getNumResults() != (gemm ? 1u : 2u) ||

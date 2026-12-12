@@ -164,6 +164,46 @@ int main(int argc, char **argv) {
     }
     {
       Fixture f(argv[1], argv[2], include, scalarSource(
+          "const float old=read(Y); auto x=read(X,k); auto s=sum(x,Numerics::strict_f32);"
+          "auto d=m::sub(s,old,m::Numerics::strict_f32);"
+          "float r=m::div(d,a,m::Numerics::strict_f32);"
+          "auto q=m::sqrt(r,m::Numerics::strict_f32);"
+          "float e=m::exp(q,m::Numerics::host_libm_f32);"
+          "auto y=div(x,e,Numerics::strict_f32);publish(e,Y);publish(y,X);",
+          "namespace m=matcore::mdsl;"));
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "scalar snapshot, reduction and tensor map compose: " + result.error);
+      paired(result, "typed scalar closure");
+      if (result) {
+        using K = cr::Operation::Kind;
+        using E = cr::ElementwiseKind;
+        const auto &region = result.evidence->program().regions.front();
+        const auto &ops = region.body;
+        check(ops.size() == 10 && ops[0].kind == K::ReadScalar && ops[2].kind == K::Sum &&
+              ops[3].kind == K::ElementwiseBinary && ops[3].elementwise == E::Sub &&
+              ops[3].lhs == ops[2].result && ops[3].rhs == ops[0].result &&
+              ops[4].kind == K::ElementwiseBinary && ops[4].elementwise == E::Div &&
+              ops[4].lhs == ops[3].result && ops[4].rhs == region.scalar_parameters[0].id &&
+              ops[5].kind == K::Sqrt && ops[5].lhs == ops[4].result && !ops[5].rhs &&
+              ops[5].numerical_profile == cr::NumericalProfile::StrictF32 &&
+              ops[6].kind == K::Exp && ops[6].lhs == ops[5].result && !ops[6].rhs &&
+              ops[6].numerical_profile == cr::NumericalProfile::HostLibmF32 &&
+              ops[7].kind == K::ElementwiseBinary && ops[7].elementwise == E::Div &&
+              ops[7].lhs == ops[1].result && ops[7].rhs == ops[6].result &&
+              ops[8].kind == K::PublishScalar && ops[9].kind == K::Publish,
+              "scalar operation identities, argument order and typed tensor reuse");
+        auto changed = result.evidence->program();
+        changed.regions.front().body.at(3).elementwise = E::Div;
+        mlir::MLIRContext context;
+        auto module = cr::buildModule(changed, context);
+        std::string error;
+        check(module && cr::verifyModule(*module.module, error) &&
+              !fe::verifyClosedRegionMatchesEvidence(*result.evidence, *module.module, error),
+              "legal alternate scalar operator cannot replace the original");
+      }
+    }
+    {
+      Fixture f(argv[1], argv[2], include, scalarSource(
           "const float old=read(Y); publish(a,Y); auto late=read(Y); "
           "auto z=add(old,late,Numerics::strict_f32); publish(z,Y); read(Y);"));
       auto result = f.admit();
@@ -213,6 +253,25 @@ int main(int argc, char **argv) {
              scalarSource("auto d=add(a,1.0f,Numerics::strict_f32);"),
              scalarSource("auto d=add(a,1.0,Numerics::strict_f32);"),
              scalarSource("auto d=mul(a,k,Numerics::strict_f32);"),
+             scalarSource("auto d=sub(a,k,Numerics::strict_f32);"),
+             scalarSource("auto d=div(1.0,b,Numerics::strict_f32);"),
+             scalarSource("auto d=div(a,Proxy{},Numerics::strict_f32);",
+                 "struct Proxy { operator float() const {return 1.f;} };"),
+             scalarSource("auto d=sqrt(k,Numerics::strict_f32);"),
+             scalarSource("auto d=exp(static_cast<float>(k),Numerics::host_libm_f32);"),
+             scalarSource("auto d=sub(a,b,Numerics::reassociate_f32);"),
+             scalarSource("auto d=div(a,b,Numerics::host_libm_f32);"),
+             scalarSource("auto d=sqrt(a,Numerics::host_libm_f32);"),
+             scalarSource("auto d=exp(a,Numerics::strict_f32);"),
+             scalarSource("auto d=exp(a,Numerics::reassociate_f32);"),
+             scalarSource("auto d=exp(a,Numerics::host_libm_f32);",
+                 "namespace matcore::mdsl { float exp(float,Numerics) noexcept; }"),
+             scalarSource("auto d=sub(a,b,Numerics::strict_f32);",
+                 "namespace matcore::mdsl { float sub(float,float,Numerics) noexcept; }"),
+             scalarSource("auto d=div(a,b,Numerics::strict_f32);",
+                 "namespace matcore::mdsl { float div(float,float,Numerics) noexcept; }"),
+             scalarSource("auto d=sqrt(a,Numerics::strict_f32);",
+                 "namespace matcore::mdsl { float sqrt(float,Numerics) noexcept; }"),
              scalarSource("auto d=add(a,b,Numerics::reassociate_f32);"),
              scalarSource("auto x=read(X,k); auto d=dot(x,x,static_cast<Numerics>(0));"),
              scalarSource("float d=a+b;publish(d,Y);"),
@@ -623,11 +682,20 @@ int main(int argc, char **argv) {
       const auto refused = f.admit();
       check(refused.syntax_valid && !refused, "untrusted or unsupported ranked source refused: " + refused.error);
     }
+    {
+      Fixture f(argv[1], argv[2], include, ranked("auto d=exp(b,Numerics::host_libm_f32);"));
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "direct scalar exp now has an explicit signature: " + result.error);
+      paired(result, "unused scalar exp retains its checked frontier");
+    }
     for (const auto &source : {ranked("auto d=sum_axis<4>(x,Numerics::strict_f32);"),
          ranked("auto d=max_axis<4>(x,Numerics::strict_f32);"),
          ranked("auto d=max_axis<0>(v,Numerics::strict_f32);"),
          ranked("auto d=max(b,Numerics::strict_f32);"),
-         ranked("auto d=exp(b,Numerics::host_libm_f32);"),
+         ranked("auto d=exp(Y,Numerics::host_libm_f32);"),
+         ranked("auto d=sub(b,x,Numerics::strict_f32);"),
+         ranked("auto d=div(b,v,Numerics::strict_f32);"),
+         scalarSource("auto d=sqrt(Y,Numerics::strict_f32);"),
          ranked("auto d=sum_axis<0>(v,Numerics::strict_f32);"),
          ranked("auto d=contract<0,0>(v,v,Numerics::strict_f32);"),
          ranked("auto d=contract<0,1>(x,v,Numerics::strict_f32);"),

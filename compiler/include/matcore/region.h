@@ -174,6 +174,24 @@ float mul(float, float, Numerics) noexcept;
 [[clang::annotate("matcore.experimental.add.v1")]]
 #endif
 float add(float, float, Numerics) noexcept;
+// Scalar SSA stays f32. Subtraction, division and square root require
+// strict_f32; exp alone requires the explicit host_libm_f32 permission.
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.sub.v1")]]
+#endif
+float sub(float, float, Numerics) noexcept;
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.div.v1")]]
+#endif
+float div(float, float, Numerics) noexcept;
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.sqrt.v1")]]
+#endif
+float sqrt(float, Numerics) noexcept;
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.exp.v1")]]
+#endif
+float exp(float, Numerics) noexcept;
 
 // Dense maps preserve every logical axis. Two tensor operands require
 // equal extents on every axis. Only an f32 RHS can be implicitly projected.

@@ -498,6 +498,81 @@ int main() {
     check(cr::verifyModule(*shortened, error) && !cr::verifyModuleMatchesProgram(snapshots, *shortened, error),
           "an otherwise well-formed chain cannot omit an unused checked scalar read");
   }
+  {
+    using K = cr::Operation::Kind;
+    auto mixed = scalar;
+    auto &body = mixed.regions.front().body;
+    auto sub = operation(K::ElementwiseBinary, 21);
+    sub.result = 6; sub.lhs = 3; sub.rhs = 10; sub.elementwise = cr::ElementwiseKind::Sub;
+    auto div = sub;
+    div.result = 7; div.lhs = 6; div.elementwise = cr::ElementwiseKind::Div;
+    auto root = operation(K::Sqrt, 23);
+    root.result = 8; root.lhs = 7;
+    auto exponential = operation(K::Exp, 24);
+    exponential.result = 9; exponential.lhs = 8;
+    exponential.numerical_profile = cr::NumericalProfile::HostLibmF32;
+    auto tensorRoot = root;
+    tensorRoot.result = 11; tensorRoot.lhs = 1;
+    auto tensorExp = exponential;
+    tensorExp.result = 12; tensorExp.lhs = 11;
+    auto tensorDiv = div;
+    tensorDiv.result = 13; tensorDiv.lhs = 12; tensorDiv.rhs = 9;
+    body.insert(body.end()-1, {sub, div, root, exponential, tensorRoot, tensorExp, tensorDiv});
+    body.back().lhs = 9;
+    auto witness = cr::buildModule(mixed, context);
+    check(witness && cr::verifyModuleMatchesProgram(mixed, *witness.module, error),
+          "typed scalar operations compose with existing vector maps: " + witness.error);
+    if (witness) {
+      auto m = *witness.module;
+      auto binaries = all(m, "elementwise_binary");
+      auto *r = all(m, "sqrt").front(), *e = all(m, "exp").front();
+      auto text = [&](const char *s) { return mlir::StringAttr::get(&context, s); };
+      check(binaries.size() == 3 && binaries[0]->getAttr("elementwise") == text("sub") &&
+            binaries[1]->getAttr("elementwise") == text("div") &&
+            binaries[0]->getAttr("domain") == text("scalar") && binaries[1]->getAttr("domain") == text("scalar") &&
+            binaries[2]->getAttr("domain") == text("all") && binaries[2]->getOperand(2) == e->getResult(0) &&
+            !binaries[2]->getResult(0).getType().isF32(), "scalar arithmetic and vector-scalar maps stay distinct");
+      auto *previous = all(m, "scalar_add").front();
+      for (auto *op : {binaries[0], binaries[1], r, e}) {
+        check(op->getOperand(0) == previous->getResult(1) && op->getResult(0).getType().isF32() &&
+              op->getAttr("numerical_profile") == text(op == e ? "host_libm_f32" : "strict_f32") &&
+              op->getAttr("operation_boundary_rounding") ==
+                  text(op == e ? "host_expf_under_rne" : "f32_nearest_ties_even"),
+              "typed f32 SSA retains the order and exact per-operation permission");
+        previous = op;
+      }
+      check(r->getAttr("obligations") == all(m, "scalar_add").front()->getAttr("obligations") &&
+            e->getAttr("obligations") != r->getAttr("obligations"),
+            "no tensor allocation for scalar sqrt; exp retains host libm obligations");
+      for (auto name : {"elementwise_binary", "sqrt", "exp"}) {
+        reject(mixed, m, [&](mlir::ModuleOp c) {
+          auto ops = all(c, name);
+          ops.front()->setAttr("obligations", ops.back()->getAttr("obligations"));
+        }, "scalar operation cannot borrow tensor allocation obligations");
+        reject(mixed, m, [&](mlir::ModuleOp c) {
+          all(c, name).front()->getResult(0).setType(mlir::RankedTensorType::get({}, mlir::Float32Type::get(&context)));
+        }, "scalar result cannot become rank-zero storage");
+        reject(mixed, m, [&](mlir::ModuleOp c) {
+          all(c, name).front()->eraseOperand(1);
+        }, "missing scalar input rejects before type queries");
+      }
+      reject(mixed, m, [&](mlir::ModuleOp c) {
+        all(c, "elementwise_binary").front()->setAttr("domain", text("all"));
+      }, "scalar subtraction cannot masquerade as a tensor map");
+      reject(mixed, m, [](mlir::ModuleOp c) {
+        all(c, "elementwise_binary").front()->setOperand(2, all(c, "read").front()->getResult(0));
+      }, "scalar-tensor subtraction is not supported");
+      for (const char *name : {"add", "mul"})
+        reject(mixed, m, [&](mlir::ModuleOp c) {
+          all(c, "elementwise_binary").front()->setAttr("elementwise", text(name));
+        }, "dedicated scalar add and multiply have no alternate map encoding");
+      reject(mixed, m, [](mlir::ModuleOp c) {
+        auto *r = all(c, "sqrt").front(), *e = all(c, "exp").front();
+        for (auto key : {"numerical_profile", "obligations", "operation_boundary_rounding"})
+          e->setAttr(key, r->getAttr(key));
+      }, "scalar exp must retain explicit libm and errno requirements");
+    }
+  }
   auto mapProgram = scalar;
   auto &maps = mapProgram.regions.front().body;
   maps[2].kind = cr::Operation::Kind::ElementwiseBinary;

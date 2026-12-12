@@ -101,7 +101,7 @@ public:
                       "preprocessing altered the compiler-owned declaration buffer");
     discover(anchor_->getTranslationUnitDecl());
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
-        ops_.size() != (policy_.experimental ? 36 : 6) ||
+        ops_.size() != (policy_.experimental ? 40 : 6) ||
         (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ ||
                                   !orientation_type_ || !predicate_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
@@ -532,7 +532,8 @@ private:
           if (name == "read" || name == "gemm" || name == "publish" ||
               name == "observe" || name == "rows" || name == "cols" ||
               (policy_.experimental && (name == "complete" || name == "gemv" || name == "extent" ||
-                                        name == "dot" || name == "mul" || name == "add" || name == "sum")))
+                                        name == "dot" || name == "mul" || name == "add" || name == "sum" ||
+                                        name == "sub" || name == "div" || name == "sqrt" || name == "exp")))
             ops_[function->getCanonicalDecl()] = name;
         }
         if (inMain(function->getLocation()) &&
@@ -1104,7 +1105,20 @@ private:
         }
         if (valueRank(callee->getReturnType()) != result_rank)
           return reject(call->getExprLoc(), "inconsistent canonical dense result type");
-      } else operation.kind = name == "mul" ? cr::Operation::Kind::ScalarMul : cr::Operation::Kind::ScalarAdd;
+      } else {
+        if (!scalarType(call->getArg(0)->getType()) ||
+            (!unary && !scalarType(call->getArg(1)->getType())) ||
+            !scalarType(callee->getReturnType()))
+          return reject(call->getExprLoc(), "expected canonical f32 scalar operands and result");
+        if (name == "mul") operation.kind = cr::Operation::Kind::ScalarMul;
+        else if (name == "add") operation.kind = cr::Operation::Kind::ScalarAdd;
+        else if (name == "sqrt") operation.kind = cr::Operation::Kind::Sqrt;
+        else if (name == "exp") operation.kind = cr::Operation::Kind::Exp;
+        else if (name == "sub" || name == "div") {
+          operation.kind = cr::Operation::Kind::ElementwiseBinary;
+          operation.elementwise = name == "sub" ? cr::ElementwiseKind::Sub : cr::ElementwiseKind::Div;
+        } else return reject(call->getExprLoc(), "unsupported scalar operation");
+      }
       operation.lhs = first.id;
       operation.rhs = second.id;
       operation.result = next_value_++;

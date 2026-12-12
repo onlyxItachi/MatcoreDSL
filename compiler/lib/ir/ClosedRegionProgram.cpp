@@ -172,6 +172,17 @@ bool arithmeticResultType(const Operation &op, const ValueType &lhs,
                 op.elementwise == ElementwiseKind::Div)))
     return fail(error, "unknown or misplaced elementwise operation");
   result = scalar;
+  // Scalar SSA is distinct from rank-zero tensor storage. Scalar add and
+  // multiply keep their dedicated kinds, not alternate map spellings.
+  if (lhs == scalar && (map || kind == K::Sqrt || kind == K::Exp) && !op.helper_calls.empty())
+    return fail(error, "scalar elementwise operations require a region");
+  if (lhs == scalar && (kind == K::Sqrt || kind == K::Exp))
+    return !rhs || fail(error, "unary scalar operation requires one f32 SSA value");
+  if (lhs == scalar && map) {
+    if (op.elementwise != ElementwiseKind::Sub && op.elementwise != ElementwiseKind::Div)
+      return fail(error, "scalar elementwise operation must be subtraction or division");
+    return (rhs && *rhs == scalar) || fail(error, "scalar subtraction and division require two f32 SSA values");
+  }
   const bool full = kind == K::Sum || kind == K::Max;
   const bool axisReduction = kind == K::ReduceAxis || kind == K::MaxAxis;
   if (full || axisReduction || kind == K::Sqrt || kind == K::Exp || kind == K::SwapAxes) {

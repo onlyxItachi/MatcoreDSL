@@ -248,11 +248,14 @@ int main() {
       !rejected([](auto &r) { r.body[3].axis2 = 0; }) ||
       !rejected([](auto &r) { r.body[3].axis = 4; }) ||
       !rejected([](auto &r) { r.body[3].axis2 = 2; }) ||
-      !rejected([](auto &r) { r.body[4].lhs = 7; }) ||
+      !rejected([](auto &r) { r.body[4].lhs = 99; }) ||
       !rejected([](auto &r) { r.body[4].rhs = 7; }) ||
       !rejected([](auto &r) { r.body[4].axis = 1; }) ||
       !rejected([](auto &r) { r.resources[0].type = cr::ValueType::tensor(cr::ElementType::F32, 9); }))
     return 31;
+  // The same unary kind is now defined for an explicit scalar SSA value.
+  r.body[4].lhs = 7;
+  if (!cr::verifyProgram(p, error, &facts) || facts.regions[0].at(5) != scalar) return 59;
   // Known empty inputs do not authorize a statically overflowing output.
   r.resources[0].type = t3;
   reduce.axis = 1;
@@ -408,5 +411,37 @@ int main() {
   if (cr::verifyProgram(p, error, &facts) || !facts.regions.empty()) return 57;
   r.body.back().lhs = r.body.back().rhs = r.body.back().on_true = r.body.back().on_false = 2;
   if (!cr::verifyProgram(p, error, &facts) || facts.regions[0].at(5) != facts.regions[0].at(2)) return 58;
+  // No consumer should be needed to reject a malformed scalar operation.
+  using E = cr::ElementwiseKind;
+  for (auto kind : {E::Sub, E::Div}) {
+    auto binary = map;
+    binary.lhs = first.result; binary.rhs = 7; binary.elementwise = kind;
+    r.body = {read(2,{3}), first, binary};
+    if (!cr::verifyProgram(p, error, &facts) || facts.regions[0].at(binary.result) != scalar ||
+        !rejected([](auto &r) { r.body.back().elementwise = E::Add; }) ||
+        !rejected([](auto &r) { r.body.back().elementwise = E::Mul; }) ||
+        !rejected([](auto &r) { r.body.back().rhs = 0; }) ||
+        !rejected([](auto &r) { r.body.back().rhs = 2; }) ||
+        !rejected([](auto &r) { r.body.back().axis = 1; }) ||
+        !rejected([](auto &r) { r.body.back().helper_calls.push_back(r.site); }) ||
+        !rejected([](auto &r) { r.body.back().numerical_profile = P::HostLibmF32; }) ||
+        !rejected([](auto &r) { r.body.back().numerical_profile = P::ReassociateF32; }) ||
+        !rejected([](auto &r) { r.body.erase(r.body.begin()+1); })) return 60;
+    r.body.back().lhs = 2;
+    if (!cr::verifyProgram(p, error, &facts) ||
+        facts.regions[0].at(binary.result) != facts.regions[0].at(2)) return 61;
+  }
+  for (auto unary : {root, exponential}) {
+    unary.lhs = first.result;
+    r.body = {first, unary};
+    if (!cr::verifyProgram(p, error, &facts) || facts.regions[0].at(unary.result) != scalar ||
+        !rejected([](auto &r) { r.body.back().rhs = 7; }) ||
+        !rejected([](auto &r) { r.body.back().elementwise = E::Sub; }) ||
+        !rejected([](auto &r) { r.body.back().helper_calls.push_back(r.site); }) ||
+        !rejected([](auto &r) { r.body.back().numerical_profile = P::ReassociateF32; }) ||
+        !rejected([](auto &r) { auto &op = r.body.back();
+          op.numerical_profile = op.kind == K::Exp ? P::StrictF32 : P::HostLibmF32;
+        })) return 62;
+  }
   return 0;
 }
