@@ -31,7 +31,7 @@ enum class Implementation : std::uint8_t {
   vector_sum = 26, rank3_add = 27, rank3_sum = 28,
   matrix_add_vs = 29, matrix_mul_vv = 30, matrix_sum = 31,
   matrix_add_vv = 32, matrix_mul_vs = 33, rank3_add_vs = 34,
-  rank3_mul_vv = 35, rank3_mul_vs = 36
+  rank3_mul_vv = 35, rank3_mul_vs = 36, generated_strict_tensor = 37
 };
 enum class MatrixOrientation : std::uint8_t { Normal, Transpose };
 struct Options { Candidate candidate = Candidate::native_strict; };
@@ -183,6 +183,12 @@ public:
   Status matrixMul(Frontier, const Value &, const Value &, Numeric, Value &) noexcept;
   Status matrixMul(Frontier, const Value &, float, Numeric, Value &) noexcept;
   Status matrixSum(Frontier, const Value &, Numeric, float &) noexcept;
+  // Source-issued strict f32 tensor operations only. The packed signature
+  // binds the operand ranks and axes; dynamic extents come from owned values.
+  // Exactly one out-slot is required (scalar only for a full reduction).
+  Status strictTensor(Frontier, std::uint64_t spec, const Value &x,
+                      const Value *y, float scalar_rhs, Value *out,
+                      float *scalar_out) noexcept;
   // Compiler-derived adjacent C=A*B; E=C*D only, with private single-use C.
   // This entry grants no source authority. f2 must be f1+1 without wrap. It
   // retains full original f1 checks/FP scope before f2 checks and allocations;
@@ -210,8 +216,8 @@ public:
   Status observeRanked(Frontier, RankedResourceView) noexcept;
   Status complete(Frontier) noexcept;
   Status status() const noexcept { return status_; }
-  // Value snapshot of the last attempted GEMM, not mutable registry authority.
-  // Later non-GEMM operations and sticky failures do not rewrite this report.
+  // Snapshot of the last attempted candidate, not mutable registry authority.
+  // Reads, publications, observations and sticky skips do not rewrite it.
   CandidateReport candidateReport() const noexcept { return candidate_report_; }
   // Returns a stable immutable handle, not a pointer invalidated by record growth.
   Value observation(std::uint64_t index) const noexcept;

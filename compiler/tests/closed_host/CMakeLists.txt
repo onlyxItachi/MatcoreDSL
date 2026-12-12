@@ -36,6 +36,19 @@ mdslc_closed_host_test(matcore_closed_host_forwarded_independent_tests
 mdslc_closed_host_test(matcore_ranked_resource_tests ranked_gemv_adapter_test.cpp
   matcore_closed_host_test_v1 runtime.closed_host.ranked_resources_v1)
 if(MDSLC_CLOSED_CPU_X86)
+  mdslc_closed_host_test(matcore_general_unavailable_tests general_adapter_test.cpp
+    matcore_closed_host_test_v1 runtime.closed_host.general_unavailable_v1)
+  add_executable(matcore_general_adapter_tests general_adapter_test.cpp
+    ../../lib/runtime/closed_host_v1.cpp ../../lib/platform/closed_fp_environment_v1.cpp)
+  target_compile_features(matcore_general_adapter_tests PRIVATE cxx_std_20)
+  target_compile_definitions(matcore_general_adapter_tests PRIVATE MDSLC_CLOSED_HOST_TESTING
+    MDSLC_CLOSED_HOST_GENERATED_STRICT MDSLC_CLOSED_HOST_SOURCE_GEMV
+    MDSLC_CLOSED_HOST_SOURCE_SCALAR MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+  target_include_directories(matcore_general_adapter_tests PRIVATE ../../lib/runtime ../../include)
+  target_compile_options(matcore_general_adapter_tests PRIVATE -frounding-math -ftrapping-math -ffp-contract=off)
+  target_link_libraries(matcore_general_adapter_tests PRIVATE m)
+  mdslc_target_enable_warnings(matcore_general_adapter_tests WERROR)
+  add_test(NAME runtime.closed_host.general_strong_slot_test_double_v1 COMMAND matcore_general_adapter_tests)
   mdslc_closed_host_test(matcore_matrix_unavailable_tests matrix_adapter_test.cpp
     matcore_closed_host_test_v1 runtime.closed_host.matrix_unavailable_v1)
   add_executable(matcore_matrix_adapter_tests matrix_adapter_test.cpp
