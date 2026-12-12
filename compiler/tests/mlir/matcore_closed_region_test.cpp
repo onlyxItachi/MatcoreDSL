@@ -348,6 +348,8 @@ int main() {
   modelReject(p, [](cr::Program &v) { v.regions[0].body[0].read_extents[0] = literal(std::numeric_limits<std::uint64_t>::max()); }, "unrepresentable literal rejects");
   modelReject(p, [](cr::Program &v) { v.regions[0].body[0].read_extents[0] = literal(std::numeric_limits<std::int64_t>::max()); }, "static product overflow rejects");
   modelReject(p, [](cr::Program &v) { v.regions[0].body[2].numerical_profile = static_cast<cr::NumericalProfile>(99); }, "unknown numerical permission rejects");
+  modelReject(p, [](cr::Program &v) { v.regions[0].body[2].numerical_profile = cr::NumericalProfile::HostLibmF32; },
+              "host libm is not an alternative GEMM permission");
   modelReject(p, [](cr::Program &v) { v.regions[0].body[3].result = 42; }, "publication cannot invent a value result");
   auto vector = p;
   auto &vr = vector.regions.front();
@@ -600,7 +602,14 @@ int main() {
     part.lhs = 4; part.result = 5; part.axis = 1;
     auto root = operation(K::Sqrt, 6);
     root.lhs = 5; root.result = 6;
-    region.body = {x, y, broadcast, product, part, root};
+    auto peak = operation(K::MaxAxis, 7);
+    peak.lhs = 6; peak.result = 7; peak.axis = 1;
+    auto exponential = operation(K::Exp, 8);
+    exponential.lhs = 7; exponential.result = 8;
+    exponential.numerical_profile = cr::NumericalProfile::HostLibmF32;
+    auto full = operation(K::Max, 9);
+    full.lhs = 8; full.result = 9;
+    region.body = {x, y, broadcast, product, part, root, peak, exponential, full};
     auto witness = cr::buildModule(general, context);
     check(witness && cr::verifyModuleMatchesProgram(general, *witness.module, error),
           "explicit ranked arithmetic pairs without execution authority: " + witness.error);
@@ -636,6 +645,48 @@ int main() {
       reject(general, m, [&](mlir::ModuleOp c) {
         all(c, "sqrt").front()->setAttr("axis", axis);
       }, "axis metadata cannot appear on square root");
+      auto *maximum = all(m, "max").front();
+      auto *maxAxis = all(m, "max_axis").front();
+      auto *exp = all(m, "exp").front();
+      const auto text = [&](const char *s) { return mlir::StringAttr::get(&context, s); };
+      check(maximum->getResult(0).getType().isF32() &&
+            maximum->getAttr("initial_accumulator") == text("negative_infinity_f32") &&
+            maximum->getAttr("special_values") == text("maximumf_propagate_nan") &&
+            maximum->getAttr("signed_zero") == text("positive_zero_wins_tie") &&
+            maximum->getAttr("reduction_order") == text("lexicographic_increasing_axes_last_fastest") &&
+            maxAxis->getAttr("reduction_order") == text("increasing_selected_axis") &&
+            maxAxis->getResult(0).getType() == exp->getResult(0).getType() &&
+            mlir::cast<mlir::RankedTensorType>(maxAxis->getResult(0).getType()).getShape() ==
+                llvm::ArrayRef<std::int64_t>{2,3} &&
+            exp->getAttr("numerical_profile") == text("host_libm_f32") &&
+            exp->getAttr("operation_boundary_rounding") == text("host_expf_under_rne") &&
+            cr::printModule(m).find("errno_preservation") != std::string::npos,
+            "ordered maximum identities and isolated host expf obligations");
+      for (const char *kind : {"max", "max_axis"}) {
+        for (const char *key : {"initial_accumulator", "special_values", "signed_zero"})
+          reject(general, m, [&](mlir::ModuleOp c) {
+            all(c, kind).front()->setAttr(key, sumAxis->getAttr(key));
+          }, std::string(kind) + " cannot borrow sum's " + key);
+      }
+      reject(general, m, [&](mlir::ModuleOp c) {
+        all(c, "max_axis").front()->setAttr("axis", axis);
+      }, "maximum must drop its precise selected axis");
+      reject(general, m, [&](mlir::ModuleOp c) {
+        all(c, "max").front()->setAttr("reduction_order", maxAxis->getAttr("reduction_order"));
+      }, "full maximum cannot borrow a single-axis order");
+      reject(general, m, [&](mlir::ModuleOp c) {
+        all(c, "exp").front()->setAttr("multiply_add_contraction", text("permitted"));
+      }, "host libm grants no contraction permission");
+      reject(general, m, [&](mlir::ModuleOp c) {
+        all(c, "exp").front()->setAttr("obligations", all(c, "sqrt").front()->getAttr("obligations"));
+      }, "exp cannot discard errno and host expf obligations");
+      // Exchange the entire profile-specific contract, not just the tag.
+      for (const char *kind : {"sqrt", "exp"})
+        reject(general, m, [&](mlir::ModuleOp c) {
+          auto *other = kind == llvm::StringRef("exp") ? all(c, "sqrt").front() : all(c, "exp").front();
+          for (const char *key : {"numerical_profile", "operation_boundary_rounding", "obligations"})
+            all(c, kind).front()->setAttr(key, other->getAttr(key));
+        }, std::string(kind) + " rejects the wrong unary contract");
       reject(general, m, [&](mlir::ModuleOp c) {
         all(c, "broadcast").front()->setAttr("obligations", contract->getAttr("obligations"));
       }, "projection cannot borrow contraction obligations");

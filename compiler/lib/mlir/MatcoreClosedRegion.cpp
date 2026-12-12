@@ -60,6 +60,9 @@ ADMISSION_OP(ScalarAddOp, "scalar_add");
 ADMISSION_OP(ElementwiseBinaryOp, "elementwise_binary");
 ADMISSION_OP(SumOp, "sum");
 ADMISSION_OP(ReduceAxisOp, "sum_axis");
+ADMISSION_OP(MaxOp, "max");
+ADMISSION_OP(MaxAxisOp, "max_axis");
+ADMISSION_OP(ExpOp, "exp");
 ADMISSION_OP(BroadcastOp, "broadcast");
 ADMISSION_OP(ContractOp, "contract");
 ADMISSION_OP(SqrtOp, "sqrt");
@@ -84,7 +87,7 @@ public:
       : Dialect("mdsl_admission", context, mlir::TypeID::get<AdmissionDialect>()) {
     addOperations<BeginOp, ReadOp, ReadScalarOp, CheckOp, GemmOp, CheckGemvOp, GemvOp, PublishOp, ObserveOp,
                   ShapeIfOp, DimOp, YieldOp, DotOp, ScalarMulOp, ScalarAddOp, PublishScalarOp, ElementwiseBinaryOp,
-                  SumOp, ReduceAxisOp, BroadcastOp, ContractOp, SqrtOp>();
+                  SumOp, ReduceAxisOp, MaxOp, MaxAxisOp, ExpOp, BroadcastOp, ContractOp, SqrtOp>();
   }
   static llvm::StringRef getDialectNamespace() { return "mdsl_admission"; }
 };
@@ -113,11 +116,15 @@ struct Arithmetic {
   using K = Operation::Kind;
   K kind;
   llvm::StringRef name;
-  bool unary() const { return kind == K::Sum || kind == K::ReduceAxis || kind == K::Sqrt; }
-  bool reduction() const { return kind == K::Sum || kind == K::ReduceAxis || kind == K::Contract || kind == K::Dot; }
-  bool scalar() const { return kind == K::Sum || kind == K::Dot || kind == K::ScalarMul || kind == K::ScalarAdd; }
+  bool full() const { return kind == K::Sum || kind == K::Max; }
+  bool selectedAxis() const { return kind == K::ReduceAxis || kind == K::MaxAxis; }
+  bool maximumf() const { return kind == K::Max || kind == K::MaxAxis; }
+  bool unary() const { return full() || selectedAxis() || kind == K::Sqrt || kind == K::Exp; }
+  bool reduction() const { return full() || selectedAxis() || kind == K::Contract || kind == K::Dot; }
+  bool scalar() const { return full() || kind == K::Dot || kind == K::ScalarMul || kind == K::ScalarAdd; }
+  const char *identity() const { return maximumf() ? "negative_infinity_f32" : "positive_zero_f32"; }
   unsigned axes() const {
-    return kind == K::Contract ? 2 : (kind == K::ReduceAxis || kind == K::Broadcast) ? 1 : 0;
+    return kind == K::Contract ? 2 : (selectedAxis() || kind == K::Broadcast) ? 1 : 0;
   }
   llvm::StringRef obligation(mlir::Operation *op) const {
     if (kind == K::ElementwiseBinary) return mapObligation(op->getOperand(1), op->getOperand(2));
@@ -132,6 +139,9 @@ const Arithmetic arithmeticOps[] = {
     {Operation::Kind::ElementwiseBinary, ElementwiseBinaryOp::getOperationName()},
     {Operation::Kind::Sum, SumOp::getOperationName()},
     {Operation::Kind::ReduceAxis, ReduceAxisOp::getOperationName()},
+    {Operation::Kind::Max, MaxOp::getOperationName()},
+    {Operation::Kind::MaxAxis, MaxAxisOp::getOperationName()},
+    {Operation::Kind::Exp, ExpOp::getOperationName()},
     {Operation::Kind::Contract, ContractOp::getOperationName()},
     {Operation::Kind::Broadcast, BroadcastOp::getOperationName()},
     {Operation::Kind::Sqrt, SqrtOp::getOperationName()},
@@ -161,7 +171,11 @@ mlir::DictionaryAttr obligations(mlir::Builder &b, llvm::StringRef kind) {
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", strings(b, {"contraction_shape_equal", "result_extent_product_representable", "rounding_nearest_ties_even", "gradual_underflow"})),
         b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
-  if (kind == "broadcast" || kind == "sum_axis" || kind == "contract")
+  if (kind == "exp")
+    return b.getDictionaryAttr({
+        b.getNamedAttr("runtime_required", strings(b, {"immutable_result_allocation", "rounding_nearest_ties_even", "gradual_underflow"})),
+        b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "host_expf_f32", "errno_preservation", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
+  if (kind == "broadcast" || kind == "sum_axis" || kind == "max_axis" || kind == "contract")
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", kind == "broadcast" ?
             strings(b, {"projected_extents_equal", "immutable_result_allocation"}) : kind == "contract" ?
@@ -175,7 +189,7 @@ mlir::DictionaryAttr obligations(mlir::Builder &b, llvm::StringRef kind) {
             strings(b, {"vector_lengths_equal", "immutable_result_allocation", "rounding_nearest_ties_even", "gradual_underflow"}) :
             strings(b, {"immutable_result_allocation", "rounding_nearest_ties_even", "gradual_underflow"})),
         b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
-  if (kind == "dot" || kind == "scalar" || kind == "sum")
+  if (kind == "dot" || kind == "scalar" || kind == "sum" || kind == "max")
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", kind == "dot" ?
             strings(b, {"vector_lengths_equal", "rounding_nearest_ties_even", "gradual_underflow"}) :
@@ -200,26 +214,29 @@ void addSource(mlir::Operation *op, mlir::Builder &b, const Operation &source,
   op->setAttr("helper_calls", b.getArrayAttr(calls));
   op->setAttr("frontier", b.getStringAttr(path));
 }
-const char *reductionOrder(mlir::Operation *op, bool strict, bool elementwise, bool sum) {
-  if (elementwise) return "none";
-  if (op->getName().getStringRef() == ReduceAxisOp::getOperationName()) return "increasing_selected_axis";
-  if (!sum) return strict ? "increasing_k" : "reassociation_permitted";
+const char *reductionOrder(mlir::Operation *op, bool reassociate, const Arithmetic *math) {
+  if (math && !math->reduction()) return "none";
+  if (math && math->selectedAxis()) return "increasing_selected_axis";
+  if (!math || !math->full()) return reassociate ? "reassociation_permitted" : "increasing_k";
   // Malformed supplied witnesses are checked without assuming operand arity/type.
   if (op->getNumOperands() > 1)
     if (auto t = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(1).getType()); t && t.getRank() > 1)
       return "lexicographic_increasing_axes_last_fastest";
   return "increasing_axis0";
 }
-void addNumerics(mlir::Operation *op, mlir::Builder &b, NumericalProfile profile, bool elementwise = false, bool sum = false) {
-  const bool strict = profile == NumericalProfile::StrictF32;
-  op->setAttr("numerical_profile", b.getStringAttr(strict ? "strict_f32" : "reassociate_f32"));
-  op->setAttr("accumulator", b.getStringAttr(elementwise ? "none" : "f32"));
-  op->setAttr("reduction_order", b.getStringAttr(reductionOrder(op, strict, elementwise, sum)));
-  op->setAttr("multiply_add_contraction", b.getStringAttr(strict ? "forbidden" : "permitted"));
-  op->setAttr("operation_boundary_rounding", b.getStringAttr("f32_nearest_ties_even"));
+void addNumerics(mlir::Operation *op, mlir::Builder &b, NumericalProfile profile, const Arithmetic *math = nullptr) {
+  const bool reassociate = profile == NumericalProfile::ReassociateF32;
+  const bool libm = profile == NumericalProfile::HostLibmF32;
+  const bool maxFold = math && math->maximumf();
+  op->setAttr("numerical_profile", b.getStringAttr(libm ? "host_libm_f32" : reassociate ? "reassociate_f32" : "strict_f32"));
+  op->setAttr("accumulator", b.getStringAttr(math && !math->reduction() ? "none" : "f32"));
+  op->setAttr("reduction_order", b.getStringAttr(reductionOrder(op, reassociate, math)));
+  op->setAttr("multiply_add_contraction", b.getStringAttr(reassociate ? "permitted" : "forbidden"));
+  // Host expf under RNE is not a correct-rounding or cross-host promise.
+  op->setAttr("operation_boundary_rounding", b.getStringAttr(libm ? "host_expf_under_rne" : "f32_nearest_ties_even"));
   op->setAttr("cross_operation_reassociation", b.getStringAttr("forbidden"));
-  op->setAttr("special_values", b.getStringAttr("ieee_f32_no_finite_assumption"));
-  op->setAttr("signed_zero", b.getStringAttr("not_ignored"));
+  op->setAttr("special_values", b.getStringAttr(maxFold ? "maximumf_propagate_nan" : "ieee_f32_no_finite_assumption"));
+  op->setAttr("signed_zero", b.getStringAttr(maxFold ? "positive_zero_wins_tie" : "not_ignored"));
   op->setAttr("nan_payload", b.getStringAttr("unspecified"));
   op->setAttr("fp_status_traps", b.getStringAttr("adaptation_unresolved_execution_forbidden"));
 }
@@ -331,6 +348,9 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
     }
     case Operation::Kind::ElementwiseBinary:
     case Operation::Kind::ReduceAxis:
+    case Operation::Kind::MaxAxis:
+    case Operation::Kind::Max:
+    case Operation::Kind::Exp:
     case Operation::Kind::Broadcast:
     case Operation::Kind::Contract:
     case Operation::Kind::Sqrt:
@@ -350,7 +370,7 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
       if (!detail::arithmeticResultType(source, issuedType(inputs[1]), rhs ? &*rhs : nullptr, result, ignored))
         llvm_unreachable("verified Program arithmetic");
       op = create(b, math.name, inputs, {witnessType(b, result), orderType});
-      addNumerics(op, b, source.numerical_profile, !math.reduction(), source.kind == Operation::Kind::Sum);
+      addNumerics(op, b, source.numerical_profile, &math);
       if (source.kind == Operation::Kind::ElementwiseBinary) {
         op->setAttr("domain", b.getStringAttr("all"));
         op->setAttr("elementwise", b.getStringAttr(mapNames[static_cast<unsigned>(source.elementwise)]));
@@ -358,7 +378,7 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
       if (math.axes()) op->setAttr("axis", b.getI64IntegerAttr(source.axis));
       if (math.axes() == 2) op->setAttr("axis2", b.getI64IntegerAttr(source.axis2));
       if (math.reduction() && source.kind != Operation::Kind::Dot)
-        op->setAttr("initial_accumulator", b.getStringAttr("positive_zero_f32"));
+        op->setAttr("initial_accumulator", b.getStringAttr(math.identity()));
       op->setAttr("obligations", obligations(b, math.obligation(op)));
       op->setAttr("evidence", b.getStringAttr("required_not_discharged"));
       op->setAttr("failure", b.getStringAttr("ordered_checked_failure_no_write"));
@@ -456,16 +476,19 @@ bool tensor(mlir::Type type) {
   return ranked && ranked.getRank() >= 1 && ranked.getRank() <= maxDenseRank &&
          ranked.getElementType().isF32() && !ranked.getEncoding();
 }
-bool numericsValid(mlir::Operation *op, bool elementwise = false, bool sum = false) {
-  const bool strict = textIs(op, "numerical_profile", "strict_f32");
-  return (strict || textIs(op, "numerical_profile", "reassociate_f32")) &&
-         textIs(op, "accumulator", elementwise ? "none" : "f32") &&
-         textIs(op, "reduction_order", reductionOrder(op, strict, elementwise, sum)) &&
-         textIs(op, "multiply_add_contraction", strict ? "forbidden" : "permitted") &&
-         textIs(op, "operation_boundary_rounding", "f32_nearest_ties_even") &&
+bool numericsValid(mlir::Operation *op, const Arithmetic *math) {
+  const bool libm = math && math->kind == Operation::Kind::Exp;
+  const bool maxFold = math && math->maximumf();
+  const bool reassociate = !math && textIs(op, "numerical_profile", "reassociate_f32");
+  return (reassociate || textIs(op, "numerical_profile", libm ? "host_libm_f32" : "strict_f32")) &&
+         textIs(op, "accumulator", math && !math->reduction() ? "none" : "f32") &&
+         textIs(op, "reduction_order", reductionOrder(op, reassociate, math)) &&
+         textIs(op, "multiply_add_contraction", reassociate ? "permitted" : "forbidden") &&
+         textIs(op, "operation_boundary_rounding", libm ? "host_expf_under_rne" : "f32_nearest_ties_even") &&
          textIs(op, "cross_operation_reassociation", "forbidden") &&
-         textIs(op, "special_values", "ieee_f32_no_finite_assumption") &&
-         textIs(op, "signed_zero", "not_ignored") && textIs(op, "nan_payload", "unspecified") &&
+         textIs(op, "special_values", maxFold ? "maximumf_propagate_nan" : "ieee_f32_no_finite_assumption") &&
+         textIs(op, "signed_zero", maxFold ? "positive_zero_wins_tie" : "not_ignored") &&
+         textIs(op, "nan_payload", "unspecified") &&
          textIs(op, "fp_status_traps", "adaptation_unresolved_execution_forbidden");
 }
 bool attrsAre(mlir::Operation *op, llvm::ArrayRef<llvm::StringRef> allowed,
@@ -610,11 +633,10 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
       }
       if (arithmetic && arithmetic->reduction() && math.kind != Operation::Kind::Dot) {
         allowed.push_back("initial_accumulator");
-        if (!textIs(op, "initial_accumulator", "positive_zero_f32"))
-          return fail(error, "reduction must initialize its accumulator to positive zero");
+        if (!textIs(op, "initial_accumulator", arithmetic->identity()))
+          return fail(error, "reduction lost the required f32 identity");
       }
-      if (!numericsValid(op, arithmetic && !arithmetic->reduction(), math.kind == Operation::Kind::Sum) ||
-          (arithmetic && !textIs(op, "numerical_profile", "strict_f32")) ||
+      if (!numericsValid(op, arithmetic) ||
           op->getNumOperands() != (unary ? 2u : 3u) ||
           (!arithmetic && (!tensor(op->getOperand(1).getType()) || !tensor(op->getOperand(2).getType()))) ||
           !state.values.count(op->getOperand(1)) || (!unary && !state.values.count(op->getOperand(2))))

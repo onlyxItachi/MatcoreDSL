@@ -20,7 +20,7 @@ namespace matcore::mdsl {
 using Shape = unsigned long long;
 using Access = mdslc::runtime::closed_host_v1::Access;
 using Error = mdslc::runtime::closed_host_v1::Code;
-enum class Numerics { strict_f32, reassociate_f32 };
+enum class Numerics { strict_f32, reassociate_f32, host_libm_f32 };
 enum class Orientation { normal, transpose };
 
 // External resource descriptor, not an allocation or a proof of disjointness.
@@ -221,6 +221,12 @@ template<detail::DenseValue X>
 [[clang::annotate("matcore.experimental.sqrt.v1")]]
 #endif
 X sqrt(X, Numerics) noexcept;
+// Only host_libm_f32: host expf, with the caller's errno and FP state restored.
+template<detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.exp.v1")]]
+#endif
+X exp(X, Numerics) noexcept;
 template<detail::DenseValue X>
 #if defined(__clang__)
 [[clang::annotate("matcore.experimental.sum.v1")]]
@@ -232,6 +238,18 @@ template<unsigned Axis, detail::DenseValue X>
 [[clang::annotate("matcore.experimental.sum_axis.v1")]]
 #endif
 detail::dense_result<X::rank - 1> sum_axis(X, Numerics) noexcept;
+// Ordered maximumf: propagate NaNs, prefer +0 to -0, start at -infinity.
+template<detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.max.v1")]]
+#endif
+float max(X, Numerics) noexcept;
+template<unsigned Axis, detail::DenseValue X>
+  requires (X::rank > 1 && Axis < X::rank)
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.max_axis.v1")]]
+#endif
+detail::dense_result<X::rank - 1> max_axis(X, Numerics) noexcept;
 
 // Match X to the contiguous axes of the higher-rank Y starting at Axis.
 // Y contributes its immutable shape, not its element values.

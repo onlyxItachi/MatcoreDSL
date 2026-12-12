@@ -46,9 +46,11 @@ bool siteValid(const SourceSite &site, const std::vector<SourceFile> &files) {
 static bool emptyDimension(const Dimension &dim) {
   return dim.kind == Dimension::Kind::Literal && !dim.literal && !dim.reference && !dim.axis;
 }
-static bool profileValid(NumericalProfile profile) {
-  return profile == NumericalProfile::StrictF32 ||
-         profile == NumericalProfile::ReassociateF32;
+static bool profileValid(const Operation &op) {
+  if (op.kind == Operation::Kind::Exp)
+    return op.numerical_profile == NumericalProfile::HostLibmF32;
+  return op.numerical_profile == NumericalProfile::StrictF32 ||
+         (op.kind == Operation::Kind::Gemm && op.numerical_profile == NumericalProfile::ReassociateF32);
 }
 static bool comparisonValid(Comparison comparison) {
   return comparison >= Comparison::Less && comparison <= Comparison::GreaterEqual;
@@ -143,11 +145,13 @@ bool arithmeticResultType(const Operation &op, const ValueType &lhs,
                 op.elementwise == ElementwiseKind::Div)))
     return fail(error, "unknown or misplaced elementwise operation");
   result = scalar;
-  if (kind == K::Sum || kind == K::ReduceAxis || kind == K::Sqrt) {
+  const bool full = kind == K::Sum || kind == K::Max;
+  const bool axisReduction = kind == K::ReduceAxis || kind == K::MaxAxis;
+  if (full || axisReduction || kind == K::Sqrt || kind == K::Exp) {
     if (!dense || rhs) return fail(error, "unary operation requires one qualified f32 tensor");
-    if (kind == K::Sum) return true;
+    if (full) return true;
     result = lhs;
-    if (kind == K::ReduceAxis) {
+    if (axisReduction) {
       if (rank < 2 || op.axis >= rank) return fail(error, "invalid reduction axis or rank");
       result.shape.extents.erase(result.shape.extents.begin() + op.axis);
     }
@@ -208,8 +212,8 @@ static bool verifyBody(const std::vector<Operation> &body,
         !std::all_of(op.helper_calls.begin(), op.helper_calls.end(),
                      [&](const SourceSite &site) { return siteValid(site, files); }))
       return fail(error, "invalid source or helper-call site");
-    if (!profileValid(op.numerical_profile) || !comparisonValid(op.comparison))
-      return fail(error, "unknown numerical profile or shape comparison");
+    if (!profileValid(op) || !comparisonValid(op.comparison))
+      return fail(error, "unsupported numerical profile for operation or unknown shape comparison");
     const bool hasControl = !op.then_body.empty() || !op.else_body.empty() ||
                             !emptyDimension(op.condition_lhs) ||
                             !emptyDimension(op.condition_rhs) ||
@@ -219,7 +223,7 @@ static bool verifyBody(const std::vector<Operation> &body,
       return fail(error, "elementwise operator on unrelated operation");
     if ((op.kind != Operation::Kind::Contract && op.axis2) ||
         (op.kind != Operation::Kind::Contract && op.kind != Operation::Kind::Broadcast &&
-         op.kind != Operation::Kind::ReduceAxis && op.axis))
+         op.kind != Operation::Kind::ReduceAxis && op.kind != Operation::Kind::MaxAxis && op.axis))
       return fail(error, "axis on unrelated operation");
     if (op.orientation != MatrixOrientation::Normal &&
         !(op.kind == Operation::Kind::Gemv && op.orientation == MatrixOrientation::Transpose))
@@ -266,6 +270,9 @@ static bool verifyBody(const std::vector<Operation> &body,
     }
     case Operation::Kind::ElementwiseBinary:
     case Operation::Kind::ReduceAxis:
+    case Operation::Kind::MaxAxis:
+    case Operation::Kind::Max:
+    case Operation::Kind::Exp:
     case Operation::Kind::Broadcast:
     case Operation::Kind::Contract:
     case Operation::Kind::Sqrt:
@@ -274,11 +281,11 @@ static bool verifyBody(const std::vector<Operation> &body,
     case Operation::Kind::ScalarMul:
     case Operation::Kind::ScalarAdd: {
       const bool unary = op.kind == Operation::Kind::Sum || op.kind == Operation::Kind::ReduceAxis ||
-                         op.kind == Operation::Kind::Sqrt;
+                         op.kind == Operation::Kind::Sqrt || op.kind == Operation::Kind::Exp ||
+                         op.kind == Operation::Kind::Max || op.kind == Operation::Kind::MaxAxis;
       if (!knownValue(op.lhs) || (unary ? op.rhs != 0 : !knownValue(op.rhs)) ||
-          op.resource || hasShape || hasControl ||
-          op.numerical_profile != NumericalProfile::StrictF32)
-        return fail(error, "arithmetic requires dominating operands and strict_f32");
+          op.resource || hasShape || hasControl)
+        return fail(error, "arithmetic requires dominating operands only");
       ValueType result{};
       if (!arithmeticResultType(op, values.at(op.lhs),
                                 unary ? nullptr : &values.at(op.rhs), result, error) ||

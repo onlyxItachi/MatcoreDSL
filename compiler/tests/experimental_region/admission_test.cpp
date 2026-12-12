@@ -439,7 +439,45 @@ int main(int argc, char **argv) {
       check(result.syntax_valid && bool(result), "rank-eight dynamic read/map/reduction: " + result.error);
       paired(result, "upper rank and literal axis");
     }
+    {
+      Fixture f(argv[1], argv[2], include, ranked(
+          "auto top=max_axis<2>(x,Numerics::strict_f32);"
+          "Value m=max_axis<0>(top,Numerics::strict_f32);"
+          "auto peak=max(m,Numerics::strict_f32);"
+          "auto z=sub(m,peak,Numerics::strict_f32);"
+          "auto e=exp(z,Numerics::host_libm_f32);publish(e,Y);"
+          "auto p=exp(v,Numerics::host_libm_f32);float q=max(p,Numerics::strict_f32);"));
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "ordered maxima and per-site exp permission: " + result.error);
+      paired(result, "maximum and host expf");
+      if (result) {
+        using K = cr::Operation::Kind;
+        using P = cr::NumericalProfile;
+        const auto &ops = result.evidence->program().regions.front().body;
+        check(ops.size() == 10 && ops[2].kind == K::MaxAxis && ops[2].axis == 2 &&
+              ops[3].kind == K::MaxAxis && !ops[3].axis && ops[4].kind == K::Max &&
+              ops[5].rhs == ops[4].result && ops[5].numerical_profile == P::StrictF32 &&
+              ops[6].kind == K::Exp && ops[6].numerical_profile == P::HostLibmF32 &&
+              ops[7].kind == K::Publish && ops[8].kind == K::Exp &&
+              ops[9].kind == K::Max && ops[9].numerical_profile == P::StrictF32,
+              "maximum reduces to scalar SSA; only exp carries host libm permission");
+      }
+    }
     for (const auto &source : {
+        matrix("auto d=gemm(x,y,Numerics::host_libm_f32);"),
+        matrix("auto d=add(b,b,Numerics::host_libm_f32);"),
+        ranked("auto d=max_axis<1>(x,Numerics::reassociate_f32);"),
+        ranked("auto d=max(x,Numerics::host_libm_f32);"),
+        ranked("auto d=sum(x,Numerics::host_libm_f32);"),
+        ranked("auto d=sqrt(x,Numerics::host_libm_f32);"),
+        ranked("auto d=exp(x,Numerics::strict_f32);"),
+        ranked("auto d=exp(x,Numerics::reassociate_f32);"),
+        ranked("auto d=exp(x,Numerics::host_libm_f32);",
+               "namespace matcore::mdsl {template<> tensor_value<float,4> exp<tensor_value<float,4>>("
+               "tensor_value<float,4>,Numerics) noexcept;}"),
+        ranked("auto d=max_axis<1>(x,Numerics::strict_f32);",
+               "namespace matcore::mdsl {template<> tensor_value<float,3> max_axis<1,tensor_value<float,4>>("
+               "tensor_value<float,4>,Numerics) noexcept;}"),
         ranked("auto d=sum_axis<1>(x,Numerics::reassociate_f32);"),
         ranked("auto d=contract<1,0>(x,v,Numerics::reassociate_f32);"),
         ranked("auto d=extent(x,4);"),
@@ -460,6 +498,10 @@ int main(int argc, char **argv) {
       check(refused.syntax_valid && !refused, "untrusted or unsupported ranked source refused: " + refused.error);
     }
     for (const auto &source : {ranked("auto d=sum_axis<4>(x,Numerics::strict_f32);"),
+         ranked("auto d=max_axis<4>(x,Numerics::strict_f32);"),
+         ranked("auto d=max_axis<0>(v,Numerics::strict_f32);"),
+         ranked("auto d=max(b,Numerics::strict_f32);"),
+         ranked("auto d=exp(b,Numerics::host_libm_f32);"),
          ranked("auto d=sum_axis<0>(v,Numerics::strict_f32);"),
          ranked("auto d=contract<0,0>(v,v,Numerics::strict_f32);"),
          ranked("auto d=contract<0,1>(x,v,Numerics::strict_f32);"),

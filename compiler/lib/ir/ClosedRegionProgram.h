@@ -57,11 +57,14 @@ struct Dimension {
   std::uint64_t axis = 0; // explicit ValueAxis only
   std::uint64_t valueAxis() const { return kind == Kind::ValueRows ? 0 : kind == Kind::ValueColumns ? 1 : axis; }
 };
-enum class NumericalProfile { StrictF32, ReassociateF32 };
+// HostLibmF32 is exclusive to Exp: host binary32 expf, no fast math or
+// reassociation permission. Restore the caller's errno and FP environment.
+enum class NumericalProfile { StrictF32, ReassociateF32, HostLibmF32 };
 enum class Comparison { Less, LessEqual, Equal, NotEqual, Greater, GreaterEqual };
 struct Operation {
   enum class Kind { Read, Gemm, Publish, Observe, ShapeIf, Gemv, Dot, ScalarMul, ScalarAdd, PublishScalar,
-                    ElementwiseBinary, Sum, ReadScalar, ReduceAxis, Broadcast, Contract, Sqrt };
+                    ElementwiseBinary, Sum, ReadScalar, ReduceAxis, Broadcast, Contract, Sqrt,
+                    Max, MaxAxis, Exp };
   Kind kind = Kind::Read;
   SourceSite site;
   // A helper's own source site remains `site`; its admitted call sites are
@@ -82,7 +85,9 @@ struct Operation {
   Dimension condition_rhs;
   std::vector<Operation> then_body;
   std::vector<Operation> else_body;
-  // ReduceAxis drops lhs[axis]. Broadcast matches lhs against the contiguous
+  // Max/MaxAxis fold maximumf in source order from negative infinity, propagating
+  // NaNs and preferring positive zero. ReduceAxis/MaxAxis drop lhs[axis].
+  // Broadcast matches lhs against the contiguous
   // axes of the rhs shape starting at axis. Contract drops lhs[axis] and
   // rhs[axis2], concatenating the remaining axes in their original order.
   std::uint64_t axis = 0;
