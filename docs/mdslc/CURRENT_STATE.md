@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#153](https://github.com/onlyxItachi/MatcoreDSL/pull/153),
-normal merge `aff5889964d5aef6f74814a8bb92dfd6c9368a6d`.
+Latest canonical engineering checkpoint: [#154](https://github.com/onlyxItachi/MatcoreDSL/pull/154),
+normal merge `ac77f31c40ed3506bd9c9892c117d0f85c4ab376`.
 
 ## Architecture
 
@@ -15,14 +15,14 @@ normal merge `aff5889964d5aef6f74814a8bb92dfd6c9368a6d`.
 - Runtime owns checked storage, FP scopes, guarded issuance and completion.
 - Baseline admits one or more strict GEMMs with source-derived dependencies.
 - GEMV, DOT, scalar f32 SSA, vector add/multiply and ordered full sum compose.
+- Rank-three addition and sum preserve dynamic shape through execution.
 - Existing two-GEMM schedules, forwarding, AVX2, bounded pair fusion and shims
   retain their specific gates. Other CPU, provider and GPU routes are separate.
 
 ## Material change
 
-Strict [vector expressions](VECTOR_MAP_REDUCTION_EXECUTION_V1.md) now execute
-through authenticated source, including repeated operands, publication and
-late reads. The sanitizer gate recognizes only the qualified packed store report.
+[Rank-three](RANKED_TENSOR_MATH_V1.md) same-shape addition and ordered full
+sum now execute with distinct dynamic axes and checked dense storage.
 
 ## Unsupported or unproven
 
@@ -33,5 +33,5 @@ ABI, speed or BLAS-parity claim. [Prior timings and limitations](../performance/
 
 ## Exactly one next boundary
 
-Carry the same map and reduction laws into higher-rank tensors to preserve
-non-matrix axes during composition. See [mathematical expansion](MATHEMATICAL_EXPANSION_DIRECTION_V1.md).
+Connect the same operations to matrix expressions so contractions can feed
+maps and reductions directly. See [mathematical expansion](MATHEMATICAL_EXPANSION_DIRECTION_V1.md).
