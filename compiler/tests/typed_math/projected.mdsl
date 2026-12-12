@@ -66,12 +66,21 @@ static bool run(Shape p,Shape channels,bool short_out) {
             result.publication_count()!=2 || result.observation_count()!=2) return false;
   auto before=result.observation(0);
   if(!before.valid() || before.extent(0)!=p) return false;
-  for(Shape i=0;i<count;++i)
-    if(!same(initial[i],before.data()[i]) ||
-       (!result && !same(initial[i],a[i+1])) ||
-       (result && (!same(answer[i],a[i+2]) || !same(answer[i],result.observation(1).data()[i]))))
-      return false;
-  return same(a[0],initial[0]) && (count || a==initial);
+  auto expected=initial;
+  for(Shape i=0;i<count;++i) {
+    expected[i+1]=initial[i];
+    if(!same(initial[i],before.data()[i])) return false;
+  }
+  if(result) {
+    auto after=result.observation(1);
+    if(!after.valid()) return false;
+    for(Shape i=0;i<count;++i) {
+      expected[i+2]=answer[i];
+      if(!same(answer[i],after.data()[i])) return false;
+    }
+  }
+  for(Shape i=0;i<a.size();++i) if(!same(expected[i],a[i])) return false;
+  return true;
 }
 
 int main() {
