@@ -101,7 +101,7 @@ public:
                       "preprocessing altered the compiler-owned declaration buffer");
     discover(anchor_->getTranslationUnitDecl());
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
-        ops_.size() != (policy_.experimental ? 31 : 6) ||
+        ops_.size() != (policy_.experimental ? 36 : 6) ||
         (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ || !orientation_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
     if (entries_.size() != 1 || selected_declarations_.size() != 1)
@@ -960,7 +960,7 @@ private:
           (!sum && !argument(call, 1, BindingKind::Value, environment, second)) ||
           !numerical(call->getArg(sum ? 1 : 2), operation.numerical_profile)) return false;
       if (helper || operation.numerical_profile != cr::NumericalProfile::StrictF32)
-        return reject(call->getExprLoc(), "scalar/vector arithmetic requires a region and strict_f32");
+        return reject(call->getExprLoc(), "scalar/tensor arithmetic requires a region and strict_f32");
       // Read the canonical resolved overload, not an unevaluated user's spelling.
       if (sum) operation.kind = cr::Operation::Kind::Sum;
       else if (name == "dot") operation.kind = cr::Operation::Kind::Dot;

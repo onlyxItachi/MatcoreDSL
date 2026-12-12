@@ -137,7 +137,7 @@ Exports exportSet(const ElfObject &elf) {
 bool isSourceMath(SourcePatternRealizationV1 realization) {
   return realization == SourcePatternRealizationV1::RankedMath || realization == SourcePatternRealizationV1::ScalarMath ||
          realization == SourcePatternRealizationV1::VectorMath || realization == SourcePatternRealizationV1::Rank3Math ||
-         realization == SourcePatternRealizationV1::MatrixMath;
+         realization == SourcePatternRealizationV1::MatrixMath || realization == SourcePatternRealizationV1::DenseMath;
 }
 bool containsMath(const std::vector<closed_region::Operation> &ops,bool vector) {
   using K = closed_region::Operation::Kind;
@@ -163,17 +163,19 @@ std::set<std::string> leafSymbols(SourcePatternRealizationV1 realization) {
         if (p==P::Dot) result.insert("_mlir_ciface_"+name);
       }
     }
-    if (realization == SourcePatternRealizationV1::VectorMath || realization == SourcePatternRealizationV1::Rank3Math ||
-        realization == SourcePatternRealizationV1::MatrixMath) {
+    const bool dense = realization == SourcePatternRealizationV1::DenseMath;
+    const bool matrix = dense || realization == SourcePatternRealizationV1::MatrixMath;
+    const bool rank3 = matrix || realization == SourcePatternRealizationV1::Rank3Math;
+    if (rank3 || realization == SourcePatternRealizationV1::VectorMath) {
       auto include=[&](auto v) {
         std::string name=candidate::strictVectorSymbolV1(v);
         result.insert(name); result.insert("_mlir_ciface_"+name);
       };
       for (auto v : candidate::kStrictVectorPrimitivesV1) include(v);
-      if (realization == SourcePatternRealizationV1::Rank3Math || realization == SourcePatternRealizationV1::MatrixMath)
+      if (rank3)
         for (auto v : candidate::kStrictRank3PrimitivesV1) include(v);
-      if (realization == SourcePatternRealizationV1::MatrixMath)
-        for (auto v : candidate::kStrictMatrixPrimitivesV1) include(v);
+      if (matrix) for (auto v : candidate::kStrictMatrixPrimitivesV1) include(v);
+      if (dense) for (auto v : candidate::kStrictDensePrimitivesV1) include(v);
     }
     return result;
 #else
@@ -192,7 +194,8 @@ std::set<std::string> leafSymbols(SourcePatternRealizationV1 realization) {
 void verifyKit(const Artifact &kit, SourcePatternRealizationV1 realization) {
   const auto leaves = leafSymbols(realization);
   const bool math = isSourceMath(realization);
-  const bool matrix = realization == SourcePatternRealizationV1::MatrixMath;
+  const bool dense = realization == SourcePatternRealizationV1::DenseMath;
+  const bool matrix = dense || realization == SourcePatternRealizationV1::MatrixMath;
   const bool rank3 = matrix || realization == SourcePatternRealizationV1::Rank3Math;
   const bool vector = rank3 || realization == SourcePatternRealizationV1::VectorMath;
   const bool scalar = vector || realization == SourcePatternRealizationV1::ScalarMath;
@@ -252,7 +255,7 @@ void verifyKit(const Artifact &kit, SourcePatternRealizationV1 realization) {
   if (error) reject("cannot traverse relink archive: " + llvm::toString(std::move(error)));
   if (members < 2 || owner != 1 || missing_leaf == 0)
     reject("relink kit lacks its exact adapter owner and missing-leaf closure");
-  if (math && (expectedImports.size() != (matrix ? 16u : rank3 ? 13u : vector ? 11u : scalar ? 6u : 3u) || ownedImports != expectedImports))
+  if (math && (expectedImports.size() != (dense ? 21u : matrix ? 16u : rank3 ? 13u : vector ? 11u : scalar ? 6u : 3u) || ownedImports != expectedImports))
     reject("source mathematics kit lacks the exact strong imports of its private adapter");
 }
 
@@ -264,12 +267,12 @@ constexpr bool allowsSizedStoreReport(bool sanitized,
   return sanitized && symbol == "__asan_report_store_n" &&
          (realization == R::OutputTiledPeelNMKN || realization == R::VectorMath ||
           realization == R::Rank3Math ||
-          realization == R::MatrixMath);
+          realization == R::MatrixMath || realization == R::DenseMath);
 }
 static_assert([] {
   using R = SourcePatternRealizationV1;
   constexpr auto report = "__asan_report_store_n";
-  for (auto r : {R::OutputTiledPeelNMKN, R::VectorMath, R::Rank3Math, R::MatrixMath})
+  for (auto r : {R::OutputTiledPeelNMKN, R::VectorMath, R::Rank3Math, R::MatrixMath, R::DenseMath})
     if (!allowsSizedStoreReport(true, r, report) || allowsSizedStoreReport(false, r, report) ||
         allowsSizedStoreReport(true, r, "__asan_report_store_n_noabort") ||
         allowsSizedStoreReport(true, r, "__asan_report_store8") ||
@@ -398,11 +401,18 @@ const char *sourcePatternOption(SourcePatternRealizationV1 realization) {
   case SourcePatternRealizationV1::ScalarMath: return "source-derived scalar mathematics";
   case SourcePatternRealizationV1::VectorMath: return "source-derived vector mathematics";
   case SourcePatternRealizationV1::Rank3Math: return "source-derived rank-three mathematics";
+  case SourcePatternRealizationV1::DenseMath: return "source-derived dense expressions";
   case SourcePatternRealizationV1::MatrixMath: return "source-derived matrix expressions";
   }
   reject("unknown source-pattern realization");
 }
 Artifact captureKit(const Installation &install, SourcePatternRealizationV1 realization) {
+  if (realization == SourcePatternRealizationV1::DenseMath) {
+    if (!*REGION_DENSE_KIT_SHA || !*REGION_DENSE_KIT_FILENAME)
+      reject("dense-expression relink kit is unavailable in this installation");
+    return Artifact::capture(install.installed.build_tree ? fs::path(REGION_BUILD_DENSE_KIT) :
+        install.installed.candidates.parent_path()/REGION_DENSE_KIT_FILENAME, REGION_DENSE_KIT_SHA);
+  }
   if (realization == SourcePatternRealizationV1::MatrixMath) {
     if (!*REGION_MATRIX_KIT_SHA || !*REGION_MATRIX_KIT_FILENAME)
       reject("matrix-expression relink kit is unavailable in this installation");
@@ -576,6 +586,19 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   closed_region::VerifiedProgramTypes facts;
   std::string typeError;
   if (!closed_region::verifyProgram(evidence.program(),typeError,&facts)) reject(typeError);
+  // Independently derive the smallest qualified kit from semantic signatures.
+  // A rank-three capture alone still selects the original rank-three closure.
+  const bool denseMath=llvm::any_of(body,[&](const auto &op) {
+    using namespace closed_region;
+    if (op.kind != Operation::Kind::ElementwiseBinary) return false;
+    const auto &types = facts.regions.front();
+    const auto rank = types.at(op.lhs).shape.extents.size();
+    const bool scalar = types.at(op.rhs) == ValueType::scalar(ElementType::F32);
+    return (rank == 2 && ((op.elementwise == ElementwiseKind::Add && !scalar) ||
+                         (op.elementwise == ElementwiseKind::Mul && scalar))) ||
+           (rank == 3 && (op.elementwise == ElementwiseKind::Mul ||
+                         (op.elementwise == ElementwiseKind::Add && scalar)));
+  });
   const bool matrixMath=llvm::any_of(body,[&](const auto &op) {
     return (op.kind==closed_region::Operation::Kind::ElementwiseBinary || op.kind==closed_region::Operation::Kind::Sum) &&
         facts.regions.front().at(op.lhs).shape.extents.size()==2;
@@ -595,7 +618,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
       reject(vectorMath ? "source vector math is unavailable with tiled, paired or ISA-specific requests" :
              scalarMath ? "source scalar math is unavailable with tiled, paired or ISA-specific requests" :
                           "source GEMV is unavailable with tiled, paired or ISA-specific requests");
-    tiles.realization = matrixMath ? SourcePatternRealizationV1::MatrixMath :
+    tiles.realization = denseMath ? SourcePatternRealizationV1::DenseMath :
+                       matrixMath ? SourcePatternRealizationV1::MatrixMath :
                        rank3Math ? SourcePatternRealizationV1::Rank3Math :
                        vectorMath ? SourcePatternRealizationV1::VectorMath :
                        scalarMath ? SourcePatternRealizationV1::ScalarMath : SourcePatternRealizationV1::RankedMath;
@@ -620,7 +644,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     if (!mlir_native_) reject(error);
     if (mlir_native_->hasRankedMath() != math || mlir_native_->hasScalarMath() != scalarMath ||
         mlir_native_->hasVectorMath() != vectorMath || mlir_native_->hasRank3Math()!=rank3Math ||
-        mlir_native_->hasMatrixMath()!=matrixMath)
+        mlir_native_->hasMatrixMath()!=matrixMath || mlir_native_->hasDenseMath()!=denseMath)
       reject("source math derivation and required strong relink slots disagree");
   }
   auto artifact = native ? mlir_native_->leaf() :
@@ -657,9 +681,11 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     }
     if (vectorMath) for (auto v : candidate::kStrictVectorPrimitivesV1)
       appendLeaf(candidate::strictVectorStageV1(v),mlir_native_->vectorLeaf(v));
-    if (rank3Math || matrixMath) for (auto v : candidate::kStrictRank3PrimitivesV1)
+    if (rank3Math || matrixMath || denseMath) for (auto v : candidate::kStrictRank3PrimitivesV1)
       appendLeaf(candidate::strictVectorStageV1(v),mlir_native_->vectorLeaf(v));
-    if (matrixMath) for (auto v : candidate::kStrictMatrixPrimitivesV1)
+    if (matrixMath || denseMath) for (auto v : candidate::kStrictMatrixPrimitivesV1)
+      appendLeaf(candidate::strictVectorStageV1(v),mlir_native_->vectorLeaf(v));
+    if (denseMath) for (auto v : candidate::kStrictDensePrimitivesV1)
       appendLeaf(candidate::strictVectorStageV1(v),mlir_native_->vectorLeaf(v));
     stages.emplace_back("math.ll", mlir_native_->mathLLVM());
     stages.emplace_back("math.leaves.manifest", mlir_native_->mathManifests());
@@ -699,7 +725,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (hooks.after_object) hooks.after_object(bundle.path());
   unchanged();
 
-  std::string manifest = matrixMath ?
+  std::string manifest = denseMath ?
+      "schema=matcore-source-mlir-native-dense-math-v1\nsource_authority=authenticated_in_process_source_closure\n" : matrixMath ?
       "schema=matcore-source-mlir-native-matrix-math-v1\nsource_authority=authenticated_in_process_source_closure\n" : rank3Math ?
       "schema=matcore-source-mlir-native-rank3-math-v1\nsource_authority=authenticated_in_process_source_closure\n" : vectorMath ?
       "schema=matcore-source-mlir-native-vector-math-v1\nsource_authority=authenticated_in_process_source_closure\n" : scalarMath ?
@@ -721,7 +748,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     add("region_structured_sha256", digest(mlir_native_->structuredRegion()));
     add("region_control_llvm_sha256", digest(mlir_native_->controlLLVM()));
   }
-  if (math) add("realization",matrixMath ? "source-matrix-strict-f32" : rank3Math ? "source-rank3-strict-f32" : vectorMath ? "source-vector-strict-f32" :
+  if (math) add("realization",denseMath ? "source-dense-strict-f32" : matrixMath ? "source-matrix-strict-f32" : rank3Math ? "source-rank3-strict-f32" : vectorMath ? "source-vector-strict-f32" :
                 scalarMath ? "source-scalar-strict-f32" : "source-ranked-strict-f32");
   else if (avx2) add("realization", "strict-avx2-row-contiguous-mkn");
   else if (pair) add("realization", "strict-fused-pair-row-panel-4");
@@ -760,7 +787,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   }
   add("object_sha256", issued_.back().sha);
   std::string binding;
-  boundField(binding, matrixMath ? "matcore-source-mlir-native-matrix-math-binding-v1" :
+  boundField(binding, denseMath ? "matcore-source-mlir-native-dense-math-binding-v1" :
+                     matrixMath ? "matcore-source-mlir-native-matrix-math-binding-v1" :
                      rank3Math ? "matcore-source-mlir-native-rank3-math-binding-v1" :
                      vectorMath ? "matcore-source-mlir-native-vector-math-binding-v1" :
                      scalarMath ? "matcore-source-mlir-native-scalar-math-binding-v1" :

@@ -1,0 +1,28 @@
+#include <matcore/region.h>
+namespace m=matcore::mdsl;
+using T=m::tensor_view<float,3>;
+using V=m::tensor_view<float,1>;
+using S=m::tensor_view<float,0>;
+MATCORE_REGION m::Result pipeline(T X,T Y,float bias,float scale,S First,
+                                  m::Storage A,m::Storage B,V W,S Final,
+                                  m::Shape d,m::Shape n,m::Shape k,m::Shape r,m::Shape c,
+                                  m::Shape h,m::Shape l) noexcept {
+  auto x=m::read(X,d,n,k);
+  auto y=m::read(Y,d,r,c);
+  auto u=m::add(x,bias,m::Numerics::strict_f32);
+  auto v=m::mul(u,y,m::Numerics::strict_f32);
+  auto z=m::mul(v,scale,m::Numerics::strict_f32);
+  auto s=m::sum(z,m::Numerics::strict_f32);
+  m::publish(s,First);
+  m::observe(First);
+  auto a=m::read(A,n,k);
+  auto b=m::read(B,h,l);
+  auto t=m::add(a,b,m::Numerics::strict_f32);
+  auto p=m::mul(t,s,m::Numerics::strict_f32);
+  auto w=m::read(W,k);
+  auto q=m::gemv(p,w,m::Orientation::normal,m::Numerics::strict_f32);
+  auto score=m::sum(q,m::Numerics::strict_f32);
+  m::publish(score,Final);
+  m::observe(Final);
+  return m::complete();
+}
