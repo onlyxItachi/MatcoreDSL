@@ -101,7 +101,7 @@ public:
                       "preprocessing altered the compiler-owned declaration buffer");
     discover(anchor_->getTranslationUnitDecl());
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
-        ops_.size() != (policy_.experimental ? 17 : 6) ||
+        ops_.size() != (policy_.experimental ? 22 : 6) ||
         (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ || !orientation_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
     if (entries_.size() != 1 || selected_declarations_.size() != 1)
@@ -510,7 +510,7 @@ private:
           if (name == "read" || name == "gemm" || name == "publish" ||
               name == "observe" || name == "rows" || name == "cols" ||
               (policy_.experimental && (name == "complete" || name == "gemv" || name == "extent" ||
-                                        name == "dot" || name == "mul" || name == "add")))
+                                        name == "dot" || name == "mul" || name == "add" || name == "sum")))
             ops_[function->getCanonicalDecl()] = name;
         }
         if (inMain(function->getLocation()) &&
@@ -946,15 +946,21 @@ private:
       operation.lhs = first.id;
       operation.rhs = second.id;
       result = {BindingKind::Value, operation.result, {}};
-    } else if (name == "dot" || name == "mul" || name == "add") {
-      if (call->getNumArgs() != 3 ||
+    } else if (name == "dot" || name == "mul" || name == "add" || name == "sum") {
+      const bool sum = name == "sum";
+      if (call->getNumArgs() != (sum ? 2u : 3u) ||
           !argument(call, 0, BindingKind::Value, environment, first) ||
-          !argument(call, 1, BindingKind::Value, environment, second) ||
-          !numerical(call->getArg(2), operation.numerical_profile)) return false;
+          (!sum && !argument(call, 1, BindingKind::Value, environment, second)) ||
+          !numerical(call->getArg(sum ? 1 : 2), operation.numerical_profile)) return false;
       if (helper || operation.numerical_profile != cr::NumericalProfile::StrictF32)
-        return reject(call->getExprLoc(), "dot and scalar arithmetic require a region and strict_f32");
-      operation.kind = name == "dot" ? cr::Operation::Kind::Dot :
-                       name == "mul" ? cr::Operation::Kind::ScalarMul : cr::Operation::Kind::ScalarAdd;
+        return reject(call->getExprLoc(), "scalar/vector arithmetic requires a region and strict_f32");
+      // Read the canonical resolved overload, not an unevaluated user's spelling.
+      if (sum) operation.kind = cr::Operation::Kind::Sum;
+      else if (name == "dot") operation.kind = cr::Operation::Kind::Dot;
+      else if (vectorType(callee->getReturnType(), value_template_)) {
+        operation.kind = cr::Operation::Kind::ElementwiseBinary;
+        operation.elementwise = name == "mul" ? cr::ElementwiseKind::Mul : cr::ElementwiseKind::Add;
+      } else operation.kind = name == "mul" ? cr::Operation::Kind::ScalarMul : cr::Operation::Kind::ScalarAdd;
       operation.lhs = first.id;
       operation.rhs = second.id;
       operation.result = next_value_++;

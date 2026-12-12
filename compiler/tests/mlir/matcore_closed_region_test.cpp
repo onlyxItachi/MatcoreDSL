@@ -418,6 +418,40 @@ int main() {
   }
   modelReject(scalar, [](auto &bad) { bad.regions[0].body[0].read_extents = {literal(2)}; },
               "known mismatched vector lengths reject DOT");
+  auto mapProgram = scalar;
+  auto &maps = mapProgram.regions.front().body;
+  maps[2].kind = cr::Operation::Kind::ElementwiseBinary;
+  maps[3].kind = cr::Operation::Kind::ElementwiseBinary;
+  maps[3].lhs = 3; maps[3].rhs = 10; maps[3].elementwise = cr::ElementwiseKind::Mul;
+  maps[4].kind = cr::Operation::Kind::Sum; maps[4].rhs = 0;
+  auto mapWitness = cr::buildModule(mapProgram, context);
+  check(bool(mapWitness),"source-independent checked map/sum witness: "+mapWitness.error);
+  if (mapWitness) {
+    auto m=*mapWitness.module;
+    auto vv=all(m,"elementwise_binary").front(), vs=all(m,"elementwise_binary").back();
+    check(vv->getResult(0).getType() == vv->getOperand(1).getType() &&
+          vv->getOperand(1).getType() == vv->getOperand(2).getType() && vs->getOperand(2).getType().isF32() &&
+          all(m,"sum").front()->getResult(0).getType().isF32(),"map preserves rank and sum yields scalar SSA");
+    reject(mapProgram,m,[](mlir::ModuleOp m) {
+      auto v=all(m,"elementwise_binary");
+      v.front()->setAttr("obligations",v.back()->getAttr("obligations"));
+    },"vector-vector map cannot discard dynamic-length or allocation requirements");
+    reject(mapProgram,m,[](mlir::ModuleOp m) {
+      auto v=all(m,"elementwise_binary");
+      v.back()->setOperand(1,v.back()->getOperand(2));
+    },"map cannot infer a vector shape from a scalar lhs");
+    reject(mapProgram,m,[&](mlir::ModuleOp m) {
+      all(m,"elementwise_binary").front()->setAttr("domain",mlir::StringAttr::get(&context,"partial"));
+    },"source map cannot gain a partial domain");
+    reject(mapProgram,m,[&](mlir::ModuleOp m) {
+      all(m,"sum").front()->setAttr("initial_accumulator",mlir::StringAttr::get(&context,"negative_zero_f32"));
+    },"sum starts from positive zero");
+    reject(mapProgram,m,[&](mlir::ModuleOp m) {
+      all(m,"sum").front()->setAttr("reduction_order",mlir::StringAttr::get(&context,"unordered"));
+    },"sum cannot become an unordered reduction");
+  }
+  modelReject(mapProgram,[](auto &p) { p.regions[0].body[1].read_extents = {literal(2)}; },
+              "vector-vector known unequal lengths reject");
   auto emptyVector = vector;
   emptyVector.regions[0].body[0].read_extents[1] = literal(0);
   emptyVector.regions[0].body[1].read_extents[0] = literal(0);

@@ -26,7 +26,9 @@ enum class Implementation : std::uint8_t {
   generated_strict_fused_pair = 14, generated_nvvm_fused_pair = 15,
   generated_rocdl_fused_pair = 16, generated_strict_gemv_normal = 17,
   generated_strict_gemv_transpose = 18, generated_strict_dot = 19,
-  generated_strict_scalar_mul = 20, generated_strict_scalar_add = 21
+  generated_strict_scalar_mul = 20, generated_strict_scalar_add = 21,
+  vector_add_vv = 22, vector_add_vs = 23, vector_mul_vv = 24, vector_mul_vs = 25,
+  vector_sum = 26
 };
 enum class MatrixOrientation : std::uint8_t { Normal, Transpose };
 struct Options { Candidate candidate = Candidate::native_strict; };
@@ -160,6 +162,11 @@ public:
   Status dot(Frontier, const Value &, const Value &, Numeric, float &) noexcept;
   Status scalarMul(Frontier, float, float, Numeric, float &) noexcept;
   Status scalarAdd(Frontier, float, float, Numeric, float &) noexcept;
+  Status elementwiseAdd(Frontier, const Value &, const Value &, Numeric, Value &) noexcept;
+  Status elementwiseAdd(Frontier, const Value &, float, Numeric, Value &) noexcept;
+  Status elementwiseMul(Frontier, const Value &, const Value &, Numeric, Value &) noexcept;
+  Status elementwiseMul(Frontier, const Value &, float, Numeric, Value &) noexcept;
+  Status sum(Frontier, const Value &, Numeric, float &) noexcept;
   // Compiler-derived adjacent C=A*B; E=C*D only, with private single-use C.
   // This entry grants no source authority. f2 must be f1+1 without wrap. It
   // retains full original f1 checks/FP scope before f2 checks and allocations;
@@ -211,6 +218,8 @@ private:
   struct ActiveCall;
   template<Implementation P>
   Status checkedScalar(Frontier, Numeric, float &, float, float, const Value *, const Value *) noexcept;
+  template<Implementation P, class Right>
+  Status checkedMap(Frontier, const Value &, Right, Numeric, Value &) noexcept;
   bool begin(Frontier) noexcept;
   Status fail(Code, Frontier) noexcept;
   Status succeed(Frontier) noexcept;

@@ -56,6 +56,8 @@ ADMISSION_OP(GemvOp, "gemv");
 ADMISSION_OP(DotOp, "dot");
 ADMISSION_OP(ScalarMulOp, "scalar_mul");
 ADMISSION_OP(ScalarAddOp, "scalar_add");
+ADMISSION_OP(ElementwiseBinaryOp, "elementwise_binary");
+ADMISSION_OP(SumOp, "sum");
 ADMISSION_OP(PublishScalarOp, "publish_scalar");
 ADMISSION_OP(PublishOp, "publish");
 ADMISSION_OP(ObserveOp, "observe");
@@ -76,7 +78,7 @@ public:
   explicit AdmissionDialect(mlir::MLIRContext *context)
       : Dialect("mdsl_admission", context, mlir::TypeID::get<AdmissionDialect>()) {
     addOperations<BeginOp, ReadOp, CheckOp, GemmOp, CheckGemvOp, GemvOp, PublishOp, ObserveOp,
-                  ShapeIfOp, DimOp, YieldOp, DotOp, ScalarMulOp, ScalarAddOp, PublishScalarOp>();
+                  ShapeIfOp, DimOp, YieldOp, DotOp, ScalarMulOp, ScalarAddOp, PublishScalarOp, ElementwiseBinaryOp, SumOp>();
   }
   static llvm::StringRef getDialectNamespace() { return "mdsl_admission"; }
 };
@@ -103,7 +105,13 @@ mlir::DictionaryAttr obligations(mlir::Builder &b, llvm::StringRef kind) {
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", strings(b, {"contraction_shape_equal", "result_extent_product_representable", "rounding_nearest_ties_even", "gradual_underflow"})),
         b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
-  if (kind == "dot" || kind == "scalar")
+  if (kind == "map_vv" || kind == "map_vs")
+    return b.getDictionaryAttr({
+        b.getNamedAttr("runtime_required", kind == "map_vv" ?
+            strings(b, {"vector_lengths_equal", "immutable_result_allocation", "rounding_nearest_ties_even", "gradual_underflow"}) :
+            strings(b, {"immutable_result_allocation", "rounding_nearest_ties_even", "gradual_underflow"})),
+        b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
+  if (kind == "dot" || kind == "scalar" || kind == "sum")
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", kind == "dot" ?
             strings(b, {"vector_lengths_equal", "rounding_nearest_ties_even", "gradual_underflow"}) :
@@ -128,11 +136,11 @@ void addSource(mlir::Operation *op, mlir::Builder &b, const Operation &source,
   op->setAttr("helper_calls", b.getArrayAttr(calls));
   op->setAttr("frontier", b.getStringAttr(path));
 }
-void addNumerics(mlir::Operation *op, mlir::Builder &b, NumericalProfile profile, bool elementwise = false) {
+void addNumerics(mlir::Operation *op, mlir::Builder &b, NumericalProfile profile, bool elementwise = false, bool sum = false) {
   const bool strict = profile == NumericalProfile::StrictF32;
   op->setAttr("numerical_profile", b.getStringAttr(strict ? "strict_f32" : "reassociate_f32"));
   op->setAttr("accumulator", b.getStringAttr(elementwise ? "none" : "f32"));
-  op->setAttr("reduction_order", b.getStringAttr(elementwise ? "none" : strict ? "increasing_k" : "reassociation_permitted"));
+  op->setAttr("reduction_order", b.getStringAttr(elementwise ? "none" : sum ? "increasing_axis0" : strict ? "increasing_k" : "reassociation_permitted"));
   op->setAttr("multiply_add_contraction", b.getStringAttr(strict ? "forbidden" : "permitted"));
   op->setAttr("operation_boundary_rounding", b.getStringAttr("f32_nearest_ties_even"));
   op->setAttr("cross_operation_reassociation", b.getStringAttr("forbidden"));
@@ -236,16 +244,29 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
       state.values[source.result] = op->getResult(0);
       break;
     }
+    case Operation::Kind::ElementwiseBinary:
+    case Operation::Kind::Sum:
     case Operation::Kind::Dot:
     case Operation::Kind::ScalarMul:
     case Operation::Kind::ScalarAdd: {
-      const bool dot = source.kind == Operation::Kind::Dot;
-      const auto name = dot ? DotOp::getOperationName() : source.kind == Operation::Kind::ScalarMul
+      const bool dot = source.kind == Operation::Kind::Dot, sum = source.kind == Operation::Kind::Sum;
+      const bool map = source.kind == Operation::Kind::ElementwiseBinary;
+      const auto name = map ? ElementwiseBinaryOp::getOperationName() : sum ? SumOp::getOperationName() :
+          dot ? DotOp::getOperationName() : source.kind == Operation::Kind::ScalarMul
           ? ScalarMulOp::getOperationName() : ScalarAddOp::getOperationName();
-      op = create(b, name, {state.order, state.values.at(source.lhs), state.values.at(source.rhs)},
-                  {b.getF32Type(), orderType});
-      addNumerics(op, b, source.numerical_profile, !dot);
-      op->setAttr("obligations", obligations(b, dot ? "dot" : "scalar"));
+      llvm::SmallVector<mlir::Value> inputs{state.order, state.values.at(source.lhs)};
+      if (!sum) inputs.push_back(state.values.at(source.rhs));
+      mlir::Type result = map ? inputs[1].getType() : mlir::Type(b.getF32Type());
+      op = create(b, name, inputs, {result, orderType});
+      addNumerics(op, b, source.numerical_profile, !dot && !sum, sum);
+      if (map) {
+        op->setAttr("domain", b.getStringAttr("all"));
+        op->setAttr("elementwise", b.getStringAttr(source.elementwise == ElementwiseKind::Add ? "add" : "mul"));
+      }
+      if (sum) op->setAttr("initial_accumulator", b.getStringAttr("positive_zero_f32"));
+      const auto obligation = map ? (inputs[2].getType().isF32() ? "map_vs" : "map_vv") :
+                                   sum ? "sum" : dot ? "dot" : "scalar";
+      op->setAttr("obligations", obligations(b, obligation));
       op->setAttr("evidence", b.getStringAttr("required_not_discharged"));
       op->setAttr("failure", b.getStringAttr("ordered_checked_failure_no_write"));
       op->setAttr("value_id", b.getI64IntegerAttr(source.result));
@@ -339,11 +360,11 @@ bool tensor(mlir::Type type) {
   auto ranked = mlir::dyn_cast<mlir::RankedTensorType>(type);
   return ranked && (ranked.getRank() == 1 || ranked.getRank() == 2) && ranked.getElementType().isF32() && !ranked.getEncoding();
 }
-bool numericsValid(mlir::Operation *op, bool elementwise = false) {
+bool numericsValid(mlir::Operation *op, bool elementwise = false, bool sum = false) {
   const bool strict = textIs(op, "numerical_profile", "strict_f32");
   return (strict || textIs(op, "numerical_profile", "reassociate_f32")) &&
          textIs(op, "accumulator", elementwise ? "none" : "f32") &&
-         textIs(op, "reduction_order", elementwise ? "none" : strict ? "increasing_k" : "reassociation_permitted") &&
+         textIs(op, "reduction_order", elementwise ? "none" : sum ? "increasing_axis0" : strict ? "increasing_k" : "reassociation_permitted") &&
          textIs(op, "multiply_add_contraction", strict ? "forbidden" : "permitted") &&
          textIs(op, "operation_boundary_rounding", "f32_nearest_ties_even") &&
          textIs(op, "cross_operation_reassociation", "forbidden") &&
@@ -436,13 +457,14 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
     }
     const bool vector = name == CheckGemvOp::getOperationName() || name == GemvOp::getOperationName();
     const bool dot = name == DotOp::getOperationName(), scalarMul = name == ScalarMulOp::getOperationName(),
-               scalarMath = dot || scalarMul || name == ScalarAddOp::getOperationName(),
+               map = name == ElementwiseBinaryOp::getOperationName(), sum = name == SumOp::getOperationName(),
+               arithmetic = map || sum || dot || scalarMul || name == ScalarAddOp::getOperationName(),
                scalarPublish = name == PublishScalarOp::getOperationName();
     const bool read = name == ReadOp::getOperationName(),
                check = name == CheckOp::getOperationName() || name == CheckGemvOp::getOperationName(),
                gemm = name == GemmOp::getOperationName() || name == GemvOp::getOperationName(), publish = scalarPublish || name == PublishOp::getOperationName(),
                observe = name == ObserveOp::getOperationName(), shapeIf = name == ShapeIfOp::getOperationName();
-    if ((!read && !check && !gemm && !scalarMath && !publish && !observe && !shapeIf) ||
+    if ((!read && !check && !gemm && !arithmetic && !publish && !observe && !shapeIf) ||
         op->getNumOperands() == 0 || op->getOperand(0) != state.order)
       return fail(error, "unknown operation or broken ordered effect chain");
     if (pendingCheck && !gemm)
@@ -461,7 +483,7 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
     if (!publish && !shapeIf && !textIs(op, "resource_epoch", state.epoch))
       return fail(error, "stale or forged resource epoch");
     llvm::SmallVector<llvm::StringRef> allowed{"source", "helper_calls", "frontier", "resource_epoch"};
-    if (check || gemm || scalarMath) {
+    if (check || gemm || arithmetic) {
       for (auto attr : {"numerical_profile", "accumulator", "reduction_order", "multiply_add_contraction",
                         "operation_boundary_rounding", "cross_operation_reassociation", "special_values",
                         "signed_zero", "nan_payload", "fp_status_traps"})
@@ -472,11 +494,21 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
             !(textIs(op, "matrix_orientation", "normal") || textIs(op, "matrix_orientation", "transpose")))
           return fail(error, "GEMV requires canonical orientation and strict profile");
       }
-      if (!numericsValid(op, scalarMath && !dot) || (scalarMath && !textIs(op, "numerical_profile", "strict_f32")) ||
-          op->getNumOperands() != 3 ||
-          (!scalarMath && (!tensor(op->getOperand(1).getType()) || !tensor(op->getOperand(2).getType()))) ||
-          !state.values.count(op->getOperand(1)) || !state.values.count(op->getOperand(2)))
-        return fail(error, "GEMM lost operand values or numerical contract");
+      if (map) {
+        allowed.append({"elementwise", "domain"});
+        if ((!textIs(op, "elementwise", "add") && !textIs(op, "elementwise", "mul")) || !textIs(op, "domain", "all"))
+          return fail(error, "invalid whole-vector arithmetic or domain");
+      }
+      if (sum) {
+        allowed.push_back("initial_accumulator");
+        if (!textIs(op, "initial_accumulator", "positive_zero_f32"))
+          return fail(error, "sum must initialize its accumulator to positive zero");
+      }
+      if (!numericsValid(op, arithmetic && !dot && !sum, sum) || (arithmetic && !textIs(op, "numerical_profile", "strict_f32")) ||
+          op->getNumOperands() != (sum ? 2u : 3u) ||
+          (!arithmetic && (!tensor(op->getOperand(1).getType()) || !tensor(op->getOperand(2).getType()))) ||
+          !state.values.count(op->getOperand(1)) || (!sum && !state.values.count(op->getOperand(2))))
+        return fail(error, "math lost operand values or numerical contract");
     }
     if (read || publish || observe) {
       allowed.push_back("resource_id");
@@ -491,18 +523,19 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
           return fail(error, "resource effect lacks its required dense row-major f32 view contract");
       }
     }
-    if (read || check || scalarMath || publish || observe) {
+    if (read || check || arithmetic || publish || observe) {
       allowed.append({"obligations", "evidence"});
-      const auto kind = scalarMath ? (dot ? "dot" : "scalar") : read ? "read" : check ? (vector ? "check_gemv" : "check_gemm") : publish ? "publish" : "observe";
+      const auto kind = map ? (op->getOperand(2).getType().isF32() ? "map_vs" : "map_vv") :
+          arithmetic ? (sum ? "sum" : dot ? "dot" : "scalar") : read ? "read" : check ? (vector ? "check_gemv" : "check_gemm") : publish ? "publish" : "observe";
       if (!textIs(op, "evidence", "required_not_discharged") || op->getAttr("obligations") != obligations(b, kind))
         return fail(error, "obligations were dropped, changed or asserted discharged");
     }
-    if (read || gemm || scalarMath) {
+    if (read || gemm || arithmetic) {
       allowed.push_back("value_id");
       std::int64_t id;
       if (!i64(op->getAttr("value_id"), id) || id <= 0 || !ids.insert(id).second ||
           op->getNumResults() != (gemm ? 1u : 2u) ||
-          (scalarMath ? !op->getResult(0).getType().isF32() : !tensor(op->getResult(0).getType())))
+          (arithmetic && !map ? !op->getResult(0).getType().isF32() : !tensor(op->getResult(0).getType())))
         return fail(error, "immutable value identity or tensor type is invalid");
       state.values.insert(op->getResult(0));
     }
@@ -527,20 +560,25 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
       if (!extentProduct(semanticType(type).shape, error))
         return false;
       state.order = op->getResult(1);
-    } else if (scalarMath) {
+    } else if (arithmetic) {
       allowed.push_back("failure");
       auto semantic = [](mlir::Type t) -> std::optional<ValueType> {
         if (tensor(t)) return semanticType(mlir::cast<mlir::RankedTensorType>(t));
         if (t.isF32()) return ValueType::scalar(ElementType::F32);
         return std::nullopt;
       };
-      const auto lhs = semantic(op->getOperand(1).getType()), rhs = semantic(op->getOperand(2).getType());
-      const auto kind = dot ? Operation::Kind::Dot : scalarMul ? Operation::Kind::ScalarMul : Operation::Kind::ScalarAdd;
+      const auto lhs = semantic(op->getOperand(1).getType());
+      const auto rhs = sum ? std::nullopt : semantic(op->getOperand(2).getType());
+      const auto actual = semantic(op->getResult(0).getType());
+      const auto kind = map ? Operation::Kind::ElementwiseBinary : sum ? Operation::Kind::Sum :
+          dot ? Operation::Kind::Dot : scalarMul ? Operation::Kind::ScalarMul : Operation::Kind::ScalarAdd;
+      const auto elem = textIs(op, "elementwise", "mul") ? ElementwiseKind::Mul : ElementwiseKind::Add;
       ValueType result{};
-      if (!lhs || !rhs || !detail::scalarResultType(kind, *lhs, *rhs, result, error) ||
-          result != ValueType::scalar(ElementType::F32) || op->getResult(1).getType() != orderType ||
+      if (!lhs || (!sum && !rhs) || !actual ||
+          !detail::arithmeticResultType(kind, elem, *lhs, rhs ? &*rhs : nullptr, result, error) ||
+          result != *actual || op->getResult(1).getType() != orderType ||
           !textIs(op, "failure", "ordered_checked_failure_no_write"))
-        return fail(error, "invalid scalar SSA math operands or checked frontier");
+        return fail(error, "invalid element type, arithmetic result shape or checked frontier");
       state.order = op->getResult(1);
     } else if (check) {
       allowed.push_back("failure");
