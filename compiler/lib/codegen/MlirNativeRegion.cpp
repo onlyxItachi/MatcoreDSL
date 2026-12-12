@@ -544,10 +544,12 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     case Kind::ElementwiseBinary:
     case Kind::ReduceAxis:
     case Kind::Contract:
+    case Kind::ReshapeLike:
     case Kind::Broadcast:
     case Kind::Exp:
     case Kind::Max:
     case Kind::MaxAxis:
+    case Kind::SwapAxes:
     case Kind::Sqrt:
     case Kind::Sum: {
       if (general) {

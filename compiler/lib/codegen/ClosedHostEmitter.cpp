@@ -74,12 +74,14 @@ public:
                  dimension(op.read_extents[0]) + ", " + dimension(op.read_extents[1]) + ", " +
                  value(op.result) + ")";
         break;
+      case cr::Operation::Kind::ReshapeLike:
       case cr::Operation::Kind::Broadcast:
       case cr::Operation::Kind::Contract:
       case cr::Operation::Kind::ElementwiseBinary:
       case cr::Operation::Kind::Max:
       case cr::Operation::Kind::MaxAxis:
       case cr::Operation::Kind::Exp:
+      case cr::Operation::Kind::SwapAxes:
       case cr::Operation::Kind::Sqrt:
       case cr::Operation::Kind::ReduceAxis:
       case cr::Operation::Kind::Sum:

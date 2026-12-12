@@ -30,7 +30,8 @@ def artifacts(exe, case, sdk):
         check(record[key] == b1.sha(bundle / name), "stale " + key)
     sites = [(int(a), b) for a, b in re.findall(r"frontier=(\d+) signature=(\d+)",
                                                (bundle / "tensor.ll.sites.txt").read_text())]
-    expected = [3, 7, 8, 9, 10, 11] if case == "energy" else [4, 5, 6, 7, 8, 9, 10, 13]
+    expected = {"energy": [3, 7, 8, 9, 10, 11], "fit": [4, 5, 6, 7, 8, 9, 10, 13],
+                "reindex": [4, 5, 8, 9]}[case]
     check(sorted(x for x, _ in sites) == expected, "lost or extra frontier")
     ir = (bundle / "tensor.ll").read_text()
     payload = (bundle / "tensor.ll.structured.mlir").read_text()
@@ -39,9 +40,16 @@ def artifacts(exe, case, sdk):
         check("@__mdsl_native_checked_tensor_" + spec in control and
               "func.func @__mdsl_tensor_body_" + spec in payload and
               "call void @__mdsl_tensor_body_" + spec in ir, "disconnected body " + spec)
-    check("linalg.generic" in payload and '"reduction"' in payload and "math.sqrt" in payload
-          and "@llvm.sqrt.f32" in ir and not re.search(r"\b(fast|reassoc|contract|afn|arcp|nsz|nnan|ninf)\b", ir),
-          "wrong math or permissions")
+    if case == "reindex":
+        check(dict(sites) == {4: "17196647949", 5: "132622", 8: "262670", 9: "4345299981"} and
+              payload.count("linalg.transpose") == 2 and payload.count("linalg.copy") == 2 and
+              payload.count("memref.collapse_shape") == 4 and
+              not re.search(r"\b(fadd|fsub|fmul|fdiv|fcmp|fpext|fptrunc)\b", ir),
+              "wrong reindex axes, reshape, or arithmetic on opaque payloads")
+    else:
+        check("linalg.generic" in payload and '"reduction"' in payload and "math.sqrt" in payload
+              and "@llvm.sqrt.f32" in ir and not re.search(r"\b(fast|reassoc|contract|afn|arcp|nsz|nnan|ninf)\b", ir),
+              "wrong math or permissions")
     check([n for n in b1.needed(exe) if n.startswith("libmdslc-pattern-")] == [soname] and
           b1.STOCK not in b1.needed(exe), "wrong candidate")
     host = b1.calls(b1.objdump(exe))
@@ -84,6 +92,10 @@ int main(){
 def main():
     driver, root, sdk = scalar.producer("general")
     extent_case(driver, root)
+    reindex = root / "reindex"
+    b1.cmd([driver, scalar.HERE / "general_unseen_reindex.mdsl", *scalar.FLAGS, "-o", reindex])
+    b1.require(b1.cmd([reindex]) == "reindex oracle passed\n", "reindex failure")
+    artifacts(reindex, "reindex", sdk)
     bound = root / "bound"
     b1.cmd([driver, scalar.HERE / "general_bound.mdsl", *scalar.FLAGS, "-o", bound])
     b1.require(b1.cmd([bound]) == "bound oracle passed\n", "rank eight and repeated-signature sites")

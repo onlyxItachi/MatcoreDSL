@@ -7,6 +7,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
@@ -38,6 +39,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   context.getOrLoadDialect<mlir::cf::ControlFlowDialect>();
   context.getOrLoadDialect<mlir::LLVM::LLVMDialect>();
   if (mode=="--general" || mode=="--reuse") context.getOrLoadDialect<mlir::math::MathDialect>();
+  if (mode=="--reindex") context.getOrLoadDialect<mlir::memref::MemRefDialect>();
   auto graph = mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(),&context);
   require(bool(graph),"could not parse actual scalar region");
   if (mode=="--repeated-axis") {
@@ -60,6 +62,23 @@ void run(const std::filesystem::path &source, const std::string &mode) {
     require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*clone),error) &&
             error.starts_with("MLIR-native source frontier verification failed:"),
             "orphan opaque-pointer getters did not fail at the source frontier: "+error);
+    return;
+  }
+  if (mode=="--reindex") {
+    // Replace the nonadjacent swap by the identity. All extents are dynamic,
+    // so a legal MLIR permutation is not necessarily the requested one.
+    unsigned changed=0;
+    graph->walk([&](mlir::Operation *op) {
+      if (op->getName().getStringRef()!="linalg.transpose") return;
+      auto axes=op->getAttrOfType<mlir::DenseI64ArrayAttr>("permutation");
+      if (axes && axes.size()==6) {
+        op->setAttr("permutation",mlir::Builder(&context).getDenseI64ArrayAttr({0,1,2,3,4,5}));
+        ++changed;
+      }
+    });
+    require(changed==1 && mlir::succeeded(mlir::verify(*graph)),"invalid axis probe");
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*graph),error),
+            "unrequested permutation accepted");
     return;
   }
   if (mode=="--reuse") {
@@ -351,6 +370,8 @@ int main(int argc, char **argv) {
                                  std::string(argv[2])=="--reuse" || std::string(argv[2])=="--general"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
+    if (argc==3 && std::string(argv[2])=="--general")
+      run(source.parent_path()/"general_unseen_reindex.mdsl","--reindex");
     if (argc==3 && std::string(argv[2])=="--rank3")
       run(source.parent_path()/"rank3_repeated_axis.mdsl","--repeated-axis");
     return 0;

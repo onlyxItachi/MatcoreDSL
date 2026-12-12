@@ -7,6 +7,7 @@
 #include "mlir/Dialect/Linalg/Passes.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/MemRef/Transforms/Passes.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/PassManager.h"
@@ -30,7 +31,8 @@ static_assert(cr::maxDenseRank == abi::maxTensorRank);
 
 bool operation(K k) {
   return k == K::ElementwiseBinary || k == K::Sum || k == K::ReduceAxis ||
-         k == K::Max || k == K::MaxAxis || k == K::Exp || k == K::Sqrt || k == K::Broadcast || k == K::Contract;
+         k == K::Max || k == K::MaxAxis || k == K::Exp || k == K::Sqrt || k == K::Broadcast ||
+         k == K::SwapAxes || k == K::ReshapeLike || k == K::Contract;
 }
 
 bool required(const cr::Region &region, const cr::RegionValueTypes &types) {
@@ -45,6 +47,8 @@ bool required(const cr::Region &region, const cr::RegionValueTypes &types) {
 std::uint64_t signature(const cr::Operation &op, const cr::RegionValueTypes &types) {
   T kind;
   switch (op.kind) {
+  case K::SwapAxes: kind=T::SwapAxes; break;
+  case K::ReshapeLike: kind=T::ReshapeLike; break;
   case K::Exp: kind=T::Exp; break;
   case K::Max: kind=T::Max; break;
   case K::MaxAxis: kind=T::MaxAxis; break;
@@ -83,6 +87,7 @@ static unsigned outputRank(Sig s) {
   case T::Sum: return 0;
   case T::MaxAxis:
   case T::SumAxis: return s.rank-1;
+  case T::ReshapeLike:
   case T::Broadcast: return s.rhs_rank;
   default: return s.rank;
   }
@@ -141,6 +146,30 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
     auto *block=fn.addEntryBlock();
     b.setInsertionPointToStart(block);
     auto dst=block->getArguments().back();
+    if (s.op==T::SwapAxes) {
+      llvm::SmallVector<int64_t> perm;
+      for (unsigned i=0;i<rank;++i) perm.push_back(i);
+      std::swap(perm[s.axis],perm[s.axis2]);
+      mlir::linalg::TransposeOp::create(b,loc,block->getArgument(0),dst,perm);
+      mlir::func::ReturnOp::create(b,loc);
+      continue;
+    }
+    if (s.op==T::ReshapeLike) {
+      // Both checked allocations are contiguous, with equal cardinality.
+      // Only their temporary descriptors collapse; the result keeps Y's axes.
+      auto flatten=[&](mlir::Value value, unsigned n) -> mlir::Value {
+        if (n==1) return value;
+        mlir::ReassociationIndices group;
+        for (unsigned i=0;i<n;++i) group.push_back(i);
+        return mlir::memref::CollapseShapeOp::create(b,loc,value,
+            llvm::ArrayRef<mlir::ReassociationIndices>(group)).getResult();
+      };
+      auto input=flatten(block->getArgument(0),s.rank);
+      auto output=flatten(dst,rank);
+      mlir::linalg::CopyOp::create(b,loc,mlir::ValueRange{input},mlir::ValueRange{output});
+      mlir::func::ReturnOp::create(b,loc);
+      continue;
+    }
     if (reduction(s)) {
       auto identity=mlir::arith::ConstantOp::create(
           b,loc,b.getF32FloatAttr(maximum(s) ? -std::numeric_limits<float>::infinity() : 0.0F));
@@ -188,6 +217,8 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
           case T::Sqrt: z=mlir::math::SqrtOp::create(at,l,z); break;
           case T::Sum:
           case T::SumAxis:
+          case T::SwapAxes:
+          case T::ReshapeLike:
           case T::Broadcast: break;
           }
           if (reduction(s) && !maximum(s)) z=mlir::arith::AddFOp::create(at,l,args.back(),z);
@@ -295,7 +326,11 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
       if (s.rhs_rank) expand(b,args,fn->getArg(3),y);
       else args.push_back(fn->getArg(7));
     }
-    if (s.op==T::Broadcast) dst=y;
+    if (s.op==T::Broadcast || s.op==T::ReshapeLike) dst=y;
+    else if (s.op==T::SwapAxes) {
+      dst=x;
+      std::swap(dst[s.axis],dst[s.axis2]);
+    }
     else if (!full(s)) {
       for(unsigned i=0;i<x.size();++i)
         if(!reduction(s) || s.axis!=i) dst.push_back(x[i]);
@@ -354,6 +389,8 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   actual->setAttr("llvm.target_triple",b.getStringAttr(cpu_candidate::kCpuTargetV1));
   mlir::PassManager loops(ctx);
   loops.addNestedPass<mlir::func::FuncOp>(mlir::createConvertLinalgToLoopsPass());
+  if (llvm::any_of(recipes,[](const auto &r){return Sig(r.first.spec).op==T::ReshapeLike;}))
+    loops.addPass(mlir::memref::createExpandStridedMetadataPass());
   loops.addPass(mlir::createLowerAffinePass());
   if(mlir::failed(loops.run(actual))) return fail("upstream tensor iteration lowering failed");
   a.scheduled_ir=cr::printModule(actual);
