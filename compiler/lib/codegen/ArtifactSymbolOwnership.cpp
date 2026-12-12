@@ -58,7 +58,7 @@ bool collect(const TrustedSymbolArtifact &artifact, ReservedSymbols &symbols,
     error = "only the private candidate DSO may require the worker-thread contract";
     return false;
   }
-  bool imports_start = false, imports_join = false;
+  bool imports_start = false, imports_join = false, imports_exp = false;
   std::size_t count = 0;
   for (const auto symbol : elf->getDynamicSymbolIterators()) {
     auto flags = symbol.getFlags();
@@ -74,6 +74,7 @@ bool collect(const TrustedSymbolArtifact &artifact, ReservedSymbols &symbols,
     const auto key = symbolKey(*name);
     if (key.empty()) continue;
     if (*flags & llvm::object::SymbolRef::SF_Undefined) {
+      imports_exp |= key == "expf";
       imports_start |= key == thread_start;
       imports_join |= key == thread_join;
       continue;
@@ -85,6 +86,14 @@ bool collect(const TrustedSymbolArtifact &artifact, ReservedSymbols &symbols,
   if (count == 0) {
     error = "trusted symbol artifact has no exports for its declared owner: " + label;
     return false;
+  }
+  if (artifact.owner == SymbolArtifactOwner::PrivateCandidates && imports_exp) {
+    // Imported libm result and caller errno restoration are part of the
+    // explicit source profile. A host definition is not the platform library.
+    symbols.try_emplace("expf", "host binary32 libm");
+    symbols.try_emplace("__errno_location", "host errno access");
+    symbols.try_emplace("fegetenv", "host FP environment");
+    symbols.try_emplace("fesetenv", "host FP environment");
   }
   if (artifact.requires_worker_threads) {
     if (!imports_start || !imports_join) {

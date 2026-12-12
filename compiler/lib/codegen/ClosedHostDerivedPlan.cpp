@@ -49,6 +49,9 @@ bool legacyOptimizationBody(const std::vector<cr::Operation> &body) {
     case cr::Operation::Kind::Broadcast:
     case cr::Operation::Kind::Contract:
     case cr::Operation::Kind::ElementwiseBinary:
+    case cr::Operation::Kind::Max:
+    case cr::Operation::Kind::MaxAxis:
+    case cr::Operation::Kind::Exp:
     case cr::Operation::Kind::Sqrt:
     case cr::Operation::Kind::ReduceAxis:
     case cr::Operation::Kind::Sum:
@@ -134,6 +137,9 @@ public:
       case cr::Operation::Kind::Broadcast:
       case cr::Operation::Kind::Contract:
       case cr::Operation::Kind::ElementwiseBinary:
+      case cr::Operation::Kind::Max:
+      case cr::Operation::Kind::MaxAxis:
+      case cr::Operation::Kind::Exp:
       case cr::Operation::Kind::Sqrt:
       case cr::Operation::Kind::ReduceAxis:
       case cr::Operation::Kind::Sum:
@@ -188,6 +194,9 @@ void countUses(const std::vector<cr::Operation> &body, UseCounts &uses) {
       break;
     case cr::Operation::Kind::Publish:
     case cr::Operation::Kind::PublishScalar:
+    case cr::Operation::Kind::Max:
+    case cr::Operation::Kind::MaxAxis:
+    case cr::Operation::Kind::Exp:
     case cr::Operation::Kind::Sqrt:
     case cr::Operation::Kind::ReduceAxis:
     case cr::Operation::Kind::Sum:

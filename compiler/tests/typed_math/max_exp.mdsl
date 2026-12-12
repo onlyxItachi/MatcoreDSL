@@ -1,0 +1,53 @@
+#include <matcore/region.h>
+namespace m=matcore::mdsl;
+using T=m::tensor_view<float,2>;
+using V=m::tensor_view<float,1>;
+using S=m::tensor_view<float,0>;
+MATCORE_REGION m::Result pipeline(T Input,T Out,V Peaks,S Largest,m::Shape n,m::Shape d) noexcept {
+  auto x=m::read(Input,n,d);
+  auto peaks=m::max_axis<1>(x,m::Numerics::strict_f32);
+  auto largest=m::max(x,m::Numerics::strict_f32);
+  auto y=m::exp(x,m::Numerics::host_libm_f32);
+  m::publish(peaks,Peaks);
+  m::publish(largest,Largest);
+  m::publish(y,Out);
+  return m::complete();
+}
+#include <bit>
+#include <cerrno>
+#include <cfenv>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+
+bool same(float x,float y) {
+  return std::isnan(x) ? std::isnan(y) : std::bit_cast<unsigned>(x)==std::bit_cast<unsigned>(y);
+}
+int main() {
+  const float inf=std::numeric_limits<float>::infinity();
+  float x[]={-0.f,+0.f,+0.f,-0.f, 100.f,-200.f,-inf,inf, 0.f,NAN,0.5f,1.f};
+  float peaks[6]{}, largest{}, out[12]{}, ref[12]{};
+  const auto rw=m::Access::read_write;
+  auto run=[&](unsigned n,unsigned d) {
+    return pipeline({x,{n,d},12},{out,{n,d},12,rw},{peaks,{n},6,rw},{&largest,1,rw},n,d);
+  };
+  if (std::fesetenv(FE_DFL_ENV)) return 1;
+  float (*volatile oracle)(float)=::expf;
+  for (unsigned i=0;i<12;i++) ref[i]=oracle(x[i]);
+  if (std::fesetround(FE_UPWARD) || std::feclearexcept(FE_ALL_EXCEPT) ||
+      std::feraiseexcept(FE_DIVBYZERO)) return 2;
+  errno=EDOM;
+  auto r=run(6,2);
+  if (!r.ok() || errno!=EDOM || std::fegetround()!=FE_UPWARD ||
+      std::fetestexcept(FE_ALL_EXCEPT)!=FE_DIVBYZERO) return 3;
+  if (std::fesetenv(FE_DFL_ENV)) return 4;
+  for (unsigned i=0;i<12;i++) if (!same(ref[i],out[i])) return 5;
+  float expected[]={0.f,0.f,100.f,inf,NAN,1.f};
+  for (unsigned i=0;i<6;i++) if (!same(peaks[i],expected[i])) return 6;
+  if (!std::isnan(largest)) return 7;
+  if (!run(3,0) || largest!=-inf || peaks[0]!=-inf || peaks[1]!=-inf || peaks[2]!=-inf) return 8;
+  if (!run(0,3) || largest!=-inf) return 9;
+  if (!run(1,12) || !std::isnan(peaks[0]) || !std::isnan(largest)) return 10;
+  if (!run(1,8) || peaks[0]!=inf || largest!=inf) return 11;
+  std::puts("max and exp passed");
+}

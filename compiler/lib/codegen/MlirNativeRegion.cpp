@@ -47,7 +47,7 @@ constexpr char checkedGemvName[] = "__mdsl_native_checked_gemv_v1";
 constexpr char gemvName[] = "__mdsl_native_gemv_v1";
 
 bool scalarOperation(Kind kind) {
-  return kind == Kind::Dot || kind == Kind::ScalarMul || kind == Kind::ScalarAdd || kind == Kind::Sum;
+  return kind == Kind::Dot || kind == Kind::ScalarMul || kind == Kind::ScalarAdd || kind == Kind::Sum || kind == Kind::Max;
 }
 // Result transport is independent of calculation. A checked snapshot uses a
 // private f32 result slot, never a math outline or an extra candidate.
@@ -306,7 +306,8 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   for (const auto &op : region.body) {
     ++site;
     if (op.kind == Kind::ShapeIf || !op.then_body.empty() || !op.else_body.empty() || !op.helper_calls.empty() ||
-        (mathematics(op.kind) && op.numerical_profile != cr::NumericalProfile::StrictF32)) {
+        (mathematics(op.kind) && op.numerical_profile != (op.kind==Kind::Exp ?
+            cr::NumericalProfile::HostLibmF32 : cr::NumericalProfile::StrictF32))) {
       error = "MLIR-native v1 admits only straight-line strict-f32 mathematical regions"; return false;
     }
     // Neutral semantic validity does not grant a pipeline implementation.
@@ -531,6 +532,9 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     case Kind::ReduceAxis:
     case Kind::Contract:
     case Kind::Broadcast:
+    case Kind::Exp:
+    case Kind::Max:
+    case Kind::MaxAxis:
     case Kind::Sqrt:
     case Kind::Sum: {
       if (general) {
@@ -540,7 +544,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
         llvm::SmallVector<Value> operands{body,session,at,values.at(op.lhs)};
         if(op.rhs) operands.push_back(values.at(op.rhs));
         operands.push_back(entry->getArgument(slotIndices.at(op.result)));
-        result=call(tensor::checked(spec),operands,{op.kind==Kind::Sum ? Type(i32) : Type(ptr)}).getResult(0);
+        result=call(tensor::checked(spec),operands,{scalarResult(op.kind) ? Type(i32) : Type(ptr)}).getResult(0);
         break;
       }
       const auto kind = *vectorPrimitive(op, out.types);
