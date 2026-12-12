@@ -84,6 +84,9 @@ int main(){
 def main():
     driver, root, sdk = scalar.producer("general")
     extent_case(driver, root)
+    bound = root / "bound"
+    b1.cmd([driver, scalar.HERE / "general_bound.mdsl", *scalar.FLAGS, "-o", bound])
+    b1.require(b1.cmd([bound]) == "bound oracle passed\n", "rank eight and repeated-signature sites")
     for case in ("energy", "fit"):
         source = root / (case + ".mdsl")
         exe = root / case
