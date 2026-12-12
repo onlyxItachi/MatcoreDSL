@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#155](https://github.com/onlyxItachi/MatcoreDSL/pull/155),
-normal merge `9e240112af2f687a44b65631141757c9875fea93`.
+Latest canonical engineering checkpoint: [#156](https://github.com/onlyxItachi/MatcoreDSL/pull/156),
+normal merge `1a52c35141bd1ce96011d262b6a3d143e30f43ae`.
 
 ## Architecture
 
@@ -14,16 +14,15 @@ normal merge `9e240112af2f687a44b65631141757c9875fea93`.
   dataflow, structured math, bufferization as needed, LLVM and an owning DSO.
 - Runtime owns checked storage, FP scopes, guarded issuance and completion.
 - Baseline admits one or more strict GEMMs with source-derived dependencies.
-- GEMV, DOT, scalar f32 SSA, vector add/multiply and ordered full sum compose.
-- Selected rank-two and rank-three maps and full sums preserve dynamic shape.
+- Strict GEMV, DOT, by-value scalar f32, dense rank 1–3 add/multiply and
+  ordered full sum compose with existing matrix values.
 - Existing two-GEMM schedules, forwarding, AVX2, bounded pair fusion and shims
   retain their specific gates. Other CPU, provider and GPU routes are separate.
 
 ## Material change
 
-Matrix + scalar, pointwise matrix multiply and ordered full sum now execute
-inside [strict matrix expressions](agent-reports/matrix-expression-realization-20261207.md).
-Matrix values keep both axes and do not alias later writes.
+All rank-one to rank-three dense [add/multiply signatures](agent-reports/dense-map-leaves-20261212.md)
+now execute for equal shapes or a scalar RHS, preserving each logical axis.
 
 ## Unsupported or unproven
 
@@ -34,5 +33,5 @@ ABI, speed or BLAS-parity claim. [Prior timings and limitations](../performance/
 
 ## Exactly one next boundary
 
-Fill the remaining rank-one through rank-three map signatures to let the
-same arithmetic compose across these ranks. See [mathematical expansion](MATHEMATICAL_EXPANSION_DIRECTION_V1.md).
+Allow a checked scalar snapshot to feed later expressions without confusing
+by-value arguments with reads of externally mutable rank-zero storage. See [mathematical expansion](MATHEMATICAL_EXPANSION_DIRECTION_V1.md).
