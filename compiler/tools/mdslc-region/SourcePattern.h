@@ -10,7 +10,7 @@ namespace matcore::mdslc::driver {
 // Closed arithmetic recipe. Compiler pipeline selection is independent.
 enum class SourcePatternRealizationV1 {
   OutputTiledMKN, OutputTiledPeelNMKN, ScalarMNK, StrictFusedPair, StrictAvx2,
-  RankedMath, ScalarMath, VectorMath // Derived from authenticated source, never CLI selectors.
+  RankedMath, ScalarMath, VectorMath, Rank3Math // Derived from authenticated source, never CLI selectors.
 };
 struct OutputTileRequest {
   std::int64_t m = 0, n = 0;

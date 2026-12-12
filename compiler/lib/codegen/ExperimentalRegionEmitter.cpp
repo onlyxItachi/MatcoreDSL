@@ -85,16 +85,23 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
   using Kind = frontend::ClosedRegionParameterBinding::Kind;
   const auto rankZero = closed_region::ValueType::tensor(closed_region::ElementType::F32, 0);
   const auto vector = closed_region::ValueType::tensor(closed_region::ElementType::F32, 1);
+  const auto tensor3 = closed_region::ValueType::tensor(closed_region::ElementType::F32, 3);
   const auto matrix = closed_region::ValueType::tensor(closed_region::ElementType::F32, 2);
   std::map<std::uint64_t, Kind> kinds;
   for (const auto &resource : region.resources) {
     if (resource.parameter_index >= binding.parameters.size() ||
         binding.parameters[resource.parameter_index].type != resource.type ||
-        (resource.type != rankZero && resource.type != vector && resource.type != matrix)) {
+        (resource.type != rankZero && resource.type != vector && resource.type != matrix && resource.type != tensor3)) {
       result.error = "sealed ABI resource rank/type differs from verified semantic bindings";
       return result;
     }
-    kinds.emplace(resource.parameter_index, resource.type == matrix ? Kind::Storage : Kind::TensorView);
+    const auto kind = binding.parameters[resource.parameter_index].kind;
+    if (!((kind == Kind::Storage && resource.type == matrix) ||
+          (kind == Kind::TensorView && (resource.type == rankZero || resource.type == vector || resource.type == tensor3)))) {
+      result.error = "sealed C++ storage class is not qualified for the semantic tensor type";
+      return result;
+    }
+    kinds.emplace(resource.parameter_index, kind);
   }
   for (const auto &scalar : region.scalar_parameters) {
     if (scalar.parameter_index >= binding.parameters.size() ||
