@@ -25,6 +25,7 @@ def inspect(output, expected, *, shared=False):
           record["candidate_soname"] == "libmdslc-pattern-" + identity + ".so" and
           record["optimization"] == ("reuse-last-use" if taken else "none") and
           record.get("reuse_lhs_frontiers", "") == ",".join(map(str, taken)), "incorrect source binding")
+    check(b1.sha(bundle / record["candidate_soname"]) == record["dso_sha256"], "candidate SHA mismatch")
     sites = {}
     control = (bundle / "region.executable.mlir").read_text()
     ir = (bundle / "tensor.ll").read_text()
@@ -34,7 +35,7 @@ def inspect(output, expected, *, shared=False):
         suffix = m[3] or ""
         sites[int(m[1])] = suffix
         symbol = m[2] + suffix
-        check("@__mdsl_native_checked_tensor_" + symbol + "(" in control and
+        check("call @__mdsl_native_checked_tensor_" + symbol + "(" in control and
               "call void @__mdsl_tensor_body_" + symbol + "(" in ir, "missing issued body " + symbol)
     check(sites == expected, f"incorrect freshness/consumption: {sites} != {expected}")
     if shared:
@@ -43,15 +44,15 @@ def inspect(output, expected, *, shared=False):
         check(receipt["library_sha256"] == b1.sha(output) and receipt["source_candidate_sha256"] == record["dso_sha256"]
               and receipt["entry"] in public and "SessionAbi" not in public and "__matcore" not in public,
               "shared entry, library binding or export leak")
-    else:
-        host = b1.calls(b1.objdump(output))
-        imports = b1.reachable(host, [n for n in host if n.startswith("_Z8pipeline") and "." not in n])
-        consumed = [s.removesuffix("@plt") for s in imports if "SessionAbiV213consumeTensorE" in s]
-        fresh = [s.removesuffix("@plt") for s in imports if "SessionAbiV212strictTensorE" in s]
-        check(bool(consumed) == bool(taken) and bool(fresh) == ("" in expected.values()), "wrong host adapters")
-        linked = b1.calls(b1.objdump(bundle / record["candidate_soname"]))
-        for method in consumed + fresh:
-            check("__matcore_strict_tensor_v1" in b1.reachable(linked, [method]), "missing leaf edge from " + method)
+    host = b1.calls(b1.objdump(output))
+    entries = [receipt["entry"]] if shared else [n for n in host if n.startswith("_Z8pipeline") and "." not in n]
+    imports = b1.reachable(host, entries)
+    consumed = [s.removesuffix("@plt") for s in imports if "SessionAbiV213consumeTensorE" in s]
+    fresh = [s.removesuffix("@plt") for s in imports if "SessionAbiV212strictTensorE" in s]
+    check(bool(consumed) == bool(taken) and bool(fresh) == ("" in expected.values()), "wrong host adapters")
+    linked = host if shared else b1.calls(b1.objdump(bundle / record["candidate_soname"]))
+    for method in consumed + fresh:
+        check("__matcore_strict_tensor_v1" in b1.reachable(linked, [method]), "missing leaf edge from " + method)
 
 
 def refusals(driver, root):
@@ -170,6 +171,10 @@ def main():
     b1.cmd([driver, fit, *FLAGS, "-o", output])
     b1.require(b1.cmd([output]) == "fit oracle passed\n", "wrong rank-five residuals")
     inspect(output, {4: "_lhs", 5: "", 6: "_lhs", 7: "_self", 8: "", 9: "_lhs", 10: "", 13: ""})
+    output = root / "division"
+    b1.cmd([driver, scalar.HERE / "general_unseen_div.mdsl", *FLAGS, "-o", output])
+    b1.require(b1.cmd([output]) == "division oracle passed\n", "mixed-destination division")
+    inspect(output, {3: "", 5: "_lhs", 7: "_self"})
     shared_mse(driver, root, sdk)
     print("last-use eligibility, oracles and shared caller passed")
 

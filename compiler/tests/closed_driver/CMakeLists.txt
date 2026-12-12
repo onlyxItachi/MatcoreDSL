@@ -84,6 +84,9 @@ if(TARGET mdslc-region)
     add_test(NAME frontend.mlir_native_general_proposal
       COMMAND matcore_scalar_proposal_test "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/general_unseen_energy.mdsl" --general)
     set_tests_properties(frontend.mlir_native_general_proposal PROPERTIES TIMEOUT 180)
+    add_test(NAME frontend.mlir_native_reuse_proposal
+      COMMAND matcore_scalar_proposal_test "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/general_bound.mdsl" --reuse)
+    set_tests_properties(frontend.mlir_native_reuse_proposal PROPERTIES TIMEOUT 180)
     add_executable(matcore_mlir_native_fused_proposal_test ../mlir_native/fused_proposal_test.cpp)
     target_link_libraries(matcore_mlir_native_fused_proposal_test PRIVATE
       matcore_region_driver_support matcore_experimental_region_compiler)
@@ -241,6 +244,15 @@ if(TARGET mdslc-region)
     set_tests_properties(driver.typed_math_general_installed_relocated PROPERTIES RUN_SERIAL TRUE TIMEOUT 240
       ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
     if(NOT MDSLC_ENABLE_EXPERIMENTAL_NVVM AND NOT MDSLC_ENABLE_EXPERIMENTAL_ROCDL)
+      add_test(NAME driver.typed_math_reuse
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/reuse.py"
+          --driver "$<TARGET_FILE:mdslc-region>")
+      add_test(NAME driver.typed_math_reuse_installed_relocated
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/reuse.py"
+          --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
+      set_tests_properties(driver.typed_math_reuse driver.typed_math_reuse_installed_relocated
+        PROPERTIES RUN_SERIAL TRUE TIMEOUT 600
+        ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1;MDSLC_TEST_CXX=${MDSLC_CLANGXX_EXECUTABLE}")
       add_test(NAME driver.typed_math_shared_installed_relocated
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/shared.py"
           --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
