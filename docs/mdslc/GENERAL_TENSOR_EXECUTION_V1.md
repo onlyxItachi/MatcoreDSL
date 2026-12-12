@@ -104,7 +104,8 @@ lowering; there is no fallback from a refused request.
 In packed attention 9→10, 15→16 and 19→20 qualify. Site 11 uses a different
 shape source and site 21 feeds the left operand. Logical output storage
 avoided is `4*S*B*T*(D+2)` bytes of dense elements for this expression.
-That is not a measurement of allocator overhead, memory traffic or latency.
+That is not a measurement of allocator overhead or memory traffic.
+See the [controlled latency comparison](../performance/cpu/packed-attnres-projection-20261212.md).
 
 ## Runnable compositions
 
