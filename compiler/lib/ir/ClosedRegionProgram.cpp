@@ -123,26 +123,65 @@ bool productType(bool vector, MatrixOrientation orientation, const ValueType &lh
   if (!vector) result.shape.extents[1] = b[1];
   return extentProduct(result.shape, error);
 }
-// Tensor maps lift the same strict elementary f32 operations as scalars. Equal
-// dynamic extents remain a checked obligation, never an alias/shape proof.
-bool arithmeticResultType(Operation::Kind kind, ElementwiseKind elementwise, const ValueType &lhs,
+static bool denseTensor(const ValueType &type) {
+  return type.kind == ValueKind::Tensor && type.element == ElementType::F32 &&
+         !type.shape.extents.empty() && type.shape.extents.size() <= maxDenseRank;
+}
+// Equal dynamic extents remain a checked obligation, never an alias/shape
+// proof. Result products are checked separately: an empty reduction domain
+// does not imply an empty or even representable output.
+bool arithmeticResultType(const Operation &op, const ValueType &lhs,
                           const ValueType *rhs, ValueType &result, std::string &error) {
+  using K = Operation::Kind;
+  const auto kind = op.kind;
   const auto scalar = ValueType::scalar(ElementType::F32);
   const auto rank = lhs.shape.extents.size();
-  const bool dense = lhs.kind == ValueKind::Tensor && lhs.element == ElementType::F32 &&
-                     rank >= 1 && rank <= 3;
-  const bool map = kind == Operation::Kind::ElementwiseBinary;
-  if (elementwise != ElementwiseKind::Add && !(map && elementwise == ElementwiseKind::Mul))
+  const bool dense = denseTensor(lhs);
+  const bool map = kind == K::ElementwiseBinary;
+  if (op.elementwise != ElementwiseKind::Add &&
+      !(map && (op.elementwise == ElementwiseKind::Mul || op.elementwise == ElementwiseKind::Sub ||
+                op.elementwise == ElementwiseKind::Div)))
     return fail(error, "unknown or misplaced elementwise operation");
   result = scalar;
-  if (kind == Operation::Kind::Sum)
-    return (dense && !rhs) ||
-           fail(error, "sum requires one qualified f32 tensor");
+  if (kind == K::Sum || kind == K::ReduceAxis || kind == K::Sqrt) {
+    if (!dense || rhs) return fail(error, "unary operation requires one qualified f32 tensor");
+    if (kind == K::Sum) return true;
+    result = lhs;
+    if (kind == K::ReduceAxis) {
+      if (rank < 2 || op.axis >= rank) return fail(error, "invalid reduction axis or rank");
+      result.shape.extents.erase(result.shape.extents.begin() + op.axis);
+    }
+    return extentProduct(result.shape, error);
+  }
   if (!rhs) return fail(error, "missing binary operand");
-  if (kind == Operation::Kind::Dot || map) {
+  if (kind == K::Broadcast || kind == K::Contract) {
+    if (!dense || !denseTensor(*rhs)) return fail(error, "expected two dense f32 tensors");
+    const auto &a = lhs.shape.extents, &b = rhs->shape.extents;
+    if (kind == K::Broadcast) {
+      if (rank >= b.size() || op.axis > b.size() - rank)
+        return fail(error, "broadcast axes must fit inside a higher-rank target");
+      for (std::size_t i = 0; i != rank; ++i)
+        if (a[i] && b[op.axis + i] && a[i] != b[op.axis + i])
+          return fail(error, "statically incompatible broadcast axes");
+      result = *rhs;
+    } else {
+      if (op.axis >= rank || op.axis2 >= b.size() ||
+          rank + b.size() <= 2 || rank + b.size() - 2 > maxDenseRank)
+        return fail(error, "invalid contraction axes or result rank");
+      if (a[op.axis] && b[op.axis2] && a[op.axis] != b[op.axis2])
+        return fail(error, "statically incompatible contraction axes");
+      result = ValueType::tensor(ElementType::F32, 0);
+      for (std::size_t i = 0; i != rank; ++i)
+        if (i != op.axis) result.shape.extents.push_back(a[i]);
+      for (std::size_t i = 0; i != b.size(); ++i)
+        if (i != op.axis2) result.shape.extents.push_back(b[i]);
+    }
+    return extentProduct(result.shape, error);
+  }
+  if (kind == K::Dot || map) {
     if (!dense || (!map && rank != 1))
       return fail(error, "unsupported arithmetic tensor rank or operator");
-    // DOT is vector-vector only. Add and Mul admit a scalar on the right,
+    // DOT is vector-vector only. Maps admit a scalar on the right,
     // never a rank-zero tensor, singleton-axis expansion or an implicit reshape.
     if (!map || *rhs != scalar) {
       if (rhs->kind != ValueKind::Tensor || rhs->element != ElementType::F32 ||
@@ -178,6 +217,10 @@ static bool verifyBody(const std::vector<Operation> &body,
     const bool hasShape = !op.read_extents.empty();
     if (op.kind != Operation::Kind::ElementwiseBinary && op.elementwise != ElementwiseKind::Add)
       return fail(error, "elementwise operator on unrelated operation");
+    if ((op.kind != Operation::Kind::Contract && op.axis2) ||
+        (op.kind != Operation::Kind::Contract && op.kind != Operation::Kind::Broadcast &&
+         op.kind != Operation::Kind::ReduceAxis && op.axis))
+      return fail(error, "axis on unrelated operation");
     if (op.orientation != MatrixOrientation::Normal &&
         !(op.kind == Operation::Kind::Gemv && op.orientation == MatrixOrientation::Transpose))
       return fail(error, "invalid operation orientation");
@@ -222,17 +265,22 @@ static bool verifyBody(const std::vector<Operation> &body,
       break;
     }
     case Operation::Kind::ElementwiseBinary:
+    case Operation::Kind::ReduceAxis:
+    case Operation::Kind::Broadcast:
+    case Operation::Kind::Contract:
+    case Operation::Kind::Sqrt:
     case Operation::Kind::Sum:
     case Operation::Kind::Dot:
     case Operation::Kind::ScalarMul:
     case Operation::Kind::ScalarAdd: {
-      const bool unary = op.kind == Operation::Kind::Sum;
+      const bool unary = op.kind == Operation::Kind::Sum || op.kind == Operation::Kind::ReduceAxis ||
+                         op.kind == Operation::Kind::Sqrt;
       if (!knownValue(op.lhs) || (unary ? op.rhs != 0 : !knownValue(op.rhs)) ||
           op.resource || hasShape || hasControl ||
           op.numerical_profile != NumericalProfile::StrictF32)
         return fail(error, "arithmetic requires dominating operands and strict_f32");
       ValueType result{};
-      if (!arithmeticResultType(op.kind, op.elementwise, values.at(op.lhs),
+      if (!arithmeticResultType(op, values.at(op.lhs),
                                 unary ? nullptr : &values.at(op.rhs), result, error) ||
           !newValue(result)) return false;
       break;
@@ -297,10 +345,8 @@ bool verifyProgram(const Program &program, std::string &error, VerifiedProgramTy
     RegionValueTypes allValues;
     for (const auto &resource : region.resources)
       if (!resource.id || resource.id > maximum || resource.name.empty() ||
-          (resource.type != ValueType::tensor(ElementType::F32, 0) &&
-           resource.type != ValueType::tensor(ElementType::F32, 1) &&
-           resource.type != ValueType::tensor(ElementType::F32, 2) &&
-           resource.type != ValueType::tensor(ElementType::F32, 3)) ||
+          resource.type.shape.extents.size() > maxDenseRank ||
+          resource.type != ValueType::tensor(ElementType::F32, resource.type.shape.extents.size()) ||
           !resources.emplace(resource.id, resource.type).second || resource.parameter_index > maximum ||
           !parameterIndices.insert(resource.parameter_index).second)
         return fail(error, "duplicate or invalid resource parameter");
