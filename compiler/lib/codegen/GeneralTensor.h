@@ -30,6 +30,8 @@ inline std::string bridge(Recipe recipe) { return "__mdsl_native_tensor_" + reci
 bool operation(cr::Operation::Kind);
 bool required(const cr::Region &, const cr::RegionValueTypes &);
 std::uint64_t signature(const cr::Operation &, const cr::RegionValueTypes &);
+std::uint64_t projectedSignature(const cr::Operation &broadcast, const cr::Operation &map,
+                                 const cr::RegionValueTypes &);
 bool seed(mlir::ModuleOp, const Recipes &, std::string &);
 std::string shim(Recipe recipe);
 cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp, const Recipes &, bool sanitized);

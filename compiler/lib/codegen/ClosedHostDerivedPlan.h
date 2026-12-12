@@ -9,13 +9,24 @@ namespace matcore::mdslc::codegen {
 
 // Private compilation choice, orthogonal to candidate/target selection. None
 // retains the original read-at-frontier snapshot realization.
-enum class ClosedHostOptimization { None, PublicationReadForwarding, StrictFusedPair, ReuseLastUse };
+enum class ClosedHostOptimization {
+  None, PublicationReadForwarding, StrictFusedPair, ReuseLastUse, ProjectBroadcast
+};
 const char *closedHostOptimizationName(ClosedHostOptimization) noexcept;
+constexpr bool isGeneralTensorOptimization(ClosedHostOptimization optimization) noexcept {
+  return optimization == ClosedHostOptimization::ReuseLastUse ||
+         optimization == ClosedHostOptimization::ProjectBroadcast;
+}
 
 // One-based frontier in an already verified, straight-line Program. This
 // answers only source liveness, not pipeline, shape or storage eligibility.
 bool mayConsumeLhs(const closed_region::Region &, const closed_region::RegionValueTypes &,
                    std::uint64_t frontier);
+// One-based producer in a verified Program. Only the adjacent strict map
+// like OP broadcast(small, like) may consume this broadcast. This permits an
+// indexing projection, not storage reuse or omission of the first guard.
+bool mayProjectBroadcast(const closed_region::Region &, const closed_region::RegionValueTypes &,
+                         std::uint64_t frontier);
 
 struct ClosedHostForwardedRead {
   std::uint64_t read_frontier = 0;

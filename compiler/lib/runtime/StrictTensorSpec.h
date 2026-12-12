@@ -17,6 +17,7 @@ inline constexpr std::uint64_t maxTensorRank = 8;
 
 // Fields occupy successive bytes, low to high. Keep unused axes and the high
 // 24 bits zero. SelectCmp uses the axis byte for lt/le/eq/ne/gt/ge (0..5).
+// Only projected binary maps set axis2 to 128, with axis the RHS offset.
 // A zero RHS rank denotes no tensor RHS, never rank-zero storage.
 constexpr std::uint64_t tensorSpec(TensorOp op, std::uint64_t rank,
                                    std::uint64_t rhs_rank = 0,
@@ -44,6 +45,15 @@ struct TensorSignature {
             op == TensorOp::ScalarSqrt || op == TensorOp::ScalarExp);
   }
 
+  // Distinct private realization, never an implicit expansion of a normal
+  // binary map. Its second input is the unexpanded smaller tensor.
+  constexpr bool projected() const noexcept {
+    return axis2 == 128 && rhs_rank && rhs_rank < rank && rank <= maxTensorRank &&
+           axis + rhs_rank <= rank &&
+           (op == TensorOp::Add || op == TensorOp::Mul ||
+            op == TensorOp::Sub || op == TensorOp::Div);
+  }
+
   constexpr bool valid() const noexcept {
     // axis2 retains the reserved bits so every case below rejects them.
     if (!rank || rank > maxTensorRank || rhs_rank > maxTensorRank) return false;
@@ -52,7 +62,7 @@ struct TensorSignature {
     case TensorOp::Mul:
     case TensorOp::Sub:
     case TensorOp::Div:
-      return (!rhs_rank || rhs_rank == rank) && !axis && !axis2;
+      return ((!rhs_rank || rhs_rank == rank) && !axis && !axis2) || projected();
     case TensorOp::Sum:
     case TensorOp::Max:
     case TensorOp::Sqrt:

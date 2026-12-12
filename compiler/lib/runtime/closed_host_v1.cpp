@@ -1092,6 +1092,17 @@ Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
     return Code::shape_mismatch;
   for (std::uint64_t i = 0; i < sig.rank; ++i) shape.lhs[i] = x.extent(i);
   for (std::uint64_t i = 0; i < sig.rhs_rank; ++i) shape.rhs[i] = y->extent(i);
+  const auto broadcast = [&](const auto &small, std::uint64_t small_rank,
+                             const auto &large, std::uint64_t large_rank) {
+    // Both the producer and projected consumer enforce the same exact
+    // contiguous axes. No trailing alignment or singleton expansion.
+    for (std::uint64_t i = 0; i < small_rank; ++i)
+      if (small[i] != large[sig.axis + i]) return Code::shape_mismatch;
+    shape.output = large;
+    shape.rank = large_rank;
+    return Code::ok;
+  };
+  if (sig.projected()) return broadcast(shape.rhs, sig.rhs_rank, shape.lhs, sig.rank);
   switch (sig.op) {
   case TensorOp::Sum:
   case TensorOp::Max:
@@ -1107,13 +1118,7 @@ Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
       if (i != sig.axis2) shape.output[shape.rank++] = shape.rhs[i];
     break;
   case TensorOp::Broadcast:
-    // The second operand supplies a shape only. Neither implicit alignment
-    // nor replication of a mismatched singleton axis is permitted.
-    for (std::uint64_t i = 0; i < sig.rank; ++i)
-      if (shape.lhs[i] != shape.rhs[sig.axis + i]) return Code::shape_mismatch;
-    shape.output = shape.rhs;
-    shape.rank = sig.rhs_rank;
-    break;
+    return broadcast(shape.lhs, sig.rank, shape.rhs, sig.rhs_rank);
   case TensorOp::SwapAxes:
     shape.output = shape.lhs;
     shape.rank = sig.rank;
@@ -1205,6 +1210,44 @@ Status SessionAbiV2::strictScalarMap(Frontier f, std::uint64_t spec, float x,
 #endif
 }
 
+Status SessionAbiV2::checkBroadcast(Frontier f, std::uint64_t spec,
+                                    const Value &small, const Value &like) noexcept {
+  if (!begin(f)) return status_;
+  ActiveCall active(*this);
+  candidate_report_ = {f, options_.candidate, Implementation::none, Numeric::strict_f32};
+  const auto reject = [&](Code code) {
+    candidate_report_.code = code;
+    return fail(code, f);
+  };
+  const TensorSignature sig(spec);
+  if (sig.op != TensorOp::Broadcast || !sig.valid() || !small.valid() || !like.valid())
+    return reject(Code::invalid_value);
+  TensorShape shape;
+  auto code = bindTensorShape(sig, small, &like, shape);
+  if (code != Code::ok) return reject(code);
+  if (options_.candidate != Candidate::generated_strict)
+    return reject(Code::candidate_incompatible);
+#if defined(MDSLC_CLOSED_HOST_TESTING)
+  if (test_candidate_) return reject(Code::candidate_incompatible);
+#endif
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+  return reject(Code::candidate_unavailable);
+#else
+  // Drop the private allocation and replication, not the logical footprint,
+  // numerical scope or failure frontier. Only the next map invokes a leaf.
+  std::size_t count = 0;
+  code = rankedExtent(shape.rank, shape.output.data(), count);
+  if (code != Code::ok) return reject(code);
+  ScopedFp fp;
+  if (!fp.valid()) return reject(Code::unsupported_fp_environment);
+  const bool unchanged = fp.controlsUnchanged();
+  fp.restore();
+  if (!status_) { candidate_report_.code = status_.code; return status_; }
+  if (!unchanged) return reject(Code::candidate_failure);
+  return succeed(f);
+#endif
+}
+
 Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x,
                                   const Value *y, float scalar_rhs, Value *out,
                                   float *scalar_out, const Value *on_true,
@@ -1223,6 +1266,7 @@ Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x
   const bool scalar = sig.op == TensorOp::Sum || sig.op == TensorOp::Max;
   const bool select = sig.op == TensorOp::SelectCmp;
   if (!sig.valid() || (y != nullptr) != (sig.rhs_rank != 0) ||
+      (sig.projected() && (out == &x || out == y)) ||
       (on_true != nullptr) != select || (on_false != nullptr) != select ||
       (select && (!on_true->valid() || !on_false->valid())) ||
       (scalar_out != nullptr) != scalar || (out != nullptr) == scalar ||
@@ -1311,7 +1355,7 @@ Status SessionAbiV2::consumeTensor(Frontier f, std::uint64_t spec, Value &x,
   const TensorSignature sig(spec);
   const bool map = sig.op == TensorOp::Add || sig.op == TensorOp::Sub ||
                    sig.op == TensorOp::Mul || sig.op == TensorOp::Div;
-  if (!map || !sig.valid() || (y != nullptr) != (sig.rhs_rank != 0) ||
+  if (!map || !sig.valid() || sig.projected() || (y != nullptr) != (sig.rhs_rank != 0) ||
       !x.valid() || (y && !y->valid()) || &out == &x || &out == y || out.valid() ||
       x.storage_->references.load(std::memory_order_acquire) != 1)
     return reject(Code::invalid_value);

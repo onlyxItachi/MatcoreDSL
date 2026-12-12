@@ -7,26 +7,33 @@ import re
 
 import scalar
 import closure
+import projection
 
 b1 = scalar.b1
 OPT = ["--optimization", "reuse-last-use"]
 FLAGS = [*scalar.FLAGS, *OPT]
 
 
-def inspect(output, expected, *, shared=False):
+def checked_binding(output):
     bundle = Path(str(output) + ".mdslc-private")
     path = bundle / "source-pattern.manifest"
     record = b1.fields(path)
     prefix = path.read_text().partition("\nbinding_sha256=")[0]
     parts = (b"matcore-source-mlir-native-general-tensor-binding-v1", (prefix + "\n").encode())
     identity = hashlib.sha256(b"".join(str(len(s)).encode() + b":" + s for s in parts)).hexdigest()
+    b1.require(record["binding_sha256"] == identity and
+               record["candidate_soname"] == "libmdslc-pattern-" + identity + ".so", "source identity")
+    b1.require(b1.sha(bundle / record["candidate_soname"]) == record["dso_sha256"], "candidate SHA mismatch")
+    return record
+
+
+def inspect(output, expected, *, shared=False):
+    bundle = Path(str(output) + ".mdslc-private")
+    record = checked_binding(output)
     taken = [f for f, suffix in expected.items() if suffix]
     check = b1.require
-    check(record["binding_sha256"] == identity and
-          record["candidate_soname"] == "libmdslc-pattern-" + identity + ".so" and
-          record["optimization"] == ("reuse-last-use" if taken else "none") and
+    check(record["optimization"] == ("reuse-last-use" if taken else "none") and
           record.get("reuse_lhs_frontiers", "") == ",".join(map(str, taken)), "incorrect source binding")
-    check(b1.sha(bundle / record["candidate_soname"]) == record["dso_sha256"], "candidate SHA mismatch")
     sites = {}
     control = (bundle / "region.executable.mlir").read_text()
     ir = (bundle / "tensor.ll").read_text()
@@ -237,6 +244,7 @@ def main():
     b1.cmd([driver, source.with_name("attention_residuals.mdsl"), *FLAGS, "-o", output])
     b1.require(b1.cmd([output]) == "packed attention residuals passed\n", "packed aggregation with reuse")
     inspect(output, {i: "_lhs" if i in (6, 7, 12, 16, 20, 22) else "" for i in range(4, 24)})
+    projection.exercise(driver, root, sdk, checked_binding)
     shared_mse(driver, root, sdk)
     print("last-use eligibility, oracles and shared caller passed")
 
