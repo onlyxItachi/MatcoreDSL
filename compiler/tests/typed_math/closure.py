@@ -66,6 +66,13 @@ def main():
         if sdk:
             b1.require(str(sdk) in b1.cmd(["ldd", exe]), "relocated runtime not selected")
 
+    # Written independently against the installed header after implementation.
+    # Compile the same source unchanged; the application owns the oracle.
+    source = scalar.HERE.parents[1] / "examples" / "experimental" / "calibrated_flicker.mdsl"
+    exe = root / "flicker"
+    b1.cmd([driver, source, *scalar.FLAGS, "-o", exe])
+    b1.require(b1.cmd([exe]) == "PASS\n", "flicker differential")
+
 
 if __name__ == "__main__":
     main()

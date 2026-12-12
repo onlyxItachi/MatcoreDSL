@@ -225,6 +225,12 @@ def main():
     b1.require(b1.cmd([output]) == "scalar closure passed\n", "mixed scalar liveness")
     # The checked maps at 5,6,10,11,14 return ordinary f32, not buffers.
     inspect(output, {3: "", 4: "", 5: "", 6: "", 10: "", 11: "", 14: "", 17: "_lhs"})
+    source = scalar.HERE.parents[1] / "examples" / "experimental" / "calibrated_flicker.mdsl"
+    output = root / "flicker"
+    b1.cmd([driver, source, *FLAGS, "-o", output])
+    b1.require(b1.cmd([output]) == "PASS\n", "flicker with reuse")
+    sites = b1.fields(Path(str(output) + ".mdslc-private") / "source-pattern.manifest")
+    b1.require(sites["reuse_lhs_frontiers"] == "7,9,10,12,26", "detector storage liveness")
     shared_mse(driver, root, sdk)
     print("last-use eligibility, oracles and shared caller passed")
 
