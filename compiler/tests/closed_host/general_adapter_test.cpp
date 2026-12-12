@@ -22,6 +22,8 @@ using I = h::Implementation;
 using U = std::uint64_t;
 constexpr auto forced = h::Candidate::generated_strict;
 static_assert(tensorSpec(Op::Contract, 4, 3, 2, 1) == 0x010203040aULL);
+static_assert(tensorSpec(Op::SwapAxes, 6, 0, 1, 4) == 0x040100060dULL);
+static_assert(tensorSpec(Op::ReshapeLike, 6, 2) == 0x02060eULL);
 static_assert(!tensorSpec(Op::Add, 257)); // no spill into the next byte
 
 static void check(bool value, const char *why) {
@@ -74,6 +76,22 @@ static void refusals(const Value &x, const Value &empty, float *data) {
   reject(tensorSpec(Op::Broadcast, 4, 4), x, &x);
   reject(tensorSpec(Op::Broadcast, 2, 4, 3), m, &x);
   reject(tensorSpec(Op::Broadcast, 2, 4, 1), m, &x, Code::shape_mismatch);
+  reject(tensorSpec(Op::SwapAxes, 1, 0, 0, 1), x, nullptr);
+  reject(tensorSpec(Op::SwapAxes, 4, 0, 2, 2), x, nullptr);
+  reject(tensorSpec(Op::SwapAxes, 4, 0, 1, 4), x, nullptr);
+  reject(tensorSpec(Op::SwapAxes, 4, 0, 4, 1), x, nullptr);
+  reject(tensorSpec(Op::SwapAxes, 4, 4, 1, 3), x, &x);
+  reject(tensorSpec(Op::SwapAxes, 4, 0, 1, 3), x, &x);
+  reject(tensorSpec(Op::SwapAxes, 4, 0, 1, 3) | (U{1} << 40), x, nullptr);
+  reject(tensorSpec(Op::ReshapeLike, 4), x, nullptr);
+  reject(tensorSpec(Op::ReshapeLike, 4, 4), x, nullptr);
+  reject(tensorSpec(Op::ReshapeLike, 4, 9), x, &other);
+  reject(tensorSpec(Op::ReshapeLike, 4, 4, 1), x, &other);
+  reject(tensorSpec(Op::ReshapeLike, 4, 4, 0, 1), x, &other);
+  reject(tensorSpec(Op::ReshapeLike, 4, 4), x, &rankZero, Code::shape_mismatch);
+  reject(tensorSpec(Op::ReshapeLike, 4, 2), x, &m, Code::shape_mismatch);
+  reject(tensorSpec(Op::ReshapeLike, 4, 3), x, &empty, Code::shape_mismatch);
+  reject(tensorSpec(Op::ReshapeLike, 3, 4), empty, &x, Code::shape_mismatch);
   reject(tensorSpec(Op::Div, 4, 4), x, &other, Code::shape_mismatch);
   reject(tensorSpec(Op::Div, 3, 3), empty, &badEmpty, Code::shape_mismatch);
   Session badOut({forced}), missing({forced}), automatic({h::Candidate::automatic});
@@ -121,6 +139,8 @@ static void consumeRefusals(float *data) {
   reject(tensorSpec(Op::Sub, 4, 0, 1), x, nullptr, out);
   reject(tensorRhs | (U{1} << 40), x, &y, out);
   reject(tensorSpec(Op::Contract, 4, 4), x, &y, out);
+  reject(tensorSpec(Op::SwapAxes, 4, 0, 1, 3), x, nullptr, out);
+  reject(tensorSpec(Op::ReshapeLike, 4, 4), x, &y, out);
   for (auto op : {Op::Sum, Op::SumAxis, Op::Sqrt, Op::Max, Op::MaxAxis, Op::Exp})
     reject(tensorSpec(op, 4), x, nullptr, out);
   reject(tensorRhs, x, &x, out, Code::candidate_incompatible, h::Candidate::generated_reassociate);
@@ -176,7 +196,7 @@ extern "C" std::uint32_t __matcore_strict_tensor_v1(
   ++calls;
   check(f == expected.frontier && spec == expected.spec && scalar == 3 &&
         std::fegetround() == FE_TONEAREST, "exact site, signature, scalar and FP controls");
-  auto inspect = [&](const Value *v, const float *data, const U *dims) {
+  auto inspect = [&](const Value *v, const float *data, const U *dims, bool shapeOnly) {
     if (!v) {
       check(!data && !dims, "no phantom RHS");
       return;
@@ -188,11 +208,12 @@ extern "C" std::uint32_t __matcore_strict_tensor_v1(
         check(dims[i] == expected.consumed_dims[i], "consumed shape still live");
       return;
     }
-    check(data && data == v->data() && data != out && dims && out, "private output, owned input");
+    check(v->data() && data == (shapeOnly ? nullptr : v->data()) && v->data() != out && dims && out,
+          "private output and no buffer for shape-only reshape operand");
     for (U i = 0; i < v->rank(); ++i) check(dims[i] == v->extent(i), "dynamic extent");
   };
-  inspect(expected.lhs, a, lhs);
-  inspect(expected.rhs, b, rhs);
+  inspect(expected.lhs, a, lhs, false);
+  inspect(expected.rhs, b, rhs, h::TensorSignature(spec).op == Op::ReshapeLike);
   out[0] = -813;
   if (expected.consumed) std::feraiseexcept(FE_INEXACT);
   if (expected.reenter) check(!expected.reenter->complete(f + 1), "reentry rejected");
@@ -322,6 +343,14 @@ static void nonempty(const Value &x, float *data) {
   apply(tensorSpec(Op::Contract, 4, 2, 2, 1), x, &m, {1, 2, 2, 2});
   apply(tensorSpec(Op::Contract, 1, 2, 0, 1), v, &m, {2});
   apply(tensorSpec(Op::Broadcast, 2, 4, 1), m, &x, {1, 2, 3, 2});
+  apply(tensorSpec(Op::SwapAxes, 2, 0, 0, 1), m, nullptr, {3, 2});
+  apply(tensorSpec(Op::SwapAxes, 8, 0, 7, 4), high, nullptr, {2, 1, 2, 1, 1, 1, 2, 3});
+  const auto flat = snapshot({24}, data);
+  const auto other = snapshot({2, 1, 3, 2}, data);
+  apply(tensorSpec(Op::ReshapeLike, 8, 1), high, &flat, {24});
+  apply(tensorSpec(Op::ReshapeLike, 1, 8), flat, &high, {2, 1, 2, 1, 3, 1, 2, 1});
+  apply(tensorSpec(Op::ReshapeLike, 4, 4), x, &other, {2, 1, 3, 2});
+  apply(tensorSpec(Op::ReshapeLike, 4, 4), x, &x, {1, 2, 3, 2});
   Session sum({forced});
   sum.configureForTesting({1});
   expected = {++f, tensorSpec(Op::Sum, 8), &high, nullptr};
@@ -382,6 +411,13 @@ static void emptyCases(const Value &empty) {
         s.candidateReport().numeric == h::Numeric::host_libm_f32 && calls == before,
         "empty exp preserves profile without invoking the leaf");
   expectShape(out, {0, INT64_MAX, INT64_MAX});
+  const auto lateZero = snapshot({INT64_MAX, INT64_MAX, 2, 0});
+  check(bool(s.strictTensor(9, tensorSpec(Op::SwapAxes, 3, 0, 2, 0), empty, nullptr, 0, &out, nullptr)) &&
+        s.candidateReport().actual == I::empty_output && calls == before, "swap moves the zero extent");
+  expectShape(out, {INT64_MAX, INT64_MAX, 0});
+  check(bool(s.strictTensor(10, tensorSpec(Op::ReshapeLike, 3, 4), empty, &lateZero, 0, &out, nullptr)) &&
+        s.candidateReport().actual == I::empty_output && calls == before, "both footprints empty");
+  expectShape(out, {INT64_MAX, INT64_MAX, 2, 0});
 }
 
 static void faults(const Value &x) {
@@ -393,6 +429,14 @@ static void faults(const Value &x) {
     check(fault.strictTensor(1, spec, x, nullptr, 3, &out, nullptr).code == Code::allocation_failure &&
           !fault.candidateReport().invocation_attempted && out.data() == x.data(),
           "handle, shape and element allocation failures precede the leaf");
+    Session swap({forced}), reshape({forced});
+    swap.configureForTesting({i});
+    reshape.configureForTesting({i});
+    check(swap.strictTensor(1, tensorSpec(Op::SwapAxes, 4, 0, 1, 3), x, nullptr, 3, &out, nullptr).code ==
+              Code::allocation_failure && !swap.candidateReport().invocation_attempted &&
+          reshape.strictTensor(1, tensorSpec(Op::ReshapeLike, 4, 4), x, &x, 3, &out, nullptr).code ==
+              Code::allocation_failure && !reshape.candidateReport().invocation_attempted &&
+          out.data() == x.data(), "reindexing requires fresh storage even for equal shapes");
   }
   const int rounding = std::fegetround();
   check(rounding != -1 && !std::fesetround(FE_DOWNWARD), "set caller rounding");
@@ -461,5 +505,11 @@ int main() {
         exp.strictTensor(1, tensorSpec(Op::Exp, 4), x, nullptr, 0, &out, nullptr).code ==
             Code::candidate_unavailable && !exp.allocationAttemptsForTesting() && out.data() == x.data(),
         "max and exp cannot use a stock candidate");
+  Session swap({forced}), reshape({forced});
+  check(swap.strictTensor(1, tensorSpec(Op::SwapAxes, 4, 0, 1, 3), x, nullptr, 0, &out, nullptr).code ==
+            Code::candidate_unavailable && !swap.allocationAttemptsForTesting() &&
+        reshape.strictTensor(1, tensorSpec(Op::ReshapeLike, 3, 3), empty, &empty, 0, &out, nullptr).code ==
+            Code::candidate_unavailable && !reshape.allocationAttemptsForTesting() &&
+        out.data() == x.data(), "no stock reindex fallback, even when empty");
 #endif
 }

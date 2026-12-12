@@ -1113,6 +1113,24 @@ Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
     shape.output = shape.rhs;
     shape.rank = sig.rhs_rank;
     break;
+  case TensorOp::SwapAxes:
+    shape.output = shape.lhs;
+    shape.rank = sig.rank;
+    std::swap(shape.output[sig.axis], shape.output[sig.axis2]);
+    break;
+  case TensorOp::ReshapeLike: {
+    // Both shapes are dense. Check all dimensions, including products with
+    // a late zero, before allocating a separate row-major result.
+    std::size_t source = 0, target = 0;
+    auto code = rankedExtent(sig.rank, shape.lhs.data(), source);
+    if (code != Code::ok) return code;
+    code = rankedExtent(sig.rhs_rank, shape.rhs.data(), target);
+    if (code != Code::ok) return code;
+    if (source != target) return Code::shape_mismatch;
+    shape.output = shape.rhs;
+    shape.rank = sig.rhs_rank;
+    break;
+  }
   case TensorOp::Add:
   case TensorOp::Mul:
   case TensorOp::Sub:
@@ -1195,8 +1213,10 @@ Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x
                                         : Implementation::generated_strict_tensor;
     candidate_report_.invocation_attempted = true;
     candidate_report_.actual_threads = 1;
+    // ReshapeLike receives the shape witness, never its element buffer.
+    const auto *rhs = y && sig.op != TensorOp::ReshapeLike ? y->data() : nullptr;
     if (__matcore_strict_tensor_v1(
-            f, spec, x.data(), y ? y->data() : nullptr,
+            f, spec, x.data(), rhs,
             scalar ? &reduced : owned.storage_->elements.data(), shape.lhs.data(),
             y ? shape.rhs.data() : nullptr, scalar_rhs) != 1)
       code = Code::candidate_failure;

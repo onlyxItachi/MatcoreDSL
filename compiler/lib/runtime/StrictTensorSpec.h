@@ -9,7 +9,8 @@ namespace matcore::mdslc::runtime::closed_host_v1 {
 // an import format. The issued leaf additionally matches the source frontier.
 enum class TensorOp : std::uint8_t {
   Add = 1, Mul = 2, Sub = 3, Div = 4, Sum = 5, SumAxis = 6, Sqrt = 7,
-  Max = 8, MaxAxis = 9, Contract = 10, Broadcast = 11, Exp = 12
+  Max = 8, MaxAxis = 9, Contract = 10, Broadcast = 11, Exp = 12,
+  SwapAxes = 13, ReshapeLike = 14
 };
 inline constexpr std::uint64_t maxTensorRank = 8;
 
@@ -55,6 +56,10 @@ struct TensorSignature {
              rank + rhs_rank - 2 <= maxTensorRank;
     case TensorOp::Broadcast:
       return rank < rhs_rank && axis + rank <= rhs_rank && !axis2;
+    case TensorOp::SwapAxes:
+      return rank >= 2 && !rhs_rank && axis < rank && axis2 < rank && axis != axis2;
+    case TensorOp::ReshapeLike:
+      return rhs_rank && !axis && !axis2;
     }
     return false;
   }
