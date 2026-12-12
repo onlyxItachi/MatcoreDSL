@@ -10,12 +10,13 @@ namespace matcore::mdslc::runtime::closed_host_v1 {
 enum class TensorOp : std::uint8_t {
   Add = 1, Mul = 2, Sub = 3, Div = 4, Sum = 5, SumAxis = 6, Sqrt = 7,
   Max = 8, MaxAxis = 9, Contract = 10, Broadcast = 11, Exp = 12,
-  SwapAxes = 13, ReshapeLike = 14
+  SwapAxes = 13, ReshapeLike = 14, SelectCmp = 15
 };
 inline constexpr std::uint64_t maxTensorRank = 8;
 
 // Fields occupy successive bytes, low to high. Keep unused axes and the high
-// 24 bits zero. A zero RHS rank denotes no tensor RHS, never rank-zero storage.
+// 24 bits zero. SelectCmp uses the axis byte for lt/le/eq/ne/gt/ge (0..5).
+// A zero RHS rank denotes no tensor RHS, never rank-zero storage.
 constexpr std::uint64_t tensorSpec(TensorOp op, std::uint64_t rank,
                                    std::uint64_t rhs_rank = 0,
                                    std::uint64_t axis = 0,
@@ -60,6 +61,8 @@ struct TensorSignature {
       return rank >= 2 && !rhs_rank && axis < rank && axis2 < rank && axis != axis2;
     case TensorOp::ReshapeLike:
       return rhs_rank && !axis && !axis2;
+    case TensorOp::SelectCmp:
+      return rank == rhs_rank && axis < 6 && !axis2;
     }
     return false;
   }

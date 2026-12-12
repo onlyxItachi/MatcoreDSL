@@ -186,11 +186,13 @@ public:
   Status matrixSum(Frontier, const Value &, Numeric, float &) noexcept;
   // Source-issued strict f32 tensor operations and the separately authorized
   // host-libm f32 exp. The signature fixes the operation, profile, ranks and
-  // axes; dynamic extents come from owned values.
+  // axes or predicate; dynamic extents come from owned values.
+  // SelectCmp alone requires both arms, with the exact same shape as x and y.
   // Exactly one out-slot is required (scalar only for a full reduction).
   Status strictTensor(Frontier, std::uint64_t spec, const Value &x,
                       const Value *y, float scalar_rhs, Value *out,
-                      float *scalar_out) noexcept;
+                      float *scalar_out, const Value *on_true = nullptr,
+                      const Value *on_false = nullptr) noexcept;
   // Only for a compiler-proved last use of x by a pointwise binary map.
   // No outstanding borrows or subsequent reads of x are permitted; runtime
   // additionally requires sole ownership and a distinct empty result slot.

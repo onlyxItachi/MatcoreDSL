@@ -1,0 +1,139 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using View = m::tensor_view<float,4>;
+using m::Shape;
+
+MATCORE_REGION m::Result pipeline(View X, View Y, View T, View F, View Preview, View Out,
+                                  Shape n, Shape c, Shape h, Shape w, Shape yh, Shape yw,
+                                  Shape th, Shape tw, Shape fh, Shape fw, float scale) noexcept {
+  auto x = m::read(X,n,c,h,w);
+  auto y = m::read(Y,n,c,yh,yw);
+  auto t = m::read(T,n,c,th,tw);
+  auto f = m::read(F,n,c,fh,fw);
+  // t stays live solely as a selection arm. Only the second map can consume.
+  auto tmp = m::mul(t,scale,m::Numerics::strict_f32);
+  auto preview = m::mul(tmp,scale,m::Numerics::strict_f32);
+  m::publish(preview,Preview);
+  m::observe(Preview);
+  auto lt = m::select_cmp<m::Predicate::less>(x,y,t,f,m::Numerics::strict_f32);
+  m::publish(lt,Out);
+  m::observe(Out);
+  auto le = m::select_cmp<m::Predicate::less_equal>(x,y,t,f,m::Numerics::strict_f32);
+  m::publish(le,Out);
+  m::observe(Out);
+  auto eq = m::select_cmp<m::Predicate::equal>(x,y,t,f,m::Numerics::strict_f32);
+  m::publish(eq,Out);
+  m::observe(Out);
+  auto ne = m::select_cmp<m::Predicate::not_equal>(x,y,t,f,m::Numerics::strict_f32);
+  m::publish(ne,Out);
+  m::observe(Out);
+  auto gt = m::select_cmp<m::Predicate::greater>(x,y,t,f,m::Numerics::strict_f32);
+  m::publish(gt,Out);
+  m::observe(Out);
+  auto ge = m::select_cmp<m::Predicate::greater_equal>(x,y,t,f,m::Numerics::strict_f32);
+  m::publish(ge,Out);
+  m::observe(Out);
+  return m::complete();
+}
+
+#include <cfenv>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+using Word = std::uint32_t;
+using Bits = std::vector<Word>;
+static_assert(sizeof(float) == sizeof(Word));
+
+// Bit p is the expected answer for lt/le/eq/ne/gt/ge in source order.
+// Classify by hand, not by a second host compare on the same NaNs.
+constexpr unsigned less = 0b001011, equal = 0b100110, greater = 0b111000, unordered = 0b001000;
+struct Row { Word x, y, t, f; unsigned truth; };
+constexpr Row rows[] = {
+    {0xbf800000,0x3f800000,0x80000000,0x00000000,less},
+    {0x3f800000,0xbf800000,0x00000000,0x80000000,greater},
+    {0x00000000,0x80000000,0x80000000,0x7f812345,equal},
+    {0x80000000,0x00000000,0x00000001,0xffc12345,equal},
+    {0x7f800000,0x7f800000,0x7f800000,0xff800000,equal},
+    {0xff800000,0xff7fffff,0xff800000,0xff812345,less},
+    {0x00000001,0x00000000,0x007fffff,0x807fffff,greater},
+    {0x80000001,0x80000000,0x80000001,0x00000001,less},
+    {0xbf800000,0xbf800001,0x7f7fffff,0xff7fffff,greater},
+    {0x7f812345,0x00000000,0xbf800000,0x7fc0abba,unordered},
+    {0x3f800000,0xffc11223,0x3f800000,0xff801234,unordered},
+    {0x7fc12345,0x7fc12345,0x80000000,0x00000000,unordered},
+};
+
+enum class Trial { normal, wrongY, wrongT, wrongF, shortF, shortOut };
+static bool exercise(Trial trial, Shape n, Shape c, Shape h, Shape w) {
+  const bool shortF = trial == Trial::shortF, shortOut = trial == Trial::shortOut;
+  const bool wrongT = trial == Trial::wrongT, wrongF = trial == Trial::wrongF;
+  const bool wrongY = trial == Trial::wrongY, success = trial == Trial::normal;
+  const Shape yh = wrongY ? w : h, yw = wrongY ? h : w;
+  const Shape th = wrongT ? w : h, tw = wrongT ? h : w;
+  const Shape fh = wrongF ? w : h, fw = wrongF ? h : w;
+  const Shape count = n*c*h*w, x = 1, y = x+count, t = y+count, f = t+count;
+  // All seven publications straddle the two arm resources.
+  const Shape dst = t+count/2;
+  Bits cells(4*count+2,0xdeadbeefU);
+  Bits expected[7];
+  for (Shape i = 0; i < count; ++i) {
+    // Make the invalid arm unchosen at every lane of the first comparison.
+    const Row &r = rows[wrongT ? 1 : (wrongF || shortF) ? 0 : i % (sizeof(rows)/sizeof(Row))];
+    cells[x+i] = r.x;
+    cells[y+i] = r.y;
+    cells[t+i] = r.t;
+    cells[f+i] = r.f;
+    expected[0].push_back(r.t); // T has no NaNs; multiplying twice by one is exact.
+    for (unsigned p = 0; p < 6; ++p)
+      expected[p+1].push_back((r.truth & (1u << p)) ? r.t : r.f);
+  }
+  std::vector<float> storage(cells.size());
+  std::memcpy(storage.data(),cells.data(),cells.size()*sizeof(Word));
+  const Shape effects = success ? 7 : shortF ? 0 : 1;
+  if (effects) for (Shape i = 0; i < count; ++i) cells[dst+i] = expected[effects-1][i];
+  constexpr auto rw = m::Access::read_write;
+  if (std::fesetenv(FE_DFL_ENV) || std::fesetround(FE_DOWNWARD) ||
+      std::feraiseexcept(FE_INEXACT)) return false;
+  const auto result = pipeline({storage.data()+x,{n,c,h,w},count},
+                               {storage.data()+y,{n,c,yh,yw},count},
+                               {storage.data()+t,{n,c,th,tw},count},
+                               {storage.data()+f,{n,c,fh,fw},shortF ? 0 : count},
+                               {storage.data()+dst,{n,c,th,tw},count,rw},
+                               {storage.data()+dst,{n,c,h,w},shortOut ? 0 : count,rw},
+                               n,c,h,w,yh,yw,th,tw,fh,fw,1.F);
+  if (std::fegetround() != FE_DOWNWARD || std::fetestexcept(FE_ALL_EXCEPT) != FE_INEXACT ||
+      std::fesetenv(FE_DFL_ENV)) return false;
+  if (success) {
+    if (!result.ok() || result.failed_frontier() || result.completed_frontier() != 27) return false;
+  } else if (result.ok() || !result.failure_location().file ||
+             result.failure_location().line != (shortF ? 12 : shortOut ? 19 : 18) ||
+             result.error() != (shortF || shortOut ? m::Error::insufficient_capacity : m::Error::shape_mismatch) ||
+             result.failed_frontier() != (shortF ? 4 : shortOut ? 10 : 9) ||
+             result.completed_frontier()+1 != result.failed_frontier()) return false;
+  if (result.publication_count() != effects || result.observation_count() != effects ||
+      result.completed_effect_frontier() != (success ? 26 : shortF ? 0 : 8) ||
+      std::memcmp(storage.data(),cells.data(),cells.size()*sizeof(Word))) return false;
+  for (auto &cell : storage) cell = 42.F;
+  for (Shape i = 0; i < effects; ++i) {
+    const auto obs = result.observation(i);
+    if (!obs.valid() || obs.rank() != 4 || obs.extent(0) != n || obs.extent(1) != c ||
+        obs.extent(2) != (i ? h : th) || obs.extent(3) != (i ? w : tw) ||
+        (count && (!obs.data() || std::memcmp(obs.data(),expected[i].data(),count*sizeof(Word))))) return false;
+  }
+  return true;
+}
+
+int main() {
+  if (!exercise(Trial::normal,1,1,3,4)) return 1;
+  if (!exercise(Trial::normal,3,1,3,5)) return 2;
+  if (!exercise(Trial::normal,1,0,3,4)) return 3;
+  if (!exercise(Trial::wrongY,1,1,3,4)) return 4;
+  if (!exercise(Trial::wrongT,1,1,3,4)) return 5;
+  if (!exercise(Trial::wrongF,1,1,3,4)) return 6;
+  if (!exercise(Trial::wrongF,1,0,3,4)) return 7;
+  if (!exercise(Trial::shortF,1,1,3,4)) return 8;
+  if (!exercise(Trial::shortOut,1,1,3,4)) return 9;
+  std::puts("select oracle passed");
+}

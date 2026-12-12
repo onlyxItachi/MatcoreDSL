@@ -24,6 +24,7 @@ constexpr auto forced = h::Candidate::generated_strict;
 static_assert(tensorSpec(Op::Contract, 4, 3, 2, 1) == 0x010203040aULL);
 static_assert(tensorSpec(Op::SwapAxes, 6, 0, 1, 4) == 0x040100060dULL);
 static_assert(tensorSpec(Op::ReshapeLike, 6, 2) == 0x02060eULL);
+static_assert(tensorSpec(Op::SelectCmp, 4, 4, 5) == 0x0504040fULL);
 static_assert(!tensorSpec(Op::Add, 257)); // no spill into the next byte
 
 static void check(bool value, const char *why) {
@@ -106,6 +107,48 @@ static void refusals(const Value &x, const Value &empty, float *data) {
             Code::invalid_value && scalar == 177, "exp profile not a permission on ordinary math");
 }
 
+static void selectRefusals(const Value &x, const Value &empty, float *data) {
+  const auto other = snapshot({1, 3, 2, 2}, data);
+  const auto vector = snapshot({12}, data);
+  const auto wrongEmpty = snapshot({0, INT64_MAX, 1});
+  Value out = x, invalid;
+  auto reject = [&](U spec, const Value &a, const Value *b, const Value *t, const Value *f,
+                    Code code = Code::invalid_value, h::Candidate candidate = forced) {
+    Session s({candidate});
+    const auto status = s.strictTensor(5, spec, a, b, 0, &out, nullptr, t, f);
+    check(status.code == code && status.failed_frontier == 5 && !status.completed_frontier &&
+          !s.candidateReport().value_issued && !s.candidateReport().invocation_attempted &&
+          !s.allocationAttemptsForTesting() && out.data() == x.data() && !s.complete(6),
+          "invalid selection rejected before allocation, invocation or issuance");
+  };
+  constexpr U spec = tensorSpec(Op::SelectCmp, 4, 4), zero = tensorSpec(Op::SelectCmp, 3, 3, 3);
+  for (auto bits : {tensorSpec(Op::SelectCmp, 4), tensorSpec(Op::SelectCmp, 4, 3),
+                    tensorSpec(Op::SelectCmp, 4, 4, 6), tensorSpec(Op::SelectCmp, 4, 4, 0, 1),
+                    spec | (U{1} << 40)})
+    reject(bits, x, &x, &x, &x);
+  reject(spec, x, nullptr, &x, &x);
+  reject(spec, x, &x, nullptr, nullptr);
+  reject(spec, x, &x, &x, nullptr);
+  reject(spec, x, &x, nullptr, &x);
+  reject(spec, x, &x, &invalid, &x);
+  reject(spec, x, &x, &x, &invalid);
+  reject(spec, x, &other, &x, &x, Code::shape_mismatch);
+  for (auto *wrong : {&vector, &other}) {
+    reject(spec, x, &x, wrong, &x, Code::shape_mismatch);
+    reject(spec, x, &x, &x, wrong, Code::shape_mismatch);
+  }
+  reject(zero, empty, &empty, &wrongEmpty, &empty, Code::shape_mismatch);
+  reject(zero, empty, &empty, &empty, &wrongEmpty, Code::shape_mismatch);
+  reject(zero, empty, &empty, &empty, &empty, Code::candidate_incompatible, h::Candidate::automatic);
+  reject(tensorSpec(Op::Add, 4, 4), x, &x, &x, &x);
+  reject(tensorSpec(Op::ReshapeLike, 4, 4), x, &x, &x, nullptr);
+  reject(tensorSpec(Op::Sqrt, 4), x, nullptr, nullptr, &x);
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+  reject(spec, x, &x, &x, &x, Code::candidate_unavailable);
+  reject(zero, empty, &empty, &empty, &empty, Code::candidate_unavailable);
+#endif
+}
+
 static void consumeRefusals(float *data) {
   const U scalarRhs = tensorSpec(Op::Sub, 4), tensorRhs = tensorSpec(Op::Mul, 4, 4);
   auto x = snapshot({1, 2, 3, 2}, data);
@@ -141,6 +184,7 @@ static void consumeRefusals(float *data) {
   reject(tensorSpec(Op::Contract, 4, 4), x, &y, out);
   reject(tensorSpec(Op::SwapAxes, 4, 0, 1, 3), x, nullptr, out);
   reject(tensorSpec(Op::ReshapeLike, 4, 4), x, &y, out);
+  reject(tensorSpec(Op::SelectCmp, 4, 4), x, &y, out);
   for (auto op : {Op::Sum, Op::SumAxis, Op::Sqrt, Op::Max, Op::MaxAxis, Op::Exp})
     reject(tensorSpec(op, 4), x, nullptr, out);
   reject(tensorRhs, x, &x, out, Code::candidate_incompatible, h::Candidate::generated_reassociate);
@@ -187,12 +231,14 @@ struct Expected {
   const U *consumed_dims = nullptr;
   const Value *unissued = nullptr;
   Session *reenter = nullptr;
+  const Value *on_true = nullptr;
+  const Value *on_false = nullptr;
 };
 static Expected expected;
 static unsigned calls;
-extern "C" std::uint32_t __matcore_strict_tensor_v1(
+extern "C" std::uint32_t __matcore_strict_tensor_v2(
     U f, U spec, const float *a, const float *b, float *out,
-    const U *lhs, const U *rhs, float scalar) noexcept {
+    const U *lhs, const U *rhs, float scalar, const float *const *extra) noexcept {
   ++calls;
   check(f == expected.frontier && spec == expected.spec && scalar == 3 &&
         std::fegetround() == FE_TONEAREST, "exact site, signature, scalar and FP controls");
@@ -214,6 +260,12 @@ extern "C" std::uint32_t __matcore_strict_tensor_v1(
   };
   inspect(expected.lhs, a, lhs, false);
   inspect(expected.rhs, b, rhs, h::TensorSignature(spec).op == Op::ReshapeLike);
+  if (h::TensorSignature(spec).op == Op::SelectCmp) {
+    check(extra && expected.on_true && expected.on_false, "selection requires two additional arms");
+    inspect(expected.on_true, extra[0], lhs, false);
+    inspect(expected.on_false, extra[1], lhs, false);
+    std::feraiseexcept(FE_INVALID);
+  } else check(!extra, "non-selection and consuming leaves never receive extra input authority");
   out[0] = -813;
   if (expected.consumed) std::feraiseexcept(FE_INEXACT);
   if (expected.reenter) check(!expected.reenter->complete(f + 1), "reentry rejected");
@@ -365,6 +417,57 @@ static void nonempty(const Value &x, float *data) {
         sum.candidateReport().numeric == h::Numeric::strict_f32, "full max scalar slot");
 }
 
+static void selections(float *data) {
+  const auto x = snapshot({12}, data), y = snapshot({12}, data);
+  const auto t = snapshot({12}, data), f = snapshot({12}, data);
+  const int rounding = std::fegetround();
+  check(rounding != -1 && !std::fesetround(FE_DOWNWARD), "set caller rounding for selection");
+  const auto prior = closed_fp_fixture::snapshot();
+  Session s({forced});
+  const auto before = calls;
+  // A valid predicate need not be a valid axis of the operand.
+  for (U p = 0; p < 6; ++p) {
+    Value result;
+    expected = {p + 1, tensorSpec(Op::SelectCmp, 1, 1, p), &x, &y};
+    expected.on_true = &t;
+    expected.on_false = &f;
+    check(bool(s.strictTensor(p+1, expected.spec, x, &y, 3, &result, nullptr, &t, &f)) &&
+          calls == before + p + 1 && s.candidateReport().numeric == h::Numeric::strict_f32 &&
+          s.candidateReport().actual == I::generated_strict_tensor && s.candidateReport().value_issued &&
+          result.data()[0] == -813 && closed_fp_fixture::snapshot() == prior,
+          "selection uses one fresh invocation and restores caller state");
+    expectShape(result, {12});
+  }
+  const auto high = snapshot({2, 1, 2, 1, 3, 1, 2, 1}, data);
+  expected = {7, tensorSpec(Op::SelectCmp, 8, 8, 3), &high, &high};
+  expected.on_true = expected.on_false = &high;
+  Value out;
+  check(bool(s.strictTensor(7, expected.spec, high, &high, 3, &out, nullptr, &high, &high)) &&
+        calls == before + 7 && high.data()[0] == 2 && out.data()[0] == -813,
+        "four identical immutable inputs do not alias the destination");
+  expectShape(out, {2, 1, 2, 1, 3, 1, 2, 1});
+  for (unsigned i = 1; i <= 3; ++i) {
+    Session fault({forced});
+    fault.configureForTesting({i});
+    check(fault.strictTensor(1, expected.spec, high, &high, 3, &out, nullptr, &high, &high).code ==
+              Code::allocation_failure && !fault.candidateReport().invocation_attempted &&
+          out.data()[0] == -813, "all selection storage checks precede invocation");
+  }
+  const auto *saved = out.data();
+  for (bool corrupt : {false, true}) {
+    Session bad({forced});
+    expected = {1, tensorSpec(Op::SelectCmp, 1, 1, 2), &x, &y, corrupt ? 1u : 0u, corrupt};
+    expected.on_true = &t;
+    expected.on_false = &f;
+    check(bad.strictTensor(1, expected.spec, x, &y, 3, &out, nullptr, &t, &f).code ==
+              Code::candidate_failure && bad.candidateReport().invocation_attempted &&
+          !bad.candidateReport().value_issued && out.data() == saved &&
+          closed_fp_fixture::snapshot() == prior && t.data()[0] == 2 && f.data()[0] == 2,
+          "partial write or FP corruption cannot issue selection scratch");
+  }
+  check(calls == before + 9 && !std::fesetround(rounding), "one invocation per attempted selection");
+}
+
 static void emptyCases(const Value &empty) {
   const unsigned before = calls;
   const auto a = snapshot({2, 0, 3}), b = snapshot({4, 0});
@@ -417,6 +520,11 @@ static void emptyCases(const Value &empty) {
   expectShape(out, {INT64_MAX, INT64_MAX, 0});
   check(bool(s.strictTensor(10, tensorSpec(Op::ReshapeLike, 3, 4), empty, &lateZero, 0, &out, nullptr)) &&
         s.candidateReport().actual == I::empty_output && calls == before, "both footprints empty");
+  expectShape(out, {INT64_MAX, INT64_MAX, 2, 0});
+  check(bool(s.strictTensor(11, tensorSpec(Op::SelectCmp, 4, 4, 5), lateZero, &lateZero,
+                            0, &out, nullptr, &lateZero, &lateZero)) &&
+        s.candidateReport().actual == I::empty_output && !s.candidateReport().invocation_attempted &&
+        s.candidateReport().value_issued && calls == before, "validated empty selection skips leaf");
   expectShape(out, {INT64_MAX, INT64_MAX, 2, 0});
 }
 
@@ -485,9 +593,11 @@ int main() {
   const auto x = snapshot({1, 2, 3, 2}, data);
   const auto empty = snapshot({0, INT64_MAX, INT64_MAX});
   refusals(x, empty, data);
+  selectRefusals(x, empty, data);
   consumeRefusals(data);
 #if defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
   nonempty(x, data);
+  selections(data);
   emptyCases(empty);
   faults(x);
   consumeMaps(data);
