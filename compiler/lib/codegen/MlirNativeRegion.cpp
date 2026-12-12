@@ -109,11 +109,17 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   for (const auto &op : region.body) {
     if (op.kind == Kind::ShapeIf || !op.then_body.empty() || !op.else_body.empty() || !op.helper_calls.empty() ||
         (op.kind == Kind::Gemm && op.numerical_profile != cr::NumericalProfile::StrictF32)) {
-      error = "MLIR-native v1 admits only straight-line strict-f32 two-GEMM regions"; return false;
+      error = "MLIR-native v1 admits only straight-line strict-f32 mathematical regions"; return false;
     }
     products += op.kind == Kind::Gemm;
   }
-  if (products != 2) { error = "MLIR-native v1 requires exactly two strict GEMM sites"; return false; }
+  if (!products) { error = "MLIR-native v1 requires at least one strict GEMM site"; return false; }
+  // General control follows the complete authenticated source graph. The
+  // separately qualified pair rewrite still owns exactly its two source sites;
+  // extending ordinary graph cardinality is not general fusion authority.
+  if (fused && products != 2) {
+    error = "MLIR-native strict-fused-pair requires exactly two strict GEMM sites"; return false;
+  }
   out.math = cpu::RegionStrictOutlineV1::seed(context);
   if (!out.math.structured || !out.math.error.empty()) { error = out.math.error; return false; }
   context.getOrLoadDialect<mlir::cf::ControlFlowDialect>();
@@ -599,6 +605,13 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   mlir::MLIRContext context;
   RegionGraph graph;
   if (!deriveExecutionGraph(context, evidence, *plan.plan, graph, error)) return {};
+  const auto sourceProducts = static_cast<std::size_t>(llvm::count_if(evidence.program().regions.front().body,
+      [](const auto &op) { return op.kind == Kind::Gemm; }));
+  if (sourceProducts != 2 && (policy != ClosedCpuPolicy::GeneratedStrict ||
+      schedule != cpu::StrictGemmScheduleV1::ScalarMNK || tiles.tile_m || tiles.tile_n ||
+      optimization != ClosedHostOptimization::None)) {
+    error = "expanded native graph requires baseline scalar generated-strict and optimization none"; return {};
+  }
   auto result = std::shared_ptr<MlirNativeRegion>(new MlirNativeRegion(evidence));
   result->optimization_ = optimization;
   result->sanitized_ = sanitized;
@@ -613,7 +626,7 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   auto apply = graph.module->lookupSymbol<mlir::func::FuncOp>(checked);
   llvm::SmallVector<mlir::func::CallOp> sites;
   graph.module->walk([&](mlir::func::CallOp op) { if (op.getCallee() == checked) sites.push_back(op); });
-  if (sites.size() != (fused ? 1U : 2U) || !body || !apply || !apply.isDeclaration()) {
+  if (sites.size() != (fused ? 1U : sourceProducts) || !body || !apply || !apply.isDeclaration()) {
     error = "MLIR-native checked strict applications/outline missing"; return {};
   }
   mlir::OpBuilder b(&context);

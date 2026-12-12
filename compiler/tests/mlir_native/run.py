@@ -102,7 +102,7 @@ def needed(path):
 
 
 def manifest_and_code(exe, region, stock_llvm, stock_object, sanitized, *, optimization="none", guards=9,
-                      schedule="scalar-mnk"):
+                      schedule="scalar-mnk", products=2):
     bundle = Path(str(exe) + ".mdslc-private")
     record = fields(bundle / "source-pattern.manifest")
     schema = "matcore-source-mlir-native-region-v1" if schedule == "scalar-mnk" else "matcore-source-mlir-native-output-schedule-v1"
@@ -133,9 +133,9 @@ def manifest_and_code(exe, region, stock_llvm, stock_object, sanitized, *, optim
             graph.count("linalg.fill") == 1, "missing or different deduplicated strict tensor body")
     refs = re.findall(r"(%[\w.$-]+) = (?:func\.)?constant @" + LEAF + r"\s*:", graph)
     used = re.findall(r"(?:func\.)?call @" + CHECKED + r"\((%[\w.$-]+),", graph)
-    require(len(refs) == len(used) == 2 and refs == used and refs[0] != refs[1],
-            "both checked source sites must consume their actual strict function operands")
-    require(control.count("call ptr @" + BRIDGE + "(") == 2 and
+    require(products > 0 and len(refs) == len(used) == products and refs == used and len(set(refs)) == products,
+            "all checked source sites must consume their actual strict function operands")
+    require(control.count("call ptr @" + BRIDGE + "(") == products and
             control.count("br i1 ") == graph.count("cf.cond_br ") == guards and
             control.count("call void @__mdsl_native_complete_v1(") == 1 and
             "linalg." not in control and CHECKED not in control,

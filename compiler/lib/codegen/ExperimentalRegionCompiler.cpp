@@ -140,6 +140,12 @@ static ExperimentalLLVMCompilationResult compileRegion(
     result.error = "native shim optimization requires the source-issued MLIR-native pipeline";
     return result;
   }
+  if (native && inputs.optimize_native_shims &&
+      std::count_if(evidence.program().regions.front().body.begin(), evidence.program().regions.front().body.end(),
+          [](const auto &op) { return op.kind == closed_region::Operation::Kind::Gemm; }) != 2) {
+    result.error = "expanded native graph requires baseline private shims";
+    return result;
+  }
   auto emitted = emitExperimentalRegion(evidence, policy, optimization, native);
   if (!emitted) { result.error = emitted.error; return result; }
   auto original = frontend::detail::ClosedRegionCompilationAccess::host(evidence);
