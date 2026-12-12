@@ -81,11 +81,18 @@ def main():
     example = scalar.HERE.parent.parent / "examples" / "experimental" / "typed_projection.mdsl"
     exe = root / "projection"
     b1.cmd([driver, example, *scalar.FLAGS, "-o", exe])
-    b1.require(b1.cmd([exe]) == "score = -125\n", "mixed-rank projection failed")
-    scalar.artifacts(exe, "projection", sanitized, sdk, dense=True, scalar_reads=1, frontiers=14,
+    b1.require(b1.cmd([exe]) == "score = -11.5\n", "mixed-rank projection failed")
+    scalar.artifacts(exe, "projection", sanitized, sdk, dense=True, scalar_reads=1, frontiers=15,
                      vector_operations=("rank3_mul_vs", "rank3_sum", "gemm", "matrix_add_vs",
-                                        "matrix_mul_vv", "gemv", "dot"))
+                                        "matrix_mul_vv", "gemv", "add_vs", "dot"))
     if not sdk:
+        # Same shapes, but the distinct left vector makes the score
+        # sensitive to GEMV orientation. Execute the opposite as a control.
+        source, transposed = root / "transpose.mdsl", root / "transpose"
+        source.write_text(example.read_text().replace("Orientation::normal", "Orientation::transpose")
+                                            .replace("-11.5F", "-169.0F"))
+        b1.cmd([driver, source, *scalar.FLAGS, "-o", transposed])
+        b1.require(b1.cmd([transposed]) == "score = -169.0\\n", "transpose discriminator failed")
         pair_controls(driver, root, sanitized)
     print("checked rank-two matrix views passed")
 
