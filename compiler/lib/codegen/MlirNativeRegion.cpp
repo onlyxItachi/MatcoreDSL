@@ -10,6 +10,7 @@
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
@@ -21,6 +22,9 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/AsmParser/Parser.h"
+#include "llvm/Linker/Linker.h"
+#include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/SHA256.h"
 #include <map>
 #include <sstream>
@@ -38,6 +42,15 @@ constexpr char gemmName[] = "__mdsl_native_gemm_v1";
 constexpr char checkedPairName[] = "__mdsl_native_checked_fused_pair_v1";
 constexpr char pairName[] = "__mdsl_native_fused_pair_v1";
 constexpr char forwardedName[] = "__mdsl_native_read_forwarded_v1";
+constexpr char checkedGemvName[] = "__mdsl_native_checked_gemv_v1";
+constexpr char gemvName[] = "__mdsl_native_gemv_v1";
+
+bool valueOperation(Kind kind) { return kind == Kind::Read || kind == Kind::Gemm || kind == Kind::Gemv; }
+bool contraction(Kind kind) { return kind == Kind::Gemm || kind == Kind::Gemv; }
+bool rankedResource(const cr::Region &region, cr::Id id) {
+  for (const auto &r : region.resources) if (r.id == id) return r.type.shape.extents.size() != 2;
+  llvm_unreachable("verified resource");
+}
 
 // A pointer returned by a checked Read/GEMM denotes an immutable Value only
 // on success. It is *not* a tensor data pointer. Its C++ owner is a stack slot
@@ -69,6 +82,29 @@ std::uint64_t __mdsl_native_columns_v1(const mch::Value *v) noexcept { return v-
 }
 )cpp";
 
+constexpr char rankedShims[] = R"cpp(
+extern "C" {
+void *__mdsl_native_read_vector_v1(mch::Session *s, std::uint64_t f,
+    const mch::RankedResourceView *r, std::uint64_t n, mch::Value *out) noexcept {
+  return s->readRanked(f, *r, 1, &n, *out) ? out : nullptr;
+}
+void *__mdsl_native_gemv_v1(mch::Session *s, std::uint64_t f,
+    const mch::Value *a, const mch::Value *x, std::uint64_t orientation, mch::Value *out) noexcept {
+  return s->gemv(f, *a, *x, orientation == 0 ? mch::MatrixOrientation::Normal : mch::MatrixOrientation::Transpose,
+      mch::Numeric::strict_f32, *out) ? out : nullptr;
+}
+int __mdsl_native_publish_vector_v1(mch::Session *s, std::uint64_t f,
+    const mch::Value *v, const mch::RankedResourceView *r) noexcept {
+  return s->publishRanked(f, *v, *r) ? 1 : 0;
+}
+int __mdsl_native_observe_vector_v1(mch::Session *s, std::uint64_t f,
+    const mch::RankedResourceView *r) noexcept { return s->observeRanked(f, *r) ? 1 : 0; }
+std::uint64_t __mdsl_native_extent_v1(const mch::Value *v, std::uint64_t axis) noexcept {
+  return v->extent(axis);
+}
+}
+)cpp";
+
 constexpr char forwardingShim[] = R"cpp(
 extern "C" void *__mdsl_native_read_forwarded_v1(mch::Session *s, std::uint64_t f,
     const mch::ResourceView *r, std::uint64_t m, std::uint64_t n,
@@ -88,6 +124,7 @@ extern "C" void *__mdsl_native_fused_pair_v1(mch::Session *s, std::uint64_t f1, 
 struct RegionGraph {
   mlir::OwningOpRef<mlir::ModuleOp> module;
   cpu::StrictGemmStagesV1 math;
+  bool ranked = false;
   std::string declarations, invocation;
 };
 
@@ -108,12 +145,21 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   unsigned products = 0;
   for (const auto &op : region.body) {
     if (op.kind == Kind::ShapeIf || !op.then_body.empty() || !op.else_body.empty() || !op.helper_calls.empty() ||
-        (op.kind == Kind::Gemm && op.numerical_profile != cr::NumericalProfile::StrictF32)) {
+        (contraction(op.kind) && op.numerical_profile != cr::NumericalProfile::StrictF32)) {
       error = "MLIR-native v1 admits only straight-line strict-f32 mathematical regions"; return false;
     }
-    products += op.kind == Kind::Gemm;
+    products += contraction(op.kind);
+    out.ranked |= op.kind == Kind::Gemv;
   }
-  if (!products) { error = "MLIR-native v1 requires at least one strict GEMM site"; return false; }
+  if (!products) { error = "MLIR-native v1 requires at least one strict GEMM site or GEMV site"; return false; }
+  if (!out.ranked && llvm::any_of(region.resources, [](const auto &r) {
+        return r.type != cr::ValueType::tensor(cr::ElementType::F32, 2);
+      })) {
+    error = "typed vector descriptors require a source GEMV graph"; return false;
+  }
+  if (out.ranked && plan.optimization() != ClosedHostOptimization::None) {
+    error = "ranked native math requires optimization none"; return false;
+  }
   // General control follows the complete authenticated source graph. The
   // separately qualified pair rewrite still owns exactly its two source sites;
   // extending ordinary graph cardinality is not general fusion authority.
@@ -129,11 +175,20 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   out.module = mlir::ModuleOp::create(loc);
   auto outline = *out.math.structured->getOps<mlir::func::FuncOp>().begin();
   outline->moveBefore(out.module->getBody(), out.module->getBody()->end());
+  if (out.ranked) {
+    for (auto orientation : {cr::MatrixOrientation::Normal, cr::MatrixOrientation::Transpose}) {
+      auto seed = cpu::RegionStrictGemvOutlineV1::seed(context, orientation);
+      if (!seed) { error = "failed to seed strict GEMV body"; return false; }
+      auto fn = *seed->getOps<mlir::func::FuncOp>().begin();
+      fn->moveBefore(out.module->getBody(), out.module->getBody()->end());
+    }
+  }
   auto ptr = mlir::LLVM::LLVMPointerType::get(&context);
   auto i64 = b.getI64Type(), i32 = b.getI32Type();
   llvm::SmallVector<Type> argTypes{ptr};
   std::ostringstream proto, setup, args;
   proto << shims;
+  if (out.ranked) proto << rankedShims;
   if (!plan.forwardedReads().empty()) proto << forwardingShim;
   if (fused) proto << pairShim;
   proto << "extern \"C\" void " << entryName << "(mch::Session*";
@@ -149,12 +204,22 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
             << ".rows, " << name << ".columns, " << name << ".capacity_elements, "
             << name << ".access};\n";
       args << ", &view_" << i;
+    } else if (params[i].kind == Param::Kind::TensorView) {
+      if (params[i].type != cr::ValueType::tensor(cr::ElementType::F32, 1)) {
+        error = "native typed view requires dense rank-one f32"; return false;
+      }
+      argTypes.push_back(ptr);
+      proto << ", const mch::RankedResourceView*";
+      setup << "  const std::uint64_t extents_" << i << "[]{" << name << ".extents[0]};\n"
+            << "  const mch::RankedResourceView view_" << i << "{" << name << ".data, 1, extents_" << i
+            << ", " << name << ".capacity_elements, " << name << ".access, mch::DType::F32};\n";
+      args << ", &view_" << i;
     } else {
       argTypes.push_back(i64); proto << ", std::uint64_t"; args << ", " << name;
     }
   }
   std::map<cr::Id, unsigned> slotIndices;
-  for (const auto &op : region.body) if (op.kind == Kind::Read || op.kind == Kind::Gemm) {
+  for (const auto &op : region.body) if (valueOperation(op.kind)) {
     slotIndices.emplace(op.result, argTypes.size());
     argTypes.push_back(ptr);
     // The initial checked graph still has C; the derived pair removes its
@@ -198,6 +263,8 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     case cr::Dimension::Kind::ValueColumns:
       return call(d.kind == cr::Dimension::Kind::ValueRows ? "__mdsl_native_rows_v1" :
           "__mdsl_native_columns_v1", {values.at(d.reference)}, {i64}).getResult(0);
+    case cr::Dimension::Kind::ValueAxis:
+      return call("__mdsl_native_extent_v1", {values.at(d.reference), constant(d.axis)}, {i64}).getResult(0);
     }
     llvm_unreachable("verified dimension");
   };
@@ -207,10 +274,11 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     Value result;
     switch (op.kind) {
     case Kind::Read: {
-      auto m = dimension(op.rows);
-      auto n = dimension(op.columns);
-      result = call("__mdsl_native_read_v1", {session, at, resources.at(op.resource), m, n,
-          entry->getArgument(slotIndices.at(op.result))}, {ptr}).getResult(0);
+      llvm::SmallVector<Value> arguments{session, at, resources.at(op.resource)};
+      for (const auto &extent : op.read_extents) arguments.push_back(dimension(extent));
+      arguments.push_back(entry->getArgument(slotIndices.at(op.result)));
+      result = call(rankedResource(region, op.resource) ? "__mdsl_native_read_vector_v1" : "__mdsl_native_read_v1",
+                    arguments, {ptr}).getResult(0);
       break;
     }
     case Kind::Gemm: {
@@ -221,11 +289,19 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
           entry->getArgument(slotIndices.at(op.result))}, {ptr}).getResult(0);
       break;
     }
+    case Kind::Gemv: {
+      auto fn = out.module->lookupSymbol<mlir::func::FuncOp>(cpu::strictGemvSymbolV1(op.orientation));
+      auto body = mlir::func::ConstantOp::create(b, loc, fn.getFunctionType(), fn.getName());
+      result = call(checkedGemvName, {body, session, at, values.at(op.lhs), values.at(op.rhs),
+          constant(op.orientation == cr::MatrixOrientation::Normal ? 0 : 1),
+          entry->getArgument(slotIndices.at(op.result))}, {ptr}).getResult(0);
+      break;
+    }
     case Kind::Publish:
-      result = call("__mdsl_native_publish_v1", {session, at, values.at(op.lhs),
+      result = call(rankedResource(region, op.resource) ? "__mdsl_native_publish_vector_v1" : "__mdsl_native_publish_v1", {session, at, values.at(op.lhs),
           resources.at(op.resource)}, {i32}).getResult(0); break;
     case Kind::Observe:
-      result = call("__mdsl_native_observe_v1", {session, at, resources.at(op.resource)}, {i32}).getResult(0); break;
+      result = call(rankedResource(region, op.resource) ? "__mdsl_native_observe_vector_v1" : "__mdsl_native_observe_v1", {session, at, resources.at(op.resource)}, {i32}).getResult(0); break;
     case Kind::ShapeIf: llvm_unreachable("excluded");
     }
     auto *success = new mlir::Block;
@@ -273,7 +349,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
   if (!returnOnly(*exit) || exit->getNumArguments() != 0) return reject("sticky failure exit");
   unsigned slot = 1 + region.resources.size() + region.shape_parameters.size();
   const auto valueCount = llvm::count_if(region.body, [](const cr::Operation &op) {
-    return op.kind == Kind::Read || op.kind == Kind::Gemm;
+    return valueOperation(op.kind);
   });
   if (control.getNumArguments() != slot + valueCount - bool(pair) || control.getNumResults() != 0)
     return reject("shell parameter/output-slot ABI");
@@ -297,6 +373,9 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
     if (d.kind == cr::Dimension::Kind::Literal) return literal(v, d.literal);
     if (d.kind == cr::Dimension::Kind::ShapeParameter) return v == shapes.at(d.reference);
     auto getter = v.getDefiningOp<mlir::func::CallOp>();
+    if (d.kind == cr::Dimension::Kind::ValueAxis)
+      return getter && getter.getNumOperands() == 2 && getter.getOperand(0) == issued.at(d.reference) &&
+          getter.getCallee() == "__mdsl_native_extent_v1" && literal(getter.getOperand(1), d.axis);
     return getter && getter.getNumOperands() == 1 && getter.getOperand(0) == issued.at(d.reference) &&
            getter.getCallee() == (d.kind == cr::Dimension::Kind::ValueRows ? "__mdsl_native_rows_v1" :
                                                                           "__mdsl_native_columns_v1");
@@ -320,15 +399,19 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
                      mlir::LLVM::ZeroOp, mlir::LLVM::ICmpOp, mlir::arith::CmpIOp,
                      mlir::cf::CondBranchOp>(node)) return reject("unmodeled effect in checked block");
     for (auto call : block->getOps<mlir::func::CallOp>()) {
-      if (call.getCallee() == "__mdsl_native_rows_v1" || call.getCallee() == "__mdsl_native_columns_v1") {
+      if (call.getCallee() == "__mdsl_native_rows_v1" || call.getCallee() == "__mdsl_native_columns_v1" ||
+          call.getCallee() == "__mdsl_native_extent_v1") {
         ++getters;
         continue;
       }
       if (operation) return reject("extra checked call within one source frontier");
       operation = call;
     }
-    const bool returnsValue = op.kind == Kind::Read || op.kind == Kind::Gemm;
-    const unsigned offset = op.kind == Kind::Gemm ? 1 : 0;
+    const bool returnsValue = valueOperation(op.kind);
+    const unsigned offset = contraction(op.kind) ? 1 : 0;
+    if (static_cast<unsigned>(std::distance(block->getOps<mlir::func::ConstantOp>().begin(),
+            block->getOps<mlir::func::ConstantOp>().end())) != offset)
+      return reject("extra or missing mathematical symbol reference");
     if (!operation || operation.getNumResults() != 1 ||
         (returnsValue ? !mlir::isa<mlir::LLVM::LLVMPointerType>(operation.getResult(0).getType()) :
                         !operation.getResult(0).getType().isInteger(32)) ||
@@ -337,17 +420,21 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
         !literal(operation.getOperand(offset+1), frontier)) return reject("session/frontier");
     auto args = operation.getOperands().drop_front(offset+2);
     const auto isGetter = [](const cr::Dimension &d) {
-      return d.kind == cr::Dimension::Kind::ValueRows || d.kind == cr::Dimension::Kind::ValueColumns;
+      return d.kind == cr::Dimension::Kind::ValueRows || d.kind == cr::Dimension::Kind::ValueColumns ||
+             d.kind == cr::Dimension::Kind::ValueAxis;
     };
-    const unsigned allowedGetters = op.kind == Kind::Read ? isGetter(op.rows)+isGetter(op.columns) : 0;
+    const unsigned allowedGetters = op.kind == Kind::Read ? llvm::count_if(op.read_extents, isGetter) : 0;
     if (getters != allowedGetters) return reject("extra or missing checked value dimension");
     if (op.kind == Kind::Read) {
       const bool selected = !permissions.empty() && permissions.front().read_frontier == frontier;
       const bool rewritten = selected && !collectForRewrite;
-      if (operation.getCallee() != (rewritten ? forwardedName : "__mdsl_native_read_v1") ||
-          args.size() != (rewritten ? 5U : 4U) ||
-          args[0] != resources.at(op.resource) || !dimension(args[1], op.rows) || !dimension(args[2], op.columns))
+      const auto *callee = rewritten ? forwardedName : rankedResource(region,op.resource) ?
+          "__mdsl_native_read_vector_v1" : "__mdsl_native_read_v1";
+      if (operation.getCallee() != callee || args.size() != op.read_extents.size()+2+unsigned(rewritten) ||
+          args[0] != resources.at(op.resource))
         return reject("ordered read identity/dimensions");
+      for (std::size_t axis=0; axis<op.read_extents.size(); ++axis)
+        if (!dimension(args[axis+1], op.read_extents[axis])) return reject("ordered read extent");
       if (selected) {
         const auto &permission = permissions.front();
         if (!publicationSucceeded || permission.publication_frontier != latestPublication ||
@@ -382,15 +469,23 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region,
       } else if (operation.getCallee() != checkedName || args.size() != 3 || !ref || !ref->hasOneUse() ||
           ref.getValue() != cpu::kStrictGemmSymbolV1 || args[0] != issued.at(op.lhs) || args[1] != issued.at(op.rhs))
         return reject("mathematical operands/outline");
+    } else if (op.kind == Kind::Gemv) {
+      auto ref = operation.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+      if (operation.getCallee() != checkedGemvName || args.size() != 4 || !ref || !ref->hasOneUse() ||
+          ref.getValue() != cpu::strictGemvSymbolV1(op.orientation) || args[0] != issued.at(op.lhs) ||
+          args[1] != issued.at(op.rhs) || !literal(args[2], op.orientation == cr::MatrixOrientation::Normal ? 0 : 1))
+        return reject("GEMV mathematical operands/orientation/outline");
     } else if (op.kind == Kind::Publish) {
-      if (operation.getCallee() != "__mdsl_native_publish_v1" || args.size() != 2 ||
+      if (operation.getCallee() != (rankedResource(region,op.resource) ? "__mdsl_native_publish_vector_v1" :
+          "__mdsl_native_publish_v1") || args.size() != 2 ||
           args[0] != issued.at(op.lhs) || args[1] != resources.at(op.resource)) return reject("publication");
       latestPublication = frontier;
       publishedValue = args[0];
       publishedResource = args[1];
       publicationSucceeded = branch.getTrueDest();
     } else if (op.kind == Kind::Observe) {
-      if (operation.getCallee() != "__mdsl_native_observe_v1" || args.size() != 1 ||
+      if (operation.getCallee() != (rankedResource(region,op.resource) ? "__mdsl_native_observe_vector_v1" :
+          "__mdsl_native_observe_v1") || args.size() != 1 ||
           args[0] != resources.at(op.resource)) return reject("observation");
     } else return reject("unsupported source operation");
     if (returnsValue) {
@@ -607,7 +702,7 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   if (!deriveExecutionGraph(context, evidence, *plan.plan, graph, error)) return {};
   const auto sourceProducts = static_cast<std::size_t>(llvm::count_if(evidence.program().regions.front().body,
       [](const auto &op) { return op.kind == Kind::Gemm; }));
-  if (sourceProducts != 2 && (policy != ClosedCpuPolicy::GeneratedStrict ||
+  if ((sourceProducts != 2 || graph.ranked) && (policy != ClosedCpuPolicy::GeneratedStrict ||
       schedule != cpu::StrictGemmScheduleV1::ScalarMNK || tiles.tile_m || tiles.tile_n ||
       optimization != ClosedHostOptimization::None)) {
     error = "expanded native graph requires baseline scalar generated-strict and optimization none"; return {};
@@ -626,14 +721,18 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   auto apply = graph.module->lookupSymbol<mlir::func::FuncOp>(checked);
   llvm::SmallVector<mlir::func::CallOp> sites;
   graph.module->walk([&](mlir::func::CallOp op) { if (op.getCallee() == checked) sites.push_back(op); });
-  if (sites.size() != (fused ? 1U : sourceProducts) || !body || !apply || !apply.isDeclaration()) {
+  if (sites.size() != (fused ? 1U : sourceProducts) || !body ||
+      (!sites.empty() && (!apply || !apply.isDeclaration())) || (sites.empty() && apply)) {
     error = "MLIR-native checked strict applications/outline missing"; return {};
   }
   mlir::OpBuilder b(&context);
-  llvm::SmallVector<Type> abiTypes(apply.getArgumentTypes().drop_front());
-  auto bridge = mlir::func::FuncOp::create(apply.getLoc(), fused ? pairName : gemmName,
-      b.getFunctionType(abiTypes, apply.getResultTypes()));
-  bridge.setPrivate(); graph.module->push_back(bridge);
+  mlir::func::FuncOp bridge;
+  if (apply) {
+    llvm::SmallVector<Type> abiTypes(apply.getArgumentTypes().drop_front());
+    bridge = mlir::func::FuncOp::create(apply.getLoc(), fused ? pairName : gemmName,
+        b.getFunctionType(abiTypes, apply.getResultTypes()));
+    bridge.setPrivate(); graph.module->push_back(bridge);
+  }
   for (auto site : sites) {
     auto ref = site.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
     if (!ref || !ref->hasOneUse() || ref.getValue() != body.getName() ||
@@ -645,7 +744,7 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
     site->replaceAllUsesWith(lowered.getResults());
     site.erase(); ref.erase();
   }
-  apply.erase();
+  if (apply) apply.erase();
   // Move, not rebuild: this exact reachable function becomes the checked
   // leaf in the source-private DSO selected by the authenticated driver.
   body->moveBefore(graph.math.structured->getBody(), graph.math.structured->getBody()->end());
@@ -660,6 +759,60 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
     result->leaf_ = cpu::RegionStrictOutlineV1::lower(context, std::move(graph.math), sanitized, schedule, tiles,
         avx2 ? cpu::StrictCpuIsaV1::AVX2 : cpu::StrictCpuIsaV1::Baseline);
     if (!result->leaf_) { error = result->leaf_.error; return {}; }
+  }
+  if (graph.ranked) {
+    auto gemvApply = graph.module->lookupSymbol<mlir::func::FuncOp>(checkedGemvName);
+    llvm::SmallVector<mlir::func::CallOp> gemvSites;
+    graph.module->walk([&](mlir::func::CallOp op) { if (op.getCallee() == checkedGemvName) gemvSites.push_back(op); });
+    const auto expectedSites = llvm::count_if(evidence.program().regions.front().body,
+        [](const auto &op) { return op.kind == Kind::Gemv; });
+    if (!gemvApply || !gemvApply.isDeclaration() || gemvSites.size() != static_cast<std::size_t>(expectedSites)) {
+      error = "source GEMV applications missing"; return {};
+    }
+    auto gemvBridge = mlir::func::FuncOp::create(gemvApply.getLoc(), gemvName,
+        b.getFunctionType(gemvApply.getArgumentTypes().drop_front(), gemvApply.getResultTypes()));
+    gemvBridge.setPrivate(); graph.module->push_back(gemvBridge);
+    for (auto site : gemvSites) {
+      auto ref = site.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+      auto fn = ref ? graph.module->lookupSymbol<mlir::func::FuncOp>(ref.getValue()) : mlir::func::FuncOp{};
+      if (!ref || !ref->hasOneUse() || !fn || ref.getResult().getType() != fn.getFunctionType() ||
+          (fn.getName() != cpu::strictGemvSymbolV1(cr::MatrixOrientation::Normal) &&
+           fn.getName() != cpu::strictGemvSymbolV1(cr::MatrixOrientation::Transpose))) {
+        error = "GEMV did not consume its typed compiler-issued body"; return {};
+      }
+      b.setInsertionPoint(site);
+      auto lowered = mlir::func::CallOp::create(b, site.getLoc(), gemvBridge, site.getOperands().drop_front());
+      site->replaceAllUsesWith(lowered.getResults()); site.erase(); ref.erase();
+    }
+    gemvApply.erase();
+    for (auto orientation : {cr::MatrixOrientation::Normal, cr::MatrixOrientation::Transpose}) {
+      auto fn = graph.module->lookupSymbol<mlir::func::FuncOp>(cpu::strictGemvSymbolV1(orientation));
+      if (!fn || !mlir::SymbolTable::symbolKnownUseEmpty(fn, *graph.module)) {
+        error = "unconsumed GEMV mathematical references"; return {};
+      }
+      mlir::OwningOpRef<mlir::ModuleOp> transported = mlir::ModuleOp::create(fn.getLoc());
+      fn->moveBefore(transported->getBody(), transported->getBody()->end());
+      auto &artifact = orientation == cr::MatrixOrientation::Normal ? result->gemv_normal_ : result->gemv_transpose_;
+      artifact = cpu::RegionStrictGemvOutlineV1::lower(context, std::move(transported), orientation, sanitized);
+      if (!artifact) { error = artifact.error; return {}; }
+    }
+    // The fixed production adapter imports the three compiler-owned primitive
+    // slots. LLVM links their independently issued modules; it does not read a
+    // submitted executable module. Actual source uses were checked above.
+    llvm::LLVMContext leafContext;
+    llvm::SMDiagnostic diagnostic;
+    auto combined = llvm::parseAssemblyString(result->leaf_.llvm_ir, diagnostic, leafContext);
+    if (!combined) { error = "invalid internally issued GEMM LLVM"; return {}; }
+    for (const auto *artifact : {&result->gemv_normal_, &result->gemv_transpose_}) {
+      auto part = llvm::parseAssemblyString(artifact->llvm_ir, diagnostic, leafContext);
+      if (!part || part->getTargetTriple() != combined->getTargetTriple() ||
+          part->getDataLayout() != combined->getDataLayout() || llvm::Linker::linkModules(*combined, std::move(part))) {
+        error = "incompatible internally issued ranked math modules"; return {};
+      }
+    }
+    if (llvm::verifyModule(*combined)) { error = "invalid linked ranked math"; return {}; }
+    { llvm::raw_string_ostream out(result->math_llvm_); combined->print(out, nullptr); }
+    result->math_manifests_ = result->leaf_.manifest + "\n" + result->gemv_normal_.manifest + "\n" + result->gemv_transpose_.manifest;
   }
   (*graph.module)->setAttr("llvm.target_triple", b.getStringAttr(cpu::kCpuTargetV1));
   mlir::PassManager pm(&context);
@@ -677,12 +830,14 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   // Unit-N tiling and peeling can produce identical code. A scheduled
   // derivation therefore binds the issuer's exact recipe/parameters as well
   // as the moved body; leave the original scalar domain unchanged.
-  const auto domain = fused ? "mdsl-native-strict-fused-pair-v1:" + result->fused_leaf_.manifest + ":" :
+  const auto domain = graph.ranked ? "mdsl-native-ranked-math-v1:" + result->math_manifests_ + ":" :
+      fused ? "mdsl-native-strict-fused-pair-v1:" + result->fused_leaf_.manifest + ":" :
       avx2 ? "mdsl-native-generated-strict-avx2-v1:" + result->leaf_.manifest + ":" :
       schedule == cpu::StrictGemmScheduleV1::ScalarMNK ? std::string("mdsl-native-scalar-v1:") :
       "mdsl-native-output-schedule-v1:" + result->leaf_.manifest + ":";
   const auto binding = domain + result->plan_ + ":" + evidence.entryBinding()->signature_sha256
-      + ":" + result->structured_ + ":" + result->llvm_ + ":" + (fused ? result->fused_leaf_.llvm_ir : result->leaf_.llvm_ir);
+      + ":" + result->structured_ + ":" + result->llvm_ + ":" + (graph.ranked ? result->math_llvm_ :
+          fused ? result->fused_leaf_.llvm_ir : result->leaf_.llvm_ir);
   result->identity_ = llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(binding)), true);
   return result;
 }

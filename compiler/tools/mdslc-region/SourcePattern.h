@@ -9,7 +9,8 @@ namespace matcore::mdslc::codegen { class MlirNativeRegion; }
 namespace matcore::mdslc::driver {
 // Closed arithmetic recipe. Compiler pipeline selection is independent.
 enum class SourcePatternRealizationV1 {
-  OutputTiledMKN, OutputTiledPeelNMKN, ScalarMNK, StrictFusedPair, StrictAvx2
+  OutputTiledMKN, OutputTiledPeelNMKN, ScalarMNK, StrictFusedPair, StrictAvx2,
+  RankedMath // Derived from authenticated concrete operations, never a CLI selector.
 };
 struct OutputTileRequest {
   std::int64_t m = 0, n = 0;

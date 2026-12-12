@@ -37,6 +37,11 @@ struct ClosedHostEmissionResult {
   explicit operator bool() const { return emission.has_value(); }
 };
 
+// Source/effect ledger only: no helper declaration, implementation or execution
+// permission. Used when another independently authenticated pipeline owns control.
+ClosedHostEmissionResult collectClosedHostFrontiers(
+    const frontend::AuthenticatedClosedRegionEvidence &evidence, const ClosedHostDerivedPlan &plan);
+
 // Requires the real-host immutable admission seal, rebuilds and pairs the exact
 // semantic witness, and discharges only the bounded synchronous host adapter
 // mapping. It does not grant the old inspection dialect generic execution.

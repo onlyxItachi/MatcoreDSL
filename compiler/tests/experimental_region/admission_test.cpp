@@ -94,6 +94,46 @@ int main(int argc, char **argv) {
                     snapshot->arguments().end(),
             "public admission freezes original main source without an inspection prelude");
     }
+    const std::string vectorSignature =
+        "MATCORE_REGION Result region(Storage A, tensor_view<float,1> X, tensor_view<float,1> Y,"
+        " Shape m, Shape k) noexcept {";
+    const auto vectorSource = [&](std::string body, std::string prefix = {}) {
+      return preamble + prefix + vectorSignature + body + "return complete();}";
+    };
+    for (const bool transposed : {false, true}) {
+      auto math = std::string("auto a=read(A,m,k); auto x=read(X,") + (transposed ? "m" : "k") +
+          "); auto y=gemv(a,x,Orientation::" + (transposed ? "transpose" : "normal") +
+          ",Numerics::strict_f32); publish(y,Y); observe(Y); auto n=extent(y,0); auto late=read(Y,n);";
+      Fixture f(argv[1], argv[2], include, vectorSource(math));
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "dynamic GEMV typed source: " + result.error);
+      if (result) {
+        const auto &region = result.evidence->program().regions.front();
+        const auto &body = region.body;
+        const auto f32vec = cr::ValueType::tensor(cr::ElementType::F32, 1);
+        check(region.resources.at(1).type == f32vec &&
+              result.evidence->entryBinding()->parameters.at(1).kind ==
+                  fe::ClosedRegionParameterBinding::Kind::TensorView &&
+              body.size() == 6 && body[2].kind == cr::Operation::Kind::Gemv &&
+              body[2].orientation == (transposed ? cr::MatrixOrientation::Transpose : cr::MatrixOrientation::Normal) &&
+              body[5].read_extents.at(0).kind == cr::Dimension::Kind::ValueAxis,
+              "GEMV retains rank, orientation, late ordered read and vector axis identity");
+      }
+      paired(result, "typed GEMV frozen source and witness");
+    }
+    for (const auto &source : {
+             vectorSource("auto a=read(A,m,k); auto x=read(X,k); auto y=gemv(a,x,Orientation::normal,Numerics::reassociate_f32);"),
+             vectorSource("auto x=read(X,k);auto n=extent(x,k);"),
+             vectorSource("auto x=read(X,k);auto n=extent(x,1);"),
+             vectorSource("observe(X);", "namespace matcore::mdsl {template<> struct tensor_view<float,1> {float *data; Shape extents[1]; Shape capacity_elements; Access access;};}"),
+             vectorSource("auto x=read(X,k);", "namespace matcore::mdsl {template<unsigned R> struct tensor_value<float,R> {tensor_value()=delete;};}"),
+             vectorSource("auto x=read(X,k);","extern template struct matcore::mdsl::tensor_view<float,1>;"),
+             preamble + "MATCORE_REGION Result region(tensor_view<double,1> x) noexcept {return complete();}",
+             preamble + "MATCORE_REGION Result region(tensor_view<float,3> x) noexcept {return complete();}"}) {
+      Fixture f(argv[1], argv[2], include, source);
+      const auto refused = f.admit();
+      check(refused.syntax_valid && !refused, "valid C++ ranked impostor/unsupported contract refused: " + refused.error);
+    }
     const std::vector<std::pair<std::string, std::string>> admitted = {
       {"unpolluted ordinary host spelling", "int mdsl_probe = 9;\n" + program(math + "return complete();")},
       {"rhs carried rectangular", program("auto a=read(A,2,3);auto b=read(B,3,4);auto c=gemm(a,b,Numerics::strict_f32);publish(c,C);auto d=read(A,5,2);auto e=gemm(d,c,Numerics::reassociate_f32);publish(e,C);return complete();")},

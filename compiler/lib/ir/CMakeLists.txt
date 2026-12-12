@@ -1,3 +1,10 @@
+# The semantic Program verifier is consumable without LLVM or MLIR.
+add_library(matcore_closed_region_program STATIC ClosedRegionProgram.cpp)
+target_compile_features(matcore_closed_region_program PUBLIC cxx_std_20)
+target_include_directories(matcore_closed_region_program PUBLIC
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>")
+mdslc_target_enable_warnings(matcore_closed_region_program)
+
 # RapidJSON 1.1 lazily grows its internal stack by adding to a null pointer.
 # Suppress only that dependency-local UBSan category; all Matcore verifier and
 # bridge sources retain the complete sanitizer set. Older packaged headers
@@ -35,6 +42,12 @@ target_link_libraries(matcore_ir_v1 PUBLIC matcore_ir_v0)
 mdslc_target_enable_warnings(matcore_ir_v1)
 
 if(BUILD_TESTING)
+  add_executable(matcore_closed_region_program_test
+    ../../tests/ir/closed_region_program_test.cpp)
+  target_link_libraries(matcore_closed_region_program_test PRIVATE matcore_closed_region_program)
+  mdslc_target_enable_warnings(matcore_closed_region_program_test)
+  add_test(NAME ir.closed_region_program COMMAND matcore_closed_region_program_test)
+
   add_executable(
     matcore_ir_v1_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/ir/matcore_ir_v1_test.cpp"

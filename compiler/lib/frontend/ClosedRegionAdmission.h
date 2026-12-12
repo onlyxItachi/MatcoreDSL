@@ -23,9 +23,11 @@ struct ExperimentalRegionHeaders {
   std::string storage_path;
 };
 struct ClosedRegionParameterBinding {
-  enum class Kind { Storage, Shape };
+  enum class Kind { Storage, Shape, TensorView };
   std::string name;
   Kind kind = Kind::Storage;
+  // Only TensorView needs a template argument; legacy Storage keeps its own spelling.
+  closed_region::ValueType type = closed_region::ValueType::tensor(closed_region::ElementType::F32, 2);
   bool operator==(const ClosedRegionParameterBinding &) const = default;
 };
 struct ClosedRegionNamespaceBinding {

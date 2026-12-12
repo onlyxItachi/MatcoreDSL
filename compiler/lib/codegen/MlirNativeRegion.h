@@ -4,6 +4,7 @@
 #include "ExperimentalRegionEmitter.h"
 #include "../mlir/MatcoreCpuGemmCandidate.h"
 #include "../mlir/MatcoreCpuFusedGemmCandidate.h"
+#include "../mlir/MatcoreCpuGemvCandidate.h"
 
 namespace matcore::mdslc::codegen {
 // Immutable in-process issuance. There is no from-IR or from-manifest
@@ -17,6 +18,12 @@ public:
       gemm_pattern::OutputTilePatternV1 tiles = {},
       ClosedCpuPolicy policy = ClosedCpuPolicy::GeneratedStrict);
   const cpu_candidate::StrictGemmArtifactV1 &leaf() const { return leaf_; }
+  bool hasRankedMath() const { return !math_llvm_.empty(); }
+  const std::string &mathLLVM() const { return math_llvm_; }
+  const std::string &mathManifests() const { return math_manifests_; }
+  const cpu_candidate::GemmArtifactV1 &gemvLeaf(closed_region::MatrixOrientation o) const {
+    return o == closed_region::MatrixOrientation::Normal ? gemv_normal_ : gemv_transpose_;
+  }
   bool isFusedPair() const { return optimization_ == ClosedHostOptimization::StrictFusedPair; }
   const cpu_candidate::StrictFusedGemmArtifactV1 &fusedPairLeaf() const { return fused_leaf_; }
   const std::string &structuredRegion() const { return structured_; }
@@ -43,7 +50,9 @@ private:
   ClosedCpuPolicy policy_ = ClosedCpuPolicy::GeneratedStrict;
   cpu_candidate::StrictGemmArtifactV1 leaf_;
   cpu_candidate::StrictFusedGemmArtifactV1 fused_leaf_;
+  cpu_candidate::GemmArtifactV1 gemv_normal_, gemv_transpose_;
   std::string structured_, llvm_, identity_, plan_, declarations_, invocation_;
+  std::string math_llvm_, math_manifests_;
 };
 
 // Diagnostic only. A valid but reordered, rewired or re-attributed graph is
