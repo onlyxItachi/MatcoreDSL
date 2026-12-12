@@ -54,9 +54,9 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
   if (native && !native->matches(evidence, optimization, result.error, policy)) {
     return result;
   }
-  if (optimization == ClosedHostOptimization::ReuseLastUse &&
+  if (isGeneralTensorOptimization(optimization) &&
       (!native || !native->generalLeaf() || policy != ClosedCpuPolicy::GeneratedStrict)) {
-    result.error = "reuse-last-use requires source-issued MLIR-native generated-strict general tensor math";
+    result.error = "reuse-last-use or project-broadcast requires source-issued MLIR-native generated-strict general tensor math";
     return result;
   }
   if (optimization == ClosedHostOptimization::StrictFusedPair) {
