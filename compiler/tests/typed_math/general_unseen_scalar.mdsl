@@ -1,0 +1,136 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Image = m::tensor_view<float,4>;
+using Scalar = m::tensor_view<float,0>;
+using m::Shape;
+
+// Global RMS gate: scale the image by exp((target - RMS) / temperature).
+MATCORE_REGION m::Result pipeline(Image X, Scalar Target, Scalar Temperature, Scalar Rms,
+                                  Scalar LogGain, Scalar Gain, Image Out, float divisor,
+                                  Shape n, Shape c, Shape h, Shape w) noexcept {
+  auto x = m::read(X,n,c,h,w);
+  auto target = m::read(Target);
+  auto squares = m::mul(x,x,m::Numerics::strict_f32);
+  auto total = m::sum(squares,m::Numerics::strict_f32);
+  auto mean = m::div(total,divisor,m::Numerics::strict_f32);
+  auto rms = m::sqrt(mean,m::Numerics::strict_f32);
+  m::publish(rms,Rms);
+  m::observe(Rms);
+  auto temperature = m::read(Temperature);
+  auto gap = m::sub(target,rms,m::Numerics::strict_f32);
+  auto log_gain = m::div(gap,temperature,m::Numerics::strict_f32);
+  m::publish(log_gain,LogGain);
+  m::observe(LogGain);
+  auto gain = m::exp(log_gain,m::Numerics::host_libm_f32);
+  m::publish(gain,Gain);
+  m::observe(Gain);
+  auto output = m::mul(x,gain,m::Numerics::strict_f32);
+  m::publish(output,Out);
+  m::observe(Out);
+  return m::complete();
+}
+
+#include <bit>
+#include <cerrno>
+#include <cfenv>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <vector>
+
+using Buffer = std::vector<float>;
+static bool same(float actual, float expected) {
+  return std::isnan(expected) ? std::isnan(actual) :
+         std::bit_cast<unsigned>(actual) == std::bit_cast<unsigned>(expected);
+}
+
+enum class Trial { normal, late, shortTemp, shortGain, shortOut };
+static bool exercise(Trial trial, Shape n, Shape c, Shape h, Shape w,
+                     float target, float temperature, float divisor) {
+  if (std::fesetenv(FE_DFL_ENV)) return false;
+  const bool late = trial == Trial::late, shortTemp = trial == Trial::shortTemp;
+  const bool shortGain = trial == Trial::shortGain, shortOut = trial == Trial::shortOut;
+  const bool success = !shortTemp && !shortGain && !shortOut;
+  const Shape count = n*c*h*w;
+  constexpr float image[] = {-0.F,-3.F,4.F,0.5F,0.125F,1.75F,-2.375F,
+                             std::numeric_limits<float>::denorm_min()};
+  Buffer storage(count+4,-73.F);
+  storage[0] = target;
+  // Round separately at each f32 boundary, including every reduction step.
+  volatile float total = 0.F;
+  for (Shape i = 0; i < count; ++i) {
+    const float pixel = storage[1+i] = image[i%8];
+    volatile float square = pixel*pixel;
+    total = total+square;
+  }
+  float (*volatile root)(float) = ::sqrtf;
+  float (*volatile exponential)(float) = ::expf;
+  volatile float mean = total/divisor;
+  const float rms = root(mean);
+  volatile float gap = target-rms;
+  volatile float logGain = gap/(late ? rms : temperature);
+  const float gain = exponential(logGain);
+  // Rms overwrites Target, and a late Temperature may read this new value.
+  // Scalar publications then overwrite X; Out begins one pixel into X.
+  auto expected = storage;
+  expected[0] = rms;
+  if (!shortTemp) expected[1] = logGain;
+  if (!shortTemp && !shortGain) expected[2] = gain;
+  if (success) for (Shape i = 0; i < count; ++i) expected[2+i] = storage[1+i]*gain;
+
+  constexpr auto rw = m::Access::read_write;
+  if (std::fesetround(FE_DOWNWARD) || std::feclearexcept(FE_ALL_EXCEPT) ||
+      std::feraiseexcept(FE_DIVBYZERO)) return false;
+  errno = EDOM;
+  const auto result = pipeline({storage.data()+1,{n,c,h,w},count}, {storage.data(),1},
+                               {late ? storage.data() : &temperature,shortTemp ? 0u : 1u},
+                               {storage.data(),1,rw}, {storage.data()+1,1,rw},
+                               {storage.data()+2,shortGain ? 0u : 1u,rw},
+                               {storage.data()+2,{n,c,h,w},shortOut ? 0 : count,rw},
+                               divisor,n,c,h,w);
+  if (errno != EDOM || std::fegetround() != FE_DOWNWARD ||
+      std::fetestexcept(FE_ALL_EXCEPT) != FE_DIVBYZERO || std::fesetenv(FE_DFL_ENV)) return false;
+  if (success) {
+    if (!result.ok() || result.failed_frontier() || result.completed_frontier() != 20) return false;
+  } else if (result.ok() || result.error() != m::Error::insufficient_capacity ||
+             !result.failure_location().file ||
+             result.failure_location().line != (shortTemp ? 19 : shortGain ? 25 : 28) ||
+             result.failed_frontier() != (shortTemp ? 9 : shortGain ? 15 : 18) ||
+             result.completed_frontier()+1 != result.failed_frontier()) return false;
+  const Shape effects = shortTemp ? 1 : shortGain ? 2 : shortOut ? 3 : 4;
+  if (result.publication_count() != effects || result.observation_count() != effects ||
+      result.completed_effect_frontier() != (shortTemp ? 8 : shortGain ? 13 : shortOut ? 16 : 19)) return false;
+  for (Shape i = 0; i < storage.size(); ++i) {
+    if (!same(storage[i],expected[i])) return false;
+    storage[i] = 42.F;
+  }
+  const float scalars[] = {rms,logGain,gain};
+  for (Shape i = 0; i < effects && i < 3; ++i) {
+    const auto obs = result.observation(i);
+    if (!obs.valid() || obs.rank() || !obs.data() || !same(obs.data()[0],scalars[i])) return false;
+  }
+  if (success) {
+    const auto obs = result.observation(3);
+    if (!obs.valid() || obs.rank() != 4 || obs.extent(0) != n || obs.extent(1) != c ||
+        obs.extent(2) != h || obs.extent(3) != w || (count && !obs.data())) return false;
+    for (Shape i = 0; i < count; ++i)
+      if (!same(obs.data()[i],expected[2+i])) return false;
+  }
+  return true;
+}
+
+int main() {
+  if (!exercise(Trial::normal,2,3,4,5,1.25F,0.75F,120.F)) return 1;
+  if (!exercise(Trial::late,1,1,3,7,-1.125F,0.F,21.F)) return 2;
+  if (!exercise(Trial::normal,1,0,3,7,-0.F,2.F,1.F)) return 3;  // negative-zero log gain
+  if (!exercise(Trial::normal,1,1,1,1,0.F,1.F,-1.F)) return 4; // sqrt(-0)
+  if (!exercise(Trial::normal,1,1,2,4,1.F,-0.F,8.F)) return 5;
+  if (!exercise(Trial::normal,1,1,2,4,-200.F,1.F,8.F)) return 6;
+  if (!exercise(Trial::normal,1,1,2,4,100.F,1.F,8.F)) return 7;
+  if (!exercise(Trial::normal,1,1,2,4,1.F,1.F,-8.F)) return 8; // negative radicand
+  if (!exercise(Trial::normal,1,1,1,1,0.F,1.F,0.F)) return 9;  // zero divided by zero
+  if (!exercise(Trial::shortTemp,2,1,3,5,2.F,1.F,30.F)) return 10;
+  if (!exercise(Trial::shortGain,1,1,2,4,100.F,1.F,8.F)) return 11;
+  if (!exercise(Trial::shortOut,1,1,2,4,0.5F,2.F,8.F)) return 12;
+  std::puts("scalar closure passed");
+}

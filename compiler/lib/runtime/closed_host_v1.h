@@ -32,7 +32,8 @@ enum class Implementation : std::uint8_t {
   matrix_add_vs = 29, matrix_mul_vv = 30, matrix_sum = 31,
   matrix_add_vv = 32, matrix_mul_vs = 33, rank3_add_vs = 34,
   rank3_mul_vv = 35, rank3_mul_vs = 36, generated_strict_tensor = 37,
-  generated_host_libm_exp = 38, empty_maximum = 39
+  generated_host_libm_exp = 38, empty_maximum = 39,
+  generated_strict_scalar_map = 40, generated_host_libm_scalar_exp = 41
 };
 enum class MatrixOrientation : std::uint8_t { Normal, Transpose };
 struct Options { Candidate candidate = Candidate::native_strict; };
@@ -184,6 +185,9 @@ public:
   Status matrixMul(Frontier, const Value &, const Value &, Numeric, Value &) noexcept;
   Status matrixMul(Frontier, const Value &, float, Numeric, Value &) noexcept;
   Status matrixSum(Frontier, const Value &, Numeric, float &) noexcept;
+  // General source slot, SSA scalars only. Unary maps ignore y. No tensor
+  // descriptor, storage handle or output publication crosses this frontier.
+  Status strictScalarMap(Frontier, std::uint64_t spec, float x, float y, float &out) noexcept;
   // Source-issued strict f32 tensor operations and the separately authorized
   // host-libm f32 exp. The signature fixes the operation, profile, ranks and
   // axes or predicate; dynamic extents come from owned values.

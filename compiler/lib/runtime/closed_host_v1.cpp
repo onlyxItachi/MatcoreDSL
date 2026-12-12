@@ -1119,6 +1119,11 @@ Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
     shape.rank = sig.rank;
     std::swap(shape.output[sig.axis], shape.output[sig.axis2]);
     break;
+  case TensorOp::ScalarSub:
+  case TensorOp::ScalarDiv:
+  case TensorOp::ScalarSqrt:
+  case TensorOp::ScalarExp:
+    return Code::invalid_value;
   case TensorOp::ReshapeLike: {
     // Both shapes are dense. Check all dimensions, including products with
     // a late zero, before allocating a separate row-major result.
@@ -1146,7 +1151,59 @@ Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
   }
   return Code::ok;
 }
+
+// Host expf may signal range errors through errno as well as FP status.
+// Preserve the caller's errno even on a failed validation after invocation.
+struct RestoreExpErrno {
+  bool active;
+  int saved;
+  explicit RestoreExpErrno(bool host_exp) noexcept : active(host_exp), saved(host_exp ? errno : 0) {}
+  ~RestoreExpErrno() { if (active) errno = saved; }
+};
 } // namespace
+
+Status SessionAbiV2::strictScalarMap(Frontier f, std::uint64_t spec, float x,
+                                     float y, float &out) noexcept {
+  const TensorSignature sig(spec);
+  const bool host_exp = sig.op == TensorOp::ScalarExp;
+  RestoreExpErrno restore_errno(host_exp);
+  if (!begin(f)) return status_;
+  ActiveCall active(*this);
+  candidate_report_ = {f, options_.candidate, Implementation::none,
+                       host_exp ? Numeric::host_libm_f32 : Numeric::strict_f32};
+  const auto reject = [&](Code code) {
+    candidate_report_.code = code;
+    return fail(code, f);
+  };
+  if (!sig.scalarValid()) return reject(Code::invalid_value);
+  if (options_.candidate != Candidate::generated_strict)
+    return reject(Code::candidate_incompatible);
+#if defined(MDSLC_CLOSED_HOST_TESTING)
+  if (test_candidate_) return reject(Code::candidate_incompatible);
+#endif
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+  (void)x; (void)y; (void)out;
+  return reject(Code::candidate_unavailable);
+#else
+  ScopedFp fp;
+  if (!fp.valid()) return reject(Code::unsupported_fp_environment);
+  float value = 0.0F;
+  const bool unary = host_exp || sig.op == TensorOp::ScalarSqrt;
+  candidate_report_.actual = host_exp ? Implementation::generated_host_libm_scalar_exp
+                                      : Implementation::generated_strict_scalar_map;
+  candidate_report_.invocation_attempted = true;
+  candidate_report_.actual_threads = 1;
+  const auto issued = __matcore_strict_tensor_v2(f, spec, &x, nullptr, &value,
+                                                nullptr, nullptr, unary ? 0.0F : y, nullptr);
+  const bool unchanged = fp.controlsUnchanged();
+  fp.restore();
+  if (!status_) { candidate_report_.code = status_.code; return status_; }
+  if (issued != 1 || !unchanged) return reject(Code::candidate_failure);
+  out = value;
+  candidate_report_.value_issued = true;
+  return succeed(f);
+#endif
+}
 
 Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x,
                                   const Value *y, float scalar_rhs, Value *out,
@@ -1154,13 +1211,7 @@ Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x
                                   const Value *on_false) noexcept {
   const TensorSignature sig(spec);
   const bool host_exp = sig.op == TensorOp::Exp;
-  // expf may signal range errors via errno as well as FP status. Keep it
-  // private on all return paths, including failed validation after invocation.
-  struct RestoreErrno {
-    bool active;
-    int saved;
-    ~RestoreErrno() { if (active) errno = saved; }
-  } restore_errno{host_exp, host_exp ? errno : 0};
+  RestoreExpErrno restore_errno(host_exp);
   if (!begin(f)) return status_;
   ActiveCall active(*this);
   candidate_report_ = {f, options_.candidate, Implementation::none,
@@ -1854,6 +1905,8 @@ const char *implementationName(Implementation implementation) noexcept {
   case Implementation::rank3_mul_vs: return "closed.generated.strict_rank3_mul_vs_f32.mlir21.v1";
   case Implementation::generated_strict_tensor: return "closed.generated.strict_tensor_f32.mlir21.v1";
   case Implementation::generated_host_libm_exp: return "closed.generated.host_libm_exp_f32.mlir21.v1";
+  case Implementation::generated_strict_scalar_map: return "closed.generated.strict_scalar_map_f32.mlir21.v1";
+  case Implementation::generated_host_libm_scalar_exp: return "closed.generated.host_libm_scalar_exp_f32.mlir21.v1";
   case Implementation::empty_maximum: return "closed.semantic.empty_maximum.v1";
   case Implementation::existing_reference: return "cpu.reference.f32.v1";
   case Implementation::authenticated_openblas: return "cpu.external.openblas.f32.v1";

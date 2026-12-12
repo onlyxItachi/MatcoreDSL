@@ -10,7 +10,8 @@ namespace matcore::mdslc::runtime::closed_host_v1 {
 enum class TensorOp : std::uint8_t {
   Add = 1, Mul = 2, Sub = 3, Div = 4, Sum = 5, SumAxis = 6, Sqrt = 7,
   Max = 8, MaxAxis = 9, Contract = 10, Broadcast = 11, Exp = 12,
-  SwapAxes = 13, ReshapeLike = 14, SelectCmp = 15
+  SwapAxes = 13, ReshapeLike = 14, SelectCmp = 15,
+  ScalarSub = 16, ScalarDiv = 17, ScalarSqrt = 18, ScalarExp = 19
 };
 inline constexpr std::uint64_t maxTensorRank = 8;
 
@@ -34,6 +35,14 @@ struct TensorSignature {
       : op(static_cast<TensorOp>(bits & 0xff)), rank((bits >> 8) & 0xff),
         rhs_rank((bits >> 16) & 0xff), axis((bits >> 24) & 0xff),
         axis2(bits >> 32) {}
+
+  // SSA scalars have neither tensor descriptors nor axis fields. Keep
+  // these signatures disjoint from all tensor operations and rank-zero views.
+  constexpr bool scalarValid() const noexcept {
+    return !rank && !rhs_rank && !axis && !axis2 &&
+           (op == TensorOp::ScalarSub || op == TensorOp::ScalarDiv ||
+            op == TensorOp::ScalarSqrt || op == TensorOp::ScalarExp);
+  }
 
   constexpr bool valid() const noexcept {
     // axis2 retains the reserved bits so every case below rejects them.
@@ -63,6 +72,11 @@ struct TensorSignature {
       return rhs_rank && !axis && !axis2;
     case TensorOp::SelectCmp:
       return rank == rhs_rank && axis < 6 && !axis2;
+    case TensorOp::ScalarSub:
+    case TensorOp::ScalarDiv:
+    case TensorOp::ScalarSqrt:
+    case TensorOp::ScalarExp:
+      return false;
     }
     return false;
   }

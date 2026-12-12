@@ -25,6 +25,8 @@ static_assert(tensorSpec(Op::Contract, 4, 3, 2, 1) == 0x010203040aULL);
 static_assert(tensorSpec(Op::SwapAxes, 6, 0, 1, 4) == 0x040100060dULL);
 static_assert(tensorSpec(Op::ReshapeLike, 6, 2) == 0x02060eULL);
 static_assert(tensorSpec(Op::SelectCmp, 4, 4, 5) == 0x0504040fULL);
+static_assert(tensorSpec(Op::ScalarSub, 0) == 16 && tensorSpec(Op::ScalarDiv, 0) == 17 &&
+              tensorSpec(Op::ScalarSqrt, 0) == 18 && tensorSpec(Op::ScalarExp, 0) == 19);
 static_assert(!tensorSpec(Op::Add, 257)); // no spill into the next byte
 
 static void check(bool value, const char *why) {
@@ -149,6 +151,48 @@ static void selectRefusals(const Value &x, const Value &empty, float *data) {
 #endif
 }
 
+static void scalarRefusals(float *data) {
+  auto reject = [](U spec, Code code = Code::invalid_value, h::Candidate candidate = forced) {
+    Session s({candidate});
+    float out = 93;
+    const auto status = s.strictScalarMap(2, spec, 1, 2, out);
+    check(status.code == code && status.failed_frontier == 2 && !status.completed_frontier &&
+          !s.candidateReport().invocation_attempted && !s.candidateReport().value_issued &&
+          !s.allocationAttemptsForTesting() && out == 93 && !s.complete(3),
+          "scalar signature or candidate refused without invoking a leaf or changing the slot");
+  };
+  reject(0);
+  reject(255);
+  reject(tensorSpec(Op::Sub, 0));
+  reject(tensorSpec(Op::Div, 4));
+  reject(tensorSpec(Op::Sum, 1));
+  reject(tensorSpec(Op::Exp, 1));
+  auto zero = snapshot({}, data), x = snapshot({2}, data);
+  for (auto op : {Op::ScalarSub, Op::ScalarDiv, Op::ScalarSqrt, Op::ScalarExp}) {
+    const auto spec = tensorSpec(op, 0);
+    check(h::TensorSignature(spec).scalarValid() && !h::TensorSignature(spec).valid(),
+          "SSA scalar signature is disjoint from tensor signatures");
+    for (unsigned bit : {8, 16, 24, 32, 40, 63}) reject(spec | (U{1} << bit));
+    reject(spec, Code::candidate_incompatible, h::Candidate::automatic);
+    reject(spec, Code::candidate_incompatible, h::Candidate::generated_reassociate);
+    Session tensor({forced}), ranked({forced}), take({forced});
+    Value out;
+    check(tensor.strictTensor(1, spec, zero, nullptr, 3, &out, nullptr).code == Code::invalid_value &&
+          ranked.strictTensor(1, tensorSpec(op, 1), x, nullptr, 3, &out, nullptr).code == Code::invalid_value &&
+          take.consumeTensor(1, spec, x, nullptr, 3, out).code == Code::invalid_value &&
+          x.valid() && !out.valid(), "scalar slots cannot be obtained via rank-zero or tensor APIs");
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+    reject(spec, Code::candidate_unavailable);
+#endif
+  }
+  Session injected({forced});
+  injected.configureForTesting({0, [](h::detail::CandidateInput, h::detail::CandidateInput,
+                                     h::detail::CandidateOutput, void *) -> Code { std::abort(); }});
+  float out = 9;
+  check(injected.strictScalarMap(1, tensorSpec(Op::ScalarDiv, 0), 1, 2, out).code ==
+            Code::candidate_incompatible && out == 9, "callbacks cannot authorize scalar maps");
+}
+
 static void consumeRefusals(float *data) {
   const U scalarRhs = tensorSpec(Op::Sub, 4), tensorRhs = tensorSpec(Op::Mul, 4, 4);
   auto x = snapshot({1, 2, 3, 2}, data);
@@ -233,6 +277,7 @@ struct Expected {
   Session *reenter = nullptr;
   const Value *on_true = nullptr;
   const Value *on_false = nullptr;
+  const float *scalar_slot = nullptr;
 };
 static Expected expected;
 static unsigned calls;
@@ -240,8 +285,18 @@ extern "C" std::uint32_t __matcore_strict_tensor_v2(
     U f, U spec, const float *a, const float *b, float *out,
     const U *lhs, const U *rhs, float scalar, const float *const *extra) noexcept {
   ++calls;
-  check(f == expected.frontier && spec == expected.spec && scalar == 3 &&
-        std::fegetround() == FE_TONEAREST, "exact site, signature, scalar and FP controls");
+  check(f == expected.frontier && spec == expected.spec &&
+        std::fegetround() == FE_TONEAREST, "exact site, signature and FP controls");
+  const h::TensorSignature sig(spec);
+  if (expected.scalar_slot) {
+    const bool unary = sig.op == Op::ScalarSqrt || sig.op == Op::ScalarExp;
+    check(sig.scalarValid() && a && !b && !lhs && !rhs && !extra && out && a != out &&
+          a != expected.scalar_slot && out != expected.scalar_slot &&
+          std::bit_cast<unsigned>(*a) == 0x80000000u &&
+          std::bit_cast<unsigned>(scalar) == (unary ? 0u : 0x80000001u),
+          "two scalar inputs or a canonical unary +0, no descriptors, isolated scratch");
+    std::feraiseexcept(FE_INVALID | FE_INEXACT);
+  } else check(scalar == 3, "tensor scalar RHS");
   auto inspect = [&](const Value *v, const float *data, const U *dims, bool shapeOnly) {
     if (!v) {
       check(!data && !dims, "no phantom RHS");
@@ -258,9 +313,11 @@ extern "C" std::uint32_t __matcore_strict_tensor_v2(
           "private output and no buffer for shape-only reshape operand");
     for (U i = 0; i < v->rank(); ++i) check(dims[i] == v->extent(i), "dynamic extent");
   };
-  inspect(expected.lhs, a, lhs, false);
-  inspect(expected.rhs, b, rhs, h::TensorSignature(spec).op == Op::ReshapeLike);
-  if (h::TensorSignature(spec).op == Op::SelectCmp) {
+  if (!expected.scalar_slot) {
+    inspect(expected.lhs, a, lhs, false);
+    inspect(expected.rhs, b, rhs, sig.op == Op::ReshapeLike);
+  }
+  if (sig.op == Op::SelectCmp) {
     check(extra && expected.on_true && expected.on_false, "selection requires two additional arms");
     inspect(expected.on_true, extra[0], lhs, false);
     inspect(expected.on_false, extra[1], lhs, false);
@@ -269,7 +326,7 @@ extern "C" std::uint32_t __matcore_strict_tensor_v2(
   out[0] = -813;
   if (expected.consumed) std::feraiseexcept(FE_INEXACT);
   if (expected.reenter) check(!expected.reenter->complete(f + 1), "reentry rejected");
-  if (h::TensorSignature(spec).op == Op::Exp) {
+  if (sig.op == Op::Exp || sig.op == Op::ScalarExp) {
     std::feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
     errno = ERANGE;
   }
@@ -281,6 +338,46 @@ static void expectShape(const Value &out, std::initializer_list<U> dims) {
   check(out.valid() && out.rank() == dims.size(), "output rank");
   U axis = 0;
   for (auto size : dims) check(size == out.extent(axis++), "output dimension order");
+}
+
+static void scalarMaps() {
+  const int rounding = std::fegetround();
+  check(rounding != -1 && !std::fesetround(FE_DOWNWARD), "set caller rounding for scalar maps");
+  const auto prior = closed_fp_fixture::snapshot();
+  for (auto op : {Op::ScalarSub, Op::ScalarDiv, Op::ScalarSqrt, Op::ScalarExp}) {
+    const bool host = op == Op::ScalarExp;
+    for (unsigned mode = 0; mode < 5; ++mode) {
+      Session s({forced});
+      s.configureForTesting({1});
+      float published = 0;
+      h::RankedResourceView sink{&published, 0, nullptr, 1, h::Access::read_write};
+      check(bool(s.publishScalar(1, 42, sink)), "earlier scalar publication");
+      float slot = -0.F;
+      expected = {2, tensorSpec(op, 0), nullptr, nullptr, mode == 1 ? 0u : mode == 2 ? 2u : 1u, mode == 3};
+      expected.scalar_slot = &slot;
+      if (mode == 4) expected.reenter = &s;
+      const auto before = calls;
+      errno = EDOM;
+      const auto status = s.strictScalarMap(2, expected.spec, slot, std::bit_cast<float>(0x80000001u), slot);
+      const auto report = s.candidateReport();
+      const auto code = !mode ? Code::ok : mode == 4 ? Code::reentrant_use : Code::candidate_failure;
+      check((!host || errno == EDOM) && status.code == code && calls == before + 1 &&
+            !s.allocationAttemptsForTesting() && closed_fp_fixture::snapshot() == prior &&
+            status.completed_effect_frontier == 1 && status.publications == 1 &&
+            report.code == code && report.frontier == 2 && report.actual_threads == 1 &&
+            report.invocation_attempted && report.value_issued == !mode &&
+            report.actual == (host ? I::generated_host_libm_scalar_exp : I::generated_strict_scalar_map) &&
+            report.numeric == (host ? h::Numeric::host_libm_f32 : h::Numeric::strict_f32),
+            "single scalar attempt, exact profile and effect prefix, caller controls restored");
+      if (!mode) check(slot == -813 && status.completed_frontier == 2 && !status.failed_frontier,
+                       "successful invocation issues the private result");
+      else check(std::bit_cast<unsigned>(slot) == 0x80000000u &&
+                 status.failed_frontier == 2 && status.completed_frontier == 1 &&
+                 !s.publishScalar(3, slot, sink) && published == 42,
+                 "partial scratch discarded; prior effect and old scalar slot survive");
+    }
+  }
+  check(!std::fesetround(rounding), "restore caller rounding after scalar maps");
 }
 
 static void consumeMaps(float *data) {
@@ -594,9 +691,11 @@ int main() {
   const auto empty = snapshot({0, INT64_MAX, INT64_MAX});
   refusals(x, empty, data);
   selectRefusals(x, empty, data);
+  scalarRefusals(data);
   consumeRefusals(data);
 #if defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
   nonempty(x, data);
+  scalarMaps();
   selections(data);
   emptyCases(empty);
   faults(x);
