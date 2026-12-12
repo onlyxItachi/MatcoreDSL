@@ -168,6 +168,11 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
     reports = {"__asan_report_load4", "__asan_report_store4"}
     check(reports <= imports if sanitized else not any(i.startswith("__asan_") for i in imports),
           "source math object disagrees with producer ASan mode")
+    sized_stores = {symbol[op] for op in VECTOR_OPS if op != "sum"} if vector else set()
+    if rank3:
+        sized_stores.add(symbol["rank3_add"])
+    check(("__asan_report_store_n" in imports) == (sanitized and bool(sized_stores)),
+          "unexpected sized ASan store imports for " + family)
     linked = b1.calls(b1.objdump(bundle / soname))
     for name in definitions:
         check(len(re.findall("^" + name + " T ", obj, re.M)) == 1 and
@@ -188,6 +193,8 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
             check("__asan_report_load4" in reached, "DOT's real vector reads lack ASan checks: " + name)
         elif name not in (SYMBOL["mul"], SYMBOL["add"]):
             check(reports <= reached, "tensor leaf lacks its own reachable read/write instrumentation: " + name)
+            if name.removeprefix("_mlir_ciface_") in sized_stores:
+                check("__asan_report_store_n" in reached, "missing packed store ASan check: " + name)
         # Scalar add/mul have no input/output memory accesses to instrument.
     check([n for n in b1.needed(exe) if n.startswith("libmdslc-pattern-")] == [soname] and
           b1.STOCK not in b1.needed(exe), "stock fallback or wrong owning DSO")
