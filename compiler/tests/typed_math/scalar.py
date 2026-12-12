@@ -171,6 +171,8 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
     sized_stores = {symbol[op] for op in VECTOR_OPS if op != "sum"} if vector else set()
     if rank3:
         sized_stores.add(symbol["rank3_add"])
+    if matrix:
+        sized_stores.update(symbol[op] for op in MATRIX_OPS if op != "matrix_sum")
     check(("__asan_report_store_n" in imports) == (sanitized and bool(sized_stores)),
           "unexpected sized ASan store imports for " + family)
     linked = b1.calls(b1.objdump(bundle / soname))
