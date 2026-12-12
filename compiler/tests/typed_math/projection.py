@@ -41,6 +41,10 @@ def projected(driver, root, checked_binding, source, name, message, specs):
         b1.require(len(sites) == 4 and "(d0, d1, d2) -> (d1)" in payload and
                    "arith.divf" in payload and "arith.subf" in payload,
                    "missing axis projection")
+    elif name == "projected-energy":
+        b1.require(set(sites) == {3, 8, 9, 10, 11} and
+                   "(d0, d1, d2, d3, d4) -> (d3, d4)" in payload,
+                   "lost rank-five projection or substituted the late calibration")
     else:
         # Two additional broadcasts are *not* interchangeable with the other three.
         b1.require(len(sites) == 17 and sites[11] & 255 == 11 and sites[21] & 255 == 11,
@@ -95,6 +99,15 @@ def exercise(driver, root, sdk, checked_binding):
     packed = scalar.HERE.parents[1] / "examples" / "experimental" / "attention_residuals.mdsl"
     projected(driver, root, checked_binding, packed, "projected-attn", "packed attention residuals",
               {9: (4, 4, 3, 0), 15: (3, 3, 2, 1), 19: (4, 3, 2, 1)})
+
+    # A read after publishing a contraction can overlap its output. The
+    # late read must remain late even when its expansion disappears.
+    energy = root / "energy.mdsl"
+    energy.write_text("".join((scalar.HERE / p).read_text() for p in
+                              ("general_unseen_energy.mdsl", "strict_oracle.h",
+                               "general_unseen_energy_oracle.h")))
+    projected(driver, root, checked_binding, energy, "projected-energy", "energy oracle",
+              {7: (3, 5, 2, 3)})
 
     if sdk:
         shared(driver, root, sdk, src, checked_binding)
