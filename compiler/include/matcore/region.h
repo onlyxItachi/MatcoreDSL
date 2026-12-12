@@ -130,14 +130,26 @@ tensor_value<float,1> read(tensor_view<float,1>, Shape) noexcept;
 Value gemm(Value, Value, Numerics) noexcept;
 [[clang::annotate("matcore.experimental.gemv.v1")]]
 tensor_value<float,1> gemv(Value, tensor_value<float,1>, Orientation, Numerics) noexcept;
+// Dense maps preserve every logical axis. Only an f32 RHS may be projected
+// across the domain; two tensor operands require equal extents on every axis.
+[[clang::annotate("matcore.experimental.add.v1")]]
+Value add(Value, Value, Numerics) noexcept;
 [[clang::annotate("matcore.experimental.add.v1")]]
 Value add(Value, float, Numerics) noexcept;
 [[clang::annotate("matcore.experimental.mul.v1")]]
 Value mul(Value, Value, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.mul.v1")]]
+Value mul(Value, float, Numerics) noexcept;
 [[clang::annotate("matcore.experimental.sum.v1")]]
 float sum(Value, Numerics) noexcept;
 [[clang::annotate("matcore.experimental.add.v1")]]
 tensor_value<float,3> add(tensor_value<float,3>, tensor_value<float,3>, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.add.v1")]]
+tensor_value<float,3> add(tensor_value<float,3>, float, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.mul.v1")]]
+tensor_value<float,3> mul(tensor_value<float,3>, tensor_value<float,3>, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.mul.v1")]]
+tensor_value<float,3> mul(tensor_value<float,3>, float, Numerics) noexcept;
 [[clang::annotate("matcore.experimental.add.v1")]]
 tensor_value<float,1> add(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
 [[clang::annotate("matcore.experimental.add.v1")]]
@@ -183,13 +195,18 @@ Shape cols(Value) noexcept;
 [[clang::annotate("matcore.experimental.complete.v1")]]
 Result complete() noexcept;
 #else
+Value add(Value, Value, Numerics) noexcept;
 Value add(Value, float, Numerics) noexcept;
 Value mul(Value, Value, Numerics) noexcept;
+Value mul(Value, float, Numerics) noexcept;
 float sum(Value, Numerics) noexcept;
 void observe(tensor_view<float,3>) noexcept;
 void publish(tensor_value<float,3>, tensor_view<float,3>) noexcept;
 float sum(tensor_value<float,3>, Numerics) noexcept;
 tensor_value<float,3> add(tensor_value<float,3>, tensor_value<float,3>, Numerics) noexcept;
+tensor_value<float,3> add(tensor_value<float,3>, float, Numerics) noexcept;
+tensor_value<float,3> mul(tensor_value<float,3>, tensor_value<float,3>, Numerics) noexcept;
+tensor_value<float,3> mul(tensor_value<float,3>, float, Numerics) noexcept;
 Shape extent(tensor_value<float,3>, Shape) noexcept;
 tensor_value<float,3> read(tensor_view<float,3>, Shape, Shape, Shape) noexcept;
 tensor_value<float,1> add(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
