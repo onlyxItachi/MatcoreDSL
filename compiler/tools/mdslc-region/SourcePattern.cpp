@@ -54,6 +54,8 @@ struct DynamicInfo {
   std::string soname;
   std::set<std::string> needed;
   bool symbolic = false;
+  std::string runpath;
+  bool legacy_rpath = false;
 };
 DynamicInfo dynamicInfo(const ElfObject &elf, bool issued_private = false) {
   DynamicInfo result;
@@ -100,6 +102,11 @@ DynamicInfo dynamicInfo(const ElfObject &elf, bool issued_private = false) {
       // Final executable owns exact pinned loading paths. A private candidate
       // never acquires a search path into the source/build/consumer context.
       if (issued_private) reject("source-pattern DSO unexpectedly contains a loader search path");
+      if (entry.d_tag==llvm::ELF::DT_RPATH) result.legacy_rpath = true;
+      else {
+        if (!result.runpath.empty()) reject("duplicate shared object RUNPATH");
+        result.runpath = stringAt(entry.d_un.d_val);
+      }
       break;
     default: break;
     }
@@ -332,6 +339,27 @@ void verifyLeafObject(const Artifact &object, bool sanitized,
   if (!required.empty()) reject("source-pattern object lacks its required issued leaf functions");
 }
 
+void verifyLocalLeaves(const ElfObject &elf, SourcePatternRealizationV1 realization) {
+  auto leaves = leafSymbols(realization);
+  const auto issuedNames = leaves;
+  for (const auto &symbol : elf.symbols()) {
+    auto name = symbol.getName();
+    if (!name) reject("invalid candidate symbol: " + llvm::toString(name.takeError()));
+    if (!leaves.contains(name->str())) {
+      if (isSourceMath(realization) && issuedNames.contains(name->str()))
+        reject("duplicate ranked math owner in private candidate DSO");
+      continue;
+    }
+    auto flags = symbol.getFlags();
+    if (!flags) reject("invalid candidate symbol flags: " + llvm::toString(flags.takeError()));
+    if ((*flags & llvm::object::SymbolRef::SF_Undefined) ||
+        symbol.getBinding() != llvm::ELF::STB_LOCAL || symbol.getELFType() != llvm::ELF::STT_FUNC)
+      reject("source-pattern leaf is not intrinsically local to its private DSO");
+    leaves.erase(name->str());
+  }
+  if (!leaves.empty()) reject("source-pattern DSO lacks its local issued leaf/wrapper");
+}
+
 void verifyCandidate(const Artifact &issued, const Installation &installation,
                      const std::string &soname, SourcePatternRealizationV1 realization) {
   auto parsed = nativeObject(issued, llvm::ELF::ET_DYN);
@@ -351,24 +379,7 @@ void verifyCandidate(const Artifact &issued, const Installation &installation,
   if (dynamic.needed != allowed || dynamic.needed.contains(stock_dynamic.soname))
     reject("source-pattern DSO dependencies differ from the pinned runtime/adapter closure: expected=" +
         dependencyNames(allowed) + "; observed=" + dependencyNames(dynamic.needed));
-  auto leaves = leafSymbols(realization);
-  const auto issuedNames = leaves;
-  for (const auto &symbol : elf.symbols()) {
-    auto name = symbol.getName();
-    if (!name) reject("invalid candidate symbol: " + llvm::toString(name.takeError()));
-    if (!leaves.contains(name->str())) {
-      if (isSourceMath(realization) && issuedNames.contains(name->str()))
-        reject("duplicate ranked math owner in private candidate DSO");
-      continue;
-    }
-    auto flags = symbol.getFlags();
-    if (!flags) reject("invalid candidate symbol flags: " + llvm::toString(flags.takeError()));
-    if ((*flags & llvm::object::SymbolRef::SF_Undefined) ||
-        symbol.getBinding() != llvm::ELF::STB_LOCAL || symbol.getELFType() != llvm::ELF::STT_FUNC)
-      reject("source-pattern leaf is not intrinsically local to its private DSO");
-    leaves.erase(name->str());
-  }
-  if (!leaves.empty()) reject("source-pattern DSO lacks its local issued leaf/wrapper");
+  verifyLocalLeaves(elf,realization);
 }
 
 void boundField(std::string &text, const std::string &value) {
@@ -591,6 +602,9 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (!host_ || !evidence.entryBinding() || evidence.program().regions.size() != 1 ||
       evidence.program().regions.front().name != region)
     reject("source-pattern instance requires its authenticated named source closure");
+  if (host_->regionLibrary() && (tiles.pipeline!=codegen::ExperimentalCompilerPipeline::MlirNative ||
+      tiles.realization!=SourcePatternRealizationV1::ScalarMNK || tiles.m || tiles.n))
+    reject("shared region requires the baseline MLIR-native recipe");
   if (isSourceMath(tiles.realization))
     reject("typed mathematics is derived from source, not a submitted schedule");
   if (tiles.pipeline != codegen::ExperimentalCompilerPipeline::MlirNative && evidence.hasMatrixViewParameter())
@@ -642,6 +656,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   }
   validateSourcePatternInvocation(policy, optimization, false, tiles.realization, tiles.pipeline);
   kit_ = captureKit(installation, tiles.realization);
+  realization_ = tiles.realization;
   verifyKit(kit_, tiles.realization);
   unchanged();
   mlir::MLIRContext context;
@@ -728,6 +743,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (hooks.after_issue) hooks.after_issue(bundle.path());
   unchanged();
   const auto object_path = bundle.path() / (math ? "math.o" : "gemm.o");
+  object_ = object_path;
   newPrivateOutput(object_path);
   auto process = compilerProcess(bundle.path());
   process.argv = {REGION_CLANG, "--no-default-config", "-resource-dir=" REGION_RESOURCE_DIR,
@@ -899,6 +915,115 @@ void SourcePatternInstance::verifyCompilation(const codegen::ExperimentalLLVMCom
       !compilation.source_pattern_compilation->matches(compilation, compilation_binding_, error))
     reject(error.empty() ? "source-pattern publication lacks its compiler-produced pairing" : error);
 }
+// The public C++ owner surface is the exact subset already present in the
+// authenticated adapter. The rest of that DSO's symbols (notably Session and
+// Value) must never be interposable between independently compiled regions.
+static Exports librarySymbols(const Artifact &adapter, const std::string &entry) {
+  const auto parsed = nativeObject(adapter, llvm::ELF::ET_DYN);
+  Exports result;
+  for (const auto &[name, info] : exportSet(*llvm::cast<ElfObject>(parsed.get()))) {
+    if (name.starts_with("_ZN7matcore4mdsl6Result") || name.starts_with("_ZNK7matcore4mdsl6Result") ||
+        name.starts_with("_ZN7matcore4mdsl11Observation") || name.starts_with("_ZNK7matcore4mdsl11Observation") ||
+        name == "_ZN7matcore5mdslc7runtime14closed_host_v17messageENS2_4CodeE")
+      result.emplace(name, info);
+  }
+  if (result.size() != 22 || !entry.starts_with("_Z") ||
+      !llvm::all_of(entry, [](char c) { return llvm::isAlnum(c) || c=='_'; }) ||
+      !result.emplace(entry, std::tuple{llvm::ELF::STB_GLOBAL, llvm::ELF::STT_FUNC,
+                                       llvm::ELF::STV_DEFAULT}).second)
+    reject("unsupported shared region C++ entry or adapter surface");
+  return result;
+}
+
+void SourcePatternInstance::publishLibrary(const Staging &stage,
+    const codegen::ExperimentalLLVMCompilation &compilation) const {
+  verifyCompilation(compilation);
+  if (!host_->regionLibrary() || !compilation.helper->regionLibrary() || !mlir_native_ ||
+      compilation_binding_->policy_!=codegen::ClosedCpuPolicy::GeneratedStrict ||
+      compilation_binding_->optimization_!=codegen::ClosedHostOptimization::None ||
+      !installation_->accelerators.empty())
+    reject("shared region requires an authenticated PIC producer and baseline CPU-only installation");
+  const auto &output = bundle_->output_;
+  const auto name = output.filename().string();
+  if (!name.starts_with("lib") || !name.ends_with(".so") || name.size()<=6 ||
+      name.starts_with("libmatcore") || name.starts_with("libmdslc") ||
+      !llvm::all_of(name, [](char c) {return llvm::isAlnum(c) || c=='_' || c=='.' || c=='-';}))
+    reject("shared region output must be a distinct libNAME.so basename");
+  const auto &entry = compilation_binding_->evidence_.entryBinding()->mangled_name;
+  auto symbols = librarySymbols(candidates_,entry);
+  const auto ir = stage.path/"host.ll", script = stage.path/"exports", binary = stage.path/"result";
+  std::string exports = "{ global:\n";
+  for (const auto &[symbol, info] : symbols) exports += symbol+";\n";
+  exports += "local: *; };\n";
+  newPrivateOutput(script);
+  write(script,exports);
+  write(ir,compilation.llvm_ir);
+  auto frozenScript = Artifact::capture(script,digest(exports).c_str());
+  auto frozenIR = Artifact::capture(ir,digest(compilation.llvm_ir).c_str());
+  auto unchanged = [&] {
+    verifyCompilation(compilation);
+    frozenScript.unchanged(); frozenIR.unchanged();
+  };
+  unchanged();
+  // Reuse the issuer's checked object and archive, not a caller-supplied
+  // object or a second lookup of libmdslc-pattern. The producer is a single
+  // sealed entry; compiler shell internals were isolated before LLVM linking.
+  const auto directory = [](const fs::path &path) {
+    auto dir = path.parent_path().string();
+    if (!path.is_absolute() || dir.find_first_of(":;$")!=std::string::npos)
+      reject("unsupported shared region runtime search directory");
+    return dir;
+  };
+  auto runpath = directory(installation_->runtime.path);
+  auto process = compilerProcess(stage.path);
+  process.argv = {REGION_CLANG, "--no-default-config", "-resource-dir=" REGION_RESOURCE_DIR,
+      "--ld-path=" REGION_LINKER, "-x", "ir", ir.string(), "-O2", "-fPIC", "-ffp-contract=off",
+      "-shared", "-o", binary.string(), "-x", "none", "-Xlinker", "--whole-archive",
+      kit_.path.string(), "-Xlinker", "--no-whole-archive", object_.string(), "-Xlinker", "-Bsymbolic",
+      "-Xlinker", "--version-script="+script.string(), "-Xlinker", "-soname", "-Xlinker", name,
+      "-Xlinker", "--push-state", "-Xlinker", "--no-as-needed", installation_->runtime.path.string(),
+      "-Xlinker", "-rpath", "-Xlinker", installation_->runtime.path.parent_path().string()};
+  if (installation_->provider) {
+    const auto &path = installation_->provider->path;
+    if (auto dir=directory(path); dir!=runpath) runpath += ":"+dir;
+    process.argv.insert(process.argv.end(), {path.string(),"-Xlinker","-rpath","-Xlinker",path.parent_path().string()});
+  }
+  process.argv.insert(process.argv.end(), {"-Xlinker", "--pop-state", "-lm", "-pthread"});
+  if (REGION_SANITIZED) process.argv.push_back("-fsanitize=address,undefined");
+  else process.argv.insert(process.argv.end(), {"-Xlinker", "--no-undefined"});
+  runCompiler(process, "shared region link");
+  unchanged();
+  const auto library = Artifact::capture(binary);
+  const auto parsed = nativeObject(library, llvm::ELF::ET_DYN);
+  const auto &elf = *llvm::cast<ElfObject>(parsed.get());
+  auto headers = elf.getELFFile().program_headers();
+  if (!headers) reject("invalid shared region headers: "+llvm::toString(headers.takeError()));
+  if (elf.getELFFile().getHeader().e_entry != 0 ||
+      llvm::any_of(*headers, [](const auto &p){return p.p_type==llvm::ELF::PT_INTERP;}) ||
+      exportSet(elf)!=symbols)
+    reject("shared region entry, public ABI or symbol ownership differs from its source");
+  auto expected = dynamicInfo(*llvm::cast<ElfObject>(nativeObject(candidates_,llvm::ELF::ET_DYN).get())).needed;
+  if (installation_->provider) {
+    auto provider = nativeObject(*installation_->provider,llvm::ELF::ET_DYN);
+    expected.insert(dynamicInfo(*llvm::cast<ElfObject>(provider.get())).soname);
+  }
+  auto actual = dynamicInfo(elf);
+  if (!actual.symbolic || actual.legacy_rpath || actual.runpath!=runpath || actual.soname!=name || expected.contains(name) || actual.needed!=expected)
+    reject("shared region dependency or ownership mismatch: expected="+dependencyNames(expected)+
+           "; observed="+dependencyNames(actual.needed));
+  verifyLocalLeaves(elf,realization_);
+  std::string receipt = "schema=matcore-region-library-v1\nentry="+entry+"\nsoname="+name+
+      "\nsource_candidate_sha256="+candidates_.sha+"\nllvm_sha256="+frozenIR.sha+
+      "\nexports_sha256="+frozenScript.sha+"\nlibrary_sha256="+library.sha+
+      "\nauthority=inspection_only_never_imported\n";
+  auto path = bundle_->path()/"shared-region.manifest";
+  newPrivateOutput(path);
+  write(path, receipt);
+  auto frozen = Artifact::capture(path, digest(receipt).c_str());
+  unchanged(); frozen.unchanged(); library.unchanged();
+  fs::create_hard_link(binary, output);
+}
+
 void SourcePatternInstance::verifyExecutable(const Artifact &artifact) const {
   auto parsed = llvm::object::ObjectFile::createObjectFile(
       llvm::MemoryBufferRef(artifact.bytes, "source-pattern final executable"));

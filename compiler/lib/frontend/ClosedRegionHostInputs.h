@@ -32,6 +32,7 @@ public:
   const std::string &inputPath() const;
   const std::string &workingDirectory() const;
   const std::vector<std::string> &arguments() const;
+  bool regionLibrary() const;
   const std::string &identity() const;
   HostInputReplay replay() const;
   bool unchanged(std::string &error) const;
