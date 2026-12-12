@@ -65,8 +65,10 @@ def pair_controls(driver, root, sanitized):
                "expanded native graph requires baseline scalar")
         refuse(source, label + "-shims", [*scalar.FLAGS, "--native-shims", "optimized"],
                "expanded native graph requires baseline private shims")
-        refuse(source, label + "-hybrid", ["--region", "pipeline", "--pipeline", "hybrid",
-                                           "--candidate", "generated-strict"], "hybrid execution")
+        hybrid = ["--region", "pipeline", "--pipeline", "hybrid", "--candidate", "generated-strict"]
+        refuse(source, label + "-hybrid", hybrid, "hybrid execution")
+        refuse(source, label + "-hybrid-tiles", [*hybrid, "--gemm-output-tiles", "3,5"],
+               "hybrid execution cannot issue a source pattern")
     relaxed = root / "relaxed.mdsl"
     relaxed.write_text(pair.replace("strict_f32", "reassociate_f32", 1))
     refuse(relaxed, "relaxed", scalar.FLAGS, "only straight-line strict-f32")
@@ -76,6 +78,13 @@ def main():
     driver, root, sdk = scalar.producer("view2")
     sanitized = b1.producer_sanitized(b1.cmd([driver, "--version"]))
     mixed(driver, root, sdk, sanitized)
+    example = scalar.HERE.parent.parent / "examples" / "experimental" / "typed_projection.mdsl"
+    exe = root / "projection"
+    b1.cmd([driver, example, *scalar.FLAGS, "-o", exe])
+    b1.require(b1.cmd([exe]) == "score = -125\n", "mixed-rank projection failed")
+    scalar.artifacts(exe, "projection", sanitized, sdk, dense=True, scalar_reads=1, frontiers=14,
+                     vector_operations=("rank3_mul_vs", "rank3_sum", "gemm", "matrix_add_vs",
+                                        "matrix_mul_vv", "gemv", "dot"))
     if not sdk:
         pair_controls(driver, root, sanitized)
     print("checked rank-two matrix views passed")

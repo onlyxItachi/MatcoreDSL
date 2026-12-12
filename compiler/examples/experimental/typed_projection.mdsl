@@ -1,0 +1,51 @@
+// Experimental dense f32. Run with mdslc-region, --region pipeline,
+// --pipeline mlir-native and --candidate generated-strict.
+#include <matcore/region.h>
+#include <cstdio>
+
+namespace m = matcore::mdsl;
+using Scalar = m::tensor_view<float, 0>;
+using Vector = m::tensor_view<float, 1>;
+using Matrix = m::tensor_view<float, 2>;
+using Cube = m::tensor_view<float, 3>;
+
+// w^T ((A B + sum(scale * H)) elementwise-squared) w.
+// The two dimensions of the matrix product are both n.
+MATCORE_REGION
+m::Result pipeline(Scalar Scale, Cube H, Matrix A, Matrix B, Vector W,
+                   Scalar Out, m::Shape n, m::Shape k) noexcept {
+  auto scale = m::read(Scale);
+  auto h = m::read(H, n, 1, n);
+  auto scaled = m::mul(h, scale, m::Numerics::strict_f32);
+  auto bias = m::sum(scaled, m::Numerics::strict_f32);
+  auto a = m::read(A, n, k);
+  auto b = m::read(B, k, n);
+  auto ab = m::gemm(a, b, m::Numerics::strict_f32);
+  auto shifted = m::add(ab, bias, m::Numerics::strict_f32);
+  auto squared = m::mul(shifted, shifted, m::Numerics::strict_f32);
+  auto w = m::read(W, n);
+  auto projection = m::gemv(squared, w, m::Orientation::normal, m::Numerics::strict_f32);
+  auto score = m::dot(w, projection, m::Numerics::strict_f32);
+  m::publish(score, Out);
+  m::observe(Out);
+  return m::complete();
+}
+
+int main() {
+  constexpr auto ro = m::Access::read_only, rw = m::Access::read_write;
+  float scale = 0.5F, h[]{1, -1, 2, 0};
+  float a[]{1, 2, 3, 4, 5, 6}, b[]{1, -1, 0, 2, 1, 0}, w[]{2, -1};
+  auto result = pipeline({&scale, 1, ro}, {h, {2, 1, 2}, 4, ro},
+                         {a, {2, 3}, 6, ro}, {b, {3, 2}, 6, ro}, {w, {2}, 2, ro},
+                         {&scale, 1, rw}, 2, 3);
+  // Bias 1; AB = [[4,3],[10,6]]; squared = [[25,16],[121,49]];
+  // projection = [34,193]. Out aliases Scale, not the captured scalar.
+  if (!result.ok() || result.completed_frontier() != 15 ||
+      result.publication_count() != 1 || result.observation_count() != 1 ||
+      scale != -125) return 1;
+  scale = 0;
+  const auto observation = result.observation(0);
+  if (!observation.valid() || observation.rank() != 0 || !observation.data() ||
+      observation.data()[0] != -125) return 2;
+  std::printf("score = %.0f\n", observation.data()[0]);
+}
