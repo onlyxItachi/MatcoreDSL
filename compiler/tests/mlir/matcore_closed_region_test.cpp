@@ -696,6 +696,75 @@ int main() {
       }, "unsupported resource rank is not a witness");
     }
   }
+  {
+    using K = cr::Operation::Kind;
+    auto structural = program();
+    auto &region = structural.regions.front();
+    region.resources[0].type = cr::ValueType::tensor(cr::ElementType::F32, 3);
+    auto x = read(1, 1, 2, 3);
+    x.read_extents.push_back(literal(4));
+    auto swap = operation(K::SwapAxes, 5);
+    swap.lhs = 1; swap.result = 5; swap.axis = 2; swap.axis2 = 0;
+    auto reshape = operation(K::ReshapeLike, 6);
+    reshape.lhs = 5; reshape.rhs = 2; reshape.result = 6;
+    region.body = {x, read(2,2,8,3), read(3,3,8,3), read(4,4,7,3), swap, reshape, publish(6,5)};
+    auto witness = cr::buildModule(structural, context);
+    check(witness && cr::verifyModuleMatchesProgram(structural, *witness.module, error),
+          "structural tensor operations pair with their original witness: " + witness.error);
+    if (witness) {
+      auto m = *witness.module;
+      auto *a = all(m, "swap_axes").front();
+      auto *b = all(m, "reshape_like").front();
+      auto reads = all(m, "read");
+      const auto text = [&](const char *s) { return mlir::StringAttr::get(&context, s); };
+      check(a->getNumOperands() == 2 && b->getNumOperands() == 3 &&
+            b->getOperand(0) == a->getResult(1) && b->getOperand(1) == a->getResult(0) &&
+            b->getOperand(2) == reads[1]->getResult(0) &&
+            mlir::cast<mlir::RankedTensorType>(a->getResult(0).getType()).getShape() ==
+                llvm::ArrayRef<std::int64_t>{4,3,2} &&
+            b->getResult(0).getType() == reads[1]->getResult(0).getType() &&
+            cr::printModule(m).find("rhs_shape_only") != std::string::npos &&
+            cr::printModule(m).find("preserve_row_major_sequence") != std::string::npos,
+            "exchange changes dimensions and reshape keeps the ordered shape dependency");
+      for (const char *kind : {"swap_axes", "reshape_like"}) {
+        auto *op = all(m, kind).front();
+        check(op->getAttr("operation_boundary_rounding") == text("none") &&
+              op->getAttr("signed_zero") == text("preserved") && op->getAttr("nan_payload") == text("preserved") &&
+              op->getAttr("numerical_profile") == text("strict_f32"),
+              std::string(kind) + " preserves f32 representations without arithmetic");
+        for (const auto *key : {"signed_zero", "nan_payload", "operation_boundary_rounding", "numerical_profile"})
+          reject(structural, m, [&](mlir::ModuleOp c) {
+            all(c, kind).front()->setAttr(key, text("unspecified"));
+          }, std::string(kind) + " cannot discard " + key);
+      }
+      reject(structural, m, [](mlir::ModuleOp c) {
+        all(c, "swap_axes").front()->removeAttr("axis2");
+      }, "an axis with value zero is still mandatory");
+      reject(structural, m, [](mlir::ModuleOp c) {
+        auto *op = all(c, "swap_axes").front();
+        op->setAttr("axis", op->getAttr("axis2"));
+      }, "identity exchange is forbidden");
+      reject(structural, m, [](mlir::ModuleOp c) {
+        auto *op = all(c, "swap_axes").front();
+        op->getResult(0).setType(op->getOperand(1).getType());
+      }, "exchange cannot keep the unswapped nonsquare shape");
+      reject(structural, m, [](mlir::ModuleOp c) {
+        all(c, "reshape_like").front()->setAttr("axis", all(c, "swap_axes").front()->getAttr("axis"));
+      }, "reshape admits no extra axis");
+      reject(structural, m, [](mlir::ModuleOp c) {
+        all(c, "reshape_like").front()->setAttr("obligations", all(c, "swap_axes").front()->getAttr("obligations"));
+      }, "reshape cannot discard its flat-count comparison");
+      reject(structural, m, [](mlir::ModuleOp c) {
+        auto *op = all(c, "reshape_like").front();
+        auto smaller = all(c, "read")[3]->getResult(0);
+        op->setOperand(2, smaller);
+        op->getResult(0).setType(smaller.getType());
+      }, "reshape cannot invent a smaller tensor even when result and target match");
+      reject(structural, m, [](mlir::ModuleOp c) {
+        all(c, "reshape_like").front()->setOperand(2, all(c, "read")[2]->getResult(0));
+      }, "same-shape substitution still loses the authenticated RHS identity", false);
+    }
+  }
   auto conditionalEmpty=rank3;
   auto &only=conditionalEmpty.regions.front().body;
   only.resize(1);

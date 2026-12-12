@@ -440,6 +440,47 @@ int main(int argc, char **argv) {
       paired(result, "upper rank and literal axis");
     }
     {
+      Fixture f(argv[1], argv[2], include, preamble +
+          "MATCORE_REGION Result region(tensor_view<float,8> X,Storage Y,tensor_view<float,1> V,"
+          "Shape n,Shape q) noexcept {auto x=read(X,1,1,n,1,1,1,1,3);auto y=read(Y,3,n);"
+          "auto v=read(V,q);auto a=swap_axes<7,0>(x,Numerics::strict_f32);"
+          "Value b=reshape_like(a,y,Numerics::strict_f32);Value c=swap_axes<0,1>(b,Numerics::strict_f32);"
+          "auto d=reshape_like(c,v,Numerics::strict_f32);auto e=reshape_like(d,x,Numerics::strict_f32);"
+          "publish(e,X);return complete();}");
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "structural maps across matrix, vector and rank eight: " + result.error);
+      paired(result, "rank-changing structural maps");
+      if (result) {
+        using K = cr::Operation::Kind;
+        const auto &body = result.evidence->program().regions.front().body;
+        check(body.size() == 9 && body[3].kind == K::SwapAxes && !body[3].rhs &&
+              body[3].lhs == body[0].result && body[3].axis == 7 && !body[3].axis2 &&
+              body[4].kind == K::ReshapeLike && body[4].lhs == body[3].result &&
+              body[4].rhs == body[1].result && body[5].kind == K::SwapAxes &&
+              !body[5].axis && body[5].axis2 == 1 && body[6].rhs == body[2].result &&
+              body[7].rhs == body[0].result && body[8].lhs == body[7].result,
+              "structural maps keep ordered axes, element source and shape source distinct");
+        auto altered = result.evidence->program();
+        altered.regions.front().body.at(3).axis2 = 1;
+        mlir::MLIRContext context;
+        auto module = cr::buildModule(altered, context);
+        std::string error;
+        check(module && cr::verifyModule(*module.module, error) &&
+              !fe::verifyClosedRegionMatchesEvidence(*result.evidence, *module.module, error),
+              "an alternate legal swap cannot replace the admitted axis pair");
+      }
+    }
+    {
+      Fixture f(argv[1], argv[2], include, preamble +
+          "MATCORE_REGION Result region(Storage X,Storage Y) noexcept {"
+          "auto x=read(X,2,3);auto y=read(Y,2,4);auto z=reshape_like(x,y,Numerics::strict_f32);"
+          "return complete();}");
+      auto result = f.admit();
+      check(result.syntax_valid && !result && result.error.find("source.mdsl:") != std::string::npos &&
+            result.error.find("reshape_like requires equal element counts") != std::string::npos,
+            "different known element counts reject even when the result is dead: " + result.error);
+    }
+    {
       Fixture f(argv[1], argv[2], include, ranked(
           "auto top=max_axis<2>(x,Numerics::strict_f32);"
           "Value m=max_axis<0>(top,Numerics::strict_f32);"
@@ -470,6 +511,18 @@ int main(int argc, char **argv) {
         ranked("auto d=max(x,Numerics::host_libm_f32);"),
         ranked("auto d=sum(x,Numerics::host_libm_f32);"),
         ranked("auto d=sqrt(x,Numerics::host_libm_f32);"),
+        ranked("auto d=swap_axes<3,0>(x,Numerics::host_libm_f32);"),
+        ranked("auto d=swap_axes<1,2>(x,Numerics::reassociate_f32);"),
+        ranked("auto d=reshape_like(v,x,Numerics::host_libm_f32);"),
+        ranked("auto d=reshape_like(x,v,Numerics::reassociate_f32);"),
+        ranked("auto d=swap_axes<1,2,tensor_value<float,4>>(x,Numerics::strict_f32);"),
+        ranked("auto d=reshape_like<tensor_value<float,1>>(v,x,Numerics::strict_f32);"),
+        ranked("auto d=swap_axes<1,2>(x,Numerics::strict_f32);",
+               "namespace matcore::mdsl {template<> tensor_value<float,4> swap_axes<1,2,tensor_value<float,4>>("
+               "tensor_value<float,4>,Numerics) noexcept;}"),
+        ranked("auto d=reshape_like(v,x,Numerics::strict_f32);",
+               "namespace matcore::mdsl {template<> tensor_value<float,4> reshape_like("
+               "tensor_value<float,1>,tensor_value<float,4>,Numerics) noexcept;}"),
         ranked("auto d=exp(x,Numerics::strict_f32);"),
         ranked("auto d=exp(x,Numerics::reassociate_f32);"),
         ranked("auto d=exp(x,Numerics::host_libm_f32);",
@@ -507,6 +560,11 @@ int main(int argc, char **argv) {
          ranked("auto d=contract<0,1>(x,v,Numerics::strict_f32);"),
          ranked("auto d=broadcast<4>(v,x,Numerics::strict_f32);"),
          ranked("auto d=broadcast<0>(x,x,Numerics::strict_f32);"),
+         ranked("auto d=swap_axes<2,2>(x,Numerics::strict_f32);"),
+         ranked("auto d=swap_axes<1,4>(x,Numerics::strict_f32);"),
+         ranked("auto d=swap_axes<0,1>(v,Numerics::strict_f32);"),
+         ranked("auto d=reshape_like(x,b,Numerics::strict_f32);"),
+         ranked("auto d=reshape_like(b,x,Numerics::strict_f32);"),
          ranked("auto d=read(X,1,2,3);")}) {
       Fixture f(argv[1], argv[2], include, source);
       const auto refused = f.admit();

@@ -101,7 +101,7 @@ public:
                       "preprocessing altered the compiler-owned declaration buffer");
     discover(anchor_->getTranslationUnitDecl());
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
-        ops_.size() != (policy_.experimental ? 33 : 6) ||
+        ops_.size() != (policy_.experimental ? 35 : 6) ||
         (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ || !orientation_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
     if (entries_.size() != 1 || selected_declarations_.size() != 1)
@@ -937,7 +937,8 @@ private:
     const std::string &name = found->second;
     if (!authenticateOperation(callee, name)) return false;
     const bool reduceAxis = name == "sum_axis" || name == "max_axis";
-    const unsigned axes = name == "contract" ? 2 : (reduceAxis || name == "broadcast") ? 1 : 0;
+    const unsigned axes = (name == "contract" || name == "swap_axes") ? 2 :
+                          (reduceAxis || name == "broadcast") ? 1 : 0;
     if (reference->getNumTemplateArgs() != axes ||
         (primary && (callee->getTemplateSpecializationKind() != clang::TSK_ImplicitInstantiation ||
                      !authenticateOwnedFunction(callee, true))))
@@ -1001,8 +1002,10 @@ private:
       operation.rhs = second.id;
       result = {BindingKind::Value, operation.result, {}};
     } else if (name == "dot" || name == "mul" || name == "add" || name == "sum" ||
-               name == "sub" || name == "div" || name == "sqrt" || name == "exp" || name == "max" || axes) {
-      const bool unary = name == "sum" || name == "max" || reduceAxis || name == "sqrt" || name == "exp";
+               name == "sub" || name == "div" || name == "sqrt" || name == "exp" || name == "max" ||
+               name == "reshape_like" || axes) {
+      const bool unary = name == "sum" || name == "max" || reduceAxis || name == "sqrt" ||
+                         name == "exp" || name == "swap_axes";
       if (call->getNumArgs() != (unary ? 2u : 3u) ||
           !argument(call, 0, BindingKind::Value, environment, first) ||
           (!unary && !argument(call, 1, BindingKind::Value, environment, second)) ||
@@ -1010,6 +1013,9 @@ private:
       if (name == "exp") {
         if (helper || operation.numerical_profile != cr::NumericalProfile::HostLibmF32)
           return reject(call->getExprLoc(), "exp requires a region and explicit host_libm_f32 permission");
+      } else if (name == "swap_axes" || name == "reshape_like") {
+        if (helper || operation.numerical_profile != cr::NumericalProfile::StrictF32)
+          return reject(call->getExprLoc(), name + " requires a region and strict_f32");
       } else if (helper || operation.numerical_profile != cr::NumericalProfile::StrictF32)
         return reject(call->getExprLoc(), "scalar/tensor arithmetic requires a region and strict_f32");
       // Read the canonical resolved overload, not an unevaluated user's spelling.
@@ -1023,11 +1029,14 @@ private:
         if (reduceAxis) {
           operation.kind = name == "sum_axis" ? cr::Operation::Kind::ReduceAxis : cr::Operation::Kind::MaxAxis;
           --result_rank;
-        } else if (name == "broadcast" || name == "contract") {
+        } else if (name == "swap_axes") {
+          operation.kind = cr::Operation::Kind::SwapAxes;
+        } else if (name == "broadcast" || name == "contract" || name == "reshape_like") {
           const auto rhs = valueRank(call->getArg(1)->getType());
           if (!rhs) return reject(call->getExprLoc(), "expected a second immutable dense tensor operand");
-          operation.kind = name == "broadcast" ? cr::Operation::Kind::Broadcast : cr::Operation::Kind::Contract;
-          result_rank = name == "broadcast" ? *rhs : *rank + *rhs - 2;
+          operation.kind = name == "broadcast" ? cr::Operation::Kind::Broadcast :
+                           name == "reshape_like" ? cr::Operation::Kind::ReshapeLike : cr::Operation::Kind::Contract;
+          result_rank = name == "contract" ? *rank + *rhs - 2 : *rhs;
         } else if (name == "sqrt" || name == "exp") {
           operation.kind = name == "sqrt" ? cr::Operation::Kind::Sqrt : cr::Operation::Kind::Exp;
         } else {

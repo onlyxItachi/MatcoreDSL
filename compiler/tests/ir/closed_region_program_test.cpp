@@ -303,5 +303,65 @@ int main() {
   reduce.kind = K::MaxAxis;
   r.body = {read(1, {2,0,0x7fffffffffffffffULL}), reduce};
   if (cr::verifyProgram(p, error, &facts) || !facts.regions.empty()) return 40;
+  auto exchange = gemv;
+  exchange.kind = K::SwapAxes;
+  exchange.rhs = 0;
+  for (unsigned rank = 2; rank <= cr::maxDenseRank; ++rank) {
+    r.resources[0].type = cr::ValueType::tensor(cr::ElementType::F32, rank);
+    auto x = read(1, {2,3,4,5,6,7,8,9});
+    x.read_extents.resize(rank);
+    for (unsigned i = 0; i < rank; ++i) {
+      for (unsigned j = 0; j < rank; ++j) {
+        exchange.axis = i; exchange.axis2 = j;
+        r.body = {x, exchange};
+        if (i == j) {
+          if (cr::verifyProgram(p, error, &facts) || !facts.regions.empty()) return 41;
+          continue;
+        }
+        if (!cr::verifyProgram(p, error, &facts)) return 42;
+        const auto &shape = facts.regions[0].at(3).shape.extents;
+        if (shape.size() != rank) return 43;
+        for (unsigned k = 0; k < rank; ++k)
+          if (shape[k] != 2 + (k == i ? j : k == j ? i : k)) return 44;
+      }
+    }
+  }
+  r.resources[0].type = t3;
+  r.resources[1].type = cr::ValueType::tensor(cr::ElementType::F32, 2);
+  exchange.axis = 2; exchange.axis2 = 0;
+  auto reshape = gemv;
+  reshape.kind = K::ReshapeLike;
+  reshape.lhs = 3; reshape.result = 4;
+  r.body = {read(1,{2,3,4}), read(2,{6,4}), exchange, reshape};
+  if (!cr::verifyProgram(p, error, &facts) ||
+      facts.regions[0].at(3).shape != cr::TensorShape{{4,3,2}} ||
+      facts.regions[0].at(4) != facts.regions[0].at(2)) return 45;
+  if (!rejected([](auto &r) { r.body[2].rhs = 2; }) ||
+      !rejected([](auto &r) { r.body[2].axis = 3; }) ||
+      !rejected([](auto &r) { r.body[2].axis2 = ~std::uint64_t{0}; }) ||
+      !rejected([](auto &r) { r.body[2].numerical_profile = P::HostLibmF32; }) ||
+      !rejected([](auto &r) { r.body[3].numerical_profile = P::ReassociateF32; }) ||
+      !rejected([](auto &r) { r.body[3].rhs = 0; }) ||
+      !rejected([](auto &r) { r.body[3].rhs = 7; }) ||
+      !rejected([](auto &r) { r.body[3].lhs = 7; }) ||
+      !rejected([](auto &r) { r.body[3].axis = 1; }) ||
+      !rejected([](auto &r) { r.body[3].axis2 = 1; }) ||
+      !rejected([&](auto &r) { r.body[1] = read(2,{4,5}); })) return 46;
+  // The lhs count may or may not match the known target. Swapping axes
+  // must move the dynamic extent, not silently specialize it.
+  r.body[0].read_extents[0] = {cr::Dimension::Kind::ShapeParameter,0,1};
+  if (!cr::verifyProgram(p, error, &facts) ||
+      facts.regions[0].at(3).shape != cr::TensorShape{{4,3,std::nullopt}} ||
+      facts.regions[0].at(4).shape != cr::TensorShape{{6,4}}) return 47;
+  r.body[0].read_extents[1].literal = 0;
+  if (cr::verifyProgram(p, error, &facts) || !facts.regions.empty() ||
+      error.find("equal element counts") == std::string::npos) return 48;
+  r.body[1] = read(2,{0x7fffffffffffffffULL,0});
+  if (!cr::verifyProgram(p, error, &facts) || facts.regions[0].at(4) != facts.regions[0].at(2)) return 49;
+  r.body[0] = read(1,{0x7fffffffffffffffULL,0x7fffffffffffffffULL,0});
+  if (!cr::verifyProgram(p, error, &facts)) return 50; // No overflowing partial products.
+  r.resources[1].type = cr::ValueType::tensor(cr::ElementType::F32, 1);
+  r.body[1] = read(2,{0});
+  if (!cr::verifyProgram(p, error, &facts) || facts.regions[0].at(4).shape != cr::TensorShape{{0}}) return 51;
   return 0;
 }

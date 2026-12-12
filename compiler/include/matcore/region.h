@@ -259,6 +259,21 @@ template<unsigned Axis, detail::DenseValue X, detail::DenseValue Y>
 [[clang::annotate("matcore.experimental.broadcast.v1")]]
 #endif
 Y broadcast(X, Y, Numerics) noexcept;
+// Structural operations require strict_f32 and preserve each element's bits.
+// Exchange two distinct axes of X, including the corresponding extents.
+template<unsigned I, unsigned J, detail::DenseValue X>
+  requires (I != J && I < X::rank && J < X::rank)
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.swap_axes.v1")]]
+#endif
+X swap_axes(X, Numerics) noexcept;
+// Preserve X's flat row-major sequence. Y supplies only its shape; both
+// element counts must agree, including two empty tensors of different ranks.
+template<detail::DenseValue X, detail::DenseValue Y>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.reshape_like.v1")]]
+#endif
+Y reshape_like(X, Y, Numerics) noexcept;
 // Drop the two matching axes. Keep all other X axes followed by Y axes.
 template<unsigned A, unsigned B, detail::DenseValue X, detail::DenseValue Y>
   requires (A < X::rank && B < Y::rank && X::rank + Y::rank > 2 && X::rank + Y::rank - 2 <= 8)

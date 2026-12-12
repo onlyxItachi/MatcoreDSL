@@ -65,6 +65,8 @@ ADMISSION_OP(MaxAxisOp, "max_axis");
 ADMISSION_OP(ExpOp, "exp");
 ADMISSION_OP(BroadcastOp, "broadcast");
 ADMISSION_OP(ContractOp, "contract");
+ADMISSION_OP(SwapAxesOp, "swap_axes");
+ADMISSION_OP(ReshapeLikeOp, "reshape_like");
 ADMISSION_OP(SqrtOp, "sqrt");
 ADMISSION_OP(PublishScalarOp, "publish_scalar");
 ADMISSION_OP(PublishOp, "publish");
@@ -87,7 +89,8 @@ public:
       : Dialect("mdsl_admission", context, mlir::TypeID::get<AdmissionDialect>()) {
     addOperations<BeginOp, ReadOp, ReadScalarOp, CheckOp, GemmOp, CheckGemvOp, GemvOp, PublishOp, ObserveOp,
                   ShapeIfOp, DimOp, YieldOp, DotOp, ScalarMulOp, ScalarAddOp, PublishScalarOp, ElementwiseBinaryOp,
-                  SumOp, ReduceAxisOp, MaxOp, MaxAxisOp, ExpOp, BroadcastOp, ContractOp, SqrtOp>();
+                  SumOp, ReduceAxisOp, MaxOp, MaxAxisOp, ExpOp, BroadcastOp, ContractOp, SqrtOp,
+                  SwapAxesOp, ReshapeLikeOp>();
   }
   static llvm::StringRef getDialectNamespace() { return "mdsl_admission"; }
 };
@@ -119,12 +122,13 @@ struct Arithmetic {
   bool full() const { return kind == K::Sum || kind == K::Max; }
   bool selectedAxis() const { return kind == K::ReduceAxis || kind == K::MaxAxis; }
   bool maximumf() const { return kind == K::Max || kind == K::MaxAxis; }
-  bool unary() const { return full() || selectedAxis() || kind == K::Sqrt || kind == K::Exp; }
+  bool reindex() const { return kind == K::SwapAxes || kind == K::ReshapeLike; }
+  bool unary() const { return full() || selectedAxis() || kind == K::Sqrt || kind == K::Exp || kind == K::SwapAxes; }
   bool reduction() const { return full() || selectedAxis() || kind == K::Contract || kind == K::Dot; }
   bool scalar() const { return full() || kind == K::Dot || kind == K::ScalarMul || kind == K::ScalarAdd; }
   const char *identity() const { return maximumf() ? "negative_infinity_f32" : "positive_zero_f32"; }
   unsigned axes() const {
-    return kind == K::Contract ? 2 : (selectedAxis() || kind == K::Broadcast) ? 1 : 0;
+    return (kind == K::Contract || kind == K::SwapAxes) ? 2 : (selectedAxis() || kind == K::Broadcast) ? 1 : 0;
   }
   llvm::StringRef obligation(mlir::Operation *op) const {
     if (kind == K::ElementwiseBinary) return mapObligation(op->getOperand(1), op->getOperand(2));
@@ -144,6 +148,8 @@ const Arithmetic arithmeticOps[] = {
     {Operation::Kind::Exp, ExpOp::getOperationName()},
     {Operation::Kind::Contract, ContractOp::getOperationName()},
     {Operation::Kind::Broadcast, BroadcastOp::getOperationName()},
+    {Operation::Kind::SwapAxes, SwapAxesOp::getOperationName()},
+    {Operation::Kind::ReshapeLike, ReshapeLikeOp::getOperationName()},
     {Operation::Kind::Sqrt, SqrtOp::getOperationName()},
 };
 const Arithmetic *arithmeticOp(llvm::StringRef name) {
@@ -175,6 +181,15 @@ mlir::DictionaryAttr obligations(mlir::Builder &b, llvm::StringRef kind) {
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", strings(b, {"immutable_result_allocation", "rounding_nearest_ties_even", "gradual_underflow"})),
         b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "host_expf_f32", "errno_preservation", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
+  if (kind == "swap_axes" || kind == "reshape_like")
+    return b.getDictionaryAttr({
+        b.getNamedAttr("runtime_required", kind == "reshape_like" ?
+            strings(b, {"element_counts_equal", "result_extent_product_representable", "immutable_result_allocation"}) :
+            strings(b, {"result_extent_product_representable", "immutable_result_allocation"})),
+        b.getNamedAttr("realization_required", kind == "reshape_like" ?
+            strings(b, {"rhs_shape_only", "preserve_row_major_sequence", "preserve_f32_object_representation"}) :
+            strings(b, {"exchange_selected_axes", "preserve_f32_object_representation"})),
+        b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
   if (kind == "broadcast" || kind == "sum_axis" || kind == "max_axis" || kind == "contract")
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", kind == "broadcast" ?
@@ -228,16 +243,17 @@ void addNumerics(mlir::Operation *op, mlir::Builder &b, NumericalProfile profile
   const bool reassociate = profile == NumericalProfile::ReassociateF32;
   const bool libm = profile == NumericalProfile::HostLibmF32;
   const bool maxFold = math && math->maximumf();
+  const bool reindex = math && math->reindex();
   op->setAttr("numerical_profile", b.getStringAttr(libm ? "host_libm_f32" : reassociate ? "reassociate_f32" : "strict_f32"));
   op->setAttr("accumulator", b.getStringAttr(math && !math->reduction() ? "none" : "f32"));
   op->setAttr("reduction_order", b.getStringAttr(reductionOrder(op, reassociate, math)));
   op->setAttr("multiply_add_contraction", b.getStringAttr(reassociate ? "permitted" : "forbidden"));
   // Host expf under RNE is not a correct-rounding or cross-host promise.
-  op->setAttr("operation_boundary_rounding", b.getStringAttr(libm ? "host_expf_under_rne" : "f32_nearest_ties_even"));
+  op->setAttr("operation_boundary_rounding", b.getStringAttr(reindex ? "none" : libm ? "host_expf_under_rne" : "f32_nearest_ties_even"));
   op->setAttr("cross_operation_reassociation", b.getStringAttr("forbidden"));
   op->setAttr("special_values", b.getStringAttr(maxFold ? "maximumf_propagate_nan" : "ieee_f32_no_finite_assumption"));
-  op->setAttr("signed_zero", b.getStringAttr(maxFold ? "positive_zero_wins_tie" : "not_ignored"));
-  op->setAttr("nan_payload", b.getStringAttr("unspecified"));
+  op->setAttr("signed_zero", b.getStringAttr(reindex ? "preserved" : maxFold ? "positive_zero_wins_tie" : "not_ignored"));
+  op->setAttr("nan_payload", b.getStringAttr(reindex ? "preserved" : "unspecified"));
   op->setAttr("fp_status_traps", b.getStringAttr("adaptation_unresolved_execution_forbidden"));
 }
 mlir::Operation *create(mlir::OpBuilder &b, llvm::StringRef name,
@@ -353,6 +369,8 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
     case Operation::Kind::Exp:
     case Operation::Kind::Broadcast:
     case Operation::Kind::Contract:
+    case Operation::Kind::SwapAxes:
+    case Operation::Kind::ReshapeLike:
     case Operation::Kind::Sqrt:
     case Operation::Kind::Sum:
     case Operation::Kind::Dot:
@@ -479,16 +497,17 @@ bool tensor(mlir::Type type) {
 bool numericsValid(mlir::Operation *op, const Arithmetic *math) {
   const bool libm = math && math->kind == Operation::Kind::Exp;
   const bool maxFold = math && math->maximumf();
+  const bool reindex = math && math->reindex();
   const bool reassociate = !math && textIs(op, "numerical_profile", "reassociate_f32");
   return (reassociate || textIs(op, "numerical_profile", libm ? "host_libm_f32" : "strict_f32")) &&
          textIs(op, "accumulator", math && !math->reduction() ? "none" : "f32") &&
          textIs(op, "reduction_order", reductionOrder(op, reassociate, math)) &&
          textIs(op, "multiply_add_contraction", reassociate ? "permitted" : "forbidden") &&
-         textIs(op, "operation_boundary_rounding", libm ? "host_expf_under_rne" : "f32_nearest_ties_even") &&
+         textIs(op, "operation_boundary_rounding", reindex ? "none" : libm ? "host_expf_under_rne" : "f32_nearest_ties_even") &&
          textIs(op, "cross_operation_reassociation", "forbidden") &&
          textIs(op, "special_values", maxFold ? "maximumf_propagate_nan" : "ieee_f32_no_finite_assumption") &&
-         textIs(op, "signed_zero", maxFold ? "positive_zero_wins_tie" : "not_ignored") &&
-         textIs(op, "nan_payload", "unspecified") &&
+         textIs(op, "signed_zero", reindex ? "preserved" : maxFold ? "positive_zero_wins_tie" : "not_ignored") &&
+         textIs(op, "nan_payload", reindex ? "preserved" : "unspecified") &&
          textIs(op, "fp_status_traps", "adaptation_unresolved_execution_forbidden");
 }
 bool attrsAre(mlir::Operation *op, llvm::ArrayRef<llvm::StringRef> allowed,

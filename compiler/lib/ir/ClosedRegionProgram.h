@@ -64,7 +64,7 @@ enum class Comparison { Less, LessEqual, Equal, NotEqual, Greater, GreaterEqual 
 struct Operation {
   enum class Kind { Read, Gemm, Publish, Observe, ShapeIf, Gemv, Dot, ScalarMul, ScalarAdd, PublishScalar,
                     ElementwiseBinary, Sum, ReadScalar, ReduceAxis, Broadcast, Contract, Sqrt,
-                    Max, MaxAxis, Exp };
+                    Max, MaxAxis, Exp, SwapAxes, ReshapeLike };
   Kind kind = Kind::Read;
   SourceSite site;
   // A helper's own source site remains `site`; its admitted call sites are
@@ -90,6 +90,9 @@ struct Operation {
   // Broadcast matches lhs against the contiguous
   // axes of the rhs shape starting at axis. Contract drops lhs[axis] and
   // rhs[axis2], concatenating the remaining axes in their original order.
+  // SwapAxes exchanges two distinct lhs axes. ReshapeLike preserves lhs
+  // row-major order at the same element count, using only the rhs shape.
+  // Both preserve f32 object representations, including NaN payloads.
   std::uint64_t axis = 0;
   std::uint64_t axis2 = 0;
 };
