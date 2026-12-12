@@ -376,11 +376,12 @@ bool bufferizeMap(mlir::ModuleOp m,V v,std::string &error) {
 bool rankedLoops(mlir::func::FuncOp fn,const ABI &a,std::string &error) {
   namespace ar=mlir::arith; namespace mem=mlir::memref; namespace scf=mlir::scf;
   const bool scalarRhs=llvm::StringRef(a.arguments)=="vsv";
-  bool bad=false; unsigned arithCount=0,stores=0,loads=0;
+  bool bad=false; unsigned arithCount=0,stores=0,loads=0,dimensions=0;
   mlir::Operation *arith=nullptr; mem::AllocaOp scratch; mem::StoreOp init,write;
   llvm::SmallVector<scf::ForOp> loops;
   fn.walk([&](mlir::Operation *op){
     if (auto loop=mlir::dyn_cast<scf::ForOp>(op)) loops.push_back(loop);
+    else if (mlir::isa<mem::DimOp>(op)) ++dimensions;
     else if (auto alloc=mlir::dyn_cast<mem::AllocaOp>(op)) {
       if (!a.reduction || scratch || alloc->getBlock()!=&fn.front()) bad=true;
       scratch=alloc;
@@ -396,9 +397,11 @@ bool rankedLoops(mlir::func::FuncOp fn,const ABI &a,std::string &error) {
       ++stores;
       if (arith && store.getValue().getDefiningOp()==arith) write=store;
       else init=store;
-    } else if (!mlir::isa<mlir::func::FuncOp,mlir::func::ReturnOp,ar::ConstantOp,
-                   mem::DimOp,scf::YieldOp>(op)) bad=true;
+    } else if (!mlir::isa<mlir::func::FuncOp,mlir::func::ReturnOp,ar::ConstantOp,scf::YieldOp>(op)) bad=true;
   });
+  // Each axis below proves a distinct, constant dimension query. No other
+  // query is justified (a dynamic index can be out of bounds even if unused).
+  if (dimensions!=a.rank) return fail(error,"unaccounted dimension in ranked loop footprint");
   if (bad || loops.size()!=a.rank || arithCount!=1 || stores!=unsigned(a.reduction)+1 || !write)
     return fail(error,"unexpected arithmetic, loop, stack or store in ranked payload");
   // A plain scalar argument is not a memory load. A reduction additionally

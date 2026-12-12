@@ -56,7 +56,14 @@ int main() {
       mlir::memref::LoadOp input;
       scheduled->walk([&](mlir::memref::LoadOp l){if (l.getIndices().size()==2) input=l;});
       if (!input) {check(false,"missing matrix element load"); continue;}
-      mlir::OpBuilder at(input.getOperation()); at.clone(*input.getOperation());
+      // A varying column is a well-typed index but not a proven dimension:
+      // for cols > 2 it can address an axis outside the rank-two descriptor.
+      mlir::OpBuilder at(input.getOperation());
+      auto stray=mlir::memref::DimOp::create(at,input.getLoc(),input.getMemRef(),input.getIndices().back());
+      check(mlir::succeeded(mlir::verify(*scheduled)) && !cpu::verifyStrictRankedLoopFootprintV1(*scheduled,v,error) &&
+            error.find("unaccounted dimension")!=std::string::npos,"an extra dynamic dimension is not licensed");
+      stray.erase();
+      at.clone(*input.getOperation());
       check(mlir::succeeded(mlir::verify(*scheduled)) && !cpu::verifyStrictRankedLoopFootprintV1(*scheduled,v,error) &&
             error.find("unaccounted load")!=std::string::npos,"an unused matrix read is not licensed");
     }
