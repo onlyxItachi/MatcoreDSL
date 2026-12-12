@@ -59,6 +59,30 @@ void run(const std::filesystem::path &source, const std::string &mode) {
             "orphan opaque-pointer getters did not fail at the source frontier: "+error);
     return;
   }
+  if (mode=="--dense") {
+    for (unsigned which : {0u,1u,2u}) {
+      mlir::OwningOpRef<mlir::ModuleOp> clone=graph->clone();
+      auto control=clone->lookupSymbol<mlir::func::FuncOp>("__mdsl_native_control_v1");
+      mlir::func::CallOp product,scale,add,mul;
+      control.walk([&](mlir::func::CallOp c) {
+        if (c.getCallee()=="__mdsl_native_checked_rank3_mul_vv_v1") product=c;
+        if (c.getCallee()=="__mdsl_native_checked_rank3_mul_vs_v1") scale=c;
+        if (c.getCallee()=="__mdsl_native_checked_matrix_add_vv_v1") add=c;
+        if (c.getCallee()=="__mdsl_native_checked_matrix_mul_vs_v1") mul=c;
+      });
+      require(product && scale && add && mul,"absent dense recipe");
+      // Opaque handles allow well-typed rank confusion; identical f32 types
+      // also allow the original parameter to replace the rank-three fold.
+      if (which==0) add->setOperand(4,product.getOperand(4));
+      if (which==1) mul->setOperand(4,scale.getOperand(4));
+      if (which==2) mul->setOperand(3,add.getOperand(3));
+      require(mlir::succeeded(mlir::verify(*clone)),"dense substitution must remain valid MLIR");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*clone),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:"),
+              "dense value substitution did not fail at its source frontier: "+error);
+    }
+    return;
+  }
   if (mode=="--matrix") {
     for (unsigned which : {0u,1u,2u}) {
       mlir::OwningOpRef<mlir::ModuleOp> clone=graph->clone();
@@ -210,7 +234,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
 int main(int argc, char **argv) {
   try {
     if (argc!=2 && !(argc==3 && (std::string(argv[2])=="--vector" || std::string(argv[2])=="--rank3" ||
-                                 std::string(argv[2])=="--matrix"))) return 2;
+                                 std::string(argv[2])=="--matrix" || std::string(argv[2])=="--dense"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
     if (argc==3 && std::string(argv[2])=="--rank3")
