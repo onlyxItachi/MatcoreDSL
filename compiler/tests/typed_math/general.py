@@ -41,7 +41,8 @@ def artifacts(exe, case, sdk):
               "func.func @__mdsl_tensor_body_" + spec in payload and
               "call void @__mdsl_tensor_body_" + spec in ir, "disconnected body " + spec)
     if case == "select":
-        check(payload.count("arith.select ") == 6 and
+        expected_specs = {5: "1026", 6: "1026", **{9+3*i: str(0x04040f + (i << 24)) for i in range(6)}}
+        check(dict(sites) == expected_specs and payload.count("arith.select ") == 6 and
               all(payload.count("arith.cmpf " + op + ",") == 1
                   for op in ("olt", "ole", "oeq", "une", "ogt", "oge")) and
               not re.search(r"\b(fast|reassoc|contract|afn|arcp|nsz|nnan|ninf)\b", ir),
@@ -128,6 +129,30 @@ int main() {
     b1.require(receipt["reuse_lhs_frontiers"] == "4", "consumed a later shape-only input")
 
 
+def select_repeated(driver, root):
+    # An ordinary floating-point min/max rewrite can lose these payloads.
+    source = root / "self.mdsl"
+    exe = root / "self"
+    source.write_text(scalar.PRE + """MATCORE_REGION m::Result pipeline(V X,V Y,V Out) noexcept {
+  auto x=m::read(X,4);
+  auto y=m::read(Y,4);
+  auto value=m::select_cmp<m::Predicate::less>(x,y,x,y,m::Numerics::strict_f32);
+  auto result=m::select_cmp<m::Predicate::not_equal>(value,value,value,value,m::Numerics::strict_f32);
+  m::publish(result,Out);
+  return m::complete();
+}
+#include <bit>
+int main() {
+  float x[]={0.f,-0.f,0.5f,-3.f}, y[]={-0.f,0.f,std::bit_cast<float>(0x7f812345u),6.f};
+  if(!pipeline({x,{4},4},{y,{4},4},{x,{4},4,m::Access::read_write})) return 1;
+  unsigned expected[]={0x80000000u,0,0x7f812345u,0xc0400000u};
+  for(int i=0;i<4;++i) if(std::bit_cast<unsigned>(x[i])!=expected[i]) return 2;
+}
+""")
+    b1.cmd([driver, source, *scalar.FLAGS, "-o", exe])
+    b1.cmd([exe])
+
+
 def main():
     driver, root, sdk = scalar.producer("general")
     extent_case(driver, root)
@@ -140,6 +165,7 @@ def main():
     b1.cmd([driver, scalar.HERE / "general_unseen_select.mdsl", *scalar.FLAGS, "-o", select])
     b1.require(b1.cmd([select]) == "select oracle passed\n", "selection failure")
     artifacts(select, "select", sdk)
+    select_repeated(driver, root)
     bound = root / "bound"
     b1.cmd([driver, scalar.HERE / "general_bound.mdsl", *scalar.FLAGS, "-o", bound])
     b1.require(b1.cmd([bound]) == "bound oracle passed\n", "rank eight and repeated-signature sites")
