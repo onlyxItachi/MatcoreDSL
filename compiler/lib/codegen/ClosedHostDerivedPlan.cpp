@@ -82,7 +82,7 @@ bool authenticatedSnapshot(
     return false;
   const auto &region = program.regions.front();
   if (optimization != ClosedHostOptimization::None &&
-      (!region.scalar_parameters.empty() || !legacyOptimizationBody(region.body) ||
+      (evidence.hasMatrixViewParameter() || !region.scalar_parameters.empty() || !legacyOptimizationBody(region.body) ||
        !std::all_of(region.resources.begin(), region.resources.end(), [](const auto &resource) {
          return resource.type == cr::ValueType::tensor(cr::ElementType::F32, 2);
        }))) {

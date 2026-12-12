@@ -65,6 +65,15 @@ public:
   bool hasHostContext() const;
   const std::string &hostContextIdentity() const;
   const std::optional<ClosedRegionEntryBinding> &entryBinding() const;
+  // Semantic rank two does not distinguish a legacy Storage ABI from an
+  // explicit matrix view. Qualification must include even unused formals.
+  bool hasMatrixViewParameter() const {
+    if (const auto &entry = entryBinding())
+      for (const auto &p : entry->parameters)
+        if (p.kind == ClosedRegionParameterBinding::Kind::TensorView &&
+            p.type.shape.extents.size() == 2) return true;
+    return false;
+  }
 
 private:
   struct Payload;
