@@ -27,3 +27,20 @@ storage. An actual strict GEMV (normal or transpose) can feed DOT and scalar
 multiply/add before explicit publication. Existing specialized schedules retain
 their narrower gates. See the [owner direction](../MATHEMATICAL_EXPANSION_DIRECTION_V1.md)
 and each PR for detailed admission, ownership and falsification evidence.
+
+## Integrate vector, rank-three and matrix math
+
+| PR, head | Tested synthetic → landed merge | Common tree | Native runs (PR / push) |
+|---|---|---|---|
+| #153 `2a3f374c83ae0847962b6ddf22835de4b17e621f` | `ce68ecfcef1cea701b3bb959e826eea712425186` → `aff5889964d5aef6f74814a8bb92dfd6c9368a6d` | `6408804c3354be16563f26453c6abbf3b244fe1e` | 48999015030 / 48999011747 |
+| #154 `8efd8d9d0b5a78e3c0560788b80f142e83ba499e` | `e2b4ec6c75409b43efde56452eb440f01369a1dc` → `ac77f31c40ed3506bd9c9892c117d0f85c4ab376` | `460d4c6ce977d225cf5f3337d0675fe50018b301` | 48999076407 / 48999069883 |
+| #155 `57694643737b3dcf3c6314fbedd9050ffe1c199b` | `05a6b41688b092da4732802ca546e326d12bbdc7` → `9e240112af2f687a44b65631141757c9875fea93` | `487ce9582c82a51cc1516b585bfb1fc4ce3af9b5` | 49000164132 / 49000126384 |
+
+26/26 checks each. Verified checkouts, matching head and synthetic trees,
+retargeted base tree equal to prior head, local merge-tree and actual landing.
+No rerun implied by retargeting. #153–154 initially refused the ASan packed
+store instrumentation import, not a memory diagnostic. Scoped repair: direct
+sanitizer groups 29/35/41, broad 247/250/253 on both events in order. No
+blanket ISA claim: #153 recorded 40 AVX-512 skips on push/PR scalar or
+row/MLIR-off jobs combined plus one additional occurrence; #154 19 on PR;
+#155 19 on PR Debug plus three isolated packed AVX-512 skips.
