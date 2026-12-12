@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#152](https://github.com/onlyxItachi/MatcoreDSL/pull/152),
-normal merge `d579203d85c225d5d306d7b61b05449671358082`.
+Latest canonical engineering checkpoint: [#153](https://github.com/onlyxItachi/MatcoreDSL/pull/153),
+normal merge `aff5889964d5aef6f74814a8bb92dfd6c9368a6d`.
 
 ## Architecture
 
@@ -14,15 +14,15 @@ normal merge `d579203d85c225d5d306d7b61b05449671358082`.
   dataflow, structured math, bufferization as needed, LLVM and an owning DSO.
 - Runtime owns checked storage, FP scopes, guarded issuance and completion.
 - Baseline admits one or more strict GEMMs with source-derived dependencies.
-- Typed dense rank-one GEMV (normal/transpose), DOT and f32 SSA share this path.
+- GEMV, DOT, scalar f32 SSA, vector add/multiply and ordered full sum compose.
 - Existing two-GEMM schedules, forwarding, AVX2, bounded pair fusion and shims
   retain their specific gates. Other CPU, provider and GPU routes are separate.
 
 ## Material change
 
-By-value scalar parameters, strict add/multiply and ordered DOT now compose
-with GEMV. Scalar SSA is not rank-zero storage; only explicit publication and
-observation cross that boundary.
+Strict [vector expressions](VECTOR_MAP_REDUCTION_EXECUTION_V1.md) now execute
+through authenticated source, including repeated operands, publication and
+late reads. The sanitizer gate recognizes only the qualified packed store report.
 
 ## Unsupported or unproven
 
@@ -33,5 +33,5 @@ ABI, speed or BLAS-parity claim. [Prior timings and limitations](../performance/
 
 ## Exactly one next boundary
 
-Add vector elementwise maps and ordered sum: GEMV outputs can then feed
-nonlinear expressions before contraction to a scalar. See [mathematical expansion](MATHEMATICAL_EXPANSION_DIRECTION_V1.md).
+Carry the same map and reduction laws into higher-rank tensors to preserve
+non-matrix axes during composition. See [mathematical expansion](MATHEMATICAL_EXPANSION_DIRECTION_V1.md).
