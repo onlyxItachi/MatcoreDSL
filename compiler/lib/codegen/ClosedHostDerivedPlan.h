@@ -9,8 +9,12 @@ namespace matcore::mdslc::codegen {
 
 // Private compilation choice, orthogonal to candidate/target selection. None
 // retains the original read-at-frontier snapshot realization.
-enum class ClosedHostOptimization { None, PublicationReadForwarding, StrictFusedPair };
+enum class ClosedHostOptimization { None, PublicationReadForwarding, StrictFusedPair, ReuseLastUse };
 const char *closedHostOptimizationName(ClosedHostOptimization) noexcept;
+
+// One-based frontier in an already verified, straight-line Program. This
+// answers only source liveness, not pipeline, shape or storage eligibility.
+bool mayConsumeLhs(const closed_region::Region &, std::uint64_t frontier);
 
 struct ClosedHostForwardedRead {
   std::uint64_t read_frontier = 0;

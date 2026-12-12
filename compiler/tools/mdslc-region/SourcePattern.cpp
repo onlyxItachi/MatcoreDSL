@@ -512,11 +512,19 @@ void validateSourcePatternInvocation(codegen::ClosedCpuPolicy policy,
   const bool native = pipeline == codegen::ExperimentalCompilerPipeline::MlirNative;
   const bool pair = realization == SourcePatternRealizationV1::StrictFusedPair;
   const bool avx2 = realization == SourcePatternRealizationV1::StrictAvx2;
+  const bool reuse = optimization == codegen::ClosedHostOptimization::ReuseLastUse;
+  // ScalarMNK is the CLI's provisional unscheduled request. The issuer must
+  // independently select GeneralTensor from the authenticated Program below.
+  if (reuse && (!native || policy != codegen::ClosedCpuPolicy::GeneratedStrict ||
+                (realization != SourcePatternRealizationV1::ScalarMNK &&
+                 realization != SourcePatternRealizationV1::GeneralTensor)))
+    reject("reuse-last-use requires baseline MLIR-native generated-strict general tensor math");
   if (avx2 && (!native || policy != codegen::ClosedCpuPolicy::GeneratedStrictAvx2 ||
                optimization != codegen::ClosedHostOptimization::None))
     reject("MLIR-native forced AVX2 requires its exact candidate and optimization none");
   if (isSourceMath(realization) &&
-      (!native || policy != codegen::ClosedCpuPolicy::GeneratedStrict || optimization != codegen::ClosedHostOptimization::None))
+      (!native || policy != codegen::ClosedCpuPolicy::GeneratedStrict ||
+       (optimization != codegen::ClosedHostOptimization::None && !reuse)))
     reject("ranked mathematics requires baseline MLIR-native generated-strict and optimization none");
   if (pair && (!native || optimization != codegen::ClosedHostOptimization::StrictFusedPair))
     reject("source pair requires MLIR-native and the source-bound strict-fused-pair optimization");
@@ -526,7 +534,7 @@ void validateSourcePatternInvocation(codegen::ClosedCpuPolicy policy,
   if (!avx2 && policy != codegen::ClosedCpuPolicy::GeneratedStrict)
     reject(option + " requires explicit --candidate generated-strict");
   if (compile_only) reject(option + " is unavailable with -c; its private DSO requires complete executable linking");
-  if (!pair && optimization != codegen::ClosedHostOptimization::None &&
+  if (!pair && !reuse && optimization != codegen::ClosedHostOptimization::None &&
       optimization != codegen::ClosedHostOptimization::PublicationReadForwarding)
     reject(option + " is incompatible with strict-fused-pair");
   if (native) {
@@ -625,6 +633,9 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   // Independently derive the smallest qualified kit from semantic signatures.
   // A rank-three capture alone still selects the original rank-three closure.
   const bool general=codegen::tensor::required(source,facts.regions.front());
+  const bool reuse = optimization == codegen::ClosedHostOptimization::ReuseLastUse;
+  if (reuse && (!general || !installation.accelerators.empty()))
+    reject("reuse-last-use requires source-derived general tensor math and a CPU-only installation");
   const bool denseMath=!general && llvm::any_of(body,[&](const auto &op) {
     using namespace closed_region;
     if (op.kind != Operation::Kind::ElementwiseBinary) return false;
@@ -808,6 +819,14 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   else if (pair) add("realization", "strict-fused-pair-row-panel-4");
   else if (peel_n || (native && !scalar)) add("realization", peel_n ? "output-tiled-peel-n-mkn" : "output-tiled-mkn");
   add("optimization", codegen::closedHostOptimizationName(optimization));
+  if (reuse) {
+    std::string frontiers;
+    for (std::size_t i = 0; i < body.size(); ++i)
+      if (codegen::mayConsumeLhs(source, i + 1))
+        frontiers += (frontiers.empty() ? "" : ",") + std::to_string(i + 1);
+    if (frontiers.empty()) reject("reuse-last-use has no source-bound consumption sites");
+    add("reuse_lhs_frontiers", frontiers);
+  }
   add("pattern_parameters", math ? "none;baseline-only" : avx2 ? "none;row-contiguous-mkn" : pair ? "none;serial-row-panel-4" : scalar ? "none;scalar-mnk" :
       "M:" + std::to_string(tiles.m) + ",N:" + std::to_string(tiles.n) + ",K:untiled");
   add("toolchain", "21.1.8"); add("target", candidate::cpuTargetTripleV1(target));
@@ -953,7 +972,9 @@ void SourcePatternInstance::publishLibrary(const Staging &stage,
   verifyCompilation(compilation);
   if (!host_->regionLibrary() || !compilation.helper->regionLibrary() || !mlir_native_ ||
       compilation_binding_->policy_!=codegen::ClosedCpuPolicy::GeneratedStrict ||
-      compilation_binding_->optimization_!=codegen::ClosedHostOptimization::None ||
+      (compilation_binding_->optimization_!=codegen::ClosedHostOptimization::None &&
+       !(compilation_binding_->optimization_==codegen::ClosedHostOptimization::ReuseLastUse &&
+         realization_==SourcePatternRealizationV1::GeneralTensor)) ||
       !installation_->accelerators.empty())
     reject("shared region requires an authenticated PIC producer and baseline CPU-only installation");
   const auto &output = bundle_->output_;

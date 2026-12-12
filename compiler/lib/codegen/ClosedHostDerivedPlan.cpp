@@ -9,6 +9,31 @@
 #include <utility>
 
 namespace matcore::mdslc::codegen {
+bool mayConsumeLhs(const closed_region::Region &region, std::uint64_t frontier) {
+  using namespace closed_region;
+  if (!frontier || frontier > region.body.size()) return false;
+  const auto &site = region.body[frontier - 1];
+  if (site.kind != Operation::Kind::ElementwiseBinary ||
+      site.numerical_profile != NumericalProfile::StrictF32 || !site.lhs)
+    return false;
+  const auto usesLhs = [&](const Dimension &dim) {
+    return (dim.kind == Dimension::Kind::ValueRows || dim.kind == Dimension::Kind::ValueColumns ||
+            dim.kind == Dimension::Kind::ValueAxis) && dim.reference == site.lhs;
+  };
+  std::uint64_t position = 0;
+  for (const auto &op : region.body) {
+    if (op.kind == Operation::Kind::ShapeIf || !op.then_body.empty() ||
+        !op.else_body.empty() || !op.helper_calls.empty()) return false;
+    // Repeated operands at this same frontier (e.g. d*d) are not later
+    // uses. A shape-only RHS, dead computation or deferred extent still is.
+    if (++position > frontier &&
+        (op.lhs == site.lhs || op.rhs == site.lhs ||
+         std::any_of(op.read_extents.begin(), op.read_extents.end(), usesLhs)))
+      return false;
+  }
+  return true;
+}
+
 namespace {
 namespace cr = closed_region;
 constexpr unsigned plan_revision = 2;
@@ -28,6 +53,7 @@ bool digest(const std::string &value) {
 struct Snapshot {
   std::string semantic_sha256;
   std::string host_context_identity;
+  std::vector<std::uint64_t> consumed_lhs_frontiers;
 };
 
 // These two historical optimizers were qualified only on the original
@@ -88,7 +114,18 @@ bool authenticatedSnapshot(
   if (!frontend::verifyClosedRegionMatchesEvidence(evidence, *witness.module, error))
     return false;
   const auto &region = program.regions.front();
-  if (optimization != ClosedHostOptimization::None &&
+  if (optimization == ClosedHostOptimization::ReuseLastUse) {
+    if (!evidence.entryBinding() || !evidence.entryBinding()->value_helpers.empty()) {
+      error = "reuse-last-use requires one named straight-line region without helpers";
+      return false;
+    }
+    for (std::size_t i = 0; i < region.body.size(); ++i)
+      if (mayConsumeLhs(region, i + 1)) snapshot.consumed_lhs_frontiers.push_back(i + 1);
+    if (snapshot.consumed_lhs_frontiers.empty()) {
+      error = "reuse-last-use requires at least one eligible last-use binary lhs";
+      return false;
+    }
+  } else if (optimization != ClosedHostOptimization::None &&
       (evidence.hasMatrixViewParameter() || !region.scalar_parameters.empty() || !legacyOptimizationBody(region.body) ||
        !std::all_of(region.resources.begin(), region.resources.end(), [](const auto &resource) {
          return resource.type == cr::ValueType::tensor(cr::ElementType::F32, 2);
@@ -285,6 +322,10 @@ std::string planIdentity(const Snapshot &snapshot, ClosedHostOptimization optimi
           << ':' << pair.intermediate << ':' << pair.result
           << ':' << pair.a_read_frontier << ':' << pair.b_read_frontier
           << ':' << pair.d_read_frontier;
+  if (optimization == ClosedHostOptimization::ReuseLastUse) {
+    bytes << ":consume-lhs-v1:" << snapshot.consumed_lhs_frontiers.size();
+    for (auto frontier : snapshot.consumed_lhs_frontiers) bytes << ':' << frontier;
+  }
   return hash(bytes.str());
 }
 } // namespace
@@ -304,6 +345,7 @@ const char *closedHostOptimizationName(ClosedHostOptimization optimization) noex
   case ClosedHostOptimization::None: return "none";
   case ClosedHostOptimization::PublicationReadForwarding: return "publication-read-forwarding";
   case ClosedHostOptimization::StrictFusedPair: return "strict-fused-pair";
+  case ClosedHostOptimization::ReuseLastUse: return "reuse-last-use";
   }
   return nullptr;
 }
@@ -373,6 +415,7 @@ bool verifyClosedHostPlan(const frontend::AuthenticatedClosedRegionEvidence &evi
   if (!payload.evidence.hasHostContext() ||
       snapshot.semantic_sha256 != payload.snapshot.semantic_sha256 ||
       snapshot.host_context_identity != payload.snapshot.host_context_identity ||
+      snapshot.consumed_lhs_frontiers != payload.snapshot.consumed_lhs_frontiers ||
       payload.evidence.hostContextIdentity() != snapshot.host_context_identity ||
       reads != payload.reads ||
       pairs != payload.pairs ||
@@ -388,8 +431,8 @@ bool verifyClosedHostForwardingProposal(
     const frontend::AuthenticatedClosedRegionEvidence &evidence,
     ClosedHostOptimization optimization,
     const std::vector<ClosedHostForwardedRead> &proposal, std::string &error) {
-  if (!closedHostOptimizationName(optimization) ||
-      optimization == ClosedHostOptimization::StrictFusedPair) {
+  if (optimization != ClosedHostOptimization::None &&
+      optimization != ClosedHostOptimization::PublicationReadForwarding) {
     error = "unknown closed host optimization";
     return false;
   }
@@ -406,8 +449,8 @@ bool verifyClosedHostFusedPairProposal(
     const frontend::AuthenticatedClosedRegionEvidence &evidence,
     ClosedHostOptimization optimization,
     const std::vector<ClosedHostStrictFusedPair> &proposal, std::string &error) {
-  if (!closedHostOptimizationName(optimization) ||
-      optimization == ClosedHostOptimization::PublicationReadForwarding) {
+  if (optimization != ClosedHostOptimization::None &&
+      optimization != ClosedHostOptimization::StrictFusedPair) {
     error = "unknown or incompatible closed host pair optimization";
     return false;
   }

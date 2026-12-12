@@ -55,6 +55,12 @@ bool SourcePatternCompilationBinding::matches(
   if (native_ && !native_->matches(evidence, optimization, inputs.address_undefined_sanitizers, error, policy)) {
     return false;
   }
+  if (optimization == ClosedHostOptimization::ReuseLastUse &&
+      (!native_ || !native_->generalLeaf() || policy != ClosedCpuPolicy::GeneratedStrict ||
+       inputs.optimize_native_shims || requires_worker_threads_)) {
+    error = "reuse-last-use requires a baseline CPU-only MLIR-native general tensor binding";
+    return false;
+  }
   if (native_ && policy == ClosedCpuPolicy::GeneratedStrictAvx2 && inputs.optimize_native_shims) {
     error = "MLIR-native forced AVX2 requires baseline shims";
     return false;
