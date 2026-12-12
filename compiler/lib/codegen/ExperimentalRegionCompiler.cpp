@@ -299,7 +299,7 @@ static ExperimentalLLVMCompilationResult compileRegion(
         !implementation->getTargetTriple().isOSLinux() || llvm::verifyModule(*control)) {
       result.error = "MLIR-native control target/module differs from authenticated shell"; return result;
     }
-    // The control graph has only default-address-space pointers and i32/i64.
+    // The control graph has only default-address-space pointers, i32/i64 and f32.
     // Set the verified target shell layout before linking; no record layout,
     // byte offsets or aggregate ABI were manufactured by the MLIR lowering.
     if (!implementation->getDataLayout().isLittleEndian() ||

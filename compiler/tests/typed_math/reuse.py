@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 import scalar
+import closure
 
 b1 = scalar.b1
 OPT = ["--optimization", "reuse-last-use"]
@@ -36,7 +37,8 @@ def inspect(output, expected, *, shared=False):
         sites[int(m[1])] = suffix
         symbol = m[2] + suffix
         check("call @__mdsl_native_checked_tensor_" + symbol + "(" in control and
-              "call void @__mdsl_tensor_body_" + symbol + "(" in ir, "missing issued body " + symbol)
+              ("call " + ("float" if 16 <= int(m[2]) <= 19 else "void") +
+               " @__mdsl_tensor_body_" + symbol + "(") in ir, "missing issued body " + symbol)
     check(sites == expected, f"incorrect freshness/consumption: {sites} != {expected}")
     if shared:
         receipt = b1.fields(bundle / "shared-region.manifest")
@@ -213,6 +215,16 @@ def main():
     b1.cmd([driver, scalar.HERE / "general_unseen_select.mdsl", *FLAGS, "-o", output])
     b1.require(b1.cmd([output]) == "select oracle passed\n", "arm-only liveness")
     inspect(output, {5: "", 6: "_lhs", 9: "", 12: "", 15: "", 18: "", 21: "", 24: ""})
+    no_storage = root / "no_storage.mdsl"
+    no_storage.write_text(closure.PURE)
+    destination = root / "no_storage"
+    b1.cmd([driver, no_storage, *FLAGS, "-o", destination], refuse="eligible last-use binary lhs")
+    b1.require(not destination.exists(), "pure SSA claimed a reusable buffer")
+    output = root / "gate"
+    b1.cmd([driver, scalar.HERE / "general_unseen_scalar.mdsl", *FLAGS, "-o", output])
+    b1.require(b1.cmd([output]) == "scalar closure passed\n", "mixed scalar liveness")
+    # The checked maps at 5,6,10,11,14 return ordinary f32, not buffers.
+    inspect(output, {3: "", 4: "", 5: "", 6: "", 10: "", 11: "", 14: "", 17: "_lhs"})
     shared_mse(driver, root, sdk)
     print("last-use eligibility, oracles and shared caller passed")
 

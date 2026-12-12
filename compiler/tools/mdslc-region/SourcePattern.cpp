@@ -714,7 +714,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
       reject("source-issued math leaf lacks its real structured, bufferized or owning LLVM stages");
     stages.emplace_back(stem, leaf.llvm_ir); stages.emplace_back(stem + ".manifest", leaf.manifest);
     if (stem=="tensor.ll") {
-      // Already memory-DPS. No tensor bufferization or Transform stage ran.
+      // Scalar SSA or memory-DPS. No bufferization or Transform stage ran.
       stages.emplace_back(stem + ".sites.txt", leaf.semantic_ir);
       stages.emplace_back(stem + ".structured.mlir", leaf.structured_ir);
       stages.emplace_back(stem + ".scheduled.mlir", leaf.scheduled_ir);
