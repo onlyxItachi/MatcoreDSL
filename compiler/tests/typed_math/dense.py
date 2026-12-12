@@ -32,6 +32,32 @@ def main():
         b1.require("linalg.generic" in body and ("tensor<" + "?x"*rank + "f32>") in body and
                    scf.count("scf.for ") == rank and scf.count(token) == 1 and
                    "collapse_shape" not in scf, "lost ranked dense map " + stem)
+    # Exercise the rank-two trigger without rank-three resources. A valid
+    # but narrower matrix archive must not satisfy this source closure.
+    source, exe = root / "matrix.mdsl", root / "matrix"
+    source.write_text((scalar.HERE / "dense_matrix.mdsl").read_text() + common + r"""
+int main() {
+  need(std::fesetenv(FE_DFL_ENV)==0,"RNE");
+  float a[]{1,2,3,4,5,6},b[]{-1,0,-3,1,2,0},out=0;
+  auto r=checked([&] {return pipeline({a,2,3,6,m::Access::read_only},
+                                      {b,2,3,6,m::Access::read_only},0.5F,one(&out),2,3);});
+  done(r,8,1);need(same(out,10.0F),"matrix-only scaled sum");observed(r.observation(0),out);
+}
+""")
+    if sdk:
+        kit, = sdk.rglob("libmatcore_closed_candidates_source_dense_v1.a")
+        original = kit.read_bytes()
+        try:
+            kit.write_bytes(kit.with_name("libmatcore_closed_candidates_source_matrix_v1.a").read_bytes())
+            b1.cmd([driver, source, *scalar.FLAGS, "-o", exe], refuse="differs from its compiled identity: .*source_dense_v1")
+            b1.require(not exe.exists() and not Path(str(exe) + ".mdslc-private").exists(),
+                       "narrower archive substitution left output")
+        finally:
+            kit.write_bytes(original)
+    b1.cmd([driver, source, *scalar.FLAGS, "-o", exe])
+    b1.cmd([exe])
+    scalar.artifacts(exe, "dense", sanitized, sdk, dense=True,
+                     vector_operations=("matrix_add_vv", "matrix_mul_vs", "matrix_sum"), frontiers=7)
     if not sdk:
         # The new rank-three overload needs the extended signature closure
         # independently of whether the program uses any matrix at all.
