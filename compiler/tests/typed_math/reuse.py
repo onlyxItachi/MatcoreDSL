@@ -52,7 +52,7 @@ def inspect(output, expected, *, shared=False):
     check(bool(consumed) == bool(taken) and bool(fresh) == ("" in expected.values()), "wrong host adapters")
     linked = host if shared else b1.calls(b1.objdump(bundle / record["candidate_soname"]))
     for method in consumed + fresh:
-        check("__matcore_strict_tensor_v1" in b1.reachable(linked, [method]), "missing leaf edge from " + method)
+        check("__matcore_strict_tensor_v2" in b1.reachable(linked, [method]), "missing leaf edge from " + method)
 
 
 def refusals(driver, root):
@@ -175,6 +175,10 @@ def main():
     b1.cmd([driver, scalar.HERE / "general_unseen_div.mdsl", *FLAGS, "-o", output])
     b1.require(b1.cmd([output]) == "division oracle passed\n", "mixed-destination division")
     inspect(output, {3: "", 5: "_lhs", 7: "_self"})
+    output = root / "select"
+    b1.cmd([driver, scalar.HERE / "general_unseen_select.mdsl", *FLAGS, "-o", output])
+    b1.require(b1.cmd([output]) == "select oracle passed\n", "arm-only liveness")
+    inspect(output, {5: "", 6: "_lhs", 9: "", 12: "", 15: "", 18: "", 21: "", 24: ""})
     shared_mse(driver, root, sdk)
     print("last-use eligibility, oracles and shared caller passed")
 

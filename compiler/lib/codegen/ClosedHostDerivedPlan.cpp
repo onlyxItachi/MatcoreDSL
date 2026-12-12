@@ -27,7 +27,8 @@ bool mayConsumeLhs(const closed_region::Region &region, std::uint64_t frontier) 
     // Repeated operands at this same frontier (e.g. d*d) are not later
     // uses. A shape-only RHS, dead computation or deferred extent still is.
     if (++position > frontier &&
-        (op.lhs == site.lhs || op.rhs == site.lhs ||
+        (op.lhs == site.lhs || op.rhs == site.lhs || op.on_true == site.lhs ||
+         op.on_false == site.lhs ||
          std::any_of(op.read_extents.begin(), op.read_extents.end(), usesLhs)))
       return false;
   }
@@ -72,6 +73,7 @@ bool legacyOptimizationBody(const std::vector<cr::Operation> &body) {
     case cr::Operation::Kind::ShapeIf:
       if (!legacyOptimizationBody(op.then_body) || !legacyOptimizationBody(op.else_body)) return false;
       break;
+    case cr::Operation::Kind::SelectCmp:
     case cr::Operation::Kind::ReshapeLike:
     case cr::Operation::Kind::Broadcast:
     case cr::Operation::Kind::Contract:
@@ -173,6 +175,7 @@ public:
         current_.reset();
         break;
       case cr::Operation::Kind::Gemm:
+      case cr::Operation::Kind::SelectCmp:
       case cr::Operation::Kind::ReshapeLike:
       case cr::Operation::Kind::Broadcast:
       case cr::Operation::Kind::Contract:
@@ -222,6 +225,10 @@ void countUses(const std::vector<cr::Operation> &body, UseCounts &uses) {
     case cr::Operation::Kind::Read:
       for (const auto &dim : operation.read_extents) dimensionUse(dim, uses);
       break;
+    case cr::Operation::Kind::SelectCmp:
+      ++uses[operation.on_true];
+      ++uses[operation.on_false];
+      [[fallthrough]];
     case cr::Operation::Kind::ReshapeLike:
     case cr::Operation::Kind::Broadcast:
     case cr::Operation::Kind::Contract:

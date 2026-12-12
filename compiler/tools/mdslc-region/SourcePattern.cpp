@@ -172,7 +172,7 @@ std::set<std::string> leafSymbols(SourcePatternRealizationV1 realization) {
         if (p==P::Dot) result.insert("_mlir_ciface_"+name);
       }
     }
-    if (realization == SourcePatternRealizationV1::GeneralTensor) result.insert("__matcore_strict_tensor_v1");
+    if (realization == SourcePatternRealizationV1::GeneralTensor) result.insert("__matcore_strict_tensor_v2");
     const bool dense = realization == SourcePatternRealizationV1::DenseMath;
     const bool matrix = dense || realization == SourcePatternRealizationV1::MatrixMath;
     const bool rank3 = matrix || realization == SourcePatternRealizationV1::Rank3Math;
@@ -213,7 +213,7 @@ void verifyKit(const Artifact &kit, SourcePatternRealizationV1 realization) {
   std::set<std::string> expectedImports, ownedImports;
   for (const auto &name : leaves)
     if (name.starts_with("_mlir_ciface_")) expectedImports.insert(name);
-  if (general) expectedImports.insert("__matcore_strict_tensor_v1");
+  if (general) expectedImports.insert("__matcore_strict_tensor_v2");
   if (scalar) {
     // These two have a plain C f32 ABI: do not manufacture descriptor
     // wrappers or permit kit imports of any of the expanded memref cores.

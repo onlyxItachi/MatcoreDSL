@@ -31,7 +31,7 @@ def artifacts(exe, case, sdk):
     sites = [(int(a), b) for a, b in re.findall(r"frontier=(\d+) signature=(\d+)",
                                                (bundle / "tensor.ll.sites.txt").read_text())]
     expected = {"energy": [3, 7, 8, 9, 10, 11], "fit": [4, 5, 6, 7, 8, 9, 10, 13],
-                "reindex": [4, 5, 8, 9]}[case]
+                "reindex": [4, 5, 8, 9], "select": [5, 6, 9, 12, 15, 18, 21, 24]}[case]
     check(sorted(x for x, _ in sites) == expected, "lost or extra frontier")
     ir = (bundle / "tensor.ll").read_text()
     payload = (bundle / "tensor.ll.structured.mlir").read_text()
@@ -40,7 +40,13 @@ def artifacts(exe, case, sdk):
         check("@__mdsl_native_checked_tensor_" + spec in control and
               "func.func @__mdsl_tensor_body_" + spec in payload and
               "call void @__mdsl_tensor_body_" + spec in ir, "disconnected body " + spec)
-    if case == "reindex":
+    if case == "select":
+        check(payload.count("arith.select ") == 6 and
+              all(payload.count("arith.cmpf " + op + ",") == 1
+                  for op in ("olt", "ole", "oeq", "une", "ogt", "oge")) and
+              not re.search(r"\b(fast|reassoc|contract|afn|arcp|nsz|nnan|ninf)\b", ir),
+              "selection predicate or FP permission drift")
+    elif case == "reindex":
         check(dict(sites) == {4: "17196647949", 5: "132622", 8: "262670", 9: "4345299981"} and
               payload.count("linalg.transpose") == 2 and payload.count("linalg.copy") == 2 and
               payload.count("memref.collapse_shape") == 4 and
@@ -56,7 +62,7 @@ def artifacts(exe, case, sdk):
     public = b1.reachable(host, [n for n in host if n.startswith("_Z8pipeline") and "." not in n])
     methods = [s.removesuffix("@plt") for s in public if "SessionAbiV212strictTensorE" in s]
     linked = b1.calls(b1.objdump(bundle / soname))
-    leaf = "__matcore_strict_tensor_v1"
+    leaf = "__matcore_strict_tensor_v2"
     check(len(methods) == 1 and leaf in b1.reachable(linked, methods), "missing actual tensor call path")
     if record["address_sanitizer"] != "off":
         reaches = {s.removesuffix("@plt") for s in b1.reachable(linked, [leaf])}
@@ -96,6 +102,10 @@ def main():
     b1.cmd([driver, scalar.HERE / "general_unseen_reindex.mdsl", *scalar.FLAGS, "-o", reindex])
     b1.require(b1.cmd([reindex]) == "reindex oracle passed\n", "reindex failure")
     artifacts(reindex, "reindex", sdk)
+    select = root / "select"
+    b1.cmd([driver, scalar.HERE / "general_unseen_select.mdsl", *scalar.FLAGS, "-o", select])
+    b1.require(b1.cmd([select]) == "select oracle passed\n", "selection failure")
+    artifacts(select, "select", sdk)
     bound = root / "bound"
     b1.cmd([driver, scalar.HERE / "general_bound.mdsl", *scalar.FLAGS, "-o", bound])
     b1.require(b1.cmd([bound]) == "bound oracle passed\n", "rank eight and repeated-signature sites")

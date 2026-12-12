@@ -64,6 +64,32 @@ void run(const std::filesystem::path &source, const std::string &mode) {
             "orphan opaque-pointer getters did not fail at the source frontier: "+error);
     return;
   }
+  if (mode=="--select") {
+    for (unsigned trial=0;trial<2;++trial) {
+      mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone();
+      unsigned changes=0;
+      if (!trial) {
+        copy->walk([&](mlir::func::CallOp c) {
+          if (c.getCallee().starts_with("__mdsl_native_checked_tensor_") && c.getNumOperands()==8) {
+            c->setOperand(5,c.getOperand(6)); // true and false are both opaque Value handles
+            ++changes;
+          }
+        });
+      } else {
+        copy->walk([&](mlir::arith::CmpFOp cmp) {
+          if (cmp.getPredicate()==mlir::arith::CmpFPredicate::UNE) {
+            cmp.setPredicate(mlir::arith::CmpFPredicate::ONE);
+            ++changes;
+          }
+        });
+      }
+      require(changes==(trial ? 1u : 6u) && mlir::succeeded(mlir::verify(*copy)),
+              "invalid conditional tensor probe");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error),
+              "mismatched selection arm or NaN law accepted");
+    }
+    return;
+  }
   if (mode=="--reindex") {
     // Replace the nonadjacent swap by the identity. All extents are dynamic,
     // so a legal MLIR permutation is not necessarily the requested one.
@@ -372,6 +398,8 @@ int main(int argc, char **argv) {
     run(source,argc==3 ? argv[2] : "");
     if (argc==3 && std::string(argv[2])=="--general")
       run(source.parent_path()/"general_unseen_reindex.mdsl","--reindex");
+    if (argc==3 && std::string(argv[2])=="--general")
+      run(source.parent_path()/"general_unseen_select.mdsl","--select");
     if (argc==3 && std::string(argv[2])=="--rank3")
       run(source.parent_path()/"rank3_repeated_axis.mdsl","--repeated-axis");
     return 0;

@@ -74,6 +74,7 @@ public:
                  dimension(op.read_extents[0]) + ", " + dimension(op.read_extents[1]) + ", " +
                  value(op.result) + ")";
         break;
+      case cr::Operation::Kind::SelectCmp:
       case cr::Operation::Kind::ReshapeLike:
       case cr::Operation::Kind::Broadcast:
       case cr::Operation::Kind::Contract:

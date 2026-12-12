@@ -544,6 +544,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     case Kind::ElementwiseBinary:
     case Kind::ReduceAxis:
     case Kind::Contract:
+    case Kind::SelectCmp:
     case Kind::ReshapeLike:
     case Kind::Broadcast:
     case Kind::Exp:
@@ -558,6 +559,10 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
         auto body=mlir::func::ConstantOp::create(b,loc,fn.getFunctionType(),fn.getName());
         llvm::SmallVector<Value> operands{body,session,at,values.at(op.lhs)};
         if(op.rhs) operands.push_back(values.at(op.rhs));
+        if(op.kind==Kind::SelectCmp) {
+          operands.push_back(values.at(op.on_true));
+          operands.push_back(values.at(op.on_false));
+        }
         operands.push_back(entry->getArgument(slotIndices.at(op.result)));
         result=call(tensor::checked(spec),operands,{scalarResult(op.kind) ? Type(i32) : Type(ptr)}).getResult(0);
         break;
@@ -791,9 +796,11 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
     } else if (general && tensor::operation(op.kind)) {
       const auto spec=siteRecipe(region,types,frontier,reuse);
       auto ref=operation.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
-      if (operation.getCallee()!=tensor::checked(spec) || args.size()!=(op.rhs ? 3u : 2u) ||
+      if (operation.getCallee()!=tensor::checked(spec) || args.size()!=(op.kind==Kind::SelectCmp ? 5u : op.rhs ? 3u : 2u) ||
           !ref || !ref->hasOneUse() || ref.getValue()!=tensor::name(spec) ||
-          args[0]!=issued.at(op.lhs) || (op.rhs && args[1]!=issued.at(op.rhs)))
+          args[0]!=issued.at(op.lhs) || (op.rhs && args[1]!=issued.at(op.rhs)) ||
+          (op.kind==Kind::SelectCmp &&
+           (args[2]!=issued.at(op.on_true) || args[3]!=issued.at(op.on_false))))
         return reject("general tensor signature, axes or operand identity");
       // Independently check the plan against actual SSA uses, including
       // dimension getters. Both operands of a self-map retire together.

@@ -32,7 +32,7 @@ static_assert(cr::maxDenseRank == abi::maxTensorRank);
 bool operation(K k) {
   return k == K::ElementwiseBinary || k == K::Sum || k == K::ReduceAxis ||
          k == K::Max || k == K::MaxAxis || k == K::Exp || k == K::Sqrt || k == K::Broadcast ||
-         k == K::SwapAxes || k == K::ReshapeLike || k == K::Contract;
+         k == K::SelectCmp || k == K::SwapAxes || k == K::ReshapeLike || k == K::Contract;
 }
 
 bool required(const cr::Region &region, const cr::RegionValueTypes &types) {
@@ -47,6 +47,21 @@ bool required(const cr::Region &region, const cr::RegionValueTypes &types) {
 std::uint64_t signature(const cr::Operation &op, const cr::RegionValueTypes &types) {
   T kind;
   switch (op.kind) {
+  case K::SelectCmp: {
+    // The semantic comparison does not depend on upstream enum values.
+    unsigned predicate;
+    switch (op.comparison) {
+    case cr::Comparison::Less: predicate=0; break;
+    case cr::Comparison::LessEqual: predicate=1; break;
+    case cr::Comparison::Equal: predicate=2; break;
+    case cr::Comparison::NotEqual: predicate=3; break;
+    case cr::Comparison::Greater: predicate=4; break;
+    case cr::Comparison::GreaterEqual: predicate=5; break;
+    default: return 0;
+    }
+    return abi::tensorSpec(T::SelectCmp, types.at(op.lhs).shape.extents.size(),
+                           types.at(op.rhs).shape.extents.size(), predicate);
+  }
   case K::SwapAxes: kind=T::SwapAxes; break;
   case K::ReshapeLike: kind=T::ReshapeLike; break;
   case K::Exp: kind=T::Exp; break;
@@ -105,10 +120,12 @@ std::string shim(Recipe recipe) {
   text += take ? "mch::Value *x," : "const mch::Value *x,";
   if (s.rhs_rank) text += "const mch::Value *y,";
   else if (binary(s)) text += "float y,";
+  if (s.op==T::SelectCmp) text += "const mch::Value *t,const mch::Value *n,";
   text += scalar ? "float *out)" : "mch::Value *out)";
   text += take ? " noexcept {return session->consumeTensor(f," : " noexcept {return session->strictTensor(f,";
   text += std::to_string(spec) + "ULL,*x,";
   text += s.rhs_rank ? "y,0.0F," : binary(s) ? "nullptr,y," : "nullptr,0.0F,";
+  if (s.op==T::SelectCmp) return text+"out,nullptr,t,n)?out:nullptr;}\n";
   text += take ? "*out)?out:nullptr;}\n" : scalar ? "nullptr,out)?1:0;}\n" : "out,nullptr)?out:nullptr;}\n";
   return text;
 }
@@ -136,10 +153,12 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
     if (take && (!binary(s) || (self && !s.rhs_rank))) {
       error="invalid consumption recipe"; return false;
     }
-    bool second = (s.op==T::Contract || binary(s)) && !self;
+    const bool choose=s.op==T::SelectCmp;
+    bool second = (choose || s.op==T::Contract || binary(s)) && !self;
     llvm::SmallVector<mlir::Type> params;
     if (!take) params.push_back(buffer(s.rank));
     if (second) params.push_back(s.rhs_rank ? mlir::Type(buffer(s.rhs_rank)) : b.getF32Type());
+    if (choose) params.append(2,buffer(rank));
     params.push_back(buffer(rank));
     auto fn=mlir::func::FuncOp::create(loc,name(spec),b.getFunctionType(params,{}));
     module.push_back(fn);
@@ -195,7 +214,9 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
     if (second) map(s.rhs_rank,[&](unsigned i) {
       return s.op==T::Contract ? (i==s.axis2 ? rank : free++) : i;
     });
-    map(rank,[](unsigned i) {return i;});
+    // True/false operands and output have the same identity maps.
+    for (unsigned i=0;i<(choose ? 3u : 1u);++i)
+      map(rank,[](unsigned axis) {return axis;});
     mlir::linalg::GenericOp::create(b,loc,mlir::TypeRange{},
         block->getArguments().drop_back(),mlir::ValueRange{dst},maps,iters,"","",
         [&](mlir::OpBuilder &at,mlir::Location l,mlir::ValueRange args) {
@@ -204,6 +225,13 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
           mlir::Value z=take ? args.back() : args.front();
           auto rhs=[&] { return self ? args.back() : args[take ? 0 : 1]; };
           switch(s.op) {
+          case T::SelectCmp: {
+            using P=mlir::arith::CmpFPredicate;
+            constexpr P predicates[]{P::OLT,P::OLE,P::OEQ,P::UNE,P::OGT,P::OGE};
+            auto pred=mlir::arith::CmpFOp::create(at,l,predicates[s.axis],z,rhs());
+            z=mlir::arith::SelectOp::create(at,l,pred,args[2],args[3]);
+            break;
+          }
           case T::Add: z=mlir::arith::AddFOp::create(at,l,z,rhs()); break;
           case T::Sub: z=mlir::arith::SubFOp::create(at,l,z,rhs()); break;
           case T::Div: z=mlir::arith::DivFOp::create(at,l,z,rhs()); break;
@@ -280,8 +308,8 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
   llvm::IRBuilder<> b(ctx);
   auto i64=b.getInt64Ty();
   auto ptr=b.getPtrTy();
-  auto type=llvm::FunctionType::get(b.getInt32Ty(),{i64,i64,ptr,ptr,ptr,ptr,ptr,b.getFloatTy()},false);
-  auto *fn=llvm::Function::Create(type,llvm::GlobalValue::ExternalLinkage,"__matcore_strict_tensor_v1",m);
+  auto type=llvm::FunctionType::get(b.getInt32Ty(),{i64,i64,ptr,ptr,ptr,ptr,ptr,b.getFloatTy(),ptr},false);
+  auto *fn=llvm::Function::Create(type,llvm::GlobalValue::ExternalLinkage,"__matcore_strict_tensor_v2",m);
   auto block=[&](const char *label) {return llvm::BasicBlock::Create(ctx,label,fn);};
   auto *entry=block("entry"),*invalid=block("invalid");
   b.SetInsertPoint(invalid);
@@ -311,6 +339,9 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
       relation(2,4,take);
       if (s.rhs_rank) relation(3,4,self);
     }
+    const bool choose=s.op==T::SelectCmp;
+    auto *extra=fn->getArg(8);
+    valid=b.CreateAnd(valid,choose ? b.CreateIsNotNull(extra) : b.CreateIsNull(extra));
     b.CreateCondBr(valid,apply,invalid);
     b.SetInsertPoint(apply);
     auto dimensions=[&](unsigned arg,unsigned rank) {
@@ -322,9 +353,15 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
     auto x=dimensions(5,s.rank), y=dimensions(6,s.rhs_rank);
     List args,dst;
     if (!take) expand(b,args,fn->getArg(2),x);
-    if ((s.op==T::Contract || binary(s)) && !self) {
+    if ((choose || s.op==T::Contract || binary(s)) && !self) {
       if (s.rhs_rank) expand(b,args,fn->getArg(3),y);
       else args.push_back(fn->getArg(7));
+    }
+    if (choose) {
+      // The checked adapter proved all four extents equal. These may be
+      // repeated values; no read operands are asserted disjoint.
+      for (unsigned i=0;i<2;++i)
+        expand(b,args,b.CreateLoad(ptr,b.CreateGEP(ptr,extra,b.getInt64(i))),x);
     }
     if (s.op==T::Broadcast || s.op==T::ReshapeLike) dst=y;
     else if (s.op==T::SwapAxes) {
