@@ -175,6 +175,11 @@ using M3 = RankedLeafMemref<3>;
 static_assert(sizeof(M3)==72 && alignof(M3)==8 && offsetof(M3,sizes)==24 && offsetof(M3,strides)==48);
 extern "C" void _mlir_ciface___matcore_strict_rank3_add_f32_v1(M3 *,M3 *,M3 *);
 extern "C" float _mlir_ciface___matcore_strict_rank3_sum_f32_v1(M3 *);
+#if defined(MDSLC_CLOSED_HOST_SOURCE_MATRIX)
+extern "C" void _mlir_ciface___matcore_strict_matrix_add_vs_f32_v1(GeneratedMemref *,float,GeneratedMemref *);
+extern "C" void _mlir_ciface___matcore_strict_matrix_mul_vv_f32_v1(GeneratedMemref *,GeneratedMemref *,GeneratedMemref *);
+extern "C" float _mlir_ciface___matcore_strict_matrix_sum_f32_v1(GeneratedMemref *);
+#endif
 // Called only for immutable, validated, nonempty storage; every suffix
 // product is bounded by the full checked count. Huge empty shapes bypass it.
 template<unsigned Rank>
@@ -945,8 +950,8 @@ Status SessionAbiV2::gemv(Frontier frontier, const Value &matrix, const Value &v
 template<Implementation P>
 Status SessionAbiV2::checkedScalar(Frontier f, Numeric numeric, float &out,
     float a, float b, const Value *x, const Value *w) noexcept {
-  constexpr bool rank3=P==Implementation::rank3_sum;
-  constexpr bool dot = P == Implementation::generated_strict_dot, sum = P == Implementation::vector_sum || rank3;
+  constexpr unsigned rank=P==Implementation::rank3_sum ? 3 : P==Implementation::matrix_sum ? 2 : 1;
+  constexpr bool dot = P == Implementation::generated_strict_dot, sum = P == Implementation::vector_sum || rank>1;
   static_assert(dot || sum || P == Implementation::generated_strict_scalar_mul ||
                 P == Implementation::generated_strict_scalar_add);
   if (!begin(f)) return status_;
@@ -955,7 +960,7 @@ Status SessionAbiV2::checkedScalar(Frontier f, Numeric numeric, float &out,
   auto reject = [&](Code c) { candidate_report_.code = c; return fail(c, f); };
   if constexpr (dot || sum) {
     if (!x->valid() || (dot && !w->valid())) return reject(Code::invalid_value);
-    if (x->rank() != (rank3?3u:1u) || (dot && (w->rank() != 1 || x->extent(0) != w->extent(0)))) return reject(Code::shape_mismatch);
+    if (x->rank() != rank || (dot && (w->rank() != 1 || x->extent(0) != w->extent(0)))) return reject(Code::shape_mismatch);
   }
   if (numeric != Numeric::strict_f32 && numeric != Numeric::reassociate_f32) return reject(Code::invalid_value);
   if (options_.candidate != Candidate::generated_strict || numeric != Numeric::strict_f32)
@@ -971,7 +976,10 @@ Status SessionAbiV2::checkedScalar(Frontier f, Numeric numeric, float &out,
   if constexpr (sum) return reject(Code::candidate_unavailable);
 #endif
 #if !defined(MDSLC_CLOSED_HOST_SOURCE_RANK3)
-  if constexpr (rank3) return reject(Code::candidate_unavailable);
+  if constexpr (rank==3) return reject(Code::candidate_unavailable);
+#endif
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_MATRIX)
+  if constexpr (rank==2) return reject(Code::candidate_unavailable);
 #endif
   ScopedFp fp;
   if (!fp.valid()) return reject(Code::unsupported_fp_environment);
@@ -983,10 +991,17 @@ Status SessionAbiV2::checkedScalar(Frontier f, Numeric numeric, float &out,
       value = 0.0F;
     } else {
       candidate_report_.invocation_attempted = true;
-      if constexpr (rank3) {
+      if constexpr (rank==3) {
 #if defined(MDSLC_CLOSED_HOST_SOURCE_RANK3)
         auto lhs=nonemptyDescriptor<3>(*x,x->storage_->elements.data());
         value=_mlir_ciface___matcore_strict_rank3_sum_f32_v1(&lhs);
+#else
+        return reject(Code::candidate_unavailable);
+#endif
+      } else if constexpr (rank==2) {
+#if defined(MDSLC_CLOSED_HOST_SOURCE_MATRIX)
+        auto lhs=descriptor(*x->storage_);
+        value=_mlir_ciface___matcore_strict_matrix_sum_f32_v1(&lhs);
 #else
         return reject(Code::candidate_unavailable);
 #endif
@@ -1025,13 +1040,18 @@ Status SessionAbiV2::sum(Frontier f, const Value &x, Numeric n, float &out) noex
 Status SessionAbiV2::sumRank3(Frontier f,const Value &x,Numeric n,float &out) noexcept {
   return checkedScalar<Implementation::rank3_sum>(f,n,out,0,0,&x,nullptr);
 }
+Status SessionAbiV2::matrixSum(Frontier f,const Value &x,Numeric n,float &out) noexcept {
+  return checkedScalar<Implementation::matrix_sum>(f,n,out,0,0,&x,nullptr);
+}
 // Source-selected strong slots; the Right type encodes VV vs VS (a scalar
 // is passed by value, never presented as a rank-zero descriptor).
 template<Implementation P, class Right>
 Status SessionAbiV2::checkedMap(Frontier f, const Value &x, Right rhs, Numeric n, Value &out) noexcept {
-  constexpr unsigned rank=P==Implementation::rank3_add ? 3 : 1;
-  constexpr bool vv = rank==3 || P == Implementation::vector_add_vv || P == Implementation::vector_mul_vv;
-  static_assert(vv || P == Implementation::vector_add_vs || P == Implementation::vector_mul_vs);
+  constexpr bool matrix=P==Implementation::matrix_add_vs || P==Implementation::matrix_mul_vv;
+  constexpr unsigned rank=P==Implementation::rank3_add ? 3 : matrix ? 2 : 1;
+  constexpr bool vv = rank==3 || P==Implementation::matrix_mul_vv ||
+                      P==Implementation::vector_add_vv || P==Implementation::vector_mul_vv;
+  static_assert(vv || P==Implementation::matrix_add_vs || P==Implementation::vector_add_vs || P==Implementation::vector_mul_vs);
   static_assert(vv ? std::is_same_v<Right,const Value *> : std::is_same_v<Right,float>);
   if (!begin(f)) return status_;
   ActiveCall active(*this);
@@ -1059,6 +1079,9 @@ Status SessionAbiV2::checkedMap(Frontier f, const Value &x, Right rhs, Numeric n
 #if !defined(MDSLC_CLOSED_HOST_SOURCE_RANK3)
   if constexpr (rank==3) return reject(Code::candidate_unavailable);
 #endif
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_MATRIX)
+  if constexpr (matrix) return reject(Code::candidate_unavailable);
+#endif
   auto code=rankedExtent(rank,dims.data(),count);
   if (code!=Code::ok) return reject(code);
   Value owned;
@@ -1077,6 +1100,14 @@ Status SessionAbiV2::checkedMap(Frontier f, const Value &x, Right rhs, Numeric n
       auto b=nonemptyDescriptor<rank>(*rhs,rhs->storage_->elements.data());
       auto y=nonemptyDescriptor<rank>(owned,owned.storage_->elements.data());
       _mlir_ciface___matcore_strict_rank3_add_f32_v1(&a,&b,&y);
+#endif
+    } else if constexpr (matrix) {
+#if defined(MDSLC_CLOSED_HOST_SOURCE_MATRIX)
+      auto a=descriptor(*x.storage_), y=descriptor(*owned.storage_);
+      if constexpr (vv) {
+        auto b=descriptor(*rhs->storage_);
+        _mlir_ciface___matcore_strict_matrix_mul_vv_f32_v1(&a,&b,&y);
+      } else _mlir_ciface___matcore_strict_matrix_add_vs_f32_v1(&a,rhs,&y);
 #endif
     } else {
       auto a=vectorDescriptor(*x.storage_), y=vectorDescriptor(*owned.storage_);
@@ -1102,6 +1133,12 @@ Status SessionAbiV2::elementwiseAdd(Frontier f,const Value &x,const Value &y,Num
 }
 Status SessionAbiV2::addRank3(Frontier f,const Value &x,const Value &y,Numeric n,Value &out) noexcept {
   return checkedMap<Implementation::rank3_add>(f,x,&y,n,out);
+}
+Status SessionAbiV2::matrixAdd(Frontier f,const Value &x,float rhs,Numeric n,Value &out) noexcept {
+  return checkedMap<Implementation::matrix_add_vs>(f,x,rhs,n,out);
+}
+Status SessionAbiV2::matrixMul(Frontier f,const Value &x,const Value &y,Numeric n,Value &out) noexcept {
+  return checkedMap<Implementation::matrix_mul_vv>(f,x,&y,n,out);
 }
 Status SessionAbiV2::elementwiseAdd(Frontier f,const Value &x,float y,Numeric n,Value &out) noexcept {
   return checkedMap<Implementation::vector_add_vs>(f,x,y,n,out);
@@ -1481,6 +1518,9 @@ const char *implementationName(Implementation implementation) noexcept {
   case Implementation::vector_sum: return "closed.generated.strict_vector_sum_f32.mlir21.v1";
   case Implementation::rank3_add: return "closed.generated.strict_rank3_add_f32.mlir21.v1";
   case Implementation::rank3_sum: return "closed.generated.strict_rank3_sum_f32.mlir21.v1";
+  case Implementation::matrix_add_vs: return "closed.generated.strict_matrix_add_vs_f32.mlir21.v1";
+  case Implementation::matrix_mul_vv: return "closed.generated.strict_matrix_mul_vv_f32.mlir21.v1";
+  case Implementation::matrix_sum: return "closed.generated.strict_matrix_sum_f32.mlir21.v1";
   case Implementation::existing_reference: return "cpu.reference.f32.v1";
   case Implementation::authenticated_openblas: return "cpu.external.openblas.f32.v1";
   case Implementation::empty_output: return "closed.semantic.empty_output.v1";

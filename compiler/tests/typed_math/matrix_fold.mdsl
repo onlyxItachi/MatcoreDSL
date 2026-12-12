@@ -1,0 +1,16 @@
+#include <matcore/region.h>
+namespace m=matcore::mdsl;
+using S=m::tensor_view<float,0>;
+MATCORE_REGION m::Result pipeline(m::Storage X,float bias,m::Storage Dst,m::Storage Late,S Score,
+                                  m::Shape rows,m::Shape cols,m::Shape p,m::Shape q) noexcept {
+  auto x=m::read(X,rows,cols);
+  auto shifted=m::add(x,bias,m::Numerics::strict_f32);
+  m::publish(shifted,Dst);
+  m::observe(Dst);
+  auto late=m::read(Late,p,q);
+  auto product=m::mul(x,late,m::Numerics::strict_f32);
+  auto s=m::sum(product,m::Numerics::strict_f32);
+  m::publish(s,Score);
+  m::observe(Score);
+  return m::complete();
+}

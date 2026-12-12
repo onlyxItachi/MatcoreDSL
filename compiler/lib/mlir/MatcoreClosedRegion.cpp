@@ -147,7 +147,7 @@ const char *reductionOrder(mlir::Operation *op, bool strict, bool elementwise, b
   if (!sum) return strict ? "increasing_k" : "reassociation_permitted";
   // Malformed supplied witnesses are checked without assuming operand arity/type.
   if (op->getNumOperands() > 1)
-    if (auto t = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(1).getType()); t && t.getRank() == 3)
+    if (auto t = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(1).getType()); t && t.getRank() > 1)
       return "lexicographic_increasing_axes_last_fastest";
   return "increasing_axis0";
 }

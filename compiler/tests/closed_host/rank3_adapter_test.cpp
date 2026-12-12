@@ -22,15 +22,8 @@ static h::Value snapshot(float *p,Shape dims,std::uint64_t count) {
   return out;
 }
 #if defined(MDSLC_TEST_RANK3_SLOTS)
-struct M1; struct M3 { float *allocated,*aligned; std::int64_t offset,sizes[3],strides[3]; };
-extern "C" float _mlir_ciface___matcore_strict_dot_f32_v1(M1*,M1*) { std::abort(); }
-extern "C" float __matcore_strict_scalar_add_f32_v1(float,float) { std::abort(); }
-extern "C" float __matcore_strict_scalar_mul_f32_v1(float,float) { std::abort(); }
-extern "C" void _mlir_ciface___matcore_strict_vector_add_vv_f32_v1(M1*,M1*,M1*) { std::abort(); }
-extern "C" void _mlir_ciface___matcore_strict_vector_mul_vv_f32_v1(M1*,M1*,M1*) { std::abort(); }
-extern "C" void _mlir_ciface___matcore_strict_vector_add_vs_f32_v1(M1*,float,M1*) { std::abort(); }
-extern "C" void _mlir_ciface___matcore_strict_vector_mul_vs_f32_v1(M1*,float,M1*) { std::abort(); }
-extern "C" float _mlir_ciface___matcore_strict_vector_sum_f32_v1(M1*) { std::abort(); }
+#include "unused_scalar_vector_slots.h"
+struct M3 { float *allocated,*aligned; std::int64_t offset,sizes[3],strides[3]; };
 static bool corrupt;
 static std::int64_t count(const M3 &m) {
   check(m.offset==0 && m.allocated==m.aligned && m.strides[2]==1 &&

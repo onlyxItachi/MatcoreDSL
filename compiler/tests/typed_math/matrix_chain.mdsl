@@ -1,0 +1,15 @@
+#include <matcore/region.h>
+namespace m=matcore::mdsl;
+using S=m::tensor_view<float,0>;
+MATCORE_REGION m::Result pipeline(m::Storage A,m::Storage B,float bias,S Score,
+                                  m::Shape rows,m::Shape k,m::Shape kb,m::Shape cols) noexcept {
+  auto a=m::read(A,rows,k);
+  auto b=m::read(B,kb,cols);
+  auto p=m::gemm(a,b,m::Numerics::strict_f32);
+  auto q=m::add(p,bias,m::Numerics::strict_f32);
+  auto r=m::mul(q,q,m::Numerics::strict_f32);
+  auto s=m::sum(r,m::Numerics::strict_f32);
+  m::publish(s,Score);
+  m::observe(Score);
+  return m::complete();
+}

@@ -224,6 +224,44 @@ int main(int argc, char **argv) {
       const auto result=f.admit();
       check(!result.syntax_valid && !result,"no source overload for reversed splat, scalar sum, or rank-zero resource");
     }
+    const auto matrix = [&](std::string body, std::string prefix = {}) {
+      return preamble+prefix+"MATCORE_REGION Result region(Storage A,Storage B,tensor_view<float,0> Out,"
+          "float b,Shape n) noexcept {auto x=read(A,n,n);auto y=read(B,n,n);"+body+"return complete();}";
+    };
+    {
+      Fixture f(argv[1],argv[2],include,matrix("auto p=gemm(x,y,Numerics::strict_f32);"
+          "auto q=add(p,b,Numerics::strict_f32);auto r=mul(q,q,Numerics::strict_f32);"
+          "auto s=sum(r,Numerics::strict_f32);publish(s,Out);observe(Out);"));
+      auto result=f.admit();
+      check(result.syntax_valid && bool(result),"canonical GEMM result participates directly in maps: "+result.error);
+      if(result) {
+        const auto &r=result.evidence->program().regions.front(); const auto &ops=r.body;
+        check(ops.size()==8 && ops[2].kind==cr::Operation::Kind::Gemm &&
+              ops[3].kind==cr::Operation::Kind::ElementwiseBinary && ops[3].lhs==ops[2].result &&
+              ops[3].elementwise==cr::ElementwiseKind::Add && ops[3].rhs==r.scalar_parameters.at(0).id &&
+              ops[4].kind==cr::Operation::Kind::ElementwiseBinary && ops[4].elementwise==cr::ElementwiseKind::Mul &&
+              ops[4].lhs==ops[3].result && ops[4].rhs==ops[3].result &&
+              ops[5].kind==cr::Operation::Kind::Sum && ops[5].lhs==ops[4].result &&
+              result.evidence->entryBinding()->parameters.at(0).kind==fe::ClosedRegionParameterBinding::Kind::Storage,
+              "matrix uses canonical Storage binding and shared ranked math operations");
+      }
+      paired(result,"strict matrix polynomial");
+    }
+    for (const auto &source : {matrix("auto d=mul(x,b,Numerics::strict_f32);"),
+             matrix("auto d=add(x,y,Numerics::strict_f32);"),matrix("auto d=add(b,x,Numerics::strict_f32);")}) {
+      Fixture f(argv[1],argv[2],include,source);const auto refused=f.admit();
+      check(!refused.syntax_valid && !refused,"no unearned matrix overloads");
+    }
+    for (const auto &source : {matrix("auto d=add(x,b+b,Numerics::strict_f32);"),
+             matrix("auto d=add(x,n,Numerics::strict_f32);"),matrix("auto d=sum(x,Numerics::reassociate_f32);"),
+             matrix("auto d=mul(x,y,Numerics::strict_f32);",
+                    "namespace matcore::mdsl { Value mul(Value,Value,Numerics) noexcept; }"),
+             matrix("auto d=add(x,b,Numerics::strict_f32);",
+                    "namespace matcore::mdsl { Value add(Value,float,Numerics) noexcept; }"),
+             preamble+"MATCORE_REGION Result region(tensor_view<float,2> X) noexcept {return complete();}"}) {
+      Fixture f(argv[1],argv[2],include,source);const auto refused=f.admit();
+      check(refused.syntax_valid && !refused,"valid C++ cannot expand matrix authority: "+refused.error);
+    }
     const auto rank3 = [&](std::string body, std::string prefix = {}) {
       return preamble + prefix + "using T=tensor_view<float,3>;MATCORE_REGION Result region(T X,T Y,"
           "tensor_view<float,0> S,Shape m,Shape n,Shape p) noexcept {auto x=read(X,m,n,p);" +

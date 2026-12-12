@@ -56,10 +56,11 @@ bool valueOperation(Kind kind) {
 bool contraction(Kind kind) { return kind == Kind::Gemm || kind == Kind::Gemv; }
 bool mathematics(Kind kind) { return contraction(kind) || scalarOperation(kind) || vectorOperation(kind); }
 using VectorPrimitive = cpu::StrictVectorPrimitiveV1;
-llvm::SmallVector<VectorPrimitive> vectorPrimitives(bool rank3) {
+llvm::SmallVector<VectorPrimitive> vectorPrimitives(bool rank3, bool matrix) {
   llvm::SmallVector<VectorPrimitive> result;
   for (auto kind : cpu::kStrictVectorPrimitivesV1) result.push_back(kind);
-  if (rank3) for (auto kind : cpu::kStrictRank3PrimitivesV1) result.push_back(kind);
+  if (rank3 || matrix) for (auto kind : cpu::kStrictRank3PrimitivesV1) result.push_back(kind);
+  if (matrix) for (auto kind : cpu::kStrictMatrixPrimitivesV1) result.push_back(kind);
   return result;
 }
 std::optional<VectorPrimitive> vectorPrimitive(const cr::Operation &op, const cr::RegionValueTypes &types) {
@@ -67,15 +68,20 @@ std::optional<VectorPrimitive> vectorPrimitive(const cr::Operation &op, const cr
   // an independently reconstructed type model. They are not dominance proofs.
   const auto &lhs = types.at(op.lhs);
   const auto rank = lhs.shape.extents.size();
-  if (lhs.kind!=cr::ValueKind::Tensor || lhs.element!=cr::ElementType::F32 || (rank!=1 && rank!=3))
+  if (lhs.kind!=cr::ValueKind::Tensor || lhs.element!=cr::ElementType::F32 || (rank!=1 && rank!=2 && rank!=3))
     return std::nullopt;
   if (op.kind == Kind::Sum)
-    return rank==3 ? VectorPrimitive::SumRank3 : VectorPrimitive::Sum;
+    return rank==2 ? VectorPrimitive::SumMatrix : rank==3 ? VectorPrimitive::SumRank3 : VectorPrimitive::Sum;
   if (op.kind!=Kind::ElementwiseBinary) return std::nullopt;
   const auto &rhs = types.at(op.rhs);
   const bool scalar = rhs==cr::ValueType::scalar(cr::ElementType::F32);
   if (!scalar && (rhs.kind!=cr::ValueKind::Tensor || rhs.element!=cr::ElementType::F32 ||
       rhs.shape.extents.size()!=rank)) return std::nullopt;
+  if (rank==2) {
+    if (scalar && op.elementwise==cr::ElementwiseKind::Add) return VectorPrimitive::AddMatrixVS;
+    if (!scalar && op.elementwise==cr::ElementwiseKind::Mul) return VectorPrimitive::MulMatrixVV;
+    return std::nullopt;
+  }
   if (rank==3) {
     if (!scalar && op.elementwise==cr::ElementwiseKind::Add) return VectorPrimitive::AddRank3;
     return std::nullopt;
@@ -94,18 +100,27 @@ const char *vectorSuffix(VectorPrimitive p) {
   case VectorPrimitive::MulVS: return "mul_vs";
   case VectorPrimitive::Sum: return "sum";
   case VectorPrimitive::AddRank3:
-  case VectorPrimitive::SumRank3: llvm_unreachable("rank-three has a distinct private ABI");
+  case VectorPrimitive::SumRank3:
+  case VectorPrimitive::AddMatrixVS:
+  case VectorPrimitive::MulMatrixVV:
+  case VectorPrimitive::SumMatrix: llvm_unreachable("ranked tensors have a distinct private ABI");
   }
   llvm_unreachable("verified vector primitive");
 }
 std::string vectorChecked(VectorPrimitive p) {
   if (p==VectorPrimitive::AddRank3) return "__mdsl_native_checked_rank3_add_v1";
   if (p==VectorPrimitive::SumRank3) return "__mdsl_native_checked_rank3_sum_v1";
+  if (p==VectorPrimitive::AddMatrixVS) return "__mdsl_native_checked_matrix_add_vs_v1";
+  if (p==VectorPrimitive::MulMatrixVV) return "__mdsl_native_checked_matrix_mul_vv_v1";
+  if (p==VectorPrimitive::SumMatrix) return "__mdsl_native_checked_matrix_sum_v1";
   return std::string("__mdsl_native_checked_vector_") + vectorSuffix(p) + "_v1";
 }
 std::string vectorBridge(VectorPrimitive p) {
   if (p==VectorPrimitive::AddRank3) return "__mdsl_native_rank3_add_v1";
   if (p==VectorPrimitive::SumRank3) return "__mdsl_native_rank3_sum_v1";
+  if (p==VectorPrimitive::AddMatrixVS) return "__mdsl_native_matrix_add_vs_v1";
+  if (p==VectorPrimitive::MulMatrixVV) return "__mdsl_native_matrix_mul_vv_v1";
+  if (p==VectorPrimitive::SumMatrix) return "__mdsl_native_matrix_sum_v1";
   return std::string("__mdsl_native_vector_") + vectorSuffix(p) + "_v1";
 }
 cpu::StrictScalarPrimitiveV1 scalarPrimitive(Kind kind) {
@@ -225,24 +240,25 @@ extern "C" void *__mdsl_native_read_forwarded_v1(mch::Session *s, std::uint64_t 
 }
 )cpp";
 
-std::string vectorShims(bool rank3) {
+std::string vectorShims(bool rank3, bool matrix) {
   std::ostringstream out;
   out << "extern \"C\" {\n";
-  for (const auto p : vectorPrimitives(rank3)) {
-    if (p == VectorPrimitive::Sum || p == VectorPrimitive::SumRank3) continue;
-    const bool scalar = p == VectorPrimitive::AddVS || p == VectorPrimitive::MulVS;
+  for (const auto p : vectorPrimitives(rank3,matrix)) {
+    if (p == VectorPrimitive::Sum || p == VectorPrimitive::SumRank3 || p == VectorPrimitive::SumMatrix) continue;
+    const bool scalar = p == VectorPrimitive::AddVS || p == VectorPrimitive::MulVS || p == VectorPrimitive::AddMatrixVS;
     const bool add = p == VectorPrimitive::AddVS || p == VectorPrimitive::AddVV;
     out << "void *" << vectorBridge(p) << "(mch::Session *s, std::uint64_t f, const mch::Value *a, "
         << (scalar ? "float b" : "const mch::Value *b") << ", mch::Value *out) noexcept { return s->"
-        << (p==VectorPrimitive::AddRank3 ? "addRank3" : add ? "elementwiseAdd" : "elementwiseMul")
+        << (p==VectorPrimitive::AddMatrixVS ? "matrixAdd" : p==VectorPrimitive::MulMatrixVV ? "matrixMul" :
+            p==VectorPrimitive::AddRank3 ? "addRank3" : add ? "elementwiseAdd" : "elementwiseMul")
         << "(f,*a," << (scalar ? "b" : "*b")
         << ",mch::Numeric::strict_f32,*out) ? out : nullptr; }\n";
   }
-  for (const auto p : {VectorPrimitive::Sum,VectorPrimitive::SumRank3}) {
-    if (p==VectorPrimitive::SumRank3 && !rank3) continue;
+  for (const auto p : vectorPrimitives(rank3,matrix)) {
+    if (p!=VectorPrimitive::Sum && p!=VectorPrimitive::SumRank3 && p!=VectorPrimitive::SumMatrix) continue;
     out << "int " << vectorBridge(p)
         << "(mch::Session *s, std::uint64_t f, const mch::Value *a, float *out) noexcept { "
-           "return s->" << (p==VectorPrimitive::Sum ? "sum" : "sumRank3")
+           "return s->" << (p==VectorPrimitive::SumMatrix ? "matrixSum" : p==VectorPrimitive::Sum ? "sum" : "sumRank3")
         << "(f,*a,mch::Numeric::strict_f32,*out) ? 1 : 0; }\n";
   }
   if (rank3) out << R"cpp(
@@ -272,6 +288,7 @@ struct RegionGraph {
   bool scalar = false;
   bool vector_math = false;
   bool rank3_math = false;
+  bool matrix_math = false;
   cr::RegionValueTypes types;
   std::string declarations, invocation;
 };
@@ -310,6 +327,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     }
     products += mathematics(op.kind);
     out.vector_math |= vectorOperation(op.kind);
+    out.matrix_math |= vectorOperation(op.kind) && out.types.at(op.lhs).shape.extents.size()==2;
     out.scalar |= scalarOperation(op.kind) || op.kind == Kind::PublishScalar;
     out.ranked |= op.kind == Kind::Gemv;
   }
@@ -356,7 +374,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
       fn->moveBefore(out.module->getBody(), out.module->getBody()->end());
     }
   }
-  if (out.vector_math) for (const auto kind : vectorPrimitives(out.rank3_math)) {
+  if (out.vector_math) for (const auto kind : vectorPrimitives(out.rank3_math,out.matrix_math)) {
     auto seed = cpu::RegionStrictVectorOutlineV1::seed(context, kind);
     if (!seed) { error = "failed to seed vector mathematical body"; return false; }
     auto fn = *seed->getOps<mlir::func::FuncOp>().begin();
@@ -369,7 +387,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   proto << shims;
   if (out.ranked) proto << rankedShims;
   if (out.scalar) proto << scalarShims;
-  if (out.vector_math) proto << vectorShims(out.rank3_math);
+  if (out.vector_math) proto << vectorShims(out.rank3_math,out.matrix_math);
   if (!plan.forwardedReads().empty()) proto << forwardingShim;
   if (fused) proto << pairShim;
   proto << "extern \"C\" void " << entryName << "(mch::Session*";
@@ -996,6 +1014,7 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   result->scalar_math_ = graph.scalar;
   result->vector_math_ = graph.vector_math;
   result->rank3_math_ = graph.rank3_math;
+  result->matrix_math_ = graph.matrix_math;
   result->plan_ = plan.plan->identity();
   result->structured_ = cr::printModule(*graph.module);
   result->declarations_ = std::move(graph.declarations);
@@ -1135,7 +1154,7 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
       if (!artifact) { error=artifact.error; return {}; }
     }
     if (graph.vector_math) {
-      for (const auto kind : vectorPrimitives(graph.rank3_math)) {
+      for (const auto kind : vectorPrimitives(graph.rank3_math,graph.matrix_math)) {
         const auto expected = llvm::count_if(region.body, [&](const auto &op) {
           return vectorOperation(op.kind) && vectorPrimitive(op,graph.types)==kind;
         });
@@ -1156,7 +1175,7 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
     if (!combined) { error = "invalid internally issued GEMM LLVM"; return {}; }
     std::vector<const cpu::GemmArtifactV1 *> companions{&result->gemv_normal_,&result->gemv_transpose_};
     if (graph.scalar) for (const auto &artifact : result->scalar_leaves_) companions.push_back(&artifact);
-    if (graph.vector_math) for (const auto kind : vectorPrimitives(graph.rank3_math))
+    if (graph.vector_math) for (const auto kind : vectorPrimitives(graph.rank3_math,graph.matrix_math))
       companions.push_back(&result->vectorLeaf(kind));
     for (const auto *artifact : companions) {
       auto part = llvm::parseAssemblyString(artifact->llvm_ir, diagnostic, leafContext);
@@ -1169,7 +1188,7 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
     { llvm::raw_string_ostream out(result->math_llvm_); combined->print(out, nullptr); }
     result->math_manifests_ = result->leaf_.manifest + "\n" + result->gemv_normal_.manifest + "\n" + result->gemv_transpose_.manifest;
     if (graph.scalar) for (const auto &artifact : result->scalar_leaves_) result->math_manifests_ += "\n"+artifact.manifest;
-    if (graph.vector_math) for (const auto kind : vectorPrimitives(graph.rank3_math))
+    if (graph.vector_math) for (const auto kind : vectorPrimitives(graph.rank3_math,graph.matrix_math))
       result->math_manifests_ += "\n"+result->vectorLeaf(kind).manifest;
   }
   (*graph.module)->setAttr("llvm.target_triple", b.getStringAttr(cpu::kCpuTargetV1));
@@ -1188,7 +1207,8 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   // Unit-N tiling and peeling can produce identical code. A scheduled
   // derivation therefore binds the issuer's exact recipe/parameters as well
   // as the moved body; leave the original scalar domain unchanged.
-  const auto domain = graph.rank3_math ? "mdsl-native-rank3-math-v1:" + result->math_manifests_ + ":" :
+  const auto domain = graph.matrix_math ? "mdsl-native-matrix-math-v1:" + result->math_manifests_ + ":" :
+      graph.rank3_math ? "mdsl-native-rank3-math-v1:" + result->math_manifests_ + ":" :
       graph.vector_math ? "mdsl-native-vector-math-v1:" + result->math_manifests_ + ":" :
       graph.scalar ? "mdsl-native-scalar-math-v1:" + result->math_manifests_ + ":" :
       graph.ranked ? "mdsl-native-ranked-math-v1:" + result->math_manifests_ + ":" :

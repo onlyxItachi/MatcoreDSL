@@ -124,7 +124,7 @@ bool productType(bool vector, MatrixOrientation orientation, const ValueType &lh
   return extentProduct(result.shape, error);
 }
 // Tensor maps lift the same strict elementary f32 operations as scalars. Equal
-// dynamic vector lengths remain a checked obligation, never an alias/shape proof.
+// dynamic extents remain a checked obligation, never an alias/shape proof.
 bool arithmeticResultType(Operation::Kind kind, ElementwiseKind elementwise, const ValueType &lhs,
                           const ValueType *rhs, ValueType &result, std::string &error) {
   const auto scalar = ValueType::scalar(ElementType::F32);
@@ -135,13 +135,19 @@ bool arithmeticResultType(Operation::Kind kind, ElementwiseKind elementwise, con
     return fail(error, "unknown or misplaced elementwise operation");
   result = scalar;
   if (kind == Operation::Kind::Sum)
-    return (tensor && (rank == 1 || rank == 3) && !rhs) ||
+    return (tensor && rank >= 1 && rank <= 3 && !rhs) ||
            fail(error, "sum requires one qualified f32 tensor");
   if (!rhs) return fail(error, "missing binary operand");
   if (kind == Operation::Kind::Dot || map) {
-    if (!tensor || (rank != 1 && !(map && rank == 3 && elementwise == ElementwiseKind::Add)))
+    const bool scalarRhs = *rhs == scalar;
+    // Qualify the lifting signature, not just the rank. Rank two exposes
+    // scalar bias and tensor-tensor multiplication, not general broadcasting.
+    const bool matrixMap = map && rank == 2 &&
+        elementwise == (scalarRhs ? ElementwiseKind::Add : ElementwiseKind::Mul);
+    const bool rank3Map = map && rank == 3 && !scalarRhs && elementwise == ElementwiseKind::Add;
+    if (!tensor || (rank != 1 && !matrixMap && !rank3Map))
       return fail(error, "unsupported arithmetic tensor rank or operator");
-    if (!(map && rank == 1 && *rhs == scalar)) {
+    if (!(map && scalarRhs)) {
       if (rhs->kind != ValueKind::Tensor || rhs->element != ElementType::F32 ||
           rhs->shape.extents.size() != rank) return fail(error, "wrong arithmetic operand rank or type");
       for (std::size_t axis = 0; axis < rank; ++axis) {
