@@ -60,7 +60,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
     return;
   }
   if (mode=="--snapshot") {
-    for (unsigned which : {0u,1u,2u,3u}) {
+    for (unsigned which : {0u,1u,2u,3u,4u}) {
       mlir::OwningOpRef<mlir::ModuleOp> clone=graph->clone();
       auto control=clone->lookupSymbol<mlir::func::FuncOp>("__mdsl_native_control_v1");
       llvm::SmallVector<mlir::func::CallOp> reads;
@@ -76,6 +76,15 @@ void run(const std::filesystem::path &source, const std::string &mode) {
       if (which==1) reads[1]->setOperand(3,reads[0].getOperand(3));
       if (which==2) add->setOperand(4,add.getOperand(3));
       if (which==3) reads[2]->setOperand(2,reads[1].getOperand(2));
+      if (which==4) {
+        // Rebind both ends consistently. Pointer agreement is insufficient:
+        // each immutable snapshot has its own compiler-assigned result slot.
+        auto *next=reads[1]->getBlock()->getNextNode();
+        auto load=mlir::dyn_cast<mlir::LLVM::LoadOp>(next->front());
+        require(load && load.getAddr()==reads[1].getOperand(3),"missing success load for late read");
+        reads[1]->setOperand(3,reads[0].getOperand(3));
+        load->setOperand(0,reads[0].getOperand(3));
+      }
       require(mlir::succeeded(mlir::verify(*clone)),"snapshot probe must remain valid MLIR");
       require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*clone),error) &&
               error.starts_with("MLIR-native source frontier verification failed:"),
