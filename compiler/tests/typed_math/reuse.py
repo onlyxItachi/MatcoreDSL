@@ -7,6 +7,7 @@ import re
 
 import scalar
 import closure
+import projection
 
 b1 = scalar.b1
 OPT = ["--optimization", "reuse-last-use"]
@@ -237,6 +238,7 @@ def main():
     b1.cmd([driver, source.with_name("attention_residuals.mdsl"), *FLAGS, "-o", output])
     b1.require(b1.cmd([output]) == "packed attention residuals passed\n", "packed aggregation with reuse")
     inspect(output, {i: "_lhs" if i in (6, 7, 12, 16, 20, 22) else "" for i in range(4, 24)})
+    projection.exercise(driver, root)
     shared_mse(driver, root, sdk)
     print("last-use eligibility, oracles and shared caller passed")
 
