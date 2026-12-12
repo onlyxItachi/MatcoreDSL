@@ -46,7 +46,11 @@ bool legacyOptimizationBody(const std::vector<cr::Operation> &body) {
     case cr::Operation::Kind::ShapeIf:
       if (!legacyOptimizationBody(op.then_body) || !legacyOptimizationBody(op.else_body)) return false;
       break;
+    case cr::Operation::Kind::Broadcast:
+    case cr::Operation::Kind::Contract:
     case cr::Operation::Kind::ElementwiseBinary:
+    case cr::Operation::Kind::Sqrt:
+    case cr::Operation::Kind::ReduceAxis:
     case cr::Operation::Kind::Sum:
     case cr::Operation::Kind::Gemv:
     case cr::Operation::Kind::Dot:
@@ -127,7 +131,11 @@ public:
         current_.reset();
         break;
       case cr::Operation::Kind::Gemm:
+      case cr::Operation::Kind::Broadcast:
+      case cr::Operation::Kind::Contract:
       case cr::Operation::Kind::ElementwiseBinary:
+      case cr::Operation::Kind::Sqrt:
+      case cr::Operation::Kind::ReduceAxis:
       case cr::Operation::Kind::Sum:
       case cr::Operation::Kind::Gemv:
       case cr::Operation::Kind::Dot:
@@ -167,6 +175,8 @@ void countUses(const std::vector<cr::Operation> &body, UseCounts &uses) {
     case cr::Operation::Kind::Read:
       for (const auto &dim : operation.read_extents) dimensionUse(dim, uses);
       break;
+    case cr::Operation::Kind::Broadcast:
+    case cr::Operation::Kind::Contract:
     case cr::Operation::Kind::ElementwiseBinary:
     case cr::Operation::Kind::Gemm:
     case cr::Operation::Kind::Gemv:
@@ -178,6 +188,8 @@ void countUses(const std::vector<cr::Operation> &body, UseCounts &uses) {
       break;
     case cr::Operation::Kind::Publish:
     case cr::Operation::Kind::PublishScalar:
+    case cr::Operation::Kind::Sqrt:
+    case cr::Operation::Kind::ReduceAxis:
     case cr::Operation::Kind::Sum:
       ++uses[operation.lhs];
       break;

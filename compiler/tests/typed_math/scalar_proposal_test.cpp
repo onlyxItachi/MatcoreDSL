@@ -6,6 +6,7 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
@@ -35,6 +36,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   auto seed = cpu::RegionStrictOutlineV1::seed(context); require(bool(seed.structured),seed.error);
   context.getOrLoadDialect<mlir::cf::ControlFlowDialect>();
   context.getOrLoadDialect<mlir::LLVM::LLVMDialect>();
+  if (mode=="--general") context.getOrLoadDialect<mlir::math::MathDialect>();
   auto graph = mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(),&context);
   require(bool(graph),"could not parse actual scalar region");
   if (mode=="--repeated-axis") {
@@ -57,6 +59,38 @@ void run(const std::filesystem::path &source, const std::string &mode) {
     require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*clone),error) &&
             error.starts_with("MLIR-native source frontier verification failed:"),
             "orphan opaque-pointer getters did not fail at the source frontier: "+error);
+    return;
+  }
+  if (mode=="--general") {
+    for (unsigned trial=0; trial<3; ++trial) {
+      mlir::OwningOpRef<mlir::ModuleOp> clone = graph->clone();
+      llvm::SmallVector<mlir::func::CallOp> sites;
+      clone->walk([&](mlir::func::CallOp op) {
+        if (op.getCallee().starts_with("__mdsl_native_checked_tensor_")) sites.push_back(op);
+      });
+      require(sites.size()==6,"unseen projection tensor sites");
+      if (trial==0) {
+        // Opaque Value pointers are not permission to bind a different shape.
+        sites[0]->setOperand(3,sites[0].getOperand(4));
+      } else if (trial==1) {
+        // A simultaneous swap of two equal-typed bodies and checks.
+        auto a=sites[2].getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+        auto b=sites[3].getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+        auto ref=a.getValueAttr(), callee=sites[2].getCalleeAttr();
+        a.setValueAttr(b.getValueAttr()); b.setValueAttr(ref);
+        sites[2].setCalleeAttr(sites[3].getCalleeAttr()); sites[3].setCalleeAttr(callee);
+      } else {
+        unsigned changed=0;
+        clone->walk([&](mlir::arith::SubFOp sub) {
+          sub->setOperand(1,sub.getLhs()); ++changed;
+        });
+        require(changed==1,"missing structured difference");
+      }
+      require(mlir::succeeded(mlir::verify(*clone)),"probe is not valid MLIR");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*clone),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:")== (trial!=2),
+              "general substitution accepted or refused at wrong gate: "+error);
+    }
     return;
   }
   if (mode=="--view2") {
@@ -290,7 +324,8 @@ int main(int argc, char **argv) {
   try {
     if (argc!=2 && !(argc==3 && (std::string(argv[2])=="--vector" || std::string(argv[2])=="--rank3" ||
                                  std::string(argv[2])=="--matrix" || std::string(argv[2])=="--dense" ||
-                                 std::string(argv[2])=="--snapshot" || std::string(argv[2])=="--view2"))) return 2;
+                                 std::string(argv[2])=="--snapshot" || std::string(argv[2])=="--view2" ||
+                                 std::string(argv[2])=="--general"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
     if (argc==3 && std::string(argv[2])=="--rank3")

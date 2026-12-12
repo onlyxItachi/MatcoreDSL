@@ -7,6 +7,7 @@
 #include "MatcoreCpuScalarCandidate.h"
 #include "MatcoreCpuFusedGemmCandidate.h"
 #include "MlirNativeRegion.h"
+#include "GeneralTensor.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Object/Archive.h"
@@ -135,7 +136,8 @@ Exports exportSet(const ElfObject &elf) {
 }
 
 bool isSourceMath(SourcePatternRealizationV1 realization) {
-  return realization == SourcePatternRealizationV1::RankedMath || realization == SourcePatternRealizationV1::ScalarMath ||
+  return realization == SourcePatternRealizationV1::GeneralTensor ||
+         realization == SourcePatternRealizationV1::RankedMath || realization == SourcePatternRealizationV1::ScalarMath ||
          realization == SourcePatternRealizationV1::VectorMath || realization == SourcePatternRealizationV1::Rank3Math ||
          realization == SourcePatternRealizationV1::MatrixMath || realization == SourcePatternRealizationV1::DenseMath;
 }
@@ -163,6 +165,7 @@ std::set<std::string> leafSymbols(SourcePatternRealizationV1 realization) {
         if (p==P::Dot) result.insert("_mlir_ciface_"+name);
       }
     }
+    if (realization == SourcePatternRealizationV1::GeneralTensor) result.insert("__matcore_strict_tensor_v1");
     const bool dense = realization == SourcePatternRealizationV1::DenseMath;
     const bool matrix = dense || realization == SourcePatternRealizationV1::MatrixMath;
     const bool rank3 = matrix || realization == SourcePatternRealizationV1::Rank3Math;
@@ -198,10 +201,12 @@ void verifyKit(const Artifact &kit, SourcePatternRealizationV1 realization) {
   const bool matrix = dense || realization == SourcePatternRealizationV1::MatrixMath;
   const bool rank3 = matrix || realization == SourcePatternRealizationV1::Rank3Math;
   const bool vector = rank3 || realization == SourcePatternRealizationV1::VectorMath;
-  const bool scalar = vector || realization == SourcePatternRealizationV1::ScalarMath;
+  const bool general = realization == SourcePatternRealizationV1::GeneralTensor;
+  const bool scalar = general || vector || realization == SourcePatternRealizationV1::ScalarMath;
   std::set<std::string> expectedImports, ownedImports;
   for (const auto &name : leaves)
     if (name.starts_with("_mlir_ciface_")) expectedImports.insert(name);
+  if (general) expectedImports.insert("__matcore_strict_tensor_v1");
   if (scalar) {
     // These two have a plain C f32 ABI: do not manufacture descriptor
     // wrappers or permit kit imports of any of the expanded memref cores.
@@ -255,7 +260,7 @@ void verifyKit(const Artifact &kit, SourcePatternRealizationV1 realization) {
   if (error) reject("cannot traverse relink archive: " + llvm::toString(std::move(error)));
   if (members < 2 || owner != 1 || missing_leaf == 0)
     reject("relink kit lacks its exact adapter owner and missing-leaf closure");
-  if (math && (expectedImports.size() != (dense ? 21u : matrix ? 16u : rank3 ? 13u : vector ? 11u : scalar ? 6u : 3u) || ownedImports != expectedImports))
+  if (math && (expectedImports.size() != (general ? 7u : dense ? 21u : matrix ? 16u : rank3 ? 13u : vector ? 11u : scalar ? 6u : 3u) || ownedImports != expectedImports))
     reject("source mathematics kit lacks the exact strong imports of its private adapter");
 }
 
@@ -267,12 +272,12 @@ constexpr bool allowsSizedStoreReport(bool sanitized,
   return sanitized && symbol == "__asan_report_store_n" &&
          (realization == R::OutputTiledPeelNMKN || realization == R::VectorMath ||
           realization == R::Rank3Math ||
-          realization == R::MatrixMath || realization == R::DenseMath);
+          realization == R::MatrixMath || realization == R::DenseMath || realization == R::GeneralTensor);
 }
 static_assert([] {
   using R = SourcePatternRealizationV1;
   constexpr auto report = "__asan_report_store_n";
-  for (auto r : {R::OutputTiledPeelNMKN, R::VectorMath, R::Rank3Math, R::MatrixMath, R::DenseMath})
+  for (auto r : {R::OutputTiledPeelNMKN, R::VectorMath, R::Rank3Math, R::MatrixMath, R::DenseMath, R::GeneralTensor})
     if (!allowsSizedStoreReport(true, r, report) || allowsSizedStoreReport(false, r, report) ||
         allowsSizedStoreReport(true, r, "__asan_report_store_n_noabort") ||
         allowsSizedStoreReport(true, r, "__asan_report_store8") ||
@@ -401,12 +406,19 @@ const char *sourcePatternOption(SourcePatternRealizationV1 realization) {
   case SourcePatternRealizationV1::ScalarMath: return "source-derived scalar mathematics";
   case SourcePatternRealizationV1::VectorMath: return "source-derived vector mathematics";
   case SourcePatternRealizationV1::Rank3Math: return "source-derived rank-three mathematics";
+  case SourcePatternRealizationV1::GeneralTensor: return "source-derived general tensor mathematics";
   case SourcePatternRealizationV1::DenseMath: return "source-derived dense expressions";
   case SourcePatternRealizationV1::MatrixMath: return "source-derived matrix expressions";
   }
   reject("unknown source-pattern realization");
 }
 Artifact captureKit(const Installation &install, SourcePatternRealizationV1 realization) {
+  if (realization == SourcePatternRealizationV1::GeneralTensor) {
+    if (!*REGION_GENERAL_KIT_SHA || !*REGION_GENERAL_KIT_FILENAME)
+      reject("general tensor-expression relink kit is unavailable in this installation");
+    return Artifact::capture(install.installed.build_tree ? fs::path(REGION_BUILD_GENERAL_KIT) :
+        install.installed.candidates.parent_path()/REGION_GENERAL_KIT_FILENAME, REGION_GENERAL_KIT_SHA);
+  }
   if (realization == SourcePatternRealizationV1::DenseMath) {
     if (!*REGION_DENSE_KIT_SHA || !*REGION_DENSE_KIT_FILENAME)
       reject("dense-expression relink kit is unavailable in this installation");
@@ -590,7 +602,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (!closed_region::verifyProgram(evidence.program(),typeError,&facts)) reject(typeError);
   // Independently derive the smallest qualified kit from semantic signatures.
   // A rank-three capture alone still selects the original rank-three closure.
-  const bool denseMath=llvm::any_of(body,[&](const auto &op) {
+  const bool general=codegen::tensor::required(source,facts.regions.front());
+  const bool denseMath=!general && llvm::any_of(body,[&](const auto &op) {
     using namespace closed_region;
     if (op.kind != Operation::Kind::ElementwiseBinary) return false;
     const auto &types = facts.regions.front();
@@ -601,17 +614,17 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
            (rank == 3 && (op.elementwise == ElementwiseKind::Mul ||
                          (op.elementwise == ElementwiseKind::Add && scalar)));
   });
-  const bool matrixMath=llvm::any_of(body,[&](const auto &op) {
+  const bool matrixMath=!general && llvm::any_of(body,[&](const auto &op) {
     return (op.kind==closed_region::Operation::Kind::ElementwiseBinary || op.kind==closed_region::Operation::Kind::Sum) &&
         facts.regions.front().at(op.lhs).shape.extents.size()==2;
   });
-  const bool rank3Math=llvm::any_of(source.resources,[](const auto &r) {
+  const bool rank3Math=!general && llvm::any_of(source.resources,[](const auto &r) {
     return r.type==closed_region::ValueType::tensor(closed_region::ElementType::F32,3);
   });
-  const bool vectorMath = rank3Math || containsMath(body,true);
-  const bool scalarMath = vectorMath || !source.scalar_parameters.empty() || containsMath(body,false) ||
+  const bool vectorMath = !general && (rank3Math || containsMath(body,true));
+  const bool scalarMath = general || vectorMath || !source.scalar_parameters.empty() || containsMath(body,false) ||
       llvm::any_of(source.resources, [](const auto &r) {
-        return r.type.kind == closed_region::ValueKind::Tensor && r.type.shape.extents.empty();
+        return r.type.kind == closed_region::ValueKind::Tensor && (r.type.shape.extents.empty() || r.type.shape.extents.size()>3);
       });
   const bool math = scalarMath || std::any_of(body.begin(), body.end(),
       [](const auto &op) { return op.kind == closed_region::Operation::Kind::Gemv; });
@@ -620,7 +633,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
       reject(vectorMath ? "source vector math is unavailable with tiled, paired or ISA-specific requests" :
              scalarMath ? "source scalar math is unavailable with tiled, paired or ISA-specific requests" :
                           "source GEMV is unavailable with tiled, paired or ISA-specific requests");
-    tiles.realization = denseMath ? SourcePatternRealizationV1::DenseMath :
+    tiles.realization = general ? SourcePatternRealizationV1::GeneralTensor :
+                       denseMath ? SourcePatternRealizationV1::DenseMath :
                        matrixMath ? SourcePatternRealizationV1::MatrixMath :
                        rank3Math ? SourcePatternRealizationV1::Rank3Math :
                        vectorMath ? SourcePatternRealizationV1::VectorMath :
@@ -644,7 +658,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     mlir_native_ = codegen::MlirNativeRegion::issue(evidence, optimization,
         bool(REGION_SANITIZED), error, schedule, {tiles.m, tiles.n}, policy);
     if (!mlir_native_) reject(error);
-    if (mlir_native_->hasRankedMath() != math || mlir_native_->hasScalarMath() != scalarMath ||
+    if (bool(mlir_native_->generalLeaf()) != general || mlir_native_->hasRankedMath() != math || mlir_native_->hasScalarMath() != scalarMath ||
         mlir_native_->hasVectorMath() != vectorMath || mlir_native_->hasRank3Math()!=rank3Math ||
         mlir_native_->hasMatrixMath()!=matrixMath || mlir_native_->hasDenseMath()!=denseMath)
       reject("source math derivation and required strong relink slots disagree");
@@ -665,6 +679,13 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     if (!leaf || leaf.manifest.empty() || leaf.structured_ir.empty() || leaf.bufferized_ir.empty())
       reject("source-issued math leaf lacks its real structured, bufferized or owning LLVM stages");
     stages.emplace_back(stem, leaf.llvm_ir); stages.emplace_back(stem + ".manifest", leaf.manifest);
+    if (stem=="tensor.ll") {
+      // Already memory-DPS. No tensor bufferization or Transform stage ran.
+      stages.emplace_back(stem + ".sites.txt", leaf.semantic_ir);
+      stages.emplace_back(stem + ".structured.mlir", leaf.structured_ir);
+      stages.emplace_back(stem + ".scheduled.mlir", leaf.scheduled_ir);
+      return;
+    }
     stages.emplace_back(stem + ".semantic.mlir", leaf.semantic_ir);
     stages.emplace_back(stem + ".structured.mlir", leaf.structured_ir);
     stages.emplace_back(stem + ".bufferized.mlir", leaf.bufferized_ir);
@@ -673,6 +694,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   };
   appendLeaf("gemm.ll",artifact);
   if (math) {
+    if (general) appendLeaf("tensor.ll",mlir_native_->generalLeaf());
     appendLeaf("gemv-normal.ll", mlir_native_->gemvLeaf(closed_region::MatrixOrientation::Normal));
     appendLeaf("gemv-transpose.ll", mlir_native_->gemvLeaf(closed_region::MatrixOrientation::Transpose));
     if (scalarMath) {
@@ -727,7 +749,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (hooks.after_object) hooks.after_object(bundle.path());
   unchanged();
 
-  std::string manifest = denseMath ?
+  std::string manifest = general ?
+      "schema=matcore-source-mlir-native-general-tensor-v1\nsource_authority=authenticated_in_process_source_closure\n" : denseMath ?
       "schema=matcore-source-mlir-native-dense-math-v1\nsource_authority=authenticated_in_process_source_closure\n" : matrixMath ?
       "schema=matcore-source-mlir-native-matrix-math-v1\nsource_authority=authenticated_in_process_source_closure\n" : rank3Math ?
       "schema=matcore-source-mlir-native-rank3-math-v1\nsource_authority=authenticated_in_process_source_closure\n" : vectorMath ?
@@ -750,7 +773,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     add("region_structured_sha256", digest(mlir_native_->structuredRegion()));
     add("region_control_llvm_sha256", digest(mlir_native_->controlLLVM()));
   }
-  if (math) add("realization",denseMath ? "source-dense-strict-f32" : matrixMath ? "source-matrix-strict-f32" : rank3Math ? "source-rank3-strict-f32" : vectorMath ? "source-vector-strict-f32" :
+  if (math) add("realization",general ? "source-general-tensor-strict-f32" : denseMath ? "source-dense-strict-f32" : matrixMath ? "source-matrix-strict-f32" : rank3Math ? "source-rank3-strict-f32" : vectorMath ? "source-vector-strict-f32" :
                 scalarMath ? "source-scalar-strict-f32" : "source-ranked-strict-f32");
   else if (avx2) add("realization", "strict-avx2-row-contiguous-mkn");
   else if (pair) add("realization", "strict-fused-pair-row-panel-4");
@@ -789,7 +812,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   }
   add("object_sha256", issued_.back().sha);
   std::string binding;
-  boundField(binding, denseMath ? "matcore-source-mlir-native-dense-math-binding-v1" :
+  boundField(binding, general ? "matcore-source-mlir-native-general-tensor-binding-v1" :
+                     denseMath ? "matcore-source-mlir-native-dense-math-binding-v1" :
                      matrixMath ? "matcore-source-mlir-native-matrix-math-binding-v1" :
                      rank3Math ? "matcore-source-mlir-native-rank3-math-binding-v1" :
                      vectorMath ? "matcore-source-mlir-native-vector-math-binding-v1" :

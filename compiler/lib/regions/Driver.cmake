@@ -33,14 +33,14 @@ configure_file(../codegen/ExperimentalRegionRuntimeHeader.inc.in
   "ExperimentalRegionRuntimeHeader.inc" @ONLY)
 add_library(matcore_experimental_region_compiler STATIC
   ../codegen/ExperimentalRegionEmitter.cpp ../codegen/ExperimentalRegionCompiler.cpp
-  ../codegen/MlirNativeRegion.cpp)
+  ../codegen/MlirNativeRegion.cpp ../codegen/GeneralTensor.cpp)
 target_compile_features(matcore_experimental_region_compiler PUBLIC cxx_std_20)
 target_include_directories(matcore_experimental_region_compiler PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(matcore_experimental_region_compiler SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS})
 target_link_libraries(matcore_experimental_region_compiler PUBLIC
   matcore_frozen_host_codegen matcore_closed_host_emitter matcore_authenticated_host_thunk
   matcore_artifact_symbol_ownership
-  PRIVATE LLVM matcore_cpu_gemm_candidate MLIRControlFlowDialect
+  PRIVATE LLVM matcore_cpu_gemm_candidate MLIRControlFlowDialect MLIRMathToLLVM MLIRMathDialect MLIRLinalgTransforms
     MLIRControlFlowToLLVM MLIRArithToLLVM MLIRFuncToLLVM
     MLIRLLVMToLLVMIRTranslation)
 if(TARGET matcore_cpu_fused_gemm_candidate)

@@ -67,7 +67,7 @@ set(region_avx2_inputs)
 set(region_math_kit_build "")
 set(region_math_kit_filename "")
 set(region_math_kit_dependency)
-foreach(kit IN ITEMS scalar vector rank3 matrix dense)
+foreach(kit IN ITEMS scalar vector rank3 matrix dense general)
   set(region_${kit}_kit_build "")
   set(region_${kit}_kit_filename "")
   set(region_${kit}_kit_dependency)
@@ -111,6 +111,7 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/region_driver_identity.h"
     "-DRANK3_KIT=${region_rank3_kit_build}"
     "-DMATRIX_KIT=${region_matrix_kit_build}"
     "-DDENSE_KIT=${region_dense_kit_build}"
+    "-DGENERAL_KIT=${region_general_kit_build}"
     "-DAVX2_IR=${region_avx2_ir}" "-DAVX2_OBJECT=${region_avx2_object}"
     "-DEXPORTS=${region_compiler_dir}/lib/regions/private_runtime_v2.exports"
     "-DRUNTIME=$<TARGET_FILE:matcore_runtime>"
@@ -130,6 +131,7 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/region_driver_identity.h"
     ${region_rank3_kit_dependency}
     ${region_matrix_kit_dependency}
     ${region_dense_kit_dependency}
+    ${region_general_kit_dependency}
     ${region_avx2_inputs}
     ${region_provider_path}
     ${MDSLC_CUDA_DRIVER_IDENTITY} ${MDSLC_HIP_RUNTIME_IDENTITY}
