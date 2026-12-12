@@ -197,13 +197,17 @@ def main():
     two_gemms.write_text(mixed.replace(anchor,anchor+" auto d=md::gemm(a,b,md::Numerics::strict_f32);")
                          .replace(transpose,"md::gemv(d,late,"))
     forged=root/"unsupported.mdsl"
+    # Keep the hostile partial specialization valid C++ through the
+    # DenseValue constraints on publish/extent. Reject its origin, not
+    # a missing rank member during C++ overload resolution.
     forged.write_text(source.read_text().replace(SIG,"namespace matcore::mdsl { template<unsigned R> "
-                         "struct tensor_value<float,R> { tensor_value()=delete; }; }\n"+SIG))
+                         "struct tensor_value<float,R> { static constexpr unsigned rank=R; "
+                         "tensor_value()=delete; }; }\n"+SIG))
     for index,(src,flags,why) in enumerate([
         (source,["--region","pipeline","--pipeline","hybrid","--candidate","generated-strict"],r"hybrid.*rank-two"),
         (source,[*FLAGS,"--gemm-output-tiles","2,4"],r"(?i)(ranked|gemv|typed|incompatible|cannot combine)"),
         (two_gemms,[*FLAGS,"--native-shims","optimized"],r"expanded native graph requires baseline private shims"),
-        (forged,FLAGS,r"(?i)(admission rejected|unsupported type|untrusted|unadmitted)")]):
+        (forged,FLAGS,r"closed-region admission rejected: local binding has unsupported type")]):
         out=root/f"refused-{index}"
         b1.cmd([driver,src,*flags,"-o",out],refuse=why)
         b1.require(not out.exists() and not Path(str(out)+".mdslc-private").exists(),"refusal published artifacts")
