@@ -33,9 +33,10 @@ if(MDSLC_ENABLE_EXPERIMENTAL_REGIONS)
     mdslc_add_closed_candidate_runtime(matcore_closed_candidates_source_math_v1 SOURCE_MATH_KIT)
     mdslc_add_closed_candidate_runtime(matcore_closed_candidates_source_scalar_v1 SOURCE_SCALAR_KIT)
     mdslc_add_closed_candidate_runtime(matcore_closed_candidates_source_vector_v1 SOURCE_VECTOR_KIT)
+    mdslc_add_closed_candidate_runtime(matcore_closed_candidates_source_rank3_v1 SOURCE_RANK3_KIT)
     install(TARGETS matcore_closed_candidates_source_pair_v1 matcore_closed_candidates_source_avx2_v1
       matcore_closed_candidates_source_math_v1 matcore_closed_candidates_source_scalar_v1
-      matcore_closed_candidates_source_vector_v1
+      matcore_closed_candidates_source_vector_v1 matcore_closed_candidates_source_rank3_v1
       ARCHIVE DESTINATION "${MDSLC_EXPERIMENTAL_REGION_PRIVATE_LIBDIR}")
   endif()
   install(FILES "${region_private_exports}"

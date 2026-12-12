@@ -1,0 +1,11 @@
+#include <matcore/region.h>
+namespace m=matcore::mdsl;
+using T3=m::tensor_view<float,3>;
+MATCORE_REGION m::Result pipeline(T3 X,T3 Y,m::tensor_view<float,0> Out,m::Shape n) noexcept {
+  auto x=m::read(X,n,n,n);
+  auto a=m::extent(x,0);
+  auto y=m::read(Y,a,a,a);
+  auto s=m::sum(y,m::Numerics::strict_f32);
+  m::publish(s,Out);
+  return m::complete();
+}

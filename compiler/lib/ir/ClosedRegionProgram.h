@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -112,7 +113,12 @@ struct Program {
   std::vector<SourceFile> source_files;
   std::vector<Region> regions;
 };
-bool verifyProgram(const Program &program, std::string &error);
+// Derived types only, not a source seal or a dominance certificate. All issued
+// IDs (including branch-local IDs) are unique within their region. Empty on
+// failure; never publishes partially verified facts.
+using RegionValueTypes = std::map<Id, ValueType>;
+struct VerifiedProgramTypes { std::vector<RegionValueTypes> regions; };
+bool verifyProgram(const Program &program, std::string &error, VerifiedProgramTypes *types = nullptr);
 
 } // namespace matcore::mdslc::closed_region
 #endif
