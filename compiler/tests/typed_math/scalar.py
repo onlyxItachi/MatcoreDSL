@@ -67,11 +67,13 @@ def fixture(root, mode):
 
 
 VECTOR_OPS = ("add_vv", "add_vs", "mul_vv", "mul_vs", "sum")
+MATRIX_OPS = ("matrix_add_vs", "matrix_mul_vv", "matrix_sum")
 
 
-def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontiers=None, rank3=False):
+def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontiers=None, rank3=False, matrix=False):
     vector = vector_operations is not None
-    family = "rank3" if rank3 else "vector" if vector else "scalar"
+    rank3 = rank3 or matrix  # Matrix kit includes the rank-three companions; source references need not.
+    family = "matrix" if matrix else "rank3" if rank3 else "vector" if vector else "scalar"
     symbol = dict(SYMBOL)
     bridge = dict(BRIDGE)
     if vector:
@@ -81,6 +83,10 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
         bridge["gemm"] = "gemm"
     if rank3:
         for op in ("rank3_add", "rank3_sum"):
+            symbol[op] = "__matcore_strict_" + op + "_f32_v1"
+            bridge[op] = op
+    if matrix:
+        for op in MATRIX_OPS:
             symbol[op] = "__matcore_strict_" + op + "_f32_v1"
             bridge[op] = op
     bundle = Path(str(exe) + ".mdslc-private")
@@ -100,6 +106,8 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
         stems += tuple("vector-" + op.replace("_", "-") + ".ll" for op in VECTOR_OPS)
     if rank3:
         stems += ("rank3-add.ll", "rank3-sum.ll")
+    if matrix:
+        stems += tuple(op.replace("_", "-") + ".ll" for op in MATRIX_OPS)
     required = {stem + ext for stem in stems for ext in ("", ".manifest", ".semantic.mlir", ".structured.mlir",
                                                          ".bufferized.mlir", ".scheduled.mlir", ".transform.mlir")}
     required.update(("math.ll", "math.leaves.manifest", "region.control.ll", "region.executable.mlir"))
@@ -113,7 +121,7 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
         check(record[key] == b1.sha(bundle / name), "stale " + key)
     graph = (bundle / "region.executable.mlir").read_text()
     control = (bundle / "region.control.ll").read_text()
-    returns_scalar = {"dot", "mul", "add", "sum", "rank3_sum"}
+    returns_scalar = {"dot", "mul", "add", "sum", "rank3_sum", "matrix_sum"}
     expected = Counter(vector_operations if vector else SPEC[mode][0])
     for op, leaf in symbol.items():
         refs = re.findall(r"(%[\w.$-]+) = (?:func\.)?constant @" + leaf + r"\s*:", graph)
@@ -143,6 +151,8 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
         group.extend(symbol[op] for op in VECTOR_OPS)
     if rank3:
         group.extend((symbol["rank3_add"], symbol["rank3_sum"]))
+    if matrix:
+        group.extend(symbol[op] for op in MATRIX_OPS)
     definitions = [*group, *("_mlir_ciface_" + leaf for leaf in group), SYMBOL["mul"], SYMBOL["add"]]
     obj = b1.cmd(["nm", "--defined-only", "--format=posix", bundle / "math.o"])
     dso = b1.cmd(["nm", "--defined-only", "--format=posix", bundle / soname])
@@ -161,6 +171,8 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
     sized_stores = {symbol[op] for op in VECTOR_OPS if op != "sum"} if vector else set()
     if rank3:
         sized_stores.add(symbol["rank3_add"])
+    if matrix:
+        sized_stores.update(symbol[op] for op in MATRIX_OPS if op != "matrix_sum")
     check(("__asan_report_store_n" in imports) == (sanitized and bool(sized_stores)),
           "unexpected sized ASan store imports for " + family)
     linked = b1.calls(b1.objdump(bundle / soname))
@@ -176,7 +188,8 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
         reached = {s.removesuffix("@plt") for s in b1.reachable(linked, [name])}
         if not sanitized:
             check(not any(s.startswith("__asan_") for s in reached), "unexpected reachable ASan report: " + name)
-        elif name.removeprefix("_mlir_ciface_") in (SYMBOL["dot"], symbol.get("sum"), symbol.get("rank3_sum")):
+        elif name.removeprefix("_mlir_ciface_") in (SYMBOL["dot"], symbol.get("sum"), symbol.get("rank3_sum"),
+                                                     symbol.get("matrix_sum")):
             # DOT returns f32 and has no external output buffer. Its fixed f32
             # scratch may promote into a register before object instrumentation.
             check("__asan_report_load4" in reached, "DOT's real vector reads lack ASan checks: " + name)
@@ -203,6 +216,8 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
                         "mul_vv": "elementwiseMul", "mul_vs": "elementwiseMul"})
     if rank3:
         methods.update({"rank3_add": "addRank3", "rank3_sum": "sumRank3"})
+    if matrix:
+        methods.update({"matrix_add_vs": "matrixAdd", "matrix_mul_vv": "matrixMul", "matrix_sum": "matrixSum"})
     for op, method in methods.items():
         adapters = [s.removesuffix("@plt") for s in public if s.endswith("@plt") and
                     "SessionAbiV2" + str(len(method)) + method + "E" in s]

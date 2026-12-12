@@ -101,7 +101,7 @@ public:
                       "preprocessing altered the compiler-owned declaration buffer");
     discover(anchor_->getTranslationUnitDecl());
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
-        ops_.size() != (policy_.experimental ? 28 : 6) ||
+        ops_.size() != (policy_.experimental ? 31 : 6) ||
         (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ || !orientation_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
     if (entries_.size() != 1 || selected_declarations_.size() != 1)
@@ -964,7 +964,7 @@ private:
       // Read the canonical resolved overload, not an unevaluated user's spelling.
       if (sum) operation.kind = cr::Operation::Kind::Sum;
       else if (name == "dot") operation.kind = cr::Operation::Kind::Dot;
-      else if (implicitTensorRank(callee->getReturnType(), value_template_)) {
+      else if (valueType(callee->getReturnType())) {
         operation.kind = cr::Operation::Kind::ElementwiseBinary;
         operation.elementwise = name == "mul" ? cr::ElementwiseKind::Mul : cr::ElementwiseKind::Add;
       } else operation.kind = name == "mul" ? cr::Operation::Kind::ScalarMul : cr::Operation::Kind::ScalarAdd;

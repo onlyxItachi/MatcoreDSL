@@ -452,6 +452,31 @@ int main() {
   }
   modelReject(mapProgram,[](auto &p) { p.regions[0].body[1].read_extents = {literal(2)}; },
               "vector-vector known unequal lengths reject");
+  auto matrix = mapProgram;
+  auto &rm = matrix.regions.front();
+  rm.resources[0].type=rm.resources[1].type=cr::ValueType::tensor(cr::ElementType::F32,2);
+  rm.body[0].read_extents=rm.body[1].read_extents={literal(2),literal(3)};
+  rm.body[2].rhs=10; rm.body[3].rhs=2;
+  auto matrixWitness=cr::buildModule(matrix,context);
+  check(bool(matrixWitness),"legacy matrix shares map/sum witness: "+matrixWitness.error);
+  if (matrixWitness) {
+    auto m=*matrixWitness.module;
+    auto maps=all(m,"elementwise_binary");
+    check(maps.size()==2 && maps.front()->getOperand(2).getType().isF32() &&
+          maps.back()->getOperand(1).getType()==maps.back()->getOperand(2).getType() &&
+          mlir::cast<mlir::RankedTensorType>(maps.front()->getResult(0).getType()).getShape()==
+              llvm::ArrayRef<int64_t>{2,3} && all(m,"sum").front()->getResult(0).getType().isF32(),
+          "matrix add lifts a scalar; multiply retains both matrix axes");
+    reject(matrix,m,[&](mlir::ModuleOp c) {
+      all(c,"sum").front()->setAttr("reduction_order",mlir::StringAttr::get(&context,"increasing_axis0"));
+    },"matrix sum cannot replace row-major all-axis order with vector reduction");
+    reject(matrix,m,[](mlir::ModuleOp c) {auto maps=all(c,"elementwise_binary");
+      maps.back()->setAttr("obligations",maps.front()->getAttr("obligations"));
+    },"matrix product requires both logical extents equal, not the scalar projection law");
+    reject(matrix,m,[&](mlir::ModuleOp c) {
+      all(c,"elementwise_binary").front()->setAttr("elementwise",mlir::StringAttr::get(&context,"mul"));
+    },"matrix scalar multiplication is not qualified");
+  }
   auto rank3 = mapProgram;
   auto &r3 = rank3.regions.front();
   r3.resources[0].type = r3.resources[1].type = cr::ValueType::tensor(cr::ElementType::F32,3);

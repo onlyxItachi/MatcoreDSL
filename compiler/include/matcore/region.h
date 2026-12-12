@@ -131,6 +131,12 @@ Value gemm(Value, Value, Numerics) noexcept;
 [[clang::annotate("matcore.experimental.gemv.v1")]]
 tensor_value<float,1> gemv(Value, tensor_value<float,1>, Orientation, Numerics) noexcept;
 [[clang::annotate("matcore.experimental.add.v1")]]
+Value add(Value, float, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.mul.v1")]]
+Value mul(Value, Value, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.sum.v1")]]
+float sum(Value, Numerics) noexcept;
+[[clang::annotate("matcore.experimental.add.v1")]]
 tensor_value<float,3> add(tensor_value<float,3>, tensor_value<float,3>, Numerics) noexcept;
 [[clang::annotate("matcore.experimental.add.v1")]]
 tensor_value<float,1> add(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
@@ -177,6 +183,9 @@ Shape cols(Value) noexcept;
 [[clang::annotate("matcore.experimental.complete.v1")]]
 Result complete() noexcept;
 #else
+Value add(Value, float, Numerics) noexcept;
+Value mul(Value, Value, Numerics) noexcept;
+float sum(Value, Numerics) noexcept;
 void observe(tensor_view<float,3>) noexcept;
 void publish(tensor_value<float,3>, tensor_view<float,3>) noexcept;
 float sum(tensor_value<float,3>, Numerics) noexcept;
