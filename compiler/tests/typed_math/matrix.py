@@ -27,6 +27,21 @@ def main():
                    '(pipeline,' + ",".join(map(str, lines)) + ');std::puts("matrix oracle passed");}\n')
         path = root / f"matrix_{mode}.mdsl"
         path.write_text(source)
+        if sdk:
+            # Both are genuine, installed archives; a different closure is not
+            # interchangeable. Only touch this test's isolated SDK copy.
+            kit, = sdk.rglob("libmatcore_closed_candidates_source_matrix_v1.a")
+            other = kit.with_name("libmatcore_closed_candidates_source_rank3_v1.a")
+            original = kit.read_bytes()
+            rejected = root / "wrong-kit"
+            try:
+                kit.write_bytes(other.read_bytes())
+                b1.cmd([driver, path, *scalar.FLAGS, "-o", rejected],
+                       refuse="differs from its compiled identity: .*source_matrix_v1")
+                b1.require(not rejected.exists() and not Path(str(rejected) + ".mdslc-private").exists(),
+                           "substitution published an executable or a private bundle")
+            finally:
+                kit.write_bytes(original)
         exe = root / mode
         b1.cmd([driver, path, *scalar.FLAGS, "-o", exe])
         b1.require(b1.cmd([exe]) == "matrix oracle passed\n", "actual matrix oracle did not finish")
