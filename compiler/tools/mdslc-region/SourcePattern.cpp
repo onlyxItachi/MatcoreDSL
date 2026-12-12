@@ -256,12 +256,13 @@ constexpr bool allowsSizedStoreReport(bool sanitized,
   // independent map lanes with this exact fatal report. Not a namespace rule.
   using R = SourcePatternRealizationV1;
   return sanitized && symbol == "__asan_report_store_n" &&
-         (realization == R::OutputTiledPeelNMKN || realization == R::VectorMath);
+         (realization == R::OutputTiledPeelNMKN || realization == R::VectorMath ||
+          realization == R::Rank3Math);
 }
 static_assert([] {
   using R = SourcePatternRealizationV1;
   constexpr auto report = "__asan_report_store_n";
-  for (auto r : {R::OutputTiledPeelNMKN, R::VectorMath})
+  for (auto r : {R::OutputTiledPeelNMKN, R::VectorMath, R::Rank3Math})
     if (!allowsSizedStoreReport(true, r, report) || allowsSizedStoreReport(false, r, report) ||
         allowsSizedStoreReport(true, r, "__asan_report_store_n_noabort") ||
         allowsSizedStoreReport(true, r, "__asan_report_store8") ||
