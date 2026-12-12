@@ -231,6 +231,12 @@ def main():
     b1.require(b1.cmd([output]) == "PASS\n", "flicker with reuse")
     sites = b1.fields(Path(str(output) + ".mdslc-private") / "source-pattern.manifest")
     b1.require(sites["reuse_lhs_frontiers"] == "7,9,10,12,26", "detector storage liveness")
+    # History remains live through both the normalization and the final
+    # weighted sum. Only dead map inputs may become their own destinations.
+    output = root / "attn"
+    b1.cmd([driver, source.with_name("attention_residuals.mdsl"), *FLAGS, "-o", output])
+    b1.require(b1.cmd([output]) == "packed attention residuals passed\n", "packed aggregation with reuse")
+    inspect(output, {i: "_lhs" if i in (6, 7, 12, 16, 20, 22) else "" for i in range(4, 24)})
     shared_mse(driver, root, sdk)
     print("last-use eligibility, oracles and shared caller passed")
 
