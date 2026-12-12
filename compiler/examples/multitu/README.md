@@ -52,6 +52,7 @@ SDK headers. It is a build recipe for these two producers and their shared
 object. A producer or interface edit regenerates the build and issues both
 regions into a new private directory. Configuring again also requests a
 fresh generation; prior outputs are not overwritten. Keep the SDK and
-toolchain fixed. Configure afresh after cleaning, removing generated files,
-or an interrupted issue. After a failed build do not use a stale detector.
+toolchain fixed. Rerun the configure command after
+`ninja clean`, deleting a generated library, or any failed or interrupted
+issuance: private evidence directories survive clean. After a failed build do not use a stale detector.
 Use a new build tree for a different SDK.

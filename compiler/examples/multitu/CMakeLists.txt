@@ -7,9 +7,10 @@ find_package(MatcoreDSL CONFIG REQUIRED)
 if(NOT MatcoreDSL_EXPERIMENTAL_REGIONS_AVAILABLE)
   message(FATAL_ERROR "This SDK does not include experimental regions")
 endif()
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$"
+   OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
    OR NOT CMAKE_CXX_COMPILER_VERSION VERSION_EQUAL "21.1.8" OR CMAKE_CROSSCOMPILING)
-  message(FATAL_ERROR "This example needs native Linux Clang 21.1.8")
+  message(FATAL_ERROR "This example needs native Linux x86-64 Clang 21.1.8")
 endif()
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
   message(FATAL_ERROR "Use a separate build directory")
