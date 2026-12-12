@@ -113,6 +113,12 @@ Replace the source path in the command above with any of:
 - [Packed Attention Residuals](../../compiler/examples/experimental/attention_residuals.mdsl):
   RMS normalization, query projection, shifted softmax and weighted sum of
   the original history. [Scope and oracle](agent-reports/axis-max-exp-and-packed-attnres-v1.md).
+- [Peak metering bill](../../compiler/examples/experimental/peak_bill.mdsl):
+  a rank-six interval ledger with a rank-three tariff. Run as above both
+  with and without `--optimization project-broadcast`. The executable
+  compares against a separate integer calculation. A later tariff shape
+  mismatch must preserve the earlier daily publication and observation,
+  even if the interval axis is empty.
 - [RMS gate](../../compiler/tests/typed_math/general_unseen_scalar.mdsl):
   scalar SSA between rank-four reductions, snapshots and a final map.
 - [Calibrated spectral flicker](../../compiler/examples/experimental/calibrated_flicker.mdsl):
@@ -122,7 +128,7 @@ Replace the source path in the command above with any of:
 [Admission review](agent-reports/general-tensor-admission-v1.md) ·
 [Runtime review](agent-reports/general-tensor-runtime-v1.md).
 CTest: `general_(unavailable|strong_slot)|native_general_proposal|typed_math_(axis|closure|general|reuse|shared)`.
-Independent programs exercise ranks 4, 5 and 8, not all signatures. Tests
+Independent programs exercise ranks 4, 5, 6 and 8, not all signatures. Tests
 check source and installed paths, sealed recipe substitutions, executable
 edges, numerical oracles, aliases and failure prefixes. No new accelerator,
 hybrid, scalar-schedule variants or public stability guarantees.
