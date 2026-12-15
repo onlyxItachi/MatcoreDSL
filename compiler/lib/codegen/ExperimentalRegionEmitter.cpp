@@ -97,7 +97,7 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
     }
     const auto kind = binding.parameters[resource.parameter_index].kind;
     if (!((kind == Kind::Storage && resource.type == matrix) ||
-          (kind == Kind::TensorView && (resource.type == rankZero || resource.type == vector || resource.type == tensor3)))) {
+          (kind == Kind::TensorView && native))) {
       result.error = "sealed C++ storage class is not qualified for the semantic tensor type";
       return result;
     }

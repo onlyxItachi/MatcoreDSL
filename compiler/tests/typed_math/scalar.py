@@ -71,7 +71,8 @@ DENSE_OPS = ("matrix_add_vv", "matrix_mul_vs", "rank3_add_vs", "rank3_mul_vv", "
 MATRIX_OPS = ("matrix_add_vs", "matrix_mul_vv", "matrix_sum")
 
 
-def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontiers=None, rank3=False, matrix=False, dense=False):
+def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontiers=None, rank3=False, matrix=False,
+              dense=False, scalar_reads=0):
     matrix = matrix or dense  # The dense closure has all rank 1–3 signatures.
     vector = vector_operations is not None
     rank3 = rank3 or matrix  # Matrix kit includes the rank-three companions; source references need not.
@@ -125,8 +126,8 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
     graph = (bundle / "region.executable.mlir").read_text()
     control = (bundle / "region.control.ll").read_text()
     returns_scalar = {"dot", "mul", "add", "sum", "rank3_sum", "matrix_sum"}
-    reads = 3 if mode == "snapshot" else 0
-    expected = Counter(("add",) if reads else vector_operations if vector else SPEC[mode][0])
+    reads = 3 if mode == "snapshot" else scalar_reads
+    expected = Counter(("add",) if mode == "snapshot" else vector_operations if vector else SPEC[mode][0])
     for op, leaf in symbol.items():
         refs = re.findall(r"(%[\w.$-]+) = (?:func\.)?constant @" + leaf + r"\s*:", graph)
         check(len(refs) == expected[op], "wrong number of issued mathematical references: " + op)

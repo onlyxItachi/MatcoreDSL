@@ -101,7 +101,7 @@ public:
                       "preprocessing altered the compiler-owned declaration buffer");
     discover(anchor_->getTranslationUnitDecl());
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
-        ops_.size() != (policy_.experimental ? 37 : 6) ||
+        ops_.size() != (policy_.experimental ? 40 : 6) ||
         (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ || !orientation_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
     if (entries_.size() != 1 || selected_declarations_.size() != 1)
@@ -552,7 +552,9 @@ private:
         !context_.hasSameType(element.getAsType(), context_.FloatTy) ||
         rank.getKind() != clang::TemplateArgument::Integral) return std::nullopt;
     const auto &n = rank.getAsIntegral();
-    if (n != 1 && n != 3) return std::nullopt; // Qualified implicit specializations only.
+    // The rank-two descriptor is another spelling for matrix storage at
+    // the semantic boundary. Only Value represents its immutable result.
+    if (n != 1 && n != 3 && !(n == 2 && primary == view_template_)) return std::nullopt;
     return static_cast<unsigned>(n.getZExtValue());
   }
   bool rankZeroView(clang::QualType type) const {

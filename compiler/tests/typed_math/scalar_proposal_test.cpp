@@ -59,6 +59,28 @@ void run(const std::filesystem::path &source, const std::string &mode) {
             "orphan opaque-pointer getters did not fail at the source frontier: "+error);
     return;
   }
+  if (mode=="--view2") {
+    require(e.hasMatrixViewParameter(),"missing sealed matrix view");
+    for (auto symbol : {"__mdsl_native_read_v1", "__mdsl_native_publish_v1", "__mdsl_native_observe_v1"}) {
+      mlir::OwningOpRef<mlir::ModuleOp> clone = graph->clone();
+      auto control=clone->lookupSymbol<mlir::func::FuncOp>("__mdsl_native_control_v1");
+      llvm::SmallVector<mlir::func::CallOp> calls;
+      control.walk([&](mlir::func::CallOp call) {
+        if (call.getCallee()==symbol) calls.push_back(call);
+      });
+      require(calls.size()==2,"both matrix spellings must use the checked matrix ABI");
+      // The same mathematical type and the same !llvm.ptr ABI do not make
+      // two descriptors interchangeable, even when they can alias at runtime.
+      unsigned index = calls.front().getCallee()=="__mdsl_native_publish_v1" ? 3 : 2;
+      require(calls[0].getOperand(index)!=calls[1].getOperand(index),"missing distinct matrix bindings");
+      calls[1]->setOperand(index,calls[0].getOperand(index));
+      require(mlir::succeeded(mlir::verify(*clone)),"matrix binding probe must remain valid MLIR");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*clone),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:"),
+              "matrix descriptor substitution was not refused at source frontier: "+error);
+    }
+    return;
+  }
   if (mode=="--snapshot") {
     for (unsigned which : {0u,1u,2u,3u,4u}) {
       mlir::OwningOpRef<mlir::ModuleOp> clone=graph->clone();
@@ -268,7 +290,7 @@ int main(int argc, char **argv) {
   try {
     if (argc!=2 && !(argc==3 && (std::string(argv[2])=="--vector" || std::string(argv[2])=="--rank3" ||
                                  std::string(argv[2])=="--matrix" || std::string(argv[2])=="--dense" ||
-                                 std::string(argv[2])=="--snapshot"))) return 2;
+                                 std::string(argv[2])=="--snapshot" || std::string(argv[2])=="--view2"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
     if (argc==3 && std::string(argv[2])=="--rank3")

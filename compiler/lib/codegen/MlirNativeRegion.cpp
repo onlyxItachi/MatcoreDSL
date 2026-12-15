@@ -388,11 +388,17 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   const auto &params = e.entryBinding()->parameters;
   for (std::size_t i = 0; i < params.size(); ++i) {
     const auto name = "arg_" + std::to_string(i);
-    if (params[i].kind == Param::Kind::Storage) {
+    const bool matrixView = params[i].kind == Param::Kind::TensorView &&
+        params[i].type == cr::ValueType::tensor(cr::ElementType::F32, 2);
+    if (params[i].kind == Param::Kind::Storage || matrixView) {
+      // Both spellings use the existing checked matrix shims. Materialize
+      // ResourceView by value; opaque control pointers do not make it layout
+      // compatible with RankedResourceView. Do not check extents eagerly.
       argTypes.push_back(ptr);
       proto << ", const mch::ResourceView*";
-      setup << "  const mch::ResourceView view_" << i << "{" << name << ".data, " << name
-            << ".rows, " << name << ".columns, " << name << ".capacity_elements, "
+      setup << "  const mch::ResourceView view_" << i << "{" << name << ".data, "
+            << name << (matrixView ? ".extents[0], " : ".rows, ")
+            << name << (matrixView ? ".extents[1], " : ".columns, ") << name << ".capacity_elements, "
             << name << ".access};\n";
       args << ", &view_" << i;
     } else if (params[i].kind == Param::Kind::TensorView) {
@@ -1003,7 +1009,8 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   if (!deriveExecutionGraph(context, evidence, *plan.plan, graph, error)) return {};
   const auto sourceProducts = static_cast<std::size_t>(llvm::count_if(evidence.program().regions.front().body,
       [](const auto &op) { return op.kind == Kind::Gemm; }));
-  if ((sourceProducts != 2 || graph.ranked) && (policy != ClosedCpuPolicy::GeneratedStrict ||
+  if ((sourceProducts != 2 || graph.ranked || evidence.hasMatrixViewParameter()) &&
+      (policy != ClosedCpuPolicy::GeneratedStrict ||
       schedule != cpu::StrictGemmScheduleV1::ScalarMNK || tiles.tile_m || tiles.tile_n ||
       optimization != ClosedHostOptimization::None)) {
     error = "expanded native graph requires baseline scalar generated-strict and optimization none"; return {};
