@@ -74,6 +74,11 @@ must come from the intended locations. Only synchronous rank-four f32
 
 ## Independent observations, December 15
 
+- Clean #167 Release test build: 426/426 CTests passed in 2,582.23 s
+  (no CTest skips; two nested native Windows Python cases skipped on
+  Linux). Log SHA-256
+  `e4dea3101c496923b187ae2207f993f772d8cbe7cd005477f726d8eed1121120`.
+  GPU issuance was enabled, not physical GPU execution; SPIR-V was off.
 - #166 clean test-disabled Release build: 209 build actions. Relocated
   driver SHA-256 `8cfc98167d21619f9d2002fc7a81c117136fae9fdf88759ebf571c5c6ee7a2ee`.
   The CMake detector built and passed 1/1, then reported no work. The ATen
@@ -97,6 +102,20 @@ must come from the intended locations. Only synchronous rank-four f32
   function contained separate x86 multiply and add instructions and no FMA.
   This is static mechanism evidence plus execution checks, not instruction
   counts at runtime, universal floating-point proof or a timing result.
+
+Additional **off-tree**, non-CI probes on that #166 SDK: 42 executable
+sources covered 476 single-axis contraction signatures, using integer
+scatter oracles for uniform lengths 2, 3 and 0 plus mismatches at the first
+contraction. Fourteen more programs exercised 35 sums, 35 maxima and 112
+contiguous broadcasts (1,484 results); another 14 covered 168 ordered
+swaps and 64 reshape rank pairs (2,552 results, 696 nonempty). Thirteen
+chains under each of three policies checked 112 broadcast placements
+per policy, including late shape failures. All passed. This is signature
+coverage, not exhaustive data, extent, precision or target coverage.
+The optional local maintainer archive `alpha-signature-replay-dbd9bfe.tar.gz`
+(SHA-256 `0606ab003cc3971c7235de453569240cee6b0786d23f20e431906c1e103f75e4`)
+contains the extra sources and its own replay instructions; it is not
+in Git or needed for the in-tree tests above.
 
 Identity hashes describe individual artifacts; source paths, runpaths and
 SDK bindings matter. Reproduction means rebuilding, checking the **new**
