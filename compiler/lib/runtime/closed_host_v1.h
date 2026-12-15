@@ -31,7 +31,8 @@ enum class Implementation : std::uint8_t {
   vector_sum = 26, rank3_add = 27, rank3_sum = 28,
   matrix_add_vs = 29, matrix_mul_vv = 30, matrix_sum = 31,
   matrix_add_vv = 32, matrix_mul_vs = 33, rank3_add_vs = 34,
-  rank3_mul_vv = 35, rank3_mul_vs = 36, generated_strict_tensor = 37
+  rank3_mul_vv = 35, rank3_mul_vs = 36, generated_strict_tensor = 37,
+  generated_host_libm_exp = 38, empty_maximum = 39
 };
 enum class MatrixOrientation : std::uint8_t { Normal, Transpose };
 struct Options { Candidate candidate = Candidate::native_strict; };
@@ -183,8 +184,9 @@ public:
   Status matrixMul(Frontier, const Value &, const Value &, Numeric, Value &) noexcept;
   Status matrixMul(Frontier, const Value &, float, Numeric, Value &) noexcept;
   Status matrixSum(Frontier, const Value &, Numeric, float &) noexcept;
-  // Source-issued strict f32 tensor operations only. The packed signature
-  // binds the operand ranks and axes; dynamic extents come from owned values.
+  // Source-issued strict f32 tensor operations and the separately authorized
+  // host-libm f32 exp. The signature fixes the operation, profile, ranks and
+  // axes; dynamic extents come from owned values.
   // Exactly one out-slot is required (scalar only for a full reduction).
   Status strictTensor(Frontier, std::uint64_t spec, const Value &x,
                       const Value *y, float scalar_rhs, Value *out,

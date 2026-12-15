@@ -10,7 +10,7 @@ class SessionAbiV2;
 using Session = SessionAbiV2;
 using Frontier = std::uint64_t;
 enum class Access : std::uint8_t { read_only, read_write };
-enum class Numeric : std::uint8_t { strict_f32, reassociate_f32 };
+enum class Numeric : std::uint8_t { strict_f32, reassociate_f32, host_libm_f32 };
 enum class Code : std::uint8_t {
   ok, invalid_frontier, invalid_value, invalid_view, shape_mismatch,
   extent_overflow, insufficient_capacity, access_denied, allocation_failure,
