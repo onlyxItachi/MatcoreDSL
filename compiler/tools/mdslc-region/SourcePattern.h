@@ -38,6 +38,7 @@ private:
   fs::path path_;
   support::FileSnapshotV1 ownership_;
   bool retained_ = false;
+  friend class SourcePatternInstance;
   friend void compileSourcePatternAndPublish(const Installation &, const Staging &,
       const fs::path &, const codegen::ExperimentalLLVMCompilation &,
       const SourcePatternInstance &);
@@ -66,6 +67,7 @@ public:
   void unchanged() const;
   void verifyCompilation(const codegen::ExperimentalLLVMCompilation &) const;
   void verifyExecutable(const Artifact &) const;
+  void publishLibrary(const Staging &, const codegen::ExperimentalLLVMCompilation &) const;
 private:
   SourcePatternInstance(const Installation &, SourcePatternBundle &,
       const frontend::AuthenticatedClosedRegionEvidence &, const std::string &region,
@@ -77,6 +79,8 @@ private:
   Artifact kit_, exports_, candidates_;
   std::vector<Artifact> issued_;
   std::string soname_;
+  SourcePatternRealizationV1 realization_ = SourcePatternRealizationV1::ScalarMNK;
+  fs::path object_;
   std::shared_ptr<const codegen::SourcePatternCompilationBinding> compilation_binding_;
   std::shared_ptr<const codegen::MlirNativeRegion> mlir_native_;
   friend void compileSourcePatternAndPublish(const Installation &, const Staging &,
