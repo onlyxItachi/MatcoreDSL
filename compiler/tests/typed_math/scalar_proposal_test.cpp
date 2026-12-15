@@ -7,6 +7,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
@@ -37,7 +38,8 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   auto seed = cpu::RegionStrictOutlineV1::seed(context); require(bool(seed.structured),seed.error);
   context.getOrLoadDialect<mlir::cf::ControlFlowDialect>();
   context.getOrLoadDialect<mlir::LLVM::LLVMDialect>();
-  if (mode=="--general" || mode=="--reuse") context.getOrLoadDialect<mlir::math::MathDialect>();
+  if (mode=="--general" || mode=="--reuse" || mode=="--closure") context.getOrLoadDialect<mlir::math::MathDialect>();
+  if (mode=="--reindex") context.getOrLoadDialect<mlir::memref::MemRefDialect>();
   auto graph = mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(),&context);
   require(bool(graph),"could not parse actual scalar region");
   if (mode=="--repeated-axis") {
@@ -60,6 +62,64 @@ void run(const std::filesystem::path &source, const std::string &mode) {
     require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*clone),error) &&
             error.starts_with("MLIR-native source frontier verification failed:"),
             "orphan opaque-pointer getters did not fail at the source frontier: "+error);
+    return;
+  }
+  if (mode=="--closure") {
+    llvm::SmallVector<mlir::func::CallOp> divides;
+    graph->walk([&](mlir::func::CallOp op) {
+      if (op.getCallee()=="__mdsl_native_checked_tensor_17") divides.push_back(op);
+    });
+    require(divides.size()==2,"missing scalar divisions");
+    // The divisor parameter is a perfectly valid dominating f32. It cannot
+    // substitute for the temperature loaded after the RMS publication.
+    divides[1]->setOperand(4,divides[0].getOperand(4));
+    require(mlir::succeeded(mlir::verify(*graph)),"invalid scalar divisor probe");
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*graph),error) &&
+            error.starts_with("MLIR-native source frontier verification failed:"),
+            "different dominating scalar replaced late snapshot");
+    return;
+  }
+  if (mode=="--select") {
+    for (unsigned trial=0;trial<2;++trial) {
+      mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone();
+      unsigned changes=0;
+      if (!trial) {
+        copy->walk([&](mlir::func::CallOp c) {
+          if (c.getCallee().starts_with("__mdsl_native_checked_tensor_") && c.getNumOperands()==8) {
+            c->setOperand(5,c.getOperand(6)); // true and false are both opaque Value handles
+            ++changes;
+          }
+        });
+      } else {
+        copy->walk([&](mlir::arith::CmpFOp cmp) {
+          if (cmp.getPredicate()==mlir::arith::CmpFPredicate::UNE) {
+            cmp.setPredicate(mlir::arith::CmpFPredicate::ONE);
+            ++changes;
+          }
+        });
+      }
+      require(changes==(trial ? 1u : 6u) && mlir::succeeded(mlir::verify(*copy)),
+              "invalid conditional tensor probe");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error),
+              "mismatched selection arm or NaN law accepted");
+    }
+    return;
+  }
+  if (mode=="--reindex") {
+    // Replace the nonadjacent swap by the identity. All extents are dynamic,
+    // so a legal MLIR permutation is not necessarily the requested one.
+    unsigned changed=0;
+    graph->walk([&](mlir::Operation *op) {
+      if (op->getName().getStringRef()!="linalg.transpose") return;
+      auto axes=op->getAttrOfType<mlir::DenseI64ArrayAttr>("permutation");
+      if (axes && axes.size()==6) {
+        op->setAttr("permutation",mlir::Builder(&context).getDenseI64ArrayAttr({0,1,2,3,4,5}));
+        ++changed;
+      }
+    });
+    require(changed==1 && mlir::succeeded(mlir::verify(*graph)),"invalid axis probe");
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*graph),error),
+            "unrequested permutation accepted");
     return;
   }
   if (mode=="--reuse") {
@@ -351,6 +411,12 @@ int main(int argc, char **argv) {
                                  std::string(argv[2])=="--reuse" || std::string(argv[2])=="--general"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
+    if (argc==3 && std::string(argv[2])=="--general")
+      run(source.parent_path()/"general_unseen_reindex.mdsl","--reindex");
+    if (argc==3 && std::string(argv[2])=="--general")
+      run(source.parent_path()/"general_unseen_select.mdsl","--select");
+    if (argc==3 && std::string(argv[2])=="--general")
+      run(source.parent_path()/"general_unseen_scalar.mdsl","--closure");
     if (argc==3 && std::string(argv[2])=="--rank3")
       run(source.parent_path()/"rank3_repeated_axis.mdsl","--repeated-axis");
     return 0;

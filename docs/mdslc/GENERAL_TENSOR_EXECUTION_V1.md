@@ -26,6 +26,24 @@ value. This is neither a strided-view API nor runtime-dynamic rank.
   contracted index from +0. Output rank 1..8; use dot for vector-vector.
   One axis, no implicit batch or transpose. No contraction of multiply/add
   into FMA or reassociation. All these operations require strict_f32.
+- Full `max` and `max_axis<I>` use the same axes/order as sum. Start at
+  negative infinity; propagate NaNs and prefer positive zero. Do not rely
+  on adding no fast-math flags alone: the lowered maximum recurrence also
+  needs its loop order protected from the LLVM vectorizer.
+- `select_cmp<Predicate::less>(a,b,t,f,...)` eagerly selects f32 bits from
+  two existing tensors. All four shapes must agree, even when empty. Also
+  supports less_equal, equal, not_equal, greater and greater_equal.
+  Only not_equal is true on unordered comparisons. No standalone mask,
+  short-circuiting, implicit broadcast or new control flow.
+- `swap_axes<I,J>` exchanges distinct axes. `reshape_like(x,like,...)`
+  preserves flat row-major order, requires equal element counts, and uses
+  only the shape of like. Both preserve f32 bits in fresh storage. Neither
+  is a promise of a strided or zero-copy view.
+- Arithmetic, square root and exponential also compose directly on f32
+  SSA (including reduction results). Use `Numerics::strict_f32` except
+  on `exp`, which **requires** `Numerics::host_libm_f32` and calls host
+  expf with caller errno and FP environment restored. No cross-libm bit
+  equality, correct rounding of exp or relaxation of other operations.
 
 The verified Program owns operand types, axes, shape obligations and ordered
 effects. The original MLIR witness remains immutable. In the executable
@@ -41,12 +59,33 @@ identity. This path starts directly at memory-DPS Linalg generic with affine
 maps and explicit reduction iterators; upstream loop, SCF, Arith/Math, MemRef
 and LLVM conversions lower the actual transported bodies. It does not run
 One-Shot Bufferize or a Transform script. Contiguous descriptors are expanded
-at the private boundary. No imported IR, dynamic callback or host math fallback.
-Conservative materialization remains; no performance claim or general fusion.
+at the private boundary. Scalar bodies return f32 directly. There is no
+imported execution, dynamic callback or fallback. The private v2 slot adds
+eager arm pointers only for selection; old kits are not interchangeable.
+
+On a CPU-only scalar installation, `--optimization reuse-last-use` may
+consume a unique, dead private binary-map lhs, not an external resource.
+It rejects a plan with no eligible site. This does not eliminate mandatory
+checks, reorder effects or fuse reductions. See [gates](agent-reports/reuse-gating-v1.md)
+and [paired measurements](../performance/cpu/last-use-mse-20261212.md).
+For separate host compilation use [the shared SDK](REGION_SHARED_SDK_V1.md).
+
+## Runnable compositions
+
+Replace the source path in the command above with any of:
+
+- [Packed Attention Residuals](../../compiler/examples/experimental/attention_residuals.mdsl):
+  RMS normalization, query projection, shifted softmax and weighted sum of
+  the original history. [Scope and oracle](agent-reports/axis-max-exp-and-packed-attnres-v1.md).
+- [RMS gate](../../compiler/tests/typed_math/general_unseen_scalar.mdsl):
+  scalar SSA between rank-four reductions, snapshots and a final map.
+- [Calibrated spectral flicker](../../compiler/examples/experimental/calibrated_flicker.mdsl):
+  an independently authored detector built from projection, variance, clipping,
+  drift and thresholding. The reference visits tracks in sensor coordinates.
 
 [Admission review](agent-reports/general-tensor-admission-v1.md) ·
 [Runtime review](agent-reports/general-tensor-runtime-v1.md).
-CTest: `general_(unavailable|strong_slot)|native_general_proposal|typed_math_general`.
+CTest: `general_(unavailable|strong_slot)|native_general_proposal|typed_math_(axis|closure|general|reuse|shared)`.
 Independent programs exercise ranks 4, 5 and 8, not all signatures. Tests
 check source and installed paths, sealed recipe substitutions, executable
 edges, numerical oracles, aliases and failure prefixes. No new accelerator,

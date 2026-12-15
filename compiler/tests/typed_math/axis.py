@@ -27,7 +27,7 @@ def main():
                    "lost ordered maximum or explicit exp permissions")
         owner = private / info["candidate_soname"]
         edges = b1.calls(b1.objdump(owner))
-        b1.require("expf@plt" in b1.reachable(edges, ["__matcore_strict_tensor_v1"]),
+        b1.require("expf@plt" in b1.reachable(edges, ["__matcore_strict_tensor_v2"]),
                    "missing physical libm expf call from checked arithmetic")
         if path.stem=="max_exp":
             # Both reductions of the contiguous inner axis formerly became

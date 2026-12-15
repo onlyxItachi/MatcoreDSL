@@ -51,11 +51,13 @@ bool scalarOperation(Kind kind) {
 }
 // Result transport is independent of calculation. A checked snapshot uses a
 // private f32 result slot, never a math outline or an extra candidate.
-bool scalarResult(Kind kind) { return kind == Kind::ReadScalar || scalarOperation(kind); }
+bool scalarResult(const cr::Operation &op, const cr::RegionValueTypes &types) {
+  return op.result && types.at(op.result).kind==cr::ValueKind::Scalar;
+}
 bool vectorOperation(Kind kind) { return tensor::operation(kind); }
 bool valueOperation(Kind kind) {
   return kind == Kind::Read || kind == Kind::Gemm || kind == Kind::Gemv ||
-         scalarResult(kind) || vectorOperation(kind);
+         kind == Kind::ReadScalar || scalarOperation(kind) || vectorOperation(kind);
 }
 bool contraction(Kind kind) { return kind == Kind::Gemm || kind == Kind::Gemv; }
 bool mathematics(Kind kind) { return contraction(kind) || scalarOperation(kind) || vectorOperation(kind); }
@@ -282,7 +284,7 @@ tensor::Recipe siteRecipe(const cr::Region &region, const cr::RegionValueTypes &
                           std::uint64_t frontier, bool reuse) {
   const auto &op=region.body.at(frontier-1);
   auto dst=tensor::Destination::Fresh;
-  if (reuse && mayConsumeLhs(region,frontier))
+  if (reuse && mayConsumeLhs(region,types,frontier))
     dst = op.lhs==op.rhs ? tensor::Destination::LastSelf : tensor::Destination::LastLhs;
   return {tensor::signature(op,types),dst};
 }
@@ -337,7 +339,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     products += mathematics(op.kind);
     out.vector_math |= !general && vectorOperation(op.kind);
     out.matrix_math |= !general && vectorOperation(op.kind) && out.types.at(op.lhs).shape.extents.size()==2;
-    out.scalar |= scalarResult(op.kind) || op.kind == Kind::PublishScalar;
+    out.scalar |= scalarResult(op,out.types) || op.kind == Kind::PublishScalar;
     out.ranked |= op.kind == Kind::Gemv;
   }
   out.vector_math |= out.rank3_math;
@@ -463,8 +465,8 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     // The initial checked graph still has C; the derived pair removes its
     // private slot. Only the final control ABI is declared in the C++ shell.
     if (fused && op.result == plan.strictFusedPairs().front().intermediate) continue;
-    proto << (scalarResult(op.kind) ? ", float*" : ", mch::Value*");
-    setup << (scalarResult(op.kind) ? "  float slot_" : "  mch::Value slot_") << op.result << ";\n";
+    proto << (scalarResult(op,out.types) ? ", float*" : ", mch::Value*");
+    setup << (scalarResult(op,out.types) ? "  float slot_" : "  mch::Value slot_") << op.result << ";\n";
     args << ", &slot_" << op.result;
   }
   out.declarations = proto.str() + ") noexcept;\n";
@@ -544,10 +546,13 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     case Kind::ElementwiseBinary:
     case Kind::ReduceAxis:
     case Kind::Contract:
+    case Kind::SelectCmp:
+    case Kind::ReshapeLike:
     case Kind::Broadcast:
     case Kind::Exp:
     case Kind::Max:
     case Kind::MaxAxis:
+    case Kind::SwapAxes:
     case Kind::Sqrt:
     case Kind::Sum: {
       if (general) {
@@ -556,8 +561,12 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
         auto body=mlir::func::ConstantOp::create(b,loc,fn.getFunctionType(),fn.getName());
         llvm::SmallVector<Value> operands{body,session,at,values.at(op.lhs)};
         if(op.rhs) operands.push_back(values.at(op.rhs));
+        if(op.kind==Kind::SelectCmp) {
+          operands.push_back(values.at(op.on_true));
+          operands.push_back(values.at(op.on_false));
+        }
         operands.push_back(entry->getArgument(slotIndices.at(op.result)));
-        result=call(tensor::checked(spec),operands,{scalarResult(op.kind) ? Type(i32) : Type(ptr)}).getResult(0);
+        result=call(tensor::checked(spec),operands,{scalarResult(op,out.types) ? Type(i32) : Type(ptr)}).getResult(0);
         break;
       }
       const auto kind = *vectorPrimitive(op, out.types);
@@ -609,7 +618,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     // A scalar's mathematical value is not a success sentinel or an owning
     // tensor handle. The adapter writes a private stack slot only on success;
     // this guarded load issues genuine f32 SSA for subsequent operations.
-    if (scalarResult(op.kind))
+    if (scalarResult(op,out.types))
       values.emplace(op.result, mlir::LLVM::LoadOp::create(b,loc,b.getF32Type(),
           entry->getArgument(slotIndices.at(op.result))).getResult());
   }
@@ -707,7 +716,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
       if (operation) return reject("extra checked call within one source frontier");
       operation = call;
     }
-    const bool returnsScalar = scalarResult(op.kind);
+    const bool returnsScalar = scalarResult(op,types);
     const bool returnsValue = valueOperation(op.kind) && !returnsScalar;
     const unsigned offset = mathematics(op.kind) ? 1 : 0;
     if (static_cast<unsigned>(std::distance(block->getOps<mlir::func::ConstantOp>().begin(),
@@ -789,9 +798,11 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
     } else if (general && tensor::operation(op.kind)) {
       const auto spec=siteRecipe(region,types,frontier,reuse);
       auto ref=operation.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
-      if (operation.getCallee()!=tensor::checked(spec) || args.size()!=(op.rhs ? 3u : 2u) ||
+      if (operation.getCallee()!=tensor::checked(spec) || args.size()!=(op.kind==Kind::SelectCmp ? 5u : op.rhs ? 3u : 2u) ||
           !ref || !ref->hasOneUse() || ref.getValue()!=tensor::name(spec) ||
-          args[0]!=issued.at(op.lhs) || (op.rhs && args[1]!=issued.at(op.rhs)))
+          args[0]!=issued.at(op.lhs) || (op.rhs && args[1]!=issued.at(op.rhs)) ||
+          (op.kind==Kind::SelectCmp &&
+           (args[2]!=issued.at(op.on_true) || args[3]!=issued.at(op.on_false))))
         return reject("general tensor signature, axes or operand identity");
       // Independently check the plan against actual SSA uses, including
       // dimension getters. Both operands of a self-map retire together.

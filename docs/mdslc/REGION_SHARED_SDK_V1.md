@@ -3,6 +3,9 @@
 Linux x86-64, exact Clang/LLVM/MLIR 21.1.8, CPU-only scalar installation.
 Use the same SDK and C++ toolchain configuration as the
 producer throughout the application (qualified here: Clang with libstdc++).
+Start with the [standalone two-library C++ project](../../compiler/examples/multitu/README.md);
+it requires no third-party tensor library.
+
 Example with the [optional ATen consumer](../../compiler/examples/aten_mse/README.md):
 
 ```sh

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 import scalar
+import closure
 
 b1 = scalar.b1
 OPT = ["--optimization", "reuse-last-use"]
@@ -36,7 +37,8 @@ def inspect(output, expected, *, shared=False):
         sites[int(m[1])] = suffix
         symbol = m[2] + suffix
         check("call @__mdsl_native_checked_tensor_" + symbol + "(" in control and
-              "call void @__mdsl_tensor_body_" + symbol + "(" in ir, "missing issued body " + symbol)
+              ("call " + ("float" if 16 <= int(m[2]) <= 19 else "void") +
+               " @__mdsl_tensor_body_" + symbol + "(") in ir, "missing issued body " + symbol)
     check(sites == expected, f"incorrect freshness/consumption: {sites} != {expected}")
     if shared:
         receipt = b1.fields(bundle / "shared-region.manifest")
@@ -52,7 +54,7 @@ def inspect(output, expected, *, shared=False):
     check(bool(consumed) == bool(taken) and bool(fresh) == ("" in expected.values()), "wrong host adapters")
     linked = host if shared else b1.calls(b1.objdump(bundle / record["candidate_soname"]))
     for method in consumed + fresh:
-        check("__matcore_strict_tensor_v1" in b1.reachable(linked, [method]), "missing leaf edge from " + method)
+        check("__matcore_strict_tensor_v2" in b1.reachable(linked, [method]), "missing leaf edge from " + method)
 
 
 def refusals(driver, root):
@@ -154,9 +156,43 @@ int main() {
     b1.cmd([app])
 
 
+def reshape_roundtrip(driver, root):
+    source = root / "roundtrip.mdsl"
+    output = root / "roundtrip"
+    source.write_text(scalar.PRE + """using Vec=m::tensor_view<float,1>;
+using High=m::tensor_view<float,8>;
+MATCORE_REGION m::Result pipeline(Vec Input,High Layout,Vec Out,float k) noexcept {
+  auto x=m::read(Input,6);
+  auto layout=m::read(Layout,1,1,2,1,1,3,1,1);
+  auto y=m::mul(x,k,m::Numerics::strict_f32);
+  auto z=m::add(y,k,m::Numerics::strict_f32);
+  auto a=m::reshape_like(z,layout,m::Numerics::strict_f32);
+  auto b=m::reshape_like(a,x,m::Numerics::strict_f32);
+  auto c=m::reshape_like(b,b,m::Numerics::strict_f32);
+  m::publish(c,Out);
+  return m::complete();
+}
+int main() {
+  float x[]={0,-1,4,-5,1,2}, out[6]={};
+  High h{x,{1,1,2,1,1,3,1,1},5};
+  Vec src{x,{6},6},dst{out,{6},6,m::Access::read_write};
+  auto bad=pipeline(src,h,dst,2);
+  if(bad || bad.failed_frontier()!=2 || bad.publication_count()) return 1;
+  h.capacity_elements=6;
+  if(!pipeline(src,h,dst,2)) return 2;
+  for(int i=0;i<6;++i) if(out[i]!=2*x[i]+2) return 3;
+}
+""")
+    b1.cmd([driver, source, *scalar.FLAGS, "--optimization", "reuse-last-use", "-o", output])
+    b1.cmd([output])
+    receipt = b1.fields(Path(str(output) + ".mdslc-private") / "source-pattern.manifest")
+    b1.require(receipt["reuse_lhs_frontiers"] == "4", "consumed a later shape-only input")
+
+
 def main():
     driver, root, sdk = scalar.producer("reuse")
     refusals(driver, root)
+    reshape_roundtrip(driver, root)
     # Same sub signature at f4/f7; f4 may not destroy the x still needed by
     # f7, despite its publication to X. The later contraction stays fresh.
     for opt in ([], OPT):
@@ -175,6 +211,32 @@ def main():
     b1.cmd([driver, scalar.HERE / "general_unseen_div.mdsl", *FLAGS, "-o", output])
     b1.require(b1.cmd([output]) == "division oracle passed\n", "mixed-destination division")
     inspect(output, {3: "", 5: "_lhs", 7: "_self"})
+    output = root / "select"
+    b1.cmd([driver, scalar.HERE / "general_unseen_select.mdsl", *FLAGS, "-o", output])
+    b1.require(b1.cmd([output]) == "select oracle passed\n", "arm-only liveness")
+    inspect(output, {5: "", 6: "_lhs", 9: "", 12: "", 15: "", 18: "", 21: "", 24: ""})
+    no_storage = root / "no_storage.mdsl"
+    no_storage.write_text(closure.PURE)
+    destination = root / "no_storage"
+    b1.cmd([driver, no_storage, *FLAGS, "-o", destination], refuse="eligible last-use binary lhs")
+    b1.require(not destination.exists(), "pure SSA claimed a reusable buffer")
+    output = root / "gate"
+    b1.cmd([driver, scalar.HERE / "general_unseen_scalar.mdsl", *FLAGS, "-o", output])
+    b1.require(b1.cmd([output]) == "scalar closure passed\n", "mixed scalar liveness")
+    # The checked maps at 5,6,10,11,14 return ordinary f32, not buffers.
+    inspect(output, {3: "", 4: "", 5: "", 6: "", 10: "", 11: "", 14: "", 17: "_lhs"})
+    source = scalar.HERE.parents[1] / "examples" / "experimental" / "calibrated_flicker.mdsl"
+    output = root / "flicker"
+    b1.cmd([driver, source, *FLAGS, "-o", output])
+    b1.require(b1.cmd([output]) == "PASS\n", "flicker with reuse")
+    sites = b1.fields(Path(str(output) + ".mdslc-private") / "source-pattern.manifest")
+    b1.require(sites["reuse_lhs_frontiers"] == "7,9,10,12,26", "detector storage liveness")
+    # History remains live through both the normalization and the final
+    # weighted sum. Only dead map inputs may become their own destinations.
+    output = root / "attn"
+    b1.cmd([driver, source.with_name("attention_residuals.mdsl"), *FLAGS, "-o", output])
+    b1.require(b1.cmd([output]) == "packed attention residuals passed\n", "packed aggregation with reuse")
+    inspect(output, {i: "_lhs" if i in (6, 7, 12, 16, 20, 22) else "" for i in range(4, 24)})
     shared_mse(driver, root, sdk)
     print("last-use eligibility, oracles and shared caller passed")
 

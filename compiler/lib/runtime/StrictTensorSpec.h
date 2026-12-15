@@ -9,12 +9,15 @@ namespace matcore::mdslc::runtime::closed_host_v1 {
 // an import format. The issued leaf additionally matches the source frontier.
 enum class TensorOp : std::uint8_t {
   Add = 1, Mul = 2, Sub = 3, Div = 4, Sum = 5, SumAxis = 6, Sqrt = 7,
-  Max = 8, MaxAxis = 9, Contract = 10, Broadcast = 11, Exp = 12
+  Max = 8, MaxAxis = 9, Contract = 10, Broadcast = 11, Exp = 12,
+  SwapAxes = 13, ReshapeLike = 14, SelectCmp = 15,
+  ScalarSub = 16, ScalarDiv = 17, ScalarSqrt = 18, ScalarExp = 19
 };
 inline constexpr std::uint64_t maxTensorRank = 8;
 
 // Fields occupy successive bytes, low to high. Keep unused axes and the high
-// 24 bits zero. A zero RHS rank denotes no tensor RHS, never rank-zero storage.
+// 24 bits zero. SelectCmp uses the axis byte for lt/le/eq/ne/gt/ge (0..5).
+// A zero RHS rank denotes no tensor RHS, never rank-zero storage.
 constexpr std::uint64_t tensorSpec(TensorOp op, std::uint64_t rank,
                                    std::uint64_t rhs_rank = 0,
                                    std::uint64_t axis = 0,
@@ -32,6 +35,14 @@ struct TensorSignature {
       : op(static_cast<TensorOp>(bits & 0xff)), rank((bits >> 8) & 0xff),
         rhs_rank((bits >> 16) & 0xff), axis((bits >> 24) & 0xff),
         axis2(bits >> 32) {}
+
+  // SSA scalars have neither tensor descriptors nor axis fields. Keep
+  // these signatures disjoint from all tensor operations and rank-zero views.
+  constexpr bool scalarValid() const noexcept {
+    return !rank && !rhs_rank && !axis && !axis2 &&
+           (op == TensorOp::ScalarSub || op == TensorOp::ScalarDiv ||
+            op == TensorOp::ScalarSqrt || op == TensorOp::ScalarExp);
+  }
 
   constexpr bool valid() const noexcept {
     // axis2 retains the reserved bits so every case below rejects them.
@@ -55,6 +66,17 @@ struct TensorSignature {
              rank + rhs_rank - 2 <= maxTensorRank;
     case TensorOp::Broadcast:
       return rank < rhs_rank && axis + rank <= rhs_rank && !axis2;
+    case TensorOp::SwapAxes:
+      return rank >= 2 && !rhs_rank && axis < rank && axis2 < rank && axis != axis2;
+    case TensorOp::ReshapeLike:
+      return rhs_rank && !axis && !axis2;
+    case TensorOp::SelectCmp:
+      return rank == rhs_rank && axis < 6 && !axis2;
+    case TensorOp::ScalarSub:
+    case TensorOp::ScalarDiv:
+    case TensorOp::ScalarSqrt:
+    case TensorOp::ScalarExp:
+      return false;
     }
     return false;
   }

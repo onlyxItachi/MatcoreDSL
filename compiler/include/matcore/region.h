@@ -22,6 +22,7 @@ using Access = mdslc::runtime::closed_host_v1::Access;
 using Error = mdslc::runtime::closed_host_v1::Code;
 enum class Numerics { strict_f32, reassociate_f32, host_libm_f32 };
 enum class Orientation { normal, transpose };
+enum class Predicate { less, less_equal, equal, not_equal, greater, greater_equal };
 
 // External resource descriptor, not an allocation or a proof of disjointness.
 // The caller owns valid, initialized float objects and lifetime/race freedom.
@@ -173,6 +174,24 @@ float mul(float, float, Numerics) noexcept;
 [[clang::annotate("matcore.experimental.add.v1")]]
 #endif
 float add(float, float, Numerics) noexcept;
+// Scalar SSA stays f32. Subtraction, division and square root require
+// strict_f32; exp alone requires the explicit host_libm_f32 permission.
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.sub.v1")]]
+#endif
+float sub(float, float, Numerics) noexcept;
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.div.v1")]]
+#endif
+float div(float, float, Numerics) noexcept;
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.sqrt.v1")]]
+#endif
+float sqrt(float, Numerics) noexcept;
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.exp.v1")]]
+#endif
+float exp(float, Numerics) noexcept;
 
 // Dense maps preserve every logical axis. Two tensor operands require
 // equal extents on every axis. Only an f32 RHS can be implicitly projected.
@@ -216,6 +235,14 @@ template<detail::DenseValue X>
 [[clang::annotate("matcore.experimental.div.v1")]]
 #endif
 X div(X, float, Numerics) noexcept;
+// Eager, pointwise selection on four equal-shape tensors with strict_f32.
+// Only not_equal is true for unordered comparisons. The chosen f32 bits
+// are preserved, including NaN payloads and the sign of zero.
+template<Predicate P, detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.select_cmp.v1")]]
+#endif
+X select_cmp(X lhs, X rhs, X on_true, X on_false, Numerics) noexcept;
 template<detail::DenseValue X>
 #if defined(__clang__)
 [[clang::annotate("matcore.experimental.sqrt.v1")]]
@@ -259,6 +286,21 @@ template<unsigned Axis, detail::DenseValue X, detail::DenseValue Y>
 [[clang::annotate("matcore.experimental.broadcast.v1")]]
 #endif
 Y broadcast(X, Y, Numerics) noexcept;
+// Structural operations require strict_f32 and preserve each element's bits.
+// Exchange two distinct axes of X, including the corresponding extents.
+template<unsigned I, unsigned J, detail::DenseValue X>
+  requires (I != J && I < X::rank && J < X::rank)
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.swap_axes.v1")]]
+#endif
+X swap_axes(X, Numerics) noexcept;
+// Preserve X's flat row-major sequence. Y supplies only its shape; both
+// element counts must agree, including two empty tensors of different ranks.
+template<detail::DenseValue X, detail::DenseValue Y>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.reshape_like.v1")]]
+#endif
+Y reshape_like(X, Y, Numerics) noexcept;
 // Drop the two matching axes. Keep all other X axes followed by Y axes.
 template<unsigned A, unsigned B, detail::DenseValue X, detail::DenseValue Y>
   requires (A < X::rank && B < Y::rank && X::rank + Y::rank > 2 && X::rank + Y::rank - 2 <= 8)

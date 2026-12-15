@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import shutil
 
 import scalar
 
@@ -76,6 +77,26 @@ MATCORE_REGION m::Result {name}({args}) noexcept {{
     return dest, argv
 
 
+def external_program(driver, root, clang):
+    # Sources shared with the SDK walkthrough; no generated C++ or private
+    # compiler headers. Two independent producers and two ordinary objects.
+    example = shutil.copytree(scalar.HERE.parents[1] / "examples" / "multitu", root / "external project")
+    libraries = []
+    for name in ("orient", "choose"):
+        libraries.append(root / ("lib" + name + ".so"))
+        b1.cmd([driver, example / (name + ".mdsl"), "--region", name, *scalar.FLAGS[2:],
+                "--shared-region", "-o", libraries[-1]])
+    objects = []
+    for name in ("step", "main"):
+        objects.append(root / ("external-" + name + ".o"))
+        b1.cmd([*clang, "-O2", "-c", example / (name + ".cpp"), "-o", objects[-1]])
+    for order in (libraries, libraries[::-1]):
+        exe = root / ("detector-" + order[0].stem)
+        b1.cmd([*clang, *objects, *order, "-Xlinker", "-rpath", "-Xlinker", root, "-o", exe])
+        b1.require(b1.cmd([exe]) == "PASS\n", "installed multi-TU execution")
+        b1.require({lib.name for lib in order} <= set(b1.needed(exe)), "one region did not link")
+
+
 def main():
     driver, root, sdk = scalar.producer("shared")
     (root / "api.h").write_text(API)
@@ -100,6 +121,7 @@ def main():
             dependency = re.search(r"libmatcore_runtime\.so\.0 => (.+?) \(0x", loaded)
             b1.require(dependency and Path(dependency[1]).resolve(strict=True).is_relative_to(sdk),
                        "application did not load relocated runtime")
+    external_program(driver, root, clang)
     output = root / "librefused.so"
     argv[-1] = output
     for flag in ("-c", "--shared-region"):

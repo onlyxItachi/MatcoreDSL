@@ -1,0 +1,20 @@
+#include "api.h"
+
+MATCORE_REGION m::Result choose(Image Planar, Image Threshold, Image Fallback, Image Scores,
+                                Image Output, Shape channels, Shape height, Shape width,
+                                Shape fallback_h, Shape fallback_w, float gain, float noise) noexcept {
+  auto signal = m::read(Planar, channels, height, width);
+  auto threshold = m::read(Threshold, channels, height, width);
+  auto fallback = m::read(Fallback, channels, fallback_h, fallback_w);
+  auto amplified = m::mul(signal, gain, m::Numerics::strict_f32);
+  auto score = m::div(amplified, noise, m::Numerics::strict_f32);
+  m::publish(score, Scores);
+  m::observe(Scores);
+
+  // Keep the original signal, not its calibrated score, above threshold.
+  auto kept = m::select_cmp<m::Predicate::greater>(score, threshold, signal, fallback,
+                                                   m::Numerics::strict_f32);
+  m::publish(kept, Output);
+  m::observe(Output);
+  return m::complete();
+}
