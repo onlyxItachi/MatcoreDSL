@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#161](https://github.com/onlyxItachi/MatcoreDSL/pull/161),
-normal merge `c3b55a3185b8d39c2856aa148e280e4f5f539a90`.
+Latest canonical engineering checkpoint: [#162](https://github.com/onlyxItachi/MatcoreDSL/pull/162),
+normal merge `f7cd1ff92f70cdf7df5034762b0b76ad51bec915`.
 
 ## Architecture
 
@@ -15,12 +15,13 @@ normal merge `c3b55a3185b8d39c2856aa148e280e4f5f539a90`.
 - GEMM, GEMV and DOT compose with f32 scalar SSA and checked rank-zero reads.
 - [Dense math](GENERAL_TENSOR_EXECUTION_V1.md) supports ranks 1–8, dynamic extents,
   explicit broadcast, single-axis contraction, ordered reductions and maps.
+- Only exp uses explicit host_libm_f32; it is not a general numerical relaxation.
 - [Issued libraries](REGION_SHARED_SDK_V1.md) link with matching ordinary C++ callers.
 - Pair fusion, CPU schedules, provider and GPU candidates keep separate gates.
 
 ## Material change
 
-[Separately issued libraries](REGION_SHARED_SDK_V1.md) link into ordinary C++ hosts, including a [pinned ATen rank-four MSE consumer](../../compiler/examples/aten_mse/README.md).
+Ordered maxima and explicit host expf enable [packed Attention Residuals aggregation](agent-reports/axis-max-exp-and-packed-attnres-v1.md) using ordinary operations.
 
 ## Unsupported or unproven
 
@@ -31,4 +32,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Add ordered maximum and explicitly permitted exponential to express numerically shifted softmax in packed attention.
+Test private last-use destination reuse to reduce temporary allocations in the measured [MSE path](../performance/cpu/region-sdk-mse-20261212.md).
