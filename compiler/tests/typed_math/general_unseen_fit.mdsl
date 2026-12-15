@@ -1,0 +1,29 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Series = m::tensor_view<float,5>;
+using Scales = m::tensor_view<float,2>;
+using Scores = m::tensor_view<float,4>;
+using Total = m::tensor_view<float,0>;
+
+// Per-channel RMS standardized residuals over time. Only the internal grid
+// axes select a calibration scale; batch, time and channel axes are independent.
+MATCORE_REGION m::Result pipeline(Series Model, Series Target, Scales Sigma, float weight,
+                                  Scores Rms, Total Loss, m::Shape b, m::Shape t,
+                                  m::Shape h, m::Shape w, m::Shape c) noexcept {
+  auto prediction = m::read(Model,b,t,h,w,c);
+  auto actual = m::read(Target,b,t,h,w,c);
+  auto sigma = m::read(Sigma,h,w);
+  auto errors = m::sub(prediction,actual,m::Numerics::strict_f32);
+  auto stddev = m::broadcast<2>(sigma,errors,m::Numerics::strict_f32);
+  auto z = m::div(errors,stddev,m::Numerics::strict_f32);
+  auto squares = m::mul(z,z,m::Numerics::strict_f32);
+  auto energy = m::sum_axis<1>(squares,m::Numerics::strict_f32);
+  auto mean = m::div(energy,weight,m::Numerics::strict_f32);
+  auto rms = m::sqrt(mean,m::Numerics::strict_f32);
+  m::publish(rms,Rms);
+  m::observe(Rms);
+  auto total = m::sum(rms,m::Numerics::strict_f32);
+  m::publish(total,Loss);
+  m::observe(Loss);
+  return m::complete();
+}

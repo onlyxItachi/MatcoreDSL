@@ -1,0 +1,27 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Image = m::tensor_view<float,4>;
+using Bank = m::tensor_view<float,3>;
+using Projected = m::tensor_view<float,5>;
+using Centers = m::tensor_view<float,2>;
+
+// Project each pixel through a bank of filters; return its distance from
+// each group's center. A calibration read may alias the projection output.
+MATCORE_REGION m::Result pipeline(Image X, Bank W, Projected Exposed, Centers Late, Image Distances,
+                                  m::Shape b, m::Shape k, m::Shape h, m::Shape w, m::Shape g,
+                                  m::Shape c, m::Shape wk, m::Shape cc) noexcept {
+  auto x = m::read(X,b,k,h,w);
+  auto bank = m::read(W,g,c,wk);
+  auto p = m::contract<1,2>(x,bank,m::Numerics::strict_f32);
+  m::publish(p,Exposed);
+  m::observe(Exposed);
+  auto center = m::read(Late,g,cc);
+  auto offset = m::broadcast<3>(center,p,m::Numerics::strict_f32);
+  auto diff = m::sub(p,offset,m::Numerics::strict_f32);
+  auto sq = m::mul(diff,diff,m::Numerics::strict_f32);
+  auto norm2 = m::sum_axis<4>(sq,m::Numerics::strict_f32);
+  auto norm = m::sqrt(norm2,m::Numerics::strict_f32);
+  m::publish(norm,Distances);
+  m::observe(Distances);
+  return m::complete();
+}

@@ -129,7 +129,7 @@ int main(int argc, char **argv) {
              vectorSource("auto x=read(X,k);", "namespace matcore::mdsl {template<unsigned R> struct tensor_value<float,R> {tensor_value()=delete;};}"),
              vectorSource("auto x=read(X,k);","extern template struct matcore::mdsl::tensor_view<float,1>;"),
              preamble + "MATCORE_REGION Result region(tensor_view<double,1> x) noexcept {return complete();}",
-             preamble + "MATCORE_REGION Result region(tensor_view<float,4> x) noexcept {return complete();}"}) {
+             preamble + "MATCORE_REGION Result region(tensor_view<float,9> x) noexcept {return complete();}"}) {
       Fixture f(argv[1], argv[2], include, source);
       const auto refused = f.admit();
       check(refused.syntax_valid && !refused, "valid C++ ranked impostor/unsupported contract refused: " + refused.error);
@@ -379,7 +379,6 @@ int main(int argc, char **argv) {
       check(result.syntax_valid && !result, "valid C++ cannot forge matrix resource authority: " + result.error);
     }
     for (const auto &source : {matrixView("auto x=read(X,m);"), matrixView("auto x=read(X,m,n,m);"),
-                               matrixView("auto x=read(X,m,n);auto k=extent(x,0);"),
                                matrixView("tensor_value<float,2> x=read(X,m,n);"),
                                matrixView("auto x=read(X,m,n);publish(X,x);")}) {
       Fixture f(argv[1], argv[2], include, source);
@@ -391,6 +390,86 @@ int main(int argc, char **argv) {
           "tensor_view<float,0> S,Shape m,Shape n,Shape p) noexcept {auto x=read(X,m,n,p);" +
           body + "return complete();}";
     };
+    const auto ranked = [&](std::string body, std::string prefix = {}) {
+      return preamble + prefix +
+          "MATCORE_REGION Result region(tensor_view<float,4> X,tensor_view<float,1> V,"
+          "Storage Y,Shape n,float b) noexcept {auto x=read(X,2,n,n,5);auto v=read(V,n);" +
+          body + "return complete();}";
+    };
+    {
+      Fixture f(argv[1], argv[2], include, ranked(
+          "auto p=broadcast<2>(v,x,Numerics::strict_f32);"
+          "auto s=sub(x,p,Numerics::strict_f32);auto q=div(s,b,Numerics::strict_f32);"
+          "auto r=sqrt(q,Numerics::strict_f32);auto a=contract<1,0>(r,v,Numerics::strict_f32);"
+          "Value m=sum_axis<1>(a,Numerics::strict_f32);auto k=extent(m,1);publish(m,Y);"
+          "auto u=sum_axis<0>(m,Numerics::strict_f32);auto t=sum(u,Numerics::strict_f32);"));
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "ranked composition and matrix interop: " + result.error);
+      paired(result, "ranked composition");
+      if (result) {
+        using K = cr::Operation::Kind;
+        const auto &v = result.evidence->program().regions.front().body;
+        check(v.size() == 11 && v[2].kind == K::Broadcast && v[2].axis == 2 &&
+              v[2].lhs == v[1].result && v[2].rhs == v[0].result &&
+              v[3].elementwise == cr::ElementwiseKind::Sub && v[4].elementwise == cr::ElementwiseKind::Div &&
+              v[5].kind == K::Sqrt && !v[5].rhs &&
+              v[6].kind == K::Contract && v[6].axis == 1 && v[6].axis2 == 0 &&
+              v[7].kind == K::ReduceAxis && v[7].axis == 1 && !v[7].rhs &&
+              v[8].kind == K::Publish && v[9].kind == K::ReduceAxis && !v[9].axis &&
+              v[10].kind == K::Sum, "ranked primitives retain resolved axes and operand order");
+        // Both equal dynamic axes are legal. Only the source paired witness
+        // distinguishes the original projection from this substitution.
+        auto altered = result.evidence->program();
+        altered.regions.front().body.at(2).axis = 1;
+        mlir::MLIRContext context;
+        auto module = cr::buildModule(altered, context);
+        std::string error;
+        check(module && cr::verifyModule(*module.module, error) &&
+              !fe::verifyClosedRegionMatchesEvidence(*result.evidence, *module.module, error),
+              "shape-compatible axis substitution cannot replay sealed source");
+      }
+    }
+    {
+      Fixture f(argv[1], argv[2], include, preamble +
+          "MATCORE_REGION Result region(tensor_view<float,8> X,Shape n) noexcept {"
+          "auto x=read(X,1,n,2,3,4,1,2,n);auto k=extent(x,7);auto y=read(X,1,n,2,3,4,1,2,k);"
+          "auto z=mul(x,y,Numerics::strict_f32);auto s=sum(z,Numerics::strict_f32);"
+          "auto t=add(z,s,Numerics::strict_f32);publish(t,X);observe(X);return complete();}");
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "rank-eight dynamic read/map/reduction: " + result.error);
+      paired(result, "upper rank and literal axis");
+    }
+    for (const auto &source : {
+        ranked("auto d=sum_axis<1>(x,Numerics::reassociate_f32);"),
+        ranked("auto d=contract<1,0>(x,v,Numerics::reassociate_f32);"),
+        ranked("auto d=extent(x,4);"),
+        ranked("auto d=sqrt(x,Numerics::reassociate_f32);"),
+        ranked("auto d=sum(x,Numerics::strict_f32);",
+               "namespace matcore::mdsl {template<> float sum<tensor_value<float,4>>("
+               "tensor_value<float,4>,Numerics) noexcept;}"),
+        ranked("auto d=sum(x,Numerics::strict_f32);",
+               "namespace matcore::mdsl {extern template float sum<tensor_value<float,4>>("
+               "tensor_value<float,4>,Numerics) noexcept;}"),
+        ranked("observe(X);", "namespace matcore::mdsl {template<> void observe<4>("
+               "tensor_view<float,4>) noexcept;}"),
+        ranked("", "namespace matcore::mdsl {template<> struct tensor_value<float,4> {"
+                   "static constexpr unsigned rank=4; tensor_value()=delete;};}"),
+        ranked("", "extern template struct matcore::mdsl::tensor_view<float,4>;")}) {
+      Fixture f(argv[1], argv[2], include, source);
+      const auto refused = f.admit();
+      check(refused.syntax_valid && !refused, "untrusted or unsupported ranked source refused: " + refused.error);
+    }
+    for (const auto &source : {ranked("auto d=sum_axis<4>(x,Numerics::strict_f32);"),
+         ranked("auto d=sum_axis<0>(v,Numerics::strict_f32);"),
+         ranked("auto d=contract<0,0>(v,v,Numerics::strict_f32);"),
+         ranked("auto d=contract<0,1>(x,v,Numerics::strict_f32);"),
+         ranked("auto d=broadcast<4>(v,x,Numerics::strict_f32);"),
+         ranked("auto d=broadcast<0>(x,x,Numerics::strict_f32);"),
+         ranked("auto d=read(X,1,2,3);")}) {
+      Fixture f(argv[1], argv[2], include, source);
+      const auto refused = f.admit();
+      check(!refused.syntax_valid && !refused, "no source signature for invalid rank or axis");
+    }
     // Exercise the same four resolved overload forms on all three source
     // representations. The projection is a computed f32, not a tensor handle.
     const std::string dense =
@@ -461,7 +540,7 @@ int main(int argc, char **argv) {
          rank3("","namespace matcore::mdsl {template<unsigned R> struct tensor_value<float,R>{tensor_value()=delete;};}"),
          rank3("auto z=add(x,x,Numerics::strict_f32);","namespace matcore::mdsl {tensor_value<float,3> add(tensor_value<float,3>,tensor_value<float,3>,Numerics) noexcept;}"),
          preamble+"MATCORE_REGION Result region(tensor_view<double,3> X) noexcept {return complete();}",
-         preamble+"MATCORE_REGION Result region(tensor_view<float,4> X) noexcept {return complete();}"}) {
+         preamble+"MATCORE_REGION Result region(tensor_view<float,9> X) noexcept {return complete();}"}) {
       Fixture f(argv[1],argv[2],include,source);auto result=f.admit();
       check(result.syntax_valid && !result,"valid C++ cannot forge rank-three operations or dimensions: "+result.error);
     }

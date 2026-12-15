@@ -581,8 +581,69 @@ int main() {
       maps.back()->setAttr("obligations",maps.front()->getAttr("obligations"));
     },"rank-three scalar projection cannot borrow tensor-pair obligations");
     reject(rank3,m,[&](mlir::ModuleOp c) {
-      all(c,"elementwise_binary").front()->setAttr("elementwise",mlir::StringAttr::get(&context,"sub"));
+      all(c,"elementwise_binary").front()->setAttr("elementwise",mlir::StringAttr::get(&context,"unsupported"));
     },"an unsupported dense operation fails standalone witness verification");
+  }
+  {
+    using K = cr::Operation::Kind;
+    auto general = program();
+    auto &region = general.regions.front();
+    region.resources[0].type = cr::ValueType::tensor(cr::ElementType::F32, 4);
+    auto x = read(1, 1, 2, 3);
+    x.read_extents = {literal(2), literal(3), literal(4), literal(5)};
+    auto y = read(2, 2, 3, 4);
+    auto broadcast = operation(K::Broadcast, 3);
+    broadcast.lhs = 2; broadcast.rhs = 1; broadcast.result = 3; broadcast.axis = 1;
+    auto product = operation(K::Contract, 4);
+    product.lhs = 3; product.rhs = 2; product.result = 4; product.axis = 2; product.axis2 = 1;
+    auto part = operation(K::ReduceAxis, 5);
+    part.lhs = 4; part.result = 5; part.axis = 1;
+    auto root = operation(K::Sqrt, 6);
+    root.lhs = 5; root.result = 6;
+    region.body = {x, y, broadcast, product, part, root};
+    auto witness = cr::buildModule(general, context);
+    check(witness && cr::verifyModuleMatchesProgram(general, *witness.module, error),
+          "explicit ranked arithmetic pairs without execution authority: " + witness.error);
+    if (witness) {
+      auto m = *witness.module;
+      auto *contract = all(m, "contract").front();
+      auto *sumAxis = all(m, "sum_axis").front();
+      check(mlir::cast<mlir::RankedTensorType>(contract->getResult(0).getType()).getShape() ==
+                llvm::ArrayRef<std::int64_t>{2,3,5,3} &&
+            mlir::cast<mlir::RankedTensorType>(sumAxis->getResult(0).getType()).getShape() ==
+                llvm::ArrayRef<std::int64_t>{2,5,3} &&
+            sumAxis->getAttrOfType<mlir::StringAttr>("reduction_order").getValue() == "increasing_selected_axis",
+            "contraction concatenates free axes; axis reduction keeps all remaining extents");
+      auto axis = mlir::Builder(&context).getI64IntegerAttr(0);
+      reject(general, m, [&](mlir::ModuleOp c) {
+        all(c, "broadcast").front()->setAttr("axis", axis);
+      }, "projected dimensions must match even when destination shape is unchanged");
+      reject(general, m, [](mlir::ModuleOp c) {
+        all(c, "contract").front()->removeAttr("axis2");
+      }, "both contraction axes are mandatory");
+      reject(general, m, [&](mlir::ModuleOp c) {
+        all(c, "contract").front()->setAttr("axis2", axis);
+      }, "incompatible contraction cannot be inferred by matching result rank");
+      reject(general, m, [](mlir::ModuleOp c) {
+        all(c, "contract").front()->removeAttr("initial_accumulator");
+      }, "contraction requires its positive-zero seed");
+      reject(general, m, [&](mlir::ModuleOp c) {
+        all(c, "sum_axis").front()->setAttr("axis", axis);
+      }, "reduction cannot drop another dimension");
+      reject(general, m, [&](mlir::ModuleOp c) {
+        all(c, "sum_axis").front()->setAttr("reduction_order", contract->getAttr("reduction_order"));
+      }, "axis reduction requires its increasing order");
+      reject(general, m, [&](mlir::ModuleOp c) {
+        all(c, "sqrt").front()->setAttr("axis", axis);
+      }, "axis metadata cannot appear on square root");
+      reject(general, m, [&](mlir::ModuleOp c) {
+        all(c, "broadcast").front()->setAttr("obligations", contract->getAttr("obligations"));
+      }, "projection cannot borrow contraction obligations");
+      reject(general, m, [&](mlir::ModuleOp c) {
+        auto fn = *c.getOps<mlir::func::FuncOp>().begin();
+        fn.setArgAttr(0, "mdsl_admission.resource_rank", mlir::Builder(&context).getI64IntegerAttr(9));
+      }, "unsupported resource rank is not a witness");
+    }
   }
   auto conditionalEmpty=rank3;
   auto &only=conditionalEmpty.regions.front().body;

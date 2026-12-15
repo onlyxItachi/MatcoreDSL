@@ -14,6 +14,8 @@ namespace matcore::mdslc::closed_region {
 // execution/source authority. Only the frontend's immutable native seal can
 // authenticate their origin. No Clang objects cross this boundary.
 using Id = std::uint64_t;
+// Bounded admission envelope, not a target layout or a runtime rank operand.
+inline constexpr unsigned maxDenseRank = 8;
 struct SourceFile {
   Id id = 0;
   std::string path;
@@ -45,7 +47,7 @@ struct ValueType {
   static ValueType scalar(ElementType element) { return {ValueKind::Scalar, element, {}}; }
   bool operator==(const ValueType &) const = default;
 };
-enum class ElementwiseKind { Add, Mul };
+enum class ElementwiseKind { Add, Mul, Sub, Div };
 enum class MatrixOrientation { Normal, Transpose };
 struct Dimension {
   enum class Kind { Literal, ShapeParameter, ValueRows, ValueColumns, ValueAxis };
@@ -59,7 +61,7 @@ enum class NumericalProfile { StrictF32, ReassociateF32 };
 enum class Comparison { Less, LessEqual, Equal, NotEqual, Greater, GreaterEqual };
 struct Operation {
   enum class Kind { Read, Gemm, Publish, Observe, ShapeIf, Gemv, Dot, ScalarMul, ScalarAdd, PublishScalar,
-                    ElementwiseBinary, Sum, ReadScalar };
+                    ElementwiseBinary, Sum, ReadScalar, ReduceAxis, Broadcast, Contract, Sqrt };
   Kind kind = Kind::Read;
   SourceSite site;
   // A helper's own source site remains `site`; its admitted call sites are
@@ -80,6 +82,11 @@ struct Operation {
   Dimension condition_rhs;
   std::vector<Operation> then_body;
   std::vector<Operation> else_body;
+  // ReduceAxis drops lhs[axis]. Broadcast matches lhs against the contiguous
+  // axes of the rhs shape starting at axis. Contract drops lhs[axis] and
+  // rhs[axis2], concatenating the remaining axes in their original order.
+  std::uint64_t axis = 0;
+  std::uint64_t axis2 = 0;
 };
 struct Resource {
   Id id = 0;

@@ -101,7 +101,7 @@ public:
                       "preprocessing altered the compiler-owned declaration buffer");
     discover(anchor_->getTranslationUnitDecl());
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
-        ops_.size() != (policy_.experimental ? 40 : 6) ||
+        ops_.size() != (policy_.experimental ? 30 : 6) ||
         (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ || !orientation_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
     if (entries_.size() != 1 || selected_declarations_.size() != 1)
@@ -430,6 +430,22 @@ private:
     for (const clang::Decl *declaration : context->decls()) {
       if (const auto *space = llvm::dyn_cast<clang::NamespaceDecl>(declaration)) {
         discover(space);
+      } else if (const auto *primary = llvm::dyn_cast<clang::FunctionTemplateDecl>(declaration)) {
+        if (!policy_.experimental || !inHeader(primary->getLocation())) continue;
+        // Only a specialization of this exact, annotated declaration may be
+        // interpreted as a ranked primitive. Templates in user code retain
+        // the separate closed helper-body admission path.
+        const clang::Decl *canonical = primary->getCanonicalDecl();
+        for (const auto *redecl : canonical->redecls())
+          if (!inHeader(redecl->getLocation()) || redecl->hasAttrs()) {
+            reject(redecl->getLocation(), "untrusted primitive template redeclaration");
+            return;
+          }
+        const auto *pattern = primary->getTemplatedDecl();
+        const auto name = pattern->getNameAsString();
+        if (!authenticateOwnedFunction(pattern, true) || !authenticateOperation(pattern, name))
+          return;
+        ops_[pattern->getCanonicalDecl()] = name;
       } else if (const auto *primary = llvm::dyn_cast<clang::ClassTemplateDecl>(declaration)) {
         if (!policy_.experimental || !inHeader(primary->getLocation())) continue;
         const auto name = primary->getQualifiedNameAsString();
@@ -554,7 +570,7 @@ private:
     const auto &n = rank.getAsIntegral();
     // The rank-two descriptor is another spelling for matrix storage at
     // the semantic boundary. Only Value represents its immutable result.
-    if (n != 1 && n != 3 && !(n == 2 && primary == view_template_)) return std::nullopt;
+    if (n == 0 || n.ugt(cr::maxDenseRank) || (n == 2 && primary != view_template_)) return std::nullopt;
     return static_cast<unsigned>(n.getZExtValue());
   }
   bool rankZeroView(clang::QualType type) const {
@@ -586,8 +602,12 @@ private:
   bool storageType(clang::QualType type) const {
     return storageRank(type).has_value();
   }
+  std::optional<unsigned> valueRank(clang::QualType type) const {
+    if (isRecord(type, value_type_)) return 2;
+    return implicitTensorRank(type, value_template_);
+  }
   bool valueType(clang::QualType type) const {
-    return isRecord(type, value_type_) || implicitTensorRank(type, value_template_).has_value();
+    return valueRank(type).has_value();
   }
   bool isShape(clang::QualType type) const {
     return !type.isNull() && !type.isVolatileQualified() &&
@@ -756,13 +776,15 @@ private:
       const auto *declaration = llvm::dyn_cast<clang::FunctionDecl>(raw_declaration);
       if (!declaration)
         return reject(function->getLocation(), "unexpected non-function primitive redeclaration");
-      if (!inHeader(declaration->getLocation()) || declaration->hasBody())
+      if (!inHeader(declaration->getLocation()) || declaration->hasBody() ||
+          (declaration->getPrimaryTemplate() &&
+           declaration->getTemplateSpecializationKind() != clang::TSK_ImplicitInstantiation))
         return reject(declaration->getLocation(),
                       "canonical primitive redeclaration or definition is untrusted");
       unsigned annotations = 0;
       for (const clang::Attr *attribute : declaration->attrs()) {
         const auto *annotation = llvm::dyn_cast<clang::AnnotateAttr>(attribute);
-        if (!annotation || annotation->getAnnotation() !=
+        if (!annotation || !inHeader(annotation->getLocation()) || annotation->getAnnotation() !=
                                (policy_.experimental ? "matcore.experimental." : "mdsl.private.") + name + ".v1")
           return reject(declaration->getLocation(), "untrusted primitive attributes");
         ++annotations;
@@ -907,10 +929,17 @@ private:
     if (!reference || !sourceNode(callee_expression) ||
         reference->getDecl()->getCanonicalDecl() != callee->getCanonicalDecl())
       return reject(call->getExprLoc(), "callee is not a direct authenticated declaration reference");
-    const auto found = ops_.find(callee->getCanonicalDecl());
+    const auto *primary = callee->getPrimaryTemplate();
+    const auto *pattern = primary ? primary->getTemplatedDecl() : callee;
+    const auto found = ops_.find(pattern->getCanonicalDecl());
     if (found == ops_.end()) return helperCall(call, callee, environment, operations, result);
     const std::string &name = found->second;
     if (!authenticateOperation(callee, name)) return false;
+    const unsigned axes = name == "contract" ? 2 : (name == "sum_axis" || name == "broadcast") ? 1 : 0;
+    if (reference->getNumTemplateArgs() != axes ||
+        (primary && (callee->getTemplateSpecializationKind() != clang::TSK_ImplicitInstantiation ||
+                     !authenticateOwnedFunction(callee, true))))
+      return reject(call->getExprLoc(), "ranked primitives require implicit instantiation with explicit axes only");
     if (name == "complete")
       return reject(call->getExprLoc(), "completion is permitted only as the terminal region return");
     if (helper && (name == "read" || name == "publish" || name == "observe"))
@@ -918,12 +947,21 @@ private:
     cr::Operation operation;
     operation.site = site(call->getSourceRange());
     operation.helper_calls = helper_sites_;
+    if (axes) {
+      const auto *args = callee->getTemplateSpecializationArgs();
+      for (unsigned i = 0; i != axes; ++i) {
+        if (!args || i >= args->size() || (*args)[i].getKind() != clang::TemplateArgument::Integral ||
+            (*args)[i].getAsIntegral().uge(cr::maxDenseRank))
+          return reject(call->getExprLoc(), "invalid compile-time axis");
+        (i ? operation.axis2 : operation.axis) = (*args)[i].getAsIntegral().getZExtValue();
+      }
+    }
     Binding first, second;
     if (name == "read") {
       if (!call->getNumArgs()) return reject(call->getExprLoc(), "read requires a storage argument");
       const auto rank = storageRank(call->getArg(0)->getType());
       if (!rank || call->getNumArgs() != *rank + 1 ||
-          (*rank == 0 ? !scalarType(callee->getReturnType()) : !valueType(callee->getReturnType())))
+          (*rank == 0 ? !scalarType(callee->getReturnType()) : valueRank(callee->getReturnType()) != rank))
         return reject(call->getExprLoc(), "read requires a canonical storage rank and result type");
       if (!argument(call, 0, BindingKind::Storage, environment, first)) return false;
       for (unsigned i = 0; i < *rank; ++i) {
@@ -958,20 +996,40 @@ private:
       operation.lhs = first.id;
       operation.rhs = second.id;
       result = {BindingKind::Value, operation.result, {}};
-    } else if (name == "dot" || name == "mul" || name == "add" || name == "sum") {
-      const bool sum = name == "sum";
-      if (call->getNumArgs() != (sum ? 2u : 3u) ||
+    } else if (name == "dot" || name == "mul" || name == "add" || name == "sum" ||
+               name == "sub" || name == "div" || name == "sqrt" || axes) {
+      const bool unary = name == "sum" || name == "sum_axis" || name == "sqrt";
+      if (call->getNumArgs() != (unary ? 2u : 3u) ||
           !argument(call, 0, BindingKind::Value, environment, first) ||
-          (!sum && !argument(call, 1, BindingKind::Value, environment, second)) ||
-          !numerical(call->getArg(sum ? 1 : 2), operation.numerical_profile)) return false;
+          (!unary && !argument(call, 1, BindingKind::Value, environment, second)) ||
+          !numerical(call->getArg(unary ? 1 : 2), operation.numerical_profile)) return false;
       if (helper || operation.numerical_profile != cr::NumericalProfile::StrictF32)
         return reject(call->getExprLoc(), "scalar/tensor arithmetic requires a region and strict_f32");
       // Read the canonical resolved overload, not an unevaluated user's spelling.
-      if (sum) operation.kind = cr::Operation::Kind::Sum;
+      if (name == "sum") operation.kind = cr::Operation::Kind::Sum;
       else if (name == "dot") operation.kind = cr::Operation::Kind::Dot;
-      else if (valueType(callee->getReturnType())) {
-        operation.kind = cr::Operation::Kind::ElementwiseBinary;
-        operation.elementwise = name == "mul" ? cr::ElementwiseKind::Mul : cr::ElementwiseKind::Add;
+      else if (primary) {
+        const auto rank = valueRank(call->getArg(0)->getType());
+        if (!rank) return reject(call->getExprLoc(), "expected an immutable dense tensor operand");
+        unsigned result_rank = *rank;
+        if (name == "sum_axis") {
+          operation.kind = cr::Operation::Kind::ReduceAxis;
+          --result_rank;
+        } else if (name == "broadcast" || name == "contract") {
+          const auto rhs = valueRank(call->getArg(1)->getType());
+          if (!rhs) return reject(call->getExprLoc(), "expected a second immutable dense tensor operand");
+          operation.kind = name == "broadcast" ? cr::Operation::Kind::Broadcast : cr::Operation::Kind::Contract;
+          result_rank = name == "broadcast" ? *rhs : *rank + *rhs - 2;
+        } else if (name == "sqrt") {
+          operation.kind = cr::Operation::Kind::Sqrt;
+        } else {
+          operation.kind = cr::Operation::Kind::ElementwiseBinary;
+          operation.elementwise = name == "mul" ? cr::ElementwiseKind::Mul :
+              name == "sub" ? cr::ElementwiseKind::Sub : name == "div" ? cr::ElementwiseKind::Div :
+              cr::ElementwiseKind::Add;
+        }
+        if (valueRank(callee->getReturnType()) != result_rank)
+          return reject(call->getExprLoc(), "inconsistent canonical dense result type");
       } else operation.kind = name == "mul" ? cr::Operation::Kind::ScalarMul : cr::Operation::Kind::ScalarAdd;
       operation.lhs = first.id;
       operation.rhs = second.id;
@@ -995,7 +1053,7 @@ private:
           !argument(call, 0, BindingKind::Value, environment, first)) return false;
       if (axis) {
         auto *literal = llvm::dyn_cast_or_null<clang::IntegerLiteral>(unwrap(call->getArg(1)));
-        const auto rank = implicitTensorRank(call->getArg(0)->getType(), value_template_);
+        const auto rank = valueRank(call->getArg(0)->getType());
         if (!rank || !literal || literal->getValue().uge(*rank))
           return reject(call->getExprLoc(), "extent requires a literal axis within the tensor rank");
         result.dimension.axis = literal->getValue().getZExtValue();
