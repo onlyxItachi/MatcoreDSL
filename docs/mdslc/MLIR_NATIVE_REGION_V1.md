@@ -1,6 +1,6 @@
 # Selectable MLIR-native region experiment v1
 
-Status: qualified bounded implementation, merged through PR #140 and PR #141
+Scope: historical B1 implementation, merged through PR #140 and PR #141
 at `4b349ca636582e5cce81a1f163c199a576da1c0a`; no demonstrated latency win.
 Implements the bounded B1 experiment from the
 [owner direction](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md). Existing default
@@ -12,8 +12,13 @@ mdslc-region compiler/examples/experimental/two_gemm.mdsl --region pipeline \
   --pipeline mlir-native --candidate generated-strict -o NEW_EXECUTABLE
 ```
 
+For the subsequent executable graph and installed library envelopes see
+[general tensor execution](GENERAL_TENSOR_EXECUTION_V1.md) and the
+[SDK contract](REGION_SHARED_SDK_V1.md). This page describes the original
+specimen and its specific qualification, not a universal admission rule.
+
 The experimental pipeline axis is separate from candidate/hardware selection.
-It requires one authenticated straight-line region containing exactly two
+B1 required one authenticated straight-line region containing exactly two
 strict-f32 GEMMs, native Linux x64, the coherent 21.1.8 tuple and stock scalar
 schedule. Dynamic shapes, lhs/rhs carry, ordered publication/owning observation,
 alias-sensitive late reads and checked failures retain their current meanings.

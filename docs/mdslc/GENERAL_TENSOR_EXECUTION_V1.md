@@ -109,6 +109,11 @@ See the [controlled latency comparison](../performance/cpu/packed-attnres-projec
 
 ## Runnable compositions
 
+For an independent host application see the [filter bank](../../compiler/examples/filter_bank/README.md):
+one rank-four by rank-three contraction, a late potentially overlapping
+read, broadcast and three ordered axis reductions. Two ordinary C++ callers
+link against each [issued shared library](REGION_SHARED_SDK_V1.md).
+
 Replace the source path in the command above with any of:
 
 - [Packed Attention Residuals](../../compiler/examples/experimental/attention_residuals.mdsl):
