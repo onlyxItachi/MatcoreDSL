@@ -98,6 +98,17 @@ std::uint64_t signature(const cr::Operation &op, const cr::RegionValueTypes &typ
 static bool binary(Sig s) {
   return s.op == T::Add || s.op == T::Sub || s.op == T::Mul || s.op == T::Div;
 }
+// Compose the producer's projection into the RHS indexing map. This is
+// a private realization: both source operations keep their original types.
+std::uint64_t projectedSignature(const cr::Operation &broadcast, const cr::Operation &map,
+                                 const cr::RegionValueTypes &types) {
+  Sig base(signature(map,types)), producer(signature(broadcast,types));
+  if (!base.valid() || !binary(base) || !producer.valid() || producer.op!=T::Broadcast ||
+      base.rank!=producer.rhs_rank || base.rhs_rank!=base.rank ||
+      map.lhs!=broadcast.rhs || map.rhs!=broadcast.result) return 0;
+  return abi::tensorSpec(base.op,base.rank,producer.rank,producer.axis,128);
+}
+
 static bool scalarBinary(Sig s) { return s.op==T::ScalarSub || s.op==T::ScalarDiv; }
 static bool hostExp(Sig s) { return s.op==T::Exp || s.op==T::ScalarExp; }
 static bool full(Sig s) { return s.op==T::Sum || s.op==T::Max; }
@@ -184,7 +195,7 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
     auto rank=outputRank(s);
     const bool take=spec.dst!=Destination::Fresh;
     const bool self=spec.dst==Destination::LastSelf;
-    if (take && (!binary(s) || (self && !s.rhs_rank))) {
+    if (take && (s.projected() || !binary(s) || (self && !s.rhs_rank))) {
       error="invalid consumption recipe"; return false;
     }
     const bool choose=s.op==T::SelectCmp;
@@ -245,7 +256,8 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
       if((s.op==T::MaxAxis || s.op==T::SumAxis || s.op==T::Contract) && i==s.axis) return rank;
       return free++;
     });
-    if (second) map(s.rhs_rank,[&](unsigned i) {
+    if (second) map(s.rhs_rank,[&](unsigned i) -> unsigned {
+      if (s.projected()) return i+s.axis;
       return s.op==T::Contract ? (i==s.axis2 ? rank : free++) : i;
     });
     // True/false operands and output have the same identity maps.

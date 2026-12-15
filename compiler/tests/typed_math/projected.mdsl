@@ -1,0 +1,90 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Cube = m::tensor_view<float,3>;
+using Channel = m::tensor_view<float,1>;
+using m::Shape;
+
+MATCORE_REGION m::Result pipeline(Cube Input, Channel Coefficients, Cube Prefix, Cube Output,
+                                  Shape p, Shape n, Shape d, Shape channels) noexcept {
+  auto x=m::read(Input,p,n,d);
+  auto v=m::read(Coefficients,channels);
+  m::publish(x,Prefix);
+  m::observe(Prefix);
+  auto b=m::broadcast<1>(v,x,m::Numerics::strict_f32);
+  auto a=m::sub(x,b,m::Numerics::strict_f32);
+  auto c=m::broadcast<1>(v,a,m::Numerics::strict_f32);
+  auto r=m::div(a,c,m::Numerics::strict_f32);
+  auto e=m::broadcast<1>(v,r,m::Numerics::strict_f32);
+  auto q=m::add(r,e,m::Numerics::strict_f32);
+  auto g=m::broadcast<1>(v,q,m::Numerics::strict_f32);
+  auto z=m::mul(q,g,m::Numerics::strict_f32);
+  m::publish(z,Output);
+  m::observe(Output);
+  return m::complete();
+}
+
+#include <array>
+#include <limits>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+
+static float ref(float x, float v) {
+  volatile float difference=x-v;
+  volatile float quotient=difference/v;
+  volatile float shifted=quotient+v;
+  return shifted*v;
+}
+static bool same(float x,float y) {
+  return std::isnan(x) ? std::isnan(y)
+                       : std::bit_cast<unsigned>(x)==std::bit_cast<unsigned>(y);
+}
+
+static bool run(Shape p,Shape channels,bool short_out) {
+  constexpr Shape n=3,d=5;
+  const Shape count=p*n*d;
+  std::array<float,32> a{}, initial{}, answer{};
+  for (unsigned i=0;i<a.size();++i) a[i]=(float(i)-12.5f)/3.0f;
+  a[0]=2.25f; a[1]=-0.0f; a[2]=-3.5f; a[3]=std::numeric_limits<float>::infinity();
+  initial=a;
+  for (Shape i=0;i<count;++i) answer[i]=ref(initial[i],initial[i/d%n]);
+  auto rw=m::Access::read_write;
+  // Prefix overwrites some of both inputs. The result must use both snapshots.
+  auto result=pipeline({count?a.data():nullptr,{p,n,d},count},
+                       {a.data(),{channels},channels},
+                       {count?a.data()+1:nullptr,{p,n,d},count,rw},
+                       {count?a.data()+2:nullptr,{p,n,d},short_out?count-1:count,rw},
+                       p,n,d,channels);
+  if(channels!=n || short_out) {
+    if(result || result.publication_count()!=1 || result.observation_count()!=1 ||
+       result.completed_effect_frontier()!=4 ||
+       result.completed_frontier()!=(short_out?12:4) ||
+       result.failed_frontier()!=(short_out?13:5) ||
+       result.error()!=(short_out?m::Error::insufficient_capacity:m::Error::shape_mismatch) ||
+       result.failure_location().line!=(short_out?21:13)) return false;
+  } else if(!result || result.completed_frontier()!=15 ||
+            result.publication_count()!=2 || result.observation_count()!=2) return false;
+  auto before=result.observation(0);
+  if(!before.valid() || before.extent(0)!=p) return false;
+  auto expected=initial;
+  for(Shape i=0;i<count;++i) {
+    expected[i+1]=initial[i];
+    if(!same(initial[i],before.data()[i])) return false;
+  }
+  if(result) {
+    auto after=result.observation(1);
+    if(!after.valid()) return false;
+    for(Shape i=0;i<count;++i) {
+      expected[i+2]=answer[i];
+      if(!same(answer[i],after.data()[i])) return false;
+    }
+  }
+  for(Shape i=0;i<a.size();++i) if(!same(expected[i],a[i])) return false;
+  return true;
+}
+
+int main() {
+  if(!run(2,3,false) || !run(2,2,false) || !run(2,3,true) ||
+     !run(0,3,false) || !run(0,2,false)) return 1;
+  std::puts("projected arithmetic passed");
+}

@@ -8,6 +8,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/AffineMap.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
@@ -30,7 +31,8 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   const auto &e = *input.evidence;
   std::string error;
   const auto opt = mode=="--reuse" ? cg::ClosedHostOptimization::ReuseLastUse :
-                                    cg::ClosedHostOptimization::None;
+                   mode=="--project" ? cg::ClosedHostOptimization::ProjectBroadcast :
+                                       cg::ClosedHostOptimization::None;
   auto native = cg::MlirNativeRegion::issue(e,opt,false,error);
   require(bool(native),error);
   require(cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error),error);
@@ -42,6 +44,61 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   if (mode=="--reindex") context.getOrLoadDialect<mlir::memref::MemRefDialect>();
   auto graph = mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(),&context);
   require(bool(graph),"could not parse actual scalar region");
+  if (mode=="--project") {
+    const auto fresh=cg::ClosedHostOptimization::None;
+    auto baseline=cg::MlirNativeRegion::issue(e,fresh,false,error);
+    require(bool(baseline),error);
+    require(!cg::verifyMlirNativeRegionProposal(e,fresh,native->structuredRegion(),error),
+            "fresh plan accepted a projected graph");
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,baseline->structuredRegion(),error),
+            "projection plan accepted a materialized broadcast");
+    for (unsigned trial=0;trial<7;++trial) {
+      mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone();
+      llvm::SmallVector<mlir::func::CallOp> guards, maps;
+      copy->walk([&](mlir::func::CallOp call) {
+        if (call.getCallee()=="__mdsl_native_check_broadcast_v1") guards.push_back(call);
+        if (call.getCallee().starts_with("__mdsl_native_checked_tensor_")) maps.push_back(call);
+      });
+      require(guards.size()==2 && maps.size()==2 && maps[0].getCallee()==maps[1].getCallee() &&
+              guards[0].getOperand(3)!=guards[1].getOperand(3) &&
+              guards[0].getOperand(4)!=guards[1].getOperand(4),
+              "expected two independent projected sites with one implementation");
+      // All four inputs dominate both pairs. Even a *consistent* replacement
+      // at guard and map must fail the binding to the original source IDs.
+      if (trial==0 || trial==2) guards[1]->setOperand(3,guards[0].getOperand(3));
+      if (trial==1 || trial==2) maps[1]->setOperand(4,maps[0].getOperand(4));
+      if (trial==3) {
+        guards[1]->setOperand(4,guards[0].getOperand(4));
+        maps[1]->setOperand(3,maps[0].getOperand(3));
+      }
+      if (trial==4) guards[1]->setOperand(2,guards[1].getOperand(1)); // wrong broadcast spec
+      if (trial==5) maps[1]->setOperand(2,guards[1].getOperand(1));   // wrong retirement site
+      if (trial==6) {
+        // Project rows instead of columns. Both are legal dynamic indexing
+        // maps but only the latter implements the requested broadcast<1>.
+        unsigned changes=0;
+        copy->walk([&](mlir::Operation *op) {
+          if (op->getName().getStringRef()!="linalg.generic") return;
+          auto parent=op->getParentOfType<mlir::func::FuncOp>();
+          if (!parent || !parent.getName().starts_with("__mdsl_tensor_body_")) return;
+          auto attrs=op->getAttrOfType<mlir::ArrayAttr>("indexing_maps");
+          if (!attrs || attrs.size()!=3) return;
+          auto rhs=mlir::dyn_cast<mlir::AffineMapAttr>(attrs[1]);
+          if (!rhs || rhs.getValue().getNumDims()!=2 || rhs.getValue().getNumResults()!=1) return;
+          mlir::Builder b(&context);
+          auto rows=mlir::AffineMapAttr::get(mlir::AffineMap::get(2,0,{b.getAffineDimExpr(0)},&context));
+          op->setAttr("indexing_maps",b.getArrayAttr({attrs[0],rows,attrs[2]}));
+          ++changes;
+        });
+        require(changes==1,"missing projected RHS body");
+      }
+      require(mlir::succeeded(mlir::verify(*copy)),"projection probe must remain valid MLIR");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:")==(trial!=6),
+              "substituted projection accepted or refused at wrong gate: "+error);
+    }
+    return;
+  }
   if (mode=="--repeated-axis") {
     // The canonical three requested dimensions have equal meaning, but each
     // emitted getter must still consume a real immutable Value at this site.
@@ -408,7 +465,8 @@ int main(int argc, char **argv) {
     if (argc!=2 && !(argc==3 && (std::string(argv[2])=="--vector" || std::string(argv[2])=="--rank3" ||
                                  std::string(argv[2])=="--matrix" || std::string(argv[2])=="--dense" ||
                                  std::string(argv[2])=="--snapshot" || std::string(argv[2])=="--view2" ||
-                                 std::string(argv[2])=="--reuse" || std::string(argv[2])=="--general"))) return 2;
+                                 std::string(argv[2])=="--reuse" || std::string(argv[2])=="--project" ||
+                                 std::string(argv[2])=="--general"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
     if (argc==3 && std::string(argv[2])=="--general")
@@ -417,6 +475,29 @@ int main(int argc, char **argv) {
       run(source.parent_path()/"general_unseen_select.mdsl","--select");
     if (argc==3 && std::string(argv[2])=="--general")
       run(source.parent_path()/"general_unseen_scalar.mdsl","--closure");
+    if (argc==3 && std::string(argv[2])=="--general") {
+      dr::Staging fixture(std::filesystem::temp_directory_path());
+      const auto project=fixture.path/"project.mdsl";
+      dr::write(project,R"(#include <matcore/region.h>
+namespace m=matcore::mdsl;
+using M=m::tensor_view<float,2>;
+using V=m::tensor_view<float,1>;
+MATCORE_REGION m::Result pipeline(M A,M B,V X,V Y,M P,M Q) noexcept {
+  auto a=m::read(A,2,3);
+  auto b=m::read(B,2,3);
+  auto x=m::read(X,3);
+  auto y=m::read(Y,3);
+  auto u=m::broadcast<1>(x,a,m::Numerics::strict_f32);
+  auto p=m::div(a,u,m::Numerics::strict_f32);
+  auto v=m::broadcast<1>(y,b,m::Numerics::strict_f32);
+  auto q=m::div(b,v,m::Numerics::strict_f32);
+  m::publish(p,P);
+  m::publish(q,Q);
+  return m::complete();
+}
+)");
+      run(project,"--project");
+    }
     if (argc==3 && std::string(argv[2])=="--rank3")
       run(source.parent_path()/"rank3_repeated_axis.mdsl","--repeated-axis");
     return 0;

@@ -1,0 +1,89 @@
+#include <matcore/region.h>
+
+namespace m = matcore::mdsl;
+using m::Shape;
+
+// Usage [scenario,site,day,slot,meter,circuit]. Report daily energy by
+// circuit even if a later time-of-use tariff has an incompatible calendar.
+// Peak is the most expensive day for each (scenario,site,meter).
+MATCORE_REGION m::Result pipeline(m::tensor_view<float,6> Usage,
+                                  m::tensor_view<float,3> Tariff,
+                                  m::tensor_view<float,5> Daily,
+                                  m::tensor_view<float,3> Peak,
+                                  Shape scenarios, Shape sites, Shape days, Shape slots,
+                                  Shape meters, Shape circuits, Shape rateDays, Shape rateSlots) noexcept {
+  auto load = m::read(Usage,scenarios,sites,days,slots,meters,circuits);
+  auto energy = m::sum_axis<3>(load,m::Numerics::strict_f32);
+  m::publish(energy,Daily);
+  m::observe(Daily);
+  auto rates = m::read(Tariff,sites,rateDays,rateSlots);
+  auto price = m::broadcast<1>(rates,load,m::Numerics::strict_f32);
+  auto cost = m::mul(load,price,m::Numerics::strict_f32);
+  auto byCircuit = m::sum_axis<3>(cost,m::Numerics::strict_f32);
+  auto byMeter = m::sum_axis<4>(byCircuit,m::Numerics::strict_f32);
+  auto peak = m::max_axis<2>(byMeter,m::Numerics::strict_f32);
+  m::publish(peak,Peak);
+  return m::complete();
+}
+
+#include <cstdio>
+#include <vector>
+
+static bool check(Shape n, Shape s, Shape d, Shape t, Shape mcount, Shape c, bool bad) {
+  // Integer Wh and signed cents per kWh, in bounded units. Every product
+  // and partial sum here is exactly representable in binary32.
+  std::vector<float> usage(n*s*d*t*mcount*c), tariff(s*d*t);
+  for (Shape i=0; i<usage.size(); ++i) usage[i] = float((i*37+i/5+7)%103);
+  for (Shape i=0; i<tariff.size(); ++i) tariff[i] = float(int((i*11+i/3)%29)-12);
+
+  // Independent ledger: visit intervals in storage order, credit a circuit
+  // counter and a meter bill directly with integer arithmetic.
+  std::vector<int> energy(n*s*d*mcount*c), bill(n*s*d*mcount);
+  for (Shape i=0; i<usage.size(); ++i) {
+    const Shape channel = i%(mcount*c), interval = i/(mcount*c);
+    const Shape day = interval/t, meter = channel/c;
+    energy[day*mcount*c+channel] += int(usage[i]);
+    bill[day*mcount+meter] += int(usage[i])*int(tariff[interval%(s*d*t)]);
+  }
+  std::vector<float> peak(n*s*mcount,-999999.F);
+  for (Shape i=0; i<bill.size(); ++i) {
+    const Shape account = (i/(mcount*d))*mcount+i%mcount;
+    if (bill[i]>peak[account]) peak[account]=float(bill[i]);
+  }
+
+  // Reverse the tariff calendar in the negative case without changing
+  // capacity or element count. The first publication must survive.
+  Shape days = bad ? t : d, slots = bad ? d : t;
+  constexpr auto rw = m::Access::read_write;
+  std::vector<float> daily(energy.size(),-1.F), out(peak.size()+2,-999998.F);
+  auto r = pipeline({usage.data(),{n,s,d,t,mcount,c},usage.size()},
+                    {tariff.data(),{s,days,slots},tariff.size()},
+                    {daily.data(),{n,s,d,mcount,c},daily.size(),rw},
+                    {out.data()+1,{n,s,mcount},peak.size(),rw},
+                    n,s,d,t,mcount,c,days,slots);
+  if (r.ok()==bad || r.publication_count()!=(bad ? 1u : 2u) ||
+      r.observation_count()!=1 || r.completed_effect_frontier()!=(bad ? 4u : 11u) ||
+      r.completed_frontier()!=(bad ? 5u : 12u) || r.failed_frontier()!=(bad ? 6u : 0u)) {
+    std::fprintf(stderr,"billing: %s at %llu\n",r.message(),r.failed_frontier());
+    return false;
+  }
+  auto snap = r.observation(0);
+  if (!snap.valid() || snap.rank()!=5 || !snap.data()) return false;
+  for (Shape i=0; i<daily.size(); ++i) {
+    if (daily[i]!=energy[i]) return false;
+    daily[i]=-2.F;
+    if (snap.data()[i]!=energy[i]) return false;
+  }
+  for (Shape i=0; i<out.size(); ++i)
+    if (out[i] != (bad || !i || i+1==out.size() ? -999998.F : peak[i-1])) return false;
+  return true;
+}
+
+int main() {
+  if (!check(2,3,4,7,5,2,false)) return 1;
+  if (!check(3,2,5,2,1,3,false)) return 2;
+  if (!check(2,3,4,7,5,2,true)) return 3;
+  if (!check(1,2,3,0,2,4,false)) return 4;
+  if (!check(1,2,3,0,2,4,true)) return 5;
+  std::puts("peak bill passed");
+}

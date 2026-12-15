@@ -188,10 +188,17 @@ public:
   // General source slot, SSA scalars only. Unary maps ignore y. No tensor
   // descriptor, storage handle or output publication crosses this frontier.
   Status strictScalarMap(Frontier, std::uint64_t spec, float x, float y, float &out) noexcept;
+  // Guard-only broadcast for an authenticated adjacent, sole RHS use. The
+  // compiler keeps both operands live and binds that same like as the next
+  // map's lhs. No Value, allocation, candidate invocation or borrowed pointer.
+  Status checkBroadcast(Frontier, std::uint64_t spec, const Value &small,
+                        const Value &like) noexcept;
   // Source-issued strict f32 tensor operations and the separately authorized
   // host-libm f32 exp. The signature fixes the operation, profile, ranks and
   // axes or predicate; dynamic extents come from owned values.
   // SelectCmp alone requires both arms, with the exact same shape as x and y.
+  // A projected map rechecks the small y against x and writes fresh storage
+  // through an output handle distinct from both inputs. It cannot consume x.
   // Exactly one out-slot is required (scalar only for a full reduction).
   Status strictTensor(Frontier, std::uint64_t spec, const Value &x,
                       const Value *y, float scalar_rhs, Value *out,

@@ -70,6 +70,43 @@ checks, reorder effects or fuse reductions. See [gates](agent-reports/reuse-gati
 and [paired measurements](../performance/cpu/last-use-mse-20261212.md).
 For separate host compilation use [the shared SDK](REGION_SHARED_SDK_V1.md).
 
+## Checked projection instead of an expanded temporary
+
+Use `--optimization project-broadcast` with a CPU-only scalar installation
+and baseline MLIR-native generated-strict. It is separate from last-use
+reuse. This is a source-derived indexing choice, not a new mathematical op:
+
+```cpp
+auto expanded = m::broadcast<1>(v, x, m::Numerics::strict_f32);
+auto result = m::sub(x, expanded, m::Numerics::strict_f32);
+```
+
+For shape [P,N,D] and a length-N vector, the derived Linalg map reads
+`x[p,n,d]` and `v[n]` directly. The second input map is `(p,n,d) -> (n)`.
+This also works for addition, multiplication and division, with an adjacent
+RHS broadcast of any admitted lower rank and offset. No operand exchange,
+algebraic cancellation or floating-point relaxation.
+
+The original Program and witness keep *both* operations. Only a single-use
+broadcast whose shape source is the very same SSA value as the binary lhs
+is eligible. No other uses, including shape-only references. The first
+checked branch validates shape, footprint, candidate and FP environment.
+It creates no dense output, does no replication and cannot fail to allocate
+a nonexistent temporary. The second revalidates the axes, allocates a fresh
+checked result and calls the exact projected body. Both retain their
+source locations and sticky failure order. No intermediate can escape.
+At least one eligible pair is required. Other sites retain their ordinary
+lowering; there is no fallback from a refused request.
+
+[Guard tests](agent-reports/projected-map-adapter-v1.md) ·
+[Admission and substitution tests](agent-reports/project-broadcast-gating-v1.md) ·
+[Example](../../compiler/tests/typed_math/projected.mdsl).
+In packed attention 9→10, 15→16 and 19→20 qualify. Site 11 uses a different
+shape source and site 21 feeds the left operand. Logical output storage
+avoided is `4*S*B*T*(D+2)` bytes of dense elements for this expression.
+That is not a measurement of allocator overhead or memory traffic.
+See the [controlled latency comparison](../performance/cpu/packed-attnres-projection-20261212.md).
+
 ## Runnable compositions
 
 Replace the source path in the command above with any of:
@@ -77,6 +114,12 @@ Replace the source path in the command above with any of:
 - [Packed Attention Residuals](../../compiler/examples/experimental/attention_residuals.mdsl):
   RMS normalization, query projection, shifted softmax and weighted sum of
   the original history. [Scope and oracle](agent-reports/axis-max-exp-and-packed-attnres-v1.md).
+- [Peak metering bill](../../compiler/examples/experimental/peak_bill.mdsl):
+  a rank-six interval ledger with a rank-three tariff. Run as above both
+  with and without `--optimization project-broadcast`. The executable
+  compares against a separate integer calculation. A later tariff shape
+  mismatch must preserve the earlier daily publication and observation,
+  even if the interval axis is empty.
 - [RMS gate](../../compiler/tests/typed_math/general_unseen_scalar.mdsl):
   scalar SSA between rank-four reductions, snapshots and a final map.
 - [Calibrated spectral flicker](../../compiler/examples/experimental/calibrated_flicker.mdsl):
@@ -86,7 +129,7 @@ Replace the source path in the command above with any of:
 [Admission review](agent-reports/general-tensor-admission-v1.md) ·
 [Runtime review](agent-reports/general-tensor-runtime-v1.md).
 CTest: `general_(unavailable|strong_slot)|native_general_proposal|typed_math_(axis|closure|general|reuse|shared)`.
-Independent programs exercise ranks 4, 5 and 8, not all signatures. Tests
+Independent programs exercise ranks 4, 5, 6 and 8, not all signatures. Tests
 check source and installed paths, sealed recipe substitutions, executable
 edges, numerical oracles, aliases and failure prefixes. No new accelerator,
 hybrid, scalar-schedule variants or public stability guarantees.

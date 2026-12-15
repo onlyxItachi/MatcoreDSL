@@ -38,8 +38,9 @@ ProgramInvocation parseProgram(int argc, char **argv) {
       if (result.optimization_seen) reject("duplicate --optimization");
       result.optimization_seen = true;
       result.optimization = parseOptimization(next());
-      if (result.optimization == codegen::ClosedHostOptimization::ReuseLastUse)
-        reject("reuse-last-use is unavailable for --program; use one MLIR-native source");
+      if (codegen::isGeneralTensorOptimization(result.optimization))
+        reject(std::string(codegen::closedHostOptimizationName(result.optimization)) +
+               " is unavailable for --program; use one MLIR-native source");
     }
     else if (argument == "--") {
       for (++i; i < argc; ++i) {

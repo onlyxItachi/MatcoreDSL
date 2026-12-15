@@ -9,18 +9,13 @@
 #include <utility>
 
 namespace matcore::mdslc::codegen {
-bool mayConsumeLhs(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
-                   std::uint64_t frontier) {
+namespace {
+bool lastUseInStraightLine(const closed_region::Region &region, closed_region::Id id,
+                           std::uint64_t frontier) {
   using namespace closed_region;
-  if (!frontier || frontier > region.body.size()) return false;
-  const auto &site = region.body[frontier - 1];
-  if (site.kind != Operation::Kind::ElementwiseBinary ||
-      site.numerical_profile != NumericalProfile::StrictF32 || !site.lhs ||
-      !types.contains(site.lhs) || types.at(site.lhs).kind != ValueKind::Tensor)
-    return false;
-  const auto usesLhs = [&](const Dimension &dim) {
+  const auto usesValue = [&](const Dimension &dim) {
     return (dim.kind == Dimension::Kind::ValueRows || dim.kind == Dimension::Kind::ValueColumns ||
-            dim.kind == Dimension::Kind::ValueAxis) && dim.reference == site.lhs;
+            dim.kind == Dimension::Kind::ValueAxis) && dim.reference == id;
   };
   std::uint64_t position = 0;
   for (const auto &op : region.body) {
@@ -29,12 +24,56 @@ bool mayConsumeLhs(const closed_region::Region &region, const closed_region::Reg
     // Repeated operands at this same frontier (e.g. d*d) are not later
     // uses. A shape-only RHS, dead computation or deferred extent still is.
     if (++position > frontier &&
-        (op.lhs == site.lhs || op.rhs == site.lhs || op.on_true == site.lhs ||
-         op.on_false == site.lhs ||
-         std::any_of(op.read_extents.begin(), op.read_extents.end(), usesLhs)))
+        (op.lhs == id || op.rhs == id || op.on_true == id || op.on_false == id ||
+         std::any_of(op.read_extents.begin(), op.read_extents.end(), usesValue)))
       return false;
   }
   return true;
+}
+} // namespace
+
+bool mayConsumeLhs(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
+                   std::uint64_t frontier) {
+  using namespace closed_region;
+  if (!frontier || frontier > region.body.size()) return false;
+  const auto &site = region.body[frontier - 1];
+  return site.kind == Operation::Kind::ElementwiseBinary &&
+         site.numerical_profile == NumericalProfile::StrictF32 && site.lhs &&
+         types.contains(site.lhs) && types.at(site.lhs).kind == ValueKind::Tensor &&
+         lastUseInStraightLine(region, site.lhs, frontier);
+}
+
+bool mayProjectBroadcast(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
+                         std::uint64_t frontier) {
+  using namespace closed_region;
+  if (!frontier || frontier >= region.body.size()) return false;
+  const auto &producer = region.body[frontier - 1];
+  const auto &map = region.body[frontier];
+  if (producer.kind != Operation::Kind::Broadcast || map.kind != Operation::Kind::ElementwiseBinary ||
+      producer.numerical_profile != NumericalProfile::StrictF32 ||
+      map.numerical_profile != NumericalProfile::StrictF32 ||
+      map.lhs != producer.rhs || map.rhs != producer.result || map.lhs == map.rhs)
+    return false;
+  switch (map.elementwise) {
+  case ElementwiseKind::Add:
+  case ElementwiseKind::Sub:
+  case ElementwiseKind::Mul:
+  case ElementwiseKind::Div: break;
+  default: return false;
+  }
+  for (Id id : {producer.lhs, producer.rhs, producer.result, map.result}) {
+    const auto type = types.find(id);
+    if (!id || type == types.end() || type->second.kind != ValueKind::Tensor ||
+        type->second.element != ElementType::F32) return false;
+  }
+  const auto &large = types.at(producer.rhs);
+  const auto rank = large.shape.extents.size();
+  const auto smallRank = types.at(producer.lhs).shape.extents.size();
+  // The verified broadcast and map each preserve like's type, not a static
+  // proof of equality of the projected dynamic axes. Check those at runtime.
+  return smallRank && smallRank < rank && rank <= maxDenseRank && producer.axis <= rank - smallRank &&
+         types.at(producer.result) == large && types.at(map.result) == large &&
+         lastUseInStraightLine(region, producer.result, frontier + 1);
 }
 
 namespace {
@@ -56,7 +95,7 @@ bool digest(const std::string &value) {
 struct Snapshot {
   std::string semantic_sha256;
   std::string host_context_identity;
-  std::vector<std::uint64_t> consumed_lhs_frontiers;
+  std::vector<std::uint64_t> tensor_frontiers; // consuming maps or projected producers, never both
 };
 
 // These two historical optimizers were qualified only on the original
@@ -120,17 +159,21 @@ bool authenticatedSnapshot(
   if (!frontend::verifyClosedRegionMatchesEvidence(evidence, *witness.module, error))
     return false;
   const auto &region = program.regions.front();
-  if (optimization == ClosedHostOptimization::ReuseLastUse) {
+  if (isGeneralTensorOptimization(optimization)) {
     if (!evidence.entryBinding() || !evidence.entryBinding()->value_helpers.empty()) {
-      error = "reuse-last-use requires one named straight-line region without helpers";
+      error = std::string(closedHostOptimizationName(optimization)) +
+              " requires one named straight-line region without helpers";
       return false;
     }
     cr::VerifiedProgramTypes facts;
     if (!cr::verifyProgram(program,error,&facts)) return false;
+    const bool project = optimization == ClosedHostOptimization::ProjectBroadcast;
+    const auto eligible = project ? mayProjectBroadcast : mayConsumeLhs;
     for (std::size_t i = 0; i < region.body.size(); ++i)
-      if (mayConsumeLhs(region, facts.regions.front(), i + 1)) snapshot.consumed_lhs_frontiers.push_back(i + 1);
-    if (snapshot.consumed_lhs_frontiers.empty()) {
-      error = "reuse-last-use requires at least one eligible last-use binary lhs";
+      if (eligible(region, facts.regions.front(), i + 1)) snapshot.tensor_frontiers.push_back(i + 1);
+    if (snapshot.tensor_frontiers.empty()) {
+      error = project ? "project-broadcast requires at least one eligible adjacent broadcast and binary map" :
+                        "reuse-last-use requires at least one eligible last-use binary lhs";
       return false;
     }
   } else if (optimization != ClosedHostOptimization::None &&
@@ -339,9 +382,10 @@ std::string planIdentity(const Snapshot &snapshot, ClosedHostOptimization optimi
           << ':' << pair.intermediate << ':' << pair.result
           << ':' << pair.a_read_frontier << ':' << pair.b_read_frontier
           << ':' << pair.d_read_frontier;
-  if (optimization == ClosedHostOptimization::ReuseLastUse) {
-    bytes << ":consume-lhs-v1:" << snapshot.consumed_lhs_frontiers.size();
-    for (auto frontier : snapshot.consumed_lhs_frontiers) bytes << ':' << frontier;
+  if (isGeneralTensorOptimization(optimization)) {
+    bytes << (optimization == ClosedHostOptimization::ProjectBroadcast ?
+              ":project-broadcast-v1:" : ":consume-lhs-v1:") << snapshot.tensor_frontiers.size();
+    for (auto frontier : snapshot.tensor_frontiers) bytes << ':' << frontier;
   }
   return hash(bytes.str());
 }
@@ -363,6 +407,7 @@ const char *closedHostOptimizationName(ClosedHostOptimization optimization) noex
   case ClosedHostOptimization::PublicationReadForwarding: return "publication-read-forwarding";
   case ClosedHostOptimization::StrictFusedPair: return "strict-fused-pair";
   case ClosedHostOptimization::ReuseLastUse: return "reuse-last-use";
+  case ClosedHostOptimization::ProjectBroadcast: return "project-broadcast";
   }
   return nullptr;
 }
@@ -432,7 +477,7 @@ bool verifyClosedHostPlan(const frontend::AuthenticatedClosedRegionEvidence &evi
   if (!payload.evidence.hasHostContext() ||
       snapshot.semantic_sha256 != payload.snapshot.semantic_sha256 ||
       snapshot.host_context_identity != payload.snapshot.host_context_identity ||
-      snapshot.consumed_lhs_frontiers != payload.snapshot.consumed_lhs_frontiers ||
+      snapshot.tensor_frontiers != payload.snapshot.tensor_frontiers ||
       payload.evidence.hostContextIdentity() != snapshot.host_context_identity ||
       reads != payload.reads ||
       pairs != payload.pairs ||
