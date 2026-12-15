@@ -5,10 +5,12 @@
 #include "../support/closed_fp_fixture.h"
 
 #include <bit>
+#include <cerrno>
 #include <cfenv>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <limits>
 
 namespace h = matcore::mdslc::runtime::closed_host_v1;
 using h::Code;
@@ -60,6 +62,11 @@ static void refusals(const Value &x, const Value &empty, float *data) {
   reject(tensorSpec(Op::Sum, 4), x, nullptr);
   reject(tensorSpec(Op::SumAxis, 1), x, nullptr);
   reject(tensorSpec(Op::SumAxis, 4, 0, 4), x, nullptr);
+  reject(tensorSpec(Op::Max, 4), x, nullptr);
+  reject(tensorSpec(Op::MaxAxis, 1), x, nullptr);
+  reject(tensorSpec(Op::MaxAxis, 4, 0, 4), x, nullptr);
+  reject(tensorSpec(Op::Exp, 4, 4), x, &x);
+  reject(tensorSpec(Op::Exp, 4, 0, 1), x, nullptr);
   reject(tensorSpec(Op::Contract, 1, 1), x, &x);
   reject(tensorSpec(Op::Contract, 6, 5), x, &x);
   reject(tensorSpec(Op::Contract, 4, 4, 0, 4), x, &x);
@@ -76,6 +83,9 @@ static void refusals(const Value &x, const Value &empty, float *data) {
             Code::invalid_value, "exactly one matching output slot");
   check(automatic.strictTensor(1, tensorSpec(Op::Sum, 3), empty, nullptr, 0, nullptr, &scalar).code ==
             Code::candidate_incompatible && scalar == 177, "no automatic fallback for an empty sum");
+  Session wrongProfile({forced});
+  check(wrongProfile.scalarMul(1, 2, 3, h::Numeric::host_libm_f32, scalar).code ==
+            Code::invalid_value && scalar == 177, "exp profile not a permission on ordinary math");
 }
 
 #if defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
@@ -113,6 +123,10 @@ extern "C" std::uint32_t __matcore_strict_tensor_v1(
   inspect(expected.lhs, a, lhs);
   inspect(expected.rhs, b, rhs);
   out[0] = -813;
+  if (h::TensorSignature(spec).op == Op::Exp) {
+    std::feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+    errno = ERANGE;
+  }
   if (expected.corrupt) std::fesetround(FE_UPWARD);
   return expected.result;
 }
@@ -145,6 +159,7 @@ static void nonempty(const Value &x, float *data) {
   }
   apply(tensorSpec(Op::Sqrt, 1), v, nullptr, {3});
   apply(tensorSpec(Op::SumAxis, 4, 0, 2), x, nullptr, {1, 2, 2});
+  apply(tensorSpec(Op::MaxAxis, 4, 0, 1), x, nullptr, {1, 3, 2});
   apply(tensorSpec(Op::Contract, 4, 2, 2, 1), x, &m, {1, 2, 2, 2});
   apply(tensorSpec(Op::Contract, 1, 2, 0, 1), v, &m, {2});
   apply(tensorSpec(Op::Broadcast, 2, 4, 1), m, &x, {1, 2, 3, 2});
@@ -155,6 +170,11 @@ static void nonempty(const Value &x, float *data) {
   check(bool(sum.strictTensor(f, expected.spec, high, nullptr, 3, nullptr, &result)) &&
         result == -813 && !sum.allocationAttemptsForTesting() && calls == f,
         "no heap scalar, no extra invocation");
+  expected = {++f, tensorSpec(Op::Max, 4), &x, nullptr};
+  result = 71;
+  check(bool(sum.strictTensor(f, expected.spec, x, nullptr, 3, nullptr, &result)) &&
+        result == -813 && !sum.allocationAttemptsForTesting() && calls == f &&
+        sum.candidateReport().numeric == h::Numeric::strict_f32, "full max scalar slot");
 }
 
 static void emptyCases(const Value &empty) {
@@ -183,11 +203,26 @@ static void emptyCases(const Value &empty) {
   check(bool(s.strictTensor(5, tensorSpec(Op::Sum, 3), empty, nullptr, 0, nullptr, &scalar)) &&
         std::bit_cast<unsigned>(scalar) == 0 && !s.candidateReport().invocation_attempted &&
         s.candidateReport().value_issued && calls == before, "empty sum, no leaf");
-  Session tooBig({forced});
+  constexpr auto identity = -std::numeric_limits<float>::infinity();
+  check(bool(s.strictTensor(6, tensorSpec(Op::Max, 3), empty, nullptr, 0, nullptr, &scalar)) &&
+        scalar == identity && s.candidateReport().actual == I::empty_maximum, "empty max identity");
+  check(bool(s.strictTensor(7, tensorSpec(Op::MaxAxis, 3, 0, 1), a, nullptr, 0, &out, nullptr)) &&
+        s.candidateReport().actual == I::empty_maximum, "empty axis max identity");
+  expectShape(out, {2, 3});
+  for (unsigned i = 0; i < 6; ++i)
+    check(out.data()[i] == identity, "all empty axis maxima are negative infinity");
   const auto prior = out;
-  check(tooBig.strictTensor(1, tensorSpec(Op::SumAxis, 3), empty, nullptr, 0, &out, nullptr).code ==
-            Code::extent_overflow && !tooBig.allocationAttemptsForTesting() &&
-        out.data() == prior.data(), "dropped zero extent reveals oversized output");
+  for (auto op : {Op::SumAxis, Op::MaxAxis}) {
+    Session tooBig({forced});
+    check(tooBig.strictTensor(1, tensorSpec(op, 3), empty, nullptr, 0, &out, nullptr).code ==
+              Code::extent_overflow && !tooBig.allocationAttemptsForTesting() &&
+          out.data() == prior.data(), "dropped zero extent reveals oversized output");
+  }
+  check(bool(s.strictTensor(8, tensorSpec(Op::Exp, 3), empty, nullptr, 0, &out, nullptr)) &&
+        s.candidateReport().actual == I::empty_output &&
+        s.candidateReport().numeric == h::Numeric::host_libm_f32 && calls == before,
+        "empty exp preserves profile without invoking the leaf");
+  expectShape(out, {0, INT64_MAX, INT64_MAX});
 }
 
 static void faults(const Value &x) {
@@ -203,6 +238,20 @@ static void faults(const Value &x) {
   const int rounding = std::fegetround();
   check(rounding != -1 && !std::fesetround(FE_DOWNWARD), "set caller rounding");
   const auto prior = closed_fp_fixture::snapshot();
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    Session s({forced});
+    Value value = x;
+    expected = {1, tensorSpec(Op::Exp, 4), &x, nullptr, mode == 1 ? 0u : 1u, mode == 2};
+    errno = EDOM;
+    auto result = s.strictTensor(1, expected.spec, x, nullptr, 3, &value, nullptr);
+    check(errno == EDOM && closed_fp_fixture::snapshot() == prior &&
+          s.candidateReport().numeric == h::Numeric::host_libm_f32 &&
+          s.candidateReport().actual == I::generated_host_libm_exp,
+          "exp profile and caller errno/control/status restored on every return");
+    if (!mode) check(bool(result) && value.data()[0] == -813, "exp slot issued");
+    else check(result.code == Code::candidate_failure && value.data() == x.data() &&
+               !s.candidateReport().value_issued, "exp failure discards scratch");
+  }
   for (unsigned result : {0u, 1u, 2u}) {
     Session s({forced});
     float published = 0;
@@ -245,5 +294,11 @@ int main() {
             Code::candidate_unavailable && !s.allocationAttemptsForTesting() && out.data() == x.data() &&
         zero.strictTensor(1, tensorSpec(Op::Sum, 3), empty, nullptr, 3, nullptr, &scalar).code ==
             Code::candidate_unavailable && scalar == -4, "missing source kit rejects even empty math");
+  Session max({forced}), exp({forced});
+  check(max.strictTensor(1, tensorSpec(Op::Max, 3), empty, nullptr, 0, nullptr, &scalar).code ==
+            Code::candidate_unavailable && scalar == -4 &&
+        exp.strictTensor(1, tensorSpec(Op::Exp, 4), x, nullptr, 0, &out, nullptr).code ==
+            Code::candidate_unavailable && !exp.allocationAttemptsForTesting() && out.data() == x.data(),
+        "max and exp cannot use a stock candidate");
 #endif
 }

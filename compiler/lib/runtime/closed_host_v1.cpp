@@ -1093,8 +1093,10 @@ Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
   for (std::uint64_t i = 0; i < sig.rhs_rank; ++i) shape.rhs[i] = y->extent(i);
   switch (sig.op) {
   case TensorOp::Sum:
+  case TensorOp::Max:
     break; // Scalar SSA, no rank-zero tensor allocation.
   case TensorOp::SumAxis:
+  case TensorOp::MaxAxis:
   case TensorOp::Contract:
     if (y && shape.lhs[sig.axis] != shape.rhs[sig.axis2])
       return Code::shape_mismatch;
@@ -1116,6 +1118,7 @@ Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
   case TensorOp::Sub:
   case TensorOp::Div:
   case TensorOp::Sqrt:
+  case TensorOp::Exp:
     if (y && shape.lhs != shape.rhs) return Code::shape_mismatch;
     shape.output = shape.lhs;
     shape.rank = sig.rank;
@@ -1128,15 +1131,24 @@ Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
 Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x,
                                   const Value *y, float scalar_rhs, Value *out,
                                   float *scalar_out) noexcept {
+  const TensorSignature sig(spec);
+  const bool host_exp = sig.op == TensorOp::Exp;
+  // expf may signal range errors via errno as well as FP status. Keep it
+  // private on all return paths, including failed validation after invocation.
+  struct RestoreErrno {
+    bool active;
+    int saved;
+    ~RestoreErrno() { if (active) errno = saved; }
+  } restore_errno{host_exp, host_exp ? errno : 0};
   if (!begin(f)) return status_;
   ActiveCall active(*this);
-  candidate_report_ = {f, options_.candidate, Implementation::none, Numeric::strict_f32};
+  candidate_report_ = {f, options_.candidate, Implementation::none,
+                       host_exp ? Numeric::host_libm_f32 : Numeric::strict_f32};
   const auto reject = [&](Code code) {
     candidate_report_.code = code;
     return fail(code, f);
   };
-  const TensorSignature sig(spec);
-  const bool scalar = sig.op == TensorOp::Sum;
+  const bool scalar = sig.op == TensorOp::Sum || sig.op == TensorOp::Max;
   if (!sig.valid() || (y != nullptr) != (sig.rhs_rank != 0) ||
       (scalar_out != nullptr) != scalar || (out != nullptr) == scalar ||
       !x.valid() || (y && !y->valid()))
@@ -1156,7 +1168,7 @@ Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x
   // Removing a zero reduction axis can expose an unrepresentable result even
   // when both input footprints are empty. Check before allocating or issuing.
   std::size_t count = 1;
-  float sum = 0.0F;
+  float reduced = 0.0F;
   Value owned;
   if (!scalar) {
     code = rankedExtent(shape.rank, shape.output.data(), count);
@@ -1170,15 +1182,22 @@ Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x
     candidate_report_.actual = Implementation::empty_output;
   } else if (x.storage_->elements.empty()) {
     // Only a reduction with K=0 can have a nonempty result from empty x.
-    // Both sum and the value-initialized private output contain positive zero.
-    candidate_report_.actual = Implementation::zero_reduction;
+    // Sums and contractions keep the value-initialized positive zero.
+    if (sig.op == TensorOp::Max || sig.op == TensorOp::MaxAxis) {
+      candidate_report_.actual = Implementation::empty_maximum;
+      reduced = -std::numeric_limits<float>::infinity();
+      if (!scalar) std::fill_n(owned.storage_->elements.data(), count, reduced);
+    } else {
+      candidate_report_.actual = Implementation::zero_reduction;
+    }
   } else {
-    candidate_report_.actual = Implementation::generated_strict_tensor;
+    candidate_report_.actual = host_exp ? Implementation::generated_host_libm_exp
+                                        : Implementation::generated_strict_tensor;
     candidate_report_.invocation_attempted = true;
     candidate_report_.actual_threads = 1;
     if (__matcore_strict_tensor_v1(
             f, spec, x.data(), y ? y->data() : nullptr,
-            scalar ? &sum : owned.storage_->elements.data(), shape.lhs.data(),
+            scalar ? &reduced : owned.storage_->elements.data(), shape.lhs.data(),
             y ? shape.rhs.data() : nullptr, scalar_rhs) != 1)
       code = Code::candidate_failure;
   }
@@ -1186,7 +1205,7 @@ Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x
   fp.restore();
   if (!status_) { candidate_report_.code = status_.code; return status_; }
   if (code != Code::ok) return reject(code);
-  if (scalar) *scalar_out = sum;
+  if (scalar) *scalar_out = reduced;
   else *out = std::move(owned);
   candidate_report_.value_issued = true;
   return succeed(f);
@@ -1737,6 +1756,8 @@ const char *implementationName(Implementation implementation) noexcept {
   case Implementation::rank3_mul_vv: return "closed.generated.strict_rank3_mul_vv_f32.mlir21.v1";
   case Implementation::rank3_mul_vs: return "closed.generated.strict_rank3_mul_vs_f32.mlir21.v1";
   case Implementation::generated_strict_tensor: return "closed.generated.strict_tensor_f32.mlir21.v1";
+  case Implementation::generated_host_libm_exp: return "closed.generated.host_libm_exp_f32.mlir21.v1";
+  case Implementation::empty_maximum: return "closed.semantic.empty_maximum.v1";
   case Implementation::existing_reference: return "cpu.reference.f32.v1";
   case Implementation::authenticated_openblas: return "cpu.external.openblas.f32.v1";
   case Implementation::empty_output: return "closed.semantic.empty_output.v1";

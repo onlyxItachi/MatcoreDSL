@@ -101,7 +101,7 @@ public:
                       "preprocessing altered the compiler-owned declaration buffer");
     discover(anchor_->getTranslationUnitDecl());
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
-        ops_.size() != (policy_.experimental ? 30 : 6) ||
+        ops_.size() != (policy_.experimental ? 33 : 6) ||
         (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ || !orientation_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
     if (entries_.size() != 1 || selected_declarations_.size() != 1)
@@ -907,6 +907,7 @@ private:
       return reject(expression->getExprLoc(), "numerics require a canonical explicit profile");
     if (constant->getName() == "strict_f32") profile = cr::NumericalProfile::StrictF32;
     else if (constant->getName() == "reassociate_f32") profile = cr::NumericalProfile::ReassociateF32;
+    else if (constant->getName() == "host_libm_f32") profile = cr::NumericalProfile::HostLibmF32;
     else return reject(expression->getExprLoc(), "unsupported numerical profile");
     return true;
   }
@@ -935,7 +936,8 @@ private:
     if (found == ops_.end()) return helperCall(call, callee, environment, operations, result);
     const std::string &name = found->second;
     if (!authenticateOperation(callee, name)) return false;
-    const unsigned axes = name == "contract" ? 2 : (name == "sum_axis" || name == "broadcast") ? 1 : 0;
+    const bool reduceAxis = name == "sum_axis" || name == "max_axis";
+    const unsigned axes = name == "contract" ? 2 : (reduceAxis || name == "broadcast") ? 1 : 0;
     if (reference->getNumTemplateArgs() != axes ||
         (primary && (callee->getTemplateSpecializationKind() != clang::TSK_ImplicitInstantiation ||
                      !authenticateOwnedFunction(callee, true))))
@@ -979,6 +981,8 @@ private:
           !argument(call, 0, BindingKind::Value, environment, first) ||
           !argument(call, 1, BindingKind::Value, environment, second) ||
           !numerical(call->getArg(vector ? 3 : 2), operation.numerical_profile)) return false;
+      if (operation.numerical_profile == cr::NumericalProfile::HostLibmF32)
+        return reject(call->getExprLoc(), "host_libm_f32 is exclusive to exp");
       if (vector) {
         auto *argument = unwrap(call->getArg(2));
         const auto *ref = llvm::dyn_cast_or_null<clang::DeclRefExpr>(argument);
@@ -997,31 +1001,35 @@ private:
       operation.rhs = second.id;
       result = {BindingKind::Value, operation.result, {}};
     } else if (name == "dot" || name == "mul" || name == "add" || name == "sum" ||
-               name == "sub" || name == "div" || name == "sqrt" || axes) {
-      const bool unary = name == "sum" || name == "sum_axis" || name == "sqrt";
+               name == "sub" || name == "div" || name == "sqrt" || name == "exp" || name == "max" || axes) {
+      const bool unary = name == "sum" || name == "max" || reduceAxis || name == "sqrt" || name == "exp";
       if (call->getNumArgs() != (unary ? 2u : 3u) ||
           !argument(call, 0, BindingKind::Value, environment, first) ||
           (!unary && !argument(call, 1, BindingKind::Value, environment, second)) ||
           !numerical(call->getArg(unary ? 1 : 2), operation.numerical_profile)) return false;
-      if (helper || operation.numerical_profile != cr::NumericalProfile::StrictF32)
+      if (name == "exp") {
+        if (helper || operation.numerical_profile != cr::NumericalProfile::HostLibmF32)
+          return reject(call->getExprLoc(), "exp requires a region and explicit host_libm_f32 permission");
+      } else if (helper || operation.numerical_profile != cr::NumericalProfile::StrictF32)
         return reject(call->getExprLoc(), "scalar/tensor arithmetic requires a region and strict_f32");
       // Read the canonical resolved overload, not an unevaluated user's spelling.
       if (name == "sum") operation.kind = cr::Operation::Kind::Sum;
+      else if (name == "max") operation.kind = cr::Operation::Kind::Max;
       else if (name == "dot") operation.kind = cr::Operation::Kind::Dot;
       else if (primary) {
         const auto rank = valueRank(call->getArg(0)->getType());
         if (!rank) return reject(call->getExprLoc(), "expected an immutable dense tensor operand");
         unsigned result_rank = *rank;
-        if (name == "sum_axis") {
-          operation.kind = cr::Operation::Kind::ReduceAxis;
+        if (reduceAxis) {
+          operation.kind = name == "sum_axis" ? cr::Operation::Kind::ReduceAxis : cr::Operation::Kind::MaxAxis;
           --result_rank;
         } else if (name == "broadcast" || name == "contract") {
           const auto rhs = valueRank(call->getArg(1)->getType());
           if (!rhs) return reject(call->getExprLoc(), "expected a second immutable dense tensor operand");
           operation.kind = name == "broadcast" ? cr::Operation::Kind::Broadcast : cr::Operation::Kind::Contract;
           result_rank = name == "broadcast" ? *rhs : *rank + *rhs - 2;
-        } else if (name == "sqrt") {
-          operation.kind = cr::Operation::Kind::Sqrt;
+        } else if (name == "sqrt" || name == "exp") {
+          operation.kind = name == "sqrt" ? cr::Operation::Kind::Sqrt : cr::Operation::Kind::Exp;
         } else {
           operation.kind = cr::Operation::Kind::ElementwiseBinary;
           operation.elementwise = name == "mul" ? cr::ElementwiseKind::Mul :

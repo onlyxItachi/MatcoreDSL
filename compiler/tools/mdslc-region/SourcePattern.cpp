@@ -297,7 +297,8 @@ static_assert([] {
 }());
 
 void verifyLeafObject(const Artifact &object, bool sanitized,
-                      SourcePatternRealizationV1 realization) {
+                      SourcePatternRealizationV1 realization, bool source_exp) {
+  bool saw_exp = false;
   auto parsed = nativeObject(object, llvm::ELF::ET_REL);
   const auto &elf = *llvm::cast<ElfObject>(parsed.get());
   auto required = leafSymbols(realization);
@@ -316,6 +317,12 @@ void verifyLeafObject(const Artifact &object, bool sanitized,
     }
     if (name->empty()) continue;
     if (*flags & llvm::object::SymbolRef::SF_Undefined) {
+      if (*name == "expf" && source_exp && realization==SourcePatternRealizationV1::GeneralTensor) {
+        if (saw_exp || symbol.getBinding()!=llvm::ELF::STB_GLOBAL)
+          reject("expected one ordinary expf import");
+        saw_exp = true;
+        continue;
+      }
       if (*name != "memset" &&
           !(*name == "_GLOBAL_OFFSET_TABLE_" && realization != SourcePatternRealizationV1::StrictFusedPair) &&
           !(sanitized && sanitizer_imports.contains(name->str()) &&
@@ -336,6 +343,7 @@ void verifyLeafObject(const Artifact &object, bool sanitized,
                  (*flags & llvm::object::SymbolRef::SF_Common)))
       reject("source-pattern leaf has an extra exported definition: " + name->str());
   }
+  if (saw_exp != source_exp) reject("explicit host exponential not lowered to expf");
   if (!required.empty()) reject("source-pattern object lacks its required issued leaf functions");
 }
 
@@ -761,7 +769,11 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   }
   runCompiler(process, "leaf compilation");
   issued_.push_back(avx2 ? Artifact::capture(object_path, REGION_AVX2_OBJECT_SHA) : Artifact::capture(object_path));
-  verifyLeafObject(issued_.back(), bool(REGION_SANITIZED), tiles.realization);
+  const bool source_exp = llvm::any_of(body,[](const auto &op) {
+    return op.kind==closed_region::Operation::Kind::Exp &&
+           op.numerical_profile==closed_region::NumericalProfile::HostLibmF32;
+  });
+  verifyLeafObject(issued_.back(), bool(REGION_SANITIZED), tiles.realization, source_exp);
   if (hooks.after_object) hooks.after_object(bundle.path());
   unchanged();
 
@@ -789,7 +801,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     add("region_structured_sha256", digest(mlir_native_->structuredRegion()));
     add("region_control_llvm_sha256", digest(mlir_native_->controlLLVM()));
   }
-  if (math) add("realization",general ? "source-general-tensor-strict-f32" : denseMath ? "source-dense-strict-f32" : matrixMath ? "source-matrix-strict-f32" : rank3Math ? "source-rank3-strict-f32" : vectorMath ? "source-vector-strict-f32" :
+  if (source_exp) add("unary_exp_profile","explicit_host_libm_f32");
+  if (math) add("realization",source_exp ? "source-general-tensor-with-host-expf" : general ? "source-general-tensor-strict-f32" : denseMath ? "source-dense-strict-f32" : matrixMath ? "source-matrix-strict-f32" : rank3Math ? "source-rank3-strict-f32" : vectorMath ? "source-vector-strict-f32" :
                 scalarMath ? "source-scalar-strict-f32" : "source-ranked-strict-f32");
   else if (avx2) add("realization", "strict-avx2-row-contiguous-mkn");
   else if (pair) add("realization", "strict-fused-pair-row-panel-4");

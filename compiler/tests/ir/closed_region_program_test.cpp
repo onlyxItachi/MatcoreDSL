@@ -209,12 +209,15 @@ int main() {
     a.read_extents.resize(rank);
     for (unsigned axis = 0; axis < rank; ++axis) {
       reduce.axis = axis;
-      r.body = {a, reduce};
-      if (!cr::verifyProgram(p, error, &facts)) return 26;
-      const auto &out = facts.regions.front().at(reduce.result).shape.extents;
-      if (out.size() != rank - 1) return 27;
-      for (unsigned i = 0; i != out.size(); ++i)
-        if (out[i] != 2 + i + (i >= axis)) return 28;
+      for (auto kind : {K::MaxAxis, K::ReduceAxis}) {
+        r.body = {a, reduce};
+        r.body.back().kind = kind;
+        if (!cr::verifyProgram(p, error, &facts)) return 26;
+        const auto &out = facts.regions.front().at(reduce.result).shape.extents;
+        if (out.size() != rank - 1) return 27;
+        for (unsigned i = 0; i != out.size(); ++i)
+          if (out[i] != 2 + i + (i >= axis)) return 28;
+      }
     }
     if (!rejected([&](auto &r) { r.body[1].axis = rank; }) ||
         !rejected([](auto &r) { r.body[1].axis2 = 1; }) ||
@@ -265,5 +268,40 @@ int main() {
   r.resources[1].type = t3;
   r.body = {read(1, {1,1,1,1,1,1,1,1}), read(2, {1,1,1}), product};
   if (cr::verifyProgram(p, error)) return 35; // nine-axis result
+  using P = cr::NumericalProfile;
+  auto exponential = sum;
+  exponential.kind = K::Exp;
+  exponential.lhs = 1;
+  exponential.result = 4;
+  exponential.numerical_profile = P::HostLibmF32;
+  auto peak = sum;
+  peak.kind = K::Max;
+  for (unsigned rank = 1; rank <= cr::maxDenseRank; ++rank) {
+    r.resources[0].type = cr::ValueType::tensor(cr::ElementType::F32, rank);
+    auto a = read(1, {0,2,3,4,5,6,7,8});
+    a.read_extents.resize(rank);
+    r.body = {a, exponential, peak, pub};
+    if (!cr::verifyProgram(p, error, &facts) || facts.regions[0].at(4) != facts.regions[0].at(1) ||
+        facts.regions[0].at(5) != scalar) return 36;
+    if (!rejected([](auto &r) { r.body[1].numerical_profile = P::StrictF32; }) ||
+        !rejected([](auto &r) { r.body[1].numerical_profile = P::ReassociateF32; }) ||
+        !rejected([](auto &r) { r.body[1].kind = K::Sqrt; }) ||
+        !rejected([](auto &r) { r.body[1].lhs = 7; }) ||
+        !rejected([](auto &r) { r.body[1].rhs = 1; }) ||
+        !rejected([](auto &r) { r.body[2].numerical_profile = P::HostLibmF32; }) ||
+        !rejected([](auto &r) { r.body[2].axis = 1; }) ||
+        !rejected([](auto &r) { r.body[2].lhs = 7; })) return 37;
+    r.body.resize(3);
+    r.body[2].kind = K::MaxAxis;
+    if (rank == 1) {
+      if (cr::verifyProgram(p, error)) return 38;
+    } else if (!cr::verifyProgram(p, error) ||
+               !rejected([&](auto &r) { r.body[2].axis = rank; }) ||
+               !rejected([](auto &r) { r.body[2].numerical_profile = P::HostLibmF32; })) return 39;
+  }
+  r.resources[0].type = t3;
+  reduce.kind = K::MaxAxis;
+  r.body = {read(1, {2,0,0x7fffffffffffffffULL}), reduce};
+  if (cr::verifyProgram(p, error, &facts) || !facts.regions.empty()) return 40;
   return 0;
 }

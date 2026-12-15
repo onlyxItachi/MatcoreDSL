@@ -1,0 +1,188 @@
+// Packed Block Attention Residuals aggregation, not a whole transformer.
+// Moonshot AI, Attention Residuals, eqs. (2)-(6), fig. 2:
+// https://arxiv.org/pdf/2603.15031#page=5
+// The caller packs the embedding, completed blocks and (when present) the
+// current partial sum in source order. S,D > 0; width is float(D). This
+// example uses an explicit RMS gain and epsilon, not checkpoint parameters.
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using m::Shape;
+using History = m::tensor_view<float, 4>;
+using Vector = m::tensor_view<float, 1>;
+using Output = m::tensor_view<float, 3>;
+
+MATCORE_REGION m::Result pipeline(History V, Vector Gain, Vector Query, Output H,
+                                  Shape s, Shape b, Shape t, Shape d,
+                                  float width, float epsilon) noexcept {
+  auto v = m::read(V, s, b, t, d);
+  auto gamma = m::read(Gain, d);
+  auto q = m::read(Query, d);
+  auto squares = m::mul(v, v, m::Numerics::strict_f32);
+  auto norms = m::sum_axis<3>(squares, m::Numerics::strict_f32);
+  auto means = m::div(norms, width, m::Numerics::strict_f32);
+  auto regularized = m::add(means, epsilon, m::Numerics::strict_f32);
+  auto rms = m::sqrt(regularized, m::Numerics::strict_f32);
+  auto divisor = m::broadcast<0>(rms, v, m::Numerics::strict_f32);
+  auto normalized = m::div(v, divisor, m::Numerics::strict_f32);
+  auto gain = m::broadcast<3>(gamma, v, m::Numerics::strict_f32);
+  auto keys = m::mul(normalized, gain, m::Numerics::strict_f32);
+  auto logits = m::contract<3, 0>(keys, q, m::Numerics::strict_f32);
+  auto peak = m::max_axis<0>(logits, m::Numerics::strict_f32);
+  auto baseline = m::broadcast<1>(peak, logits, m::Numerics::strict_f32);
+  auto shifted = m::sub(logits, baseline, m::Numerics::strict_f32);
+  auto exponentials = m::exp(shifted, m::Numerics::host_libm_f32);
+  auto mass = m::sum_axis<0>(exponentials, m::Numerics::strict_f32);
+  auto denominator = m::broadcast<1>(mass, exponentials, m::Numerics::strict_f32);
+  auto weights = m::div(exponentials, denominator, m::Numerics::strict_f32);
+  auto coefficients = m::broadcast<0>(weights, v, m::Numerics::strict_f32);
+  auto terms = m::mul(coefficients, v, m::Numerics::strict_f32);
+  auto result = m::sum_axis<0>(terms, m::Numerics::strict_f32);
+  m::publish(result, H);
+  m::observe(H);
+  return m::complete();
+}
+
+#include <bit>
+#include <cerrno>
+#include <cfenv>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <vector>
+
+using Floats = std::vector<float>;
+static void check(bool ok, const char *why) {
+  if (!ok) { std::fprintf(stderr, "attention residuals: %s\n", why); std::abort(); }
+}
+static bool same(float a, float b) {
+  return std::isnan(a) ? std::isnan(b) : std::bit_cast<unsigned>(a) == std::bit_cast<unsigned>(b);
+}
+static float maximum(float a, float b) {
+  if (std::isnan(a) || std::isnan(b)) return std::numeric_limits<float>::quiet_NaN();
+  if (a == 0 && b == 0) return std::signbit(a) ? b : a;
+  return a > b ? a : b;
+}
+
+// Independent, one-token-at-a-time oracle. Each volatile assignment fixes
+// a rounding point. expf is deliberately the same host numerical profile.
+static Floats reference(const Floats &v, const Floats &gain, const Floats &q,
+                        Shape depth, Shape tokens, Shape width, float epsilon) {
+  Floats output(tokens * width), logits(depth);
+  for (Shape token = 0; token < tokens; ++token) {
+    float peak = -std::numeric_limits<float>::infinity();
+    for (Shape i = 0; i < depth; ++i) {
+      const auto *row = v.data() + (i * tokens + token) * width;
+      volatile float total = 0;
+      for (Shape j = 0; j < width; ++j) {
+        volatile float square = row[j] * row[j];
+        total = total + square;
+      }
+      volatile float mean = total / float(width);
+      volatile float rms = std::sqrt(mean + epsilon);
+      volatile float score = 0;
+      for (Shape j = 0; j < width; ++j) {
+        volatile float unit = row[j] / rms;
+        volatile float key = unit * gain[j];
+        volatile float term = key * q[j];
+        score = score + term;
+      }
+      logits[i] = score;
+      peak = maximum(peak, score);
+    }
+    volatile float mass = 0;
+    for (float &score : logits) {
+      volatile float shifted = score - peak;
+      score = ::expf(shifted);
+      mass = mass + score;
+    }
+    for (Shape j = 0; j < width; ++j) {
+      volatile float value = 0;
+      for (Shape i = 0; i < depth; ++i) {
+        volatile float weight = logits[i] / mass;
+        volatile float term = weight * v[(i * tokens + token) * width + j];
+        value = value + term;
+      }
+      output[token * width + j] = value;
+    }
+  }
+  return output;
+}
+
+enum class Case { ordinary, uniform, extreme, nonfinite, wrongQuery, shortOutput };
+
+static void exercise(Shape s, Shape b, Shape t, Shape d, Case kind) {
+  check(s && d && d <= (1U << 24), "expected sources and exactly representable width");
+  constexpr float epsilon = 1.0e-5F;
+  const auto count = b * t * d;
+  Floats v(s * count), gain(d), query(d);
+  for (Shape i = 0; i < v.size(); ++i) v[i] = float(int(i % 41) - 18) / 11.F;
+  for (Shape j = 0; j < d; ++j) {
+    gain[j] = float(j % 7 + 3) / 6.F;
+    query[j] = kind == Case::uniform ? 0.F : float(int(j % 5) - 2) / 3.F;
+  }
+  if (kind == Case::extreme) {
+    // Unshifted expf overflows here, while the shifted loser underflows.
+    v = {1.F, -1.F, 0.F};
+    gain = {1.F};
+    query = {256.F};
+  } else if (kind == Case::nonfinite) {
+    v[0] = std::numeric_limits<float>::quiet_NaN();
+    v[d] = std::numeric_limits<float>::infinity();
+  }
+  const auto expected = reference(v, gain, query, s, b * t, d, epsilon);
+  const bool success = kind != Case::wrongQuery && kind != Case::shortOutput;
+  // H starts one element into V. Reads must use the original values and
+  // failed publication must leave the whole history and both guards intact.
+  Floats cells(v.size() + 3, -709.F);
+  for (Shape i = 0; i < v.size(); ++i) cells[i + 1] = v[i];
+  auto final = cells;
+  if (success) for (Shape i = 0; i < count; ++i) final[i + 2] = expected[i];
+
+  constexpr auto ro = m::Access::read_only;
+  check(std::fesetround(FE_DOWNWARD) == 0 && std::feraiseexcept(FE_INEXACT) == 0,
+        "set caller FP state");
+  const int flags = std::fetestexcept(FE_ALL_EXCEPT);
+  errno = EDOM;
+  auto result = pipeline({cells.data() + 1, {s, b, t, d}, v.size(), ro},
+                         {gain.data(), {d}, d, ro},
+                         {query.data(), {kind == Case::wrongQuery ? d - 1 : d}, d, ro},
+                         {cells.data() + 2, {b, t, d}, success ? count : 0, m::Access::read_write},
+                         s, b, t, d, float(d), epsilon);
+  check(errno == EDOM && std::fegetround() == FE_DOWNWARD &&
+        std::fetestexcept(FE_ALL_EXCEPT) == flags, "changed caller FP state or errno");
+  check(std::fesetenv(FE_DFL_ENV) == 0, "restore reference FP state");
+  if (success) {
+    check(result.ok() && result.completed_frontier() == 26 && result.completed_effect_frontier() == 25 &&
+          result.publication_count() == 1 && result.observation_count() == 1, "completion");
+  } else {
+    const bool early = kind == Case::wrongQuery;
+    check(!result.ok() && result.error() == (early ? m::Error::shape_mismatch : m::Error::insufficient_capacity) &&
+          result.failed_frontier() == (early ? 3 : 24) && result.completed_frontier() + 1 == result.failed_frontier() &&
+          !result.publication_count() && !result.observation_count(), "failure prefix");
+  }
+  for (Shape i = 0; i < cells.size(); ++i) {
+    check(same(final[i], cells[i]), "output, alias order or guard");
+    cells[i] = 707;
+  }
+  if (success) {
+    const auto held = result.observation(0);
+    check(held.valid() && held.rank() == 3 && held.extent(0) == b && held.extent(1) == t &&
+          held.extent(2) == d, "observation shape");
+    for (Shape i = 0; i < count; ++i)
+      check(held.data() && same(expected[i], held.data()[i]), "owning observation");
+  }
+}
+
+int main() {
+  check(std::fesetenv(FE_DFL_ENV) == 0, "initialize reference FP state");
+  exercise(4, 2, 3, 7, Case::ordinary);
+  exercise(1, 1, 2, 5, Case::ordinary);
+  exercise(5, 3, 2, 11, Case::uniform);
+  exercise(3, 1, 1, 1, Case::extreme);
+  exercise(3, 2, 2, 3, Case::nonfinite);
+  exercise(2, 1, 0, 3, Case::ordinary);
+  exercise(2, 2, 1, 3, Case::wrongQuery);
+  exercise(3, 1, 2, 4, Case::shortOutput);
+  std::puts("packed attention residuals passed");
+}

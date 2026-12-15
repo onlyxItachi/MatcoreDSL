@@ -14,10 +14,13 @@
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Export.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/SHA256.h"
+#include <limits>
 
 namespace matcore::mdslc::codegen::tensor {
 using K = cr::Operation::Kind;
@@ -27,7 +30,7 @@ static_assert(cr::maxDenseRank == abi::maxTensorRank);
 
 bool operation(K k) {
   return k == K::ElementwiseBinary || k == K::Sum || k == K::ReduceAxis ||
-         k == K::Sqrt || k == K::Broadcast || k == K::Contract;
+         k == K::Max || k == K::MaxAxis || k == K::Exp || k == K::Sqrt || k == K::Broadcast || k == K::Contract;
 }
 
 bool required(const cr::Region &region, const cr::RegionValueTypes &types) {
@@ -42,6 +45,9 @@ bool required(const cr::Region &region, const cr::RegionValueTypes &types) {
 std::uint64_t signature(const cr::Operation &op, const cr::RegionValueTypes &types) {
   T kind;
   switch (op.kind) {
+  case K::Exp: kind=T::Exp; break;
+  case K::Max: kind=T::Max; break;
+  case K::MaxAxis: kind=T::MaxAxis; break;
   case K::Sum: kind=T::Sum; break;
   case K::ReduceAxis: kind=T::SumAxis; break;
   case K::Sqrt: kind=T::Sqrt; break;
@@ -65,13 +71,17 @@ std::uint64_t signature(const cr::Operation &op, const cr::RegionValueTypes &typ
 static bool binary(Sig s) {
   return s.op == T::Add || s.op == T::Sub || s.op == T::Mul || s.op == T::Div;
 }
+static bool full(Sig s) { return s.op==T::Sum || s.op==T::Max; }
+static bool maximum(Sig s) { return s.op==T::MaxAxis || s.op==T::Max; }
 static bool reduction(Sig s) {
-  return s.op==T::Contract || s.op==T::Sum || s.op==T::SumAxis;
+  return s.op==T::Contract || maximum(s) || s.op==T::Sum || s.op==T::SumAxis;
 }
 static unsigned outputRank(Sig s) {
   switch (s.op) {
   case T::Contract: return s.rank + s.rhs_rank - 2;
+  case T::Max:
   case T::Sum: return 0;
+  case T::MaxAxis:
   case T::SumAxis: return s.rank-1;
   case T::Broadcast: return s.rhs_rank;
   default: return s.rank;
@@ -82,7 +92,7 @@ static unsigned outputRank(Sig s) {
 // indirect callee, mutable shape or operation program crosses from the host.
 std::string shim(std::uint64_t spec) {
   Sig s(spec);
-  bool scalar = s.op == T::Sum;
+  bool scalar = full(s);
   std::string text = scalar ? "int " : "void *";
   text += bridge(spec) + "(mch::Session *session,std::uint64_t f,const mch::Value *x,";
   if (s.rhs_rank) text += "const mch::Value *y,";
@@ -122,12 +132,13 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
     b.setInsertionPointToStart(block);
     auto dst=block->getArguments().back();
     if (reduction(s)) {
-      auto zero=mlir::arith::ConstantOp::create(b,loc,b.getF32FloatAttr(0.0));
-      mlir::linalg::FillOp::create(b,loc,mlir::ValueRange{zero},mlir::ValueRange{dst});
+      auto identity=mlir::arith::ConstantOp::create(
+          b,loc,b.getF32FloatAttr(maximum(s) ? -std::numeric_limits<float>::infinity() : 0.0F));
+      mlir::linalg::FillOp::create(b,loc,mlir::ValueRange{identity},mlir::ValueRange{dst});
     }
     // Preserve free-axis order. A contraction has one common, innermost
     // reduction dimension. A full sum visits input axes in row-major order.
-    unsigned loops=rank+(reduction(s) ? (s.op==T::Sum ? s.rank : 1) : 0);
+    unsigned loops=rank+(reduction(s) ? (full(s) ? s.rank : 1) : 0);
     llvm::SmallVector<It> iters(loops,It::parallel);
     for (unsigned i=rank;i<loops;++i) iters[i]=It::reduction;
     llvm::SmallVector<mlir::AffineMap> maps;
@@ -139,7 +150,7 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
     unsigned free=0;
     map(s.rank,[&](unsigned i) -> unsigned {
       if(s.op==T::Broadcast) return i+s.axis;
-      if((s.op==T::SumAxis || s.op==T::Contract) && i==s.axis) return rank;
+      if((s.op==T::MaxAxis || s.op==T::SumAxis || s.op==T::Contract) && i==s.axis) return rank;
       return free++;
     });
     if (second) map(s.rhs_rank,[&](unsigned i) {
@@ -156,12 +167,17 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
           case T::Div: z=mlir::arith::DivFOp::create(at,l,z,args[1]); break;
           case T::Mul:
           case T::Contract: z=mlir::arith::MulFOp::create(at,l,z,args[1]); break;
+          case T::Exp: z=mlir::math::ExpOp::create(at,l,z); break;
+          case T::Max:
+          case T::MaxAxis:
+            z=mlir::arith::MaximumFOp::create(at,l,args.back(),z);
+            break;
           case T::Sqrt: z=mlir::math::SqrtOp::create(at,l,z); break;
           case T::Sum:
           case T::SumAxis:
           case T::Broadcast: break;
           }
-          if (reduction(s)) z=mlir::arith::AddFOp::create(at,l,args.back(),z);
+          if (reduction(s) && !maximum(s)) z=mlir::arith::AddFOp::create(at,l,args.back(),z);
           mlir::linalg::YieldOp::create(at,l,mlir::ValueRange{z});
         });
     mlir::func::ReturnOp::create(b,loc);
@@ -186,6 +202,35 @@ void expand(llvm::IRBuilder<> &b, List &args, llvm::Value *ptr, const List &dims
   args.append(strides);
 }
 
+// llvm.maximum can be vector-reduced even without fast-math flags. Preserve
+// the ordered fold, including outer axes of a full reduction. Do not disable
+// ordinary optimizations on other arithmetic or unrelated functions.
+bool orderMaximum(llvm::Function &kernel, unsigned depth) {
+  llvm::DominatorTree dom(kernel);
+  llvm::LoopInfo loops(dom);
+  llvm::IRBuilder<> b(kernel.getContext());
+  unsigned folds=0;
+  for(auto &block:kernel) for(auto &inst:block) {
+    auto *call=llvm::dyn_cast<llvm::CallBase>(&inst);
+    if (!call || call->getIntrinsicID()!=llvm::Intrinsic::maximum) continue;
+    auto *loop=loops.getLoopFor(&block);
+    for (unsigned i=0;i<depth;++i) {
+      if (!loop) return false;
+      auto &c=kernel.getContext();
+      llvm::MDNode *props[] = {
+        llvm::MDNode::get(c,{llvm::MDString::get(c,"llvm.loop.vectorize.enable"),
+                             llvm::ConstantAsMetadata::get(b.getFalse())}),
+        llvm::MDNode::get(c,{llvm::MDString::get(c,"llvm.loop.interleave.count"),
+                             llvm::ConstantAsMetadata::get(b.getInt32(1))}),
+        llvm::MDNode::get(c,llvm::MDString::get(c,"llvm.loop.unroll.disable"))};
+      loop->setLoopID(llvm::makePostTransformationMetadata(c,loop->getLoopID(),{},props));
+      loop=loop->getParentLoop();
+    }
+    ++folds;
+  }
+  return folds==1;
+}
+
 bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
   auto &ctx=m.getContext();
   llvm::IRBuilder<> b(ctx);
@@ -204,6 +249,10 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
     auto *kernel=m.getFunction(name(spec));
     if (!kernel || kernel->isDeclaration() || !kernel->getReturnType()->isVoidTy()) return false;
     kernel->setLinkage(llvm::GlobalValue::InternalLinkage);
+    if (maximum(s)) {
+      if (!orderMaximum(*kernel,full(s)?s.rank:1)) return false;
+      kernel->addFnAttr(llvm::Attribute::NoInline);
+    }
     auto *check=block("check"),*apply=block("apply");
     for(auto site:sites) select->addCase(b.getInt64(site),check);
     b.SetInsertPoint(check);
@@ -223,7 +272,7 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
       else args.push_back(fn->getArg(7));
     }
     if (s.op==T::Broadcast) dst=y;
-    else if (s.op!=T::Sum) {
+    else if (!full(s)) {
       for(unsigned i=0;i<x.size();++i)
         if(!reduction(s) || s.axis!=i) dst.push_back(x[i]);
       if(s.op==T::Contract) for(unsigned i=0;i<y.size();++i)
@@ -237,9 +286,16 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
     b.CreateCall(kernel,args);
     b.CreateRet(b.getInt32(1));
   }
+  auto allowed=[&](llvm::Function &f) {
+    if (f.getIntrinsicID()==llvm::Intrinsic::sqrt) return true;
+    if (f.getIntrinsicID()==llvm::Intrinsic::maximum)
+      return llvm::any_of(recipes,[](const auto &r){return maximum(Sig(r.first));});
+    return f.getIntrinsicID()==llvm::Intrinsic::exp &&
+           llvm::any_of(recipes,[](const auto &r){return Sig(r.first).op==T::Exp;});
+  };
   for(auto &f:m) {
     if(f.isDeclaration()) {
-      if (f.getIntrinsicID()!=llvm::Intrinsic::sqrt) return false;
+      if (!allowed(f)) return false;
       continue;
     }
     if (sanitized) f.addFnAttr(llvm::Attribute::SanitizeAddress);
@@ -248,7 +304,7 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
         return false;
       if(auto *call=llvm::dyn_cast<llvm::CallBase>(&inst)) {
         auto *callee=call->getCalledFunction();
-        if(!callee || (!callee->hasInternalLinkage() && callee->getIntrinsicID()!=llvm::Intrinsic::sqrt))
+        if(!callee || (!callee->hasInternalLinkage() && !allowed(*callee)))
           return false;
       }
     }
@@ -296,7 +352,9 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   auto digest=[](const std::string &s) {
     return llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(s)),true);
   };
-  a.manifest="schema=matcore-general-tensor-v1\nprofile=strict_f32\nstorage=checked_memref_dps\n"
+  const bool libm=llvm::any_of(recipes,[](const auto &r){return Sig(r.first).op==T::Exp;});
+  a.manifest=std::string("schema=matcore-general-tensor-v1\nprofile=")+
+    (libm ? "strict_f32+explicit_host_libm_f32_exp" : "strict_f32")+"\nstorage=checked_memref_dps\n"
     "toolchain=21.1.8\ntarget="+std::string(cpu_candidate::kCpuTargetV1)+
     "\naddress_sanitizer="+(sanitized ? "function_attributes" : "off")+
     "\nsemantic_sha256="+digest(a.semantic_ir)+"\nstructured_sha256="+digest(a.structured_ir)+
