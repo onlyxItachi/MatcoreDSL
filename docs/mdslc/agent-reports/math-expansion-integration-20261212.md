@@ -1,4 +1,4 @@
-# Executable mathematics — integration ledger, December 12
+# Executable mathematics — integration ledger, December 12–15, 2026 (UTC)
 
 All entries use normal merges. A new GitHub synthetic checkout after retargeting
 is not a CI run. For each of the first three PRs, an independent reviewer compared
@@ -74,3 +74,44 @@ Skipped cases are not passes. See below for scope and retry details.
 | #165 `fbddd47f2a2816bb903726a7d6d0bcd80e610418` | `19579fe6f98c796ea4a1f66759ea21ac48cdee4f` → `e5f7d5b156c2e3e7d1894fd5e0ed05a8276e672c` | `e524a2ad7c95242d094327157332d8ca9971101a` | 49022553577 / 49022528234 | 26 / 42 |
 | #166 `16869ff50c8ed2b65f2d474b32e75103af6010f7` | `bddf269703e7ae767393decbdd6de5cf1feddcfc` → `1a4bf0c17850fde24ef2a4a2d885c3846559d68a` | `f249f4b2544f5dd54f976eee006ba69fec54f3c8` | 49022599397 / 49022577958 | 26 / 58 |
 | #167 `dbd9bfed8c3009a3505979934eba0e68d1aa157d` | `687305f4af3f236cf0eb7b8b04a0e2a6ff3e5c3c` → `0f38ab1a64b2c6a08d892a45e6af67fccb8044ae` | `56cbfa32d8dd5b54f3f7e01f9b118ec7fa61adac` | 49615627125 / 49615429505 | 26 / 98 |
+
+## Qualification details for the second stack
+
+A row counts jobs, not workflows or unique tests. Checked the checkout
+reported by each successful job: push means the listed head; pull_request
+means the listed two-parent synthetic with the listed head second.
+Retargeting a stacked change to main is **not** new execution. Compared the
+new preview and local merge tree before each normal merge and checked both
+parents and the resulting tree afterwards. No older green result was used
+for a changed tree.
+
+- #157–158: cancellations on older heads were annotated as the 90-minute
+  limit. The second #158 PR attempt reached 46/53 direct tests. Brought the
+  #160 Release and sanitizer job budgets (135 min) forward, changing no
+  tests, compiler settings or commands. Only the native workflow changed
+  on the new push, so Windows ran on PR but not push. #158 and #161–164
+  each had two PR workflow sets. All observed jobs count, including
+  duplicates. A queued retry on an old commit is not a pass.
+- #158 native run 49613750006 failed before building: apt index retrieval
+  from packages.microsoft.com returned 403. Retried only 152789859431.
+  Job 152844067249 checked out the same synthetic and reported zero
+  failures among 94 tests. Eight successful jobs were carried over, not
+  executed twice.
+- #160 was tested against #158's earlier head. After the timeout change
+  reached #158, #160's preview changed to `8fbdbfac8f9638a56286609f4b63de6dc0c4ea6a`
+  but the tree did not: both branches contained the same timeout change.
+- The scalar, OpenBLAS, sanitizer, Windows and ARM jobs have different
+  scopes. The latter platforms are regression checks, not new execution
+  claims. Skips in the table are CTest-level occurrences, not counts of
+  missing features or nested test cases.
+
+For #157, #158 and #160–167, respectively, the full OpenBLAS-off scalar
+Release CTest scopes contained 414, 417, 422, 423, 425, 428, 430, 430,
+430 and 430 cases. OpenBLAS-on had one fewer per PR. Broad ASan+UBSan
+scopes contained 256 for #157–158 and 258 thereafter; the separate
+direct sanitizer scopes contained 50, 53, 58, 59, 61, 64, 66, 66, 66 and
+66. These are scope sizes, **not** unqualified pass counts. CTest skips
+in these rows were AVX-512 tests. The checks do not qualify a release,
+new GPU execution or general performance. See the [replay guide](general-math-candidate-replay.md)
+for the engineering tree, SDK installation, independent filter bank,
+local differential tests and exact external-integration scope.
