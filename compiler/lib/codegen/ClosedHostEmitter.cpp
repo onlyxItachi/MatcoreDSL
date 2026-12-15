@@ -194,6 +194,8 @@ ClosedHostEmissionResult emitClosedHostV1(
   const auto &region = program.regions.front();
   if (!region.scalar_parameters.empty())
     return {{}, "hybrid execution does not admit scalar SSA parameters"};
+  if (evidence.hasMatrixViewParameter())
+    return {{}, "hybrid execution requires legacy Storage for matrices"};
   for (const auto &item : region.resources) {
     if (item.type != cr::ValueType::tensor(cr::ElementType::F32, 2))
       return {{}, "hybrid execution supports only rank-two f32 resources"};

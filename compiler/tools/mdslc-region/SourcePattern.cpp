@@ -581,6 +581,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     reject("source-pattern instance requires its authenticated named source closure");
   if (isSourceMath(tiles.realization))
     reject("typed mathematics is derived from source, not a submitted schedule");
+  if (tiles.pipeline != codegen::ExperimentalCompilerPipeline::MlirNative && evidence.hasMatrixViewParameter())
+    reject("hybrid execution cannot issue a source pattern for matrix views");
   const auto &source = evidence.program().regions.front();
   const auto &body = source.body;
   closed_region::VerifiedProgramTypes facts;
