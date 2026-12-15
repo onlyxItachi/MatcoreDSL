@@ -59,6 +59,10 @@ ADMISSION_OP(ScalarMulOp, "scalar_mul");
 ADMISSION_OP(ScalarAddOp, "scalar_add");
 ADMISSION_OP(ElementwiseBinaryOp, "elementwise_binary");
 ADMISSION_OP(SumOp, "sum");
+ADMISSION_OP(ReduceAxisOp, "sum_axis");
+ADMISSION_OP(BroadcastOp, "broadcast");
+ADMISSION_OP(ContractOp, "contract");
+ADMISSION_OP(SqrtOp, "sqrt");
 ADMISSION_OP(PublishScalarOp, "publish_scalar");
 ADMISSION_OP(PublishOp, "publish");
 ADMISSION_OP(ObserveOp, "observe");
@@ -79,7 +83,8 @@ public:
   explicit AdmissionDialect(mlir::MLIRContext *context)
       : Dialect("mdsl_admission", context, mlir::TypeID::get<AdmissionDialect>()) {
     addOperations<BeginOp, ReadOp, ReadScalarOp, CheckOp, GemmOp, CheckGemvOp, GemvOp, PublishOp, ObserveOp,
-                  ShapeIfOp, DimOp, YieldOp, DotOp, ScalarMulOp, ScalarAddOp, PublishScalarOp, ElementwiseBinaryOp, SumOp>();
+                  ShapeIfOp, DimOp, YieldOp, DotOp, ScalarMulOp, ScalarAddOp, PublishScalarOp, ElementwiseBinaryOp,
+                  SumOp, ReduceAxisOp, BroadcastOp, ContractOp, SqrtOp>();
   }
   static llvm::StringRef getDialectNamespace() { return "mdsl_admission"; }
 };
@@ -102,6 +107,46 @@ llvm::StringRef mapObligation(mlir::Value lhs, mlir::Value rhs) {
   const auto t = mlir::dyn_cast<mlir::RankedTensorType>(lhs.getType());
   return t && t.getRank() > 1 ? "map_tt" : "map_vv";
 }
+// One closed mapping for construction and independent verification. Only
+// structural details live here: shape and type legality belong to Program.
+struct Arithmetic {
+  using K = Operation::Kind;
+  K kind;
+  llvm::StringRef name;
+  bool unary() const { return kind == K::Sum || kind == K::ReduceAxis || kind == K::Sqrt; }
+  bool reduction() const { return kind == K::Sum || kind == K::ReduceAxis || kind == K::Contract || kind == K::Dot; }
+  bool scalar() const { return kind == K::Sum || kind == K::Dot || kind == K::ScalarMul || kind == K::ScalarAdd; }
+  unsigned axes() const {
+    return kind == K::Contract ? 2 : (kind == K::ReduceAxis || kind == K::Broadcast) ? 1 : 0;
+  }
+  llvm::StringRef obligation(mlir::Operation *op) const {
+    if (kind == K::ElementwiseBinary) return mapObligation(op->getOperand(1), op->getOperand(2));
+    if (kind == K::ScalarAdd || kind == K::ScalarMul) return "scalar";
+    return name.drop_front(llvm::StringRef("mdsl_admission.").size());
+  }
+};
+const Arithmetic arithmeticOps[] = {
+    {Operation::Kind::Dot, DotOp::getOperationName()},
+    {Operation::Kind::ScalarMul, ScalarMulOp::getOperationName()},
+    {Operation::Kind::ScalarAdd, ScalarAddOp::getOperationName()},
+    {Operation::Kind::ElementwiseBinary, ElementwiseBinaryOp::getOperationName()},
+    {Operation::Kind::Sum, SumOp::getOperationName()},
+    {Operation::Kind::ReduceAxis, ReduceAxisOp::getOperationName()},
+    {Operation::Kind::Contract, ContractOp::getOperationName()},
+    {Operation::Kind::Broadcast, BroadcastOp::getOperationName()},
+    {Operation::Kind::Sqrt, SqrtOp::getOperationName()},
+};
+const Arithmetic *arithmeticOp(llvm::StringRef name) {
+  for (const auto &op : arithmeticOps)
+    if (op.name == name) return &op;
+  return nullptr;
+}
+const Arithmetic &arithmeticOp(Operation::Kind kind) {
+  for (const auto &op : arithmeticOps)
+    if (op.kind == kind) return op;
+  llvm_unreachable("verified arithmetic kind");
+}
+constexpr std::array<llvm::StringLiteral, 4> mapNames{"add", "mul", "sub", "div"};
 mlir::DictionaryAttr obligations(mlir::Builder &b, llvm::StringRef kind) {
   if (kind == "read_scalar")
     return b.getDictionaryAttr({
@@ -116,7 +161,14 @@ mlir::DictionaryAttr obligations(mlir::Builder &b, llvm::StringRef kind) {
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", strings(b, {"contraction_shape_equal", "result_extent_product_representable", "rounding_nearest_ties_even", "gradual_underflow"})),
         b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
-  if (kind == "map_vv" || kind == "map_vs" || kind == "map_tt")
+  if (kind == "broadcast" || kind == "sum_axis" || kind == "contract")
+    return b.getDictionaryAttr({
+        b.getNamedAttr("runtime_required", kind == "broadcast" ?
+            strings(b, {"projected_extents_equal", "immutable_result_allocation"}) : kind == "contract" ?
+            strings(b, {"contraction_shape_equal", "result_extent_product_representable", "immutable_result_allocation", "rounding_nearest_ties_even", "gradual_underflow"}) :
+            strings(b, {"result_extent_product_representable", "immutable_result_allocation", "rounding_nearest_ties_even", "gradual_underflow"})),
+        b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
+  if (kind == "map_vv" || kind == "map_vs" || kind == "map_tt" || kind == "sqrt")
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", kind == "map_tt" ?
             strings(b, {"all_logical_extents_equal", "immutable_result_allocation", "rounding_nearest_ties_even", "gradual_underflow"}) : kind == "map_vv" ?
@@ -150,6 +202,7 @@ void addSource(mlir::Operation *op, mlir::Builder &b, const Operation &source,
 }
 const char *reductionOrder(mlir::Operation *op, bool strict, bool elementwise, bool sum) {
   if (elementwise) return "none";
+  if (op->getName().getStringRef() == ReduceAxisOp::getOperationName()) return "increasing_selected_axis";
   if (!sum) return strict ? "increasing_k" : "reassociation_permitted";
   // Malformed supplied witnesses are checked without assuming operand arity/type.
   if (op->getNumOperands() > 1)
@@ -209,6 +262,17 @@ ValueType semanticType(mlir::RankedTensorType ranked) {
     if (!ranked.isDynamicDim(i)) type.shape.extents[i] = ranked.getDimSize(i);
   return type;
 }
+ValueType issuedType(mlir::Value value) {
+  if (value.getType().isF32()) return ValueType::scalar(ElementType::F32);
+  return semanticType(mlir::cast<mlir::RankedTensorType>(value.getType()));
+}
+mlir::Type witnessType(mlir::OpBuilder &b, const ValueType &type) {
+  if (type.kind == ValueKind::Scalar) return b.getF32Type();
+  llvm::SmallVector<std::int64_t> shape;
+  for (const auto extent : type.shape.extents)
+    shape.push_back(extent ? static_cast<std::int64_t>(*extent) : dynamic);
+  return mlir::RankedTensorType::get(shape, b.getF32Type());
+}
 void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
                BuildState &state, const std::string &prefix) {
   const auto orderType = mdsl::RegionOrderType::get(b.getContext());
@@ -255,10 +319,7 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
       std::string ignored;
       if (!productType(vector, source.orientation, semanticType(lhsType), semanticType(rhsType), resultType, ignored))
         llvm_unreachable("verified Program contraction");
-      llvm::SmallVector<std::int64_t> resultShape;
-      for (auto extent : resultType.shape.extents)
-        resultShape.push_back(extent ? static_cast<std::int64_t>(*extent) : dynamic);
-      auto type = mlir::RankedTensorType::get(resultShape, b.getF32Type());
+      auto type = witnessType(b, resultType);
       state.order = check->getResult(0);
       op = create(b, vector ? GemvOp::getOperationName() : GemmOp::getOperationName(), {state.order, lhs, rhs}, type);
       if (vector) op->setAttr("matrix_orientation", orientation);
@@ -269,28 +330,36 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
       break;
     }
     case Operation::Kind::ElementwiseBinary:
+    case Operation::Kind::ReduceAxis:
+    case Operation::Kind::Broadcast:
+    case Operation::Kind::Contract:
+    case Operation::Kind::Sqrt:
     case Operation::Kind::Sum:
     case Operation::Kind::Dot:
     case Operation::Kind::ScalarMul:
     case Operation::Kind::ScalarAdd: {
-      const bool dot = source.kind == Operation::Kind::Dot, sum = source.kind == Operation::Kind::Sum;
-      const bool map = source.kind == Operation::Kind::ElementwiseBinary;
-      const auto name = map ? ElementwiseBinaryOp::getOperationName() : sum ? SumOp::getOperationName() :
-          dot ? DotOp::getOperationName() : source.kind == Operation::Kind::ScalarMul
-          ? ScalarMulOp::getOperationName() : ScalarAddOp::getOperationName();
+      const auto &math = arithmeticOp(source.kind);
       llvm::SmallVector<mlir::Value> inputs{state.order, state.values.at(source.lhs)};
-      if (!sum) inputs.push_back(state.values.at(source.rhs));
-      mlir::Type result = map ? inputs[1].getType() : mlir::Type(b.getF32Type());
-      op = create(b, name, inputs, {result, orderType});
-      addNumerics(op, b, source.numerical_profile, !dot && !sum, sum);
-      if (map) {
-        op->setAttr("domain", b.getStringAttr("all"));
-        op->setAttr("elementwise", b.getStringAttr(source.elementwise == ElementwiseKind::Add ? "add" : "mul"));
+      std::optional<ValueType> rhs;
+      if (!math.unary()) {
+        inputs.push_back(state.values.at(source.rhs));
+        rhs = issuedType(inputs[2]);
       }
-      if (sum) op->setAttr("initial_accumulator", b.getStringAttr("positive_zero_f32"));
-      const auto obligation = map ? mapObligation(inputs[1], inputs[2]) :
-                                   sum ? "sum" : dot ? "dot" : "scalar";
-      op->setAttr("obligations", obligations(b, obligation));
+      ValueType result{};
+      std::string ignored;
+      if (!detail::arithmeticResultType(source, issuedType(inputs[1]), rhs ? &*rhs : nullptr, result, ignored))
+        llvm_unreachable("verified Program arithmetic");
+      op = create(b, math.name, inputs, {witnessType(b, result), orderType});
+      addNumerics(op, b, source.numerical_profile, !math.reduction(), source.kind == Operation::Kind::Sum);
+      if (source.kind == Operation::Kind::ElementwiseBinary) {
+        op->setAttr("domain", b.getStringAttr("all"));
+        op->setAttr("elementwise", b.getStringAttr(mapNames[static_cast<unsigned>(source.elementwise)]));
+      }
+      if (math.axes()) op->setAttr("axis", b.getI64IntegerAttr(source.axis));
+      if (math.axes() == 2) op->setAttr("axis2", b.getI64IntegerAttr(source.axis2));
+      if (math.reduction() && source.kind != Operation::Kind::Dot)
+        op->setAttr("initial_accumulator", b.getStringAttr("positive_zero_f32"));
+      op->setAttr("obligations", obligations(b, math.obligation(op)));
       op->setAttr("evidence", b.getStringAttr("required_not_discharged"));
       op->setAttr("failure", b.getStringAttr("ordered_checked_failure_no_write"));
       op->setAttr("value_id", b.getI64IntegerAttr(source.result));
@@ -384,7 +453,8 @@ bool sourceValid(mlir::Attribute attr, const std::vector<SourceFile> &files) {
 }
 bool tensor(mlir::Type type) {
   auto ranked = mlir::dyn_cast<mlir::RankedTensorType>(type);
-  return ranked && (ranked.getRank() == 1 || ranked.getRank() == 2 || ranked.getRank() == 3) && ranked.getElementType().isF32() && !ranked.getEncoding();
+  return ranked && ranked.getRank() >= 1 && ranked.getRank() <= maxDenseRank &&
+         ranked.getElementType().isF32() && !ranked.getEncoding();
 }
 bool numericsValid(mlir::Operation *op, bool elementwise = false, bool sum = false) {
   const bool strict = textIs(op, "numerical_profile", "strict_f32");
@@ -482,10 +552,9 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
       continue;
     }
     const bool vector = name == CheckGemvOp::getOperationName() || name == GemvOp::getOperationName();
-    const bool dot = name == DotOp::getOperationName(), scalarMul = name == ScalarMulOp::getOperationName(),
-               map = name == ElementwiseBinaryOp::getOperationName(), sum = name == SumOp::getOperationName(),
-               arithmetic = map || sum || dot || scalarMul || name == ScalarAddOp::getOperationName(),
-               scalarPublish = name == PublishScalarOp::getOperationName();
+    const auto *arithmetic = arithmeticOp(name);
+    const bool unary = arithmetic && arithmetic->unary();
+    const bool scalarPublish = name == PublishScalarOp::getOperationName();
     const bool scalarRead = name == ReadScalarOp::getOperationName(),
                read = scalarRead || name == ReadOp::getOperationName(),
                check = name == CheckOp::getOperationName() || name == CheckGemvOp::getOperationName(),
@@ -510,6 +579,8 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
     if (!publish && !shapeIf && !textIs(op, "resource_epoch", state.epoch))
       return fail(error, "stale or forged resource epoch");
     llvm::SmallVector<llvm::StringRef> allowed{"source", "helper_calls", "frontier", "resource_epoch"};
+    Operation math;
+    if (arithmetic) math.kind = arithmetic->kind;
     if (check || gemm || arithmetic) {
       for (auto attr : {"numerical_profile", "accumulator", "reduction_order", "multiply_add_contraction",
                         "operation_boundary_rounding", "cross_operation_reassociation", "special_values",
@@ -521,20 +592,32 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
             !(textIs(op, "matrix_orientation", "normal") || textIs(op, "matrix_orientation", "transpose")))
           return fail(error, "GEMV requires canonical orientation and strict profile");
       }
-      if (map) {
+      if (math.kind == Operation::Kind::ElementwiseBinary) {
         allowed.append({"elementwise", "domain"});
-        if ((!textIs(op, "elementwise", "add") && !textIs(op, "elementwise", "mul")) || !textIs(op, "domain", "all"))
+        const auto found = std::find_if(mapNames.begin(), mapNames.end(),
+            [&](llvm::StringRef value) { return textIs(op, "elementwise", value); });
+        if (found == mapNames.end() || !textIs(op, "domain", "all"))
           return fail(error, "invalid whole-tensor arithmetic or domain");
+        math.elementwise = static_cast<ElementwiseKind>(found - mapNames.begin());
       }
-      if (sum) {
+      for (unsigned i = 0; arithmetic && i != arithmetic->axes(); ++i) {
+        const auto key = i ? "axis2" : "axis";
+        allowed.push_back(key);
+        std::int64_t axis;
+        if (!i64(op->getAttr(key), axis) || axis < 0 || axis >= maxDenseRank)
+          return fail(error, "missing or invalid axis");
+        (i ? math.axis2 : math.axis) = axis;
+      }
+      if (arithmetic && arithmetic->reduction() && math.kind != Operation::Kind::Dot) {
         allowed.push_back("initial_accumulator");
         if (!textIs(op, "initial_accumulator", "positive_zero_f32"))
-          return fail(error, "sum must initialize its accumulator to positive zero");
+          return fail(error, "reduction must initialize its accumulator to positive zero");
       }
-      if (!numericsValid(op, arithmetic && !dot && !sum, sum) || (arithmetic && !textIs(op, "numerical_profile", "strict_f32")) ||
-          op->getNumOperands() != (sum ? 2u : 3u) ||
+      if (!numericsValid(op, arithmetic && !arithmetic->reduction(), math.kind == Operation::Kind::Sum) ||
+          (arithmetic && !textIs(op, "numerical_profile", "strict_f32")) ||
+          op->getNumOperands() != (unary ? 2u : 3u) ||
           (!arithmetic && (!tensor(op->getOperand(1).getType()) || !tensor(op->getOperand(2).getType()))) ||
-          !state.values.count(op->getOperand(1)) || (!sum && !state.values.count(op->getOperand(2))))
+          !state.values.count(op->getOperand(1)) || (!unary && !state.values.count(op->getOperand(2))))
         return fail(error, "math lost operand values or numerical contract");
     }
     if (read || publish || observe) {
@@ -552,15 +635,14 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
     }
     if (read || check || arithmetic || publish || observe) {
       allowed.append({"obligations", "evidence"});
-      const auto kind = map ? mapObligation(op->getOperand(1), op->getOperand(2)) :
-          arithmetic ? (sum ? "sum" : dot ? "dot" : "scalar") : scalarRead ? "read_scalar" : read ? "read" :
+      const auto kind = arithmetic ? arithmetic->obligation(op) : scalarRead ? "read_scalar" : read ? "read" :
           check ? (vector ? "check_gemv" : "check_gemm") : publish ? "publish" : "observe";
       if (!textIs(op, "evidence", "required_not_discharged") || op->getAttr("obligations") != obligations(b, kind))
         return fail(error, "obligations were dropped, changed or asserted discharged");
     }
     if (read || gemm || arithmetic) {
       allowed.push_back("value_id");
-      const bool scalarResult = scalarRead || (arithmetic && !map);
+      const bool scalarResult = scalarRead || (arithmetic && arithmetic->scalar());
       std::int64_t id;
       if (!i64(op->getAttr("value_id"), id) || id <= 0 || !ids.insert(id).second ||
           op->getNumResults() != (gemm ? 1u : 2u) ||
@@ -599,14 +681,11 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
         return std::nullopt;
       };
       const auto lhs = semantic(op->getOperand(1).getType());
-      const auto rhs = sum ? std::nullopt : semantic(op->getOperand(2).getType());
+      const auto rhs = unary ? std::nullopt : semantic(op->getOperand(2).getType());
       const auto actual = semantic(op->getResult(0).getType());
-      const auto kind = map ? Operation::Kind::ElementwiseBinary : sum ? Operation::Kind::Sum :
-          dot ? Operation::Kind::Dot : scalarMul ? Operation::Kind::ScalarMul : Operation::Kind::ScalarAdd;
-      const auto elem = textIs(op, "elementwise", "mul") ? ElementwiseKind::Mul : ElementwiseKind::Add;
       ValueType result{};
-      if (!lhs || (!sum && !rhs) || !actual ||
-          !detail::arithmeticResultType(kind, elem, *lhs, rhs ? &*rhs : nullptr, result, error) ||
+      if (!lhs || (!unary && !rhs) || !actual ||
+          !detail::arithmeticResultType(math, *lhs, rhs ? &*rhs : nullptr, result, error) ||
           result != *actual || op->getResult(1).getType() != orderType ||
           !textIs(op, "failure", "ordered_checked_failure_no_write"))
         return fail(error, "invalid element type, arithmetic result shape or checked frontier");
@@ -842,7 +921,7 @@ bool verifyModule(mlir::ModuleOp module, std::string &error) {
       auto argument = function.getArgument(i);
       if (argument.getType() == mdsl::RegionDescriptorType::get(module.getContext())) {
         std::int64_t rank = 2;
-        if (rankAttr && (!typed || !i64(rankAttr, rank) || (rank != 0 && rank != 1 && rank != 3)))
+        if (rankAttr && (!typed || !i64(rankAttr, rank) || rank < 0 || rank == 2 || rank > maxDenseRank))
           return fail(error, "invalid resource rank or schema");
         state.resource_ranks[argument] = rank;
         if (!i64(attrs.get("mdsl_admission.resource_id"), id) || id <= 0 ||

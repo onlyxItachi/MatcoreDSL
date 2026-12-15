@@ -1,4 +1,5 @@
 #include "closed_host_v1.h"
+#include "StrictTensorSpec.h"
 #include "closed_gpu_capability_v1.h"
 #include "../platform/closed_fp_environment_v1.h"
 #include "../platform/closed_cpu_isa_v1.h"
@@ -114,6 +115,13 @@ static void release(ObservationBlock *block) noexcept {
 SessionAbiV2::~SessionAbiV2() noexcept { release(observations_); }
 
 namespace {
+#if defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+// One strong source-issued entry, never a caller-supplied dispatch table.
+extern "C" std::uint32_t __matcore_strict_tensor_v1(
+    std::uint64_t frontier, std::uint64_t spec, const float *x, const float *y,
+    float *out, const std::uint64_t *x_dims, const std::uint64_t *y_dims,
+    float scalar_rhs) noexcept;
+#endif
 #if defined(MDSLC_CLOSED_HOST_SOURCE_DENSE) && !defined(MDSLC_CLOSED_HOST_SOURCE_MATRIX)
 #error "The dense bundle must also bind the matrix family"
 #endif
@@ -1070,6 +1078,122 @@ Status SessionAbiV2::matrixSum(Frontier f,const Value &x,Numeric n,float &out) n
   return checkedScalar<Implementation::matrix_sum>(f,n,out,0,0,&x,nullptr);
 }
 namespace {
+struct TensorShape {
+  std::array<std::uint64_t, maxTensorRank> lhs{}, rhs{}, output{};
+  std::uint64_t rank = 0;
+};
+
+// Signature validation bounds every index and the number of surviving axes.
+// Validate logical dimensions even if the element count happens to be zero.
+Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
+                     TensorShape &shape) noexcept {
+  if (x.rank() != sig.rank || (y && y->rank() != sig.rhs_rank))
+    return Code::shape_mismatch;
+  for (std::uint64_t i = 0; i < sig.rank; ++i) shape.lhs[i] = x.extent(i);
+  for (std::uint64_t i = 0; i < sig.rhs_rank; ++i) shape.rhs[i] = y->extent(i);
+  switch (sig.op) {
+  case TensorOp::Sum:
+    break; // Scalar SSA, no rank-zero tensor allocation.
+  case TensorOp::SumAxis:
+  case TensorOp::Contract:
+    if (y && shape.lhs[sig.axis] != shape.rhs[sig.axis2])
+      return Code::shape_mismatch;
+    for (std::uint64_t i = 0; i < sig.rank; ++i)
+      if (i != sig.axis) shape.output[shape.rank++] = shape.lhs[i];
+    for (std::uint64_t i = 0; i < sig.rhs_rank; ++i)
+      if (i != sig.axis2) shape.output[shape.rank++] = shape.rhs[i];
+    break;
+  case TensorOp::Broadcast:
+    // The second operand supplies a shape only. Neither implicit alignment
+    // nor replication of a mismatched singleton axis is permitted.
+    for (std::uint64_t i = 0; i < sig.rank; ++i)
+      if (shape.lhs[i] != shape.rhs[sig.axis + i]) return Code::shape_mismatch;
+    shape.output = shape.rhs;
+    shape.rank = sig.rhs_rank;
+    break;
+  case TensorOp::Add:
+  case TensorOp::Mul:
+  case TensorOp::Sub:
+  case TensorOp::Div:
+  case TensorOp::Sqrt:
+    if (y && shape.lhs != shape.rhs) return Code::shape_mismatch;
+    shape.output = shape.lhs;
+    shape.rank = sig.rank;
+    break;
+  }
+  return Code::ok;
+}
+} // namespace
+
+Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x,
+                                  const Value *y, float scalar_rhs, Value *out,
+                                  float *scalar_out) noexcept {
+  if (!begin(f)) return status_;
+  ActiveCall active(*this);
+  candidate_report_ = {f, options_.candidate, Implementation::none, Numeric::strict_f32};
+  const auto reject = [&](Code code) {
+    candidate_report_.code = code;
+    return fail(code, f);
+  };
+  const TensorSignature sig(spec);
+  const bool scalar = sig.op == TensorOp::Sum;
+  if (!sig.valid() || (y != nullptr) != (sig.rhs_rank != 0) ||
+      (scalar_out != nullptr) != scalar || (out != nullptr) == scalar ||
+      !x.valid() || (y && !y->valid()))
+    return reject(Code::invalid_value);
+  TensorShape shape;
+  auto code = bindTensorShape(sig, x, y, shape);
+  if (code != Code::ok) return reject(code);
+  if (options_.candidate != Candidate::generated_strict)
+    return reject(Code::candidate_incompatible);
+#if defined(MDSLC_CLOSED_HOST_TESTING)
+  if (test_candidate_) return reject(Code::candidate_incompatible);
+#endif
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+  (void)scalar_rhs;
+  return reject(Code::candidate_unavailable);
+#else
+  // Removing a zero reduction axis can expose an unrepresentable result even
+  // when both input footprints are empty. Check before allocating or issuing.
+  std::size_t count = 1;
+  float sum = 0.0F;
+  Value owned;
+  if (!scalar) {
+    code = rankedExtent(shape.rank, shape.output.data(), count);
+    if (code != Code::ok) return reject(code);
+    code = allocateRanked(shape.rank, shape.output.data(), count, owned);
+    if (code != Code::ok) return reject(code);
+  }
+  ScopedFp fp;
+  if (!fp.valid()) return reject(Code::unsupported_fp_environment);
+  if (!count) {
+    candidate_report_.actual = Implementation::empty_output;
+  } else if (x.storage_->elements.empty()) {
+    // Only a reduction with K=0 can have a nonempty result from empty x.
+    // Both sum and the value-initialized private output contain positive zero.
+    candidate_report_.actual = Implementation::zero_reduction;
+  } else {
+    candidate_report_.actual = Implementation::generated_strict_tensor;
+    candidate_report_.invocation_attempted = true;
+    candidate_report_.actual_threads = 1;
+    if (__matcore_strict_tensor_v1(
+            f, spec, x.data(), y ? y->data() : nullptr,
+            scalar ? &sum : owned.storage_->elements.data(), shape.lhs.data(),
+            y ? shape.rhs.data() : nullptr, scalar_rhs) != 1)
+      code = Code::candidate_failure;
+  }
+  if (!fp.controlsUnchanged()) code = Code::candidate_failure;
+  fp.restore();
+  if (!status_) { candidate_report_.code = status_.code; return status_; }
+  if (code != Code::ok) return reject(code);
+  if (scalar) *scalar_out = sum;
+  else *out = std::move(owned);
+  candidate_report_.value_issued = true;
+  return succeed(f);
+#endif
+}
+
+namespace {
 // The private implementation, not a caller descriptor or an inferred rank,
 // determines the strong slot. Older kits own only their original signatures.
 struct MapSlot {
@@ -1612,6 +1736,7 @@ const char *implementationName(Implementation implementation) noexcept {
   case Implementation::rank3_add_vs: return "closed.generated.strict_rank3_add_vs_f32.mlir21.v1";
   case Implementation::rank3_mul_vv: return "closed.generated.strict_rank3_mul_vv_f32.mlir21.v1";
   case Implementation::rank3_mul_vs: return "closed.generated.strict_rank3_mul_vs_f32.mlir21.v1";
+  case Implementation::generated_strict_tensor: return "closed.generated.strict_tensor_f32.mlir21.v1";
   case Implementation::existing_reference: return "cpu.reference.f32.v1";
   case Implementation::authenticated_openblas: return "cpu.external.openblas.f32.v1";
   case Implementation::empty_output: return "closed.semantic.empty_output.v1";

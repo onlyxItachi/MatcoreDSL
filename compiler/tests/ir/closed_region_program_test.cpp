@@ -145,12 +145,13 @@ int main() {
   // The lifting law is independent of the rank and the particular map kind.
   // No later consumer should be responsible for rejecting a malformed map.
   map.lhs=1;
-  for (unsigned rank=1; rank<=3; ++rank) {
+  for (unsigned rank=1; rank<=cr::maxDenseRank; ++rank) {
     r.resources[0].type=r.resources[1].type=cr::ValueType::tensor(cr::ElementType::F32,rank);
-    auto a=read(1,{2,3,4}), b=read(2,{2,3,4});
+    auto a=read(1,{2,3,4,5,6,7,8,9}), b=read(2,{2,3,4,5,6,7,8,9});
     a.read_extents.resize(rank);
     b.read_extents.resize(rank);
-    for (auto kind : {cr::ElementwiseKind::Add,cr::ElementwiseKind::Mul}) {
+    for (auto kind : {cr::ElementwiseKind::Add,cr::ElementwiseKind::Mul,
+                      cr::ElementwiseKind::Sub,cr::ElementwiseKind::Div}) {
       map.elementwise=kind;
       for (cr::Id rhs : {2u,7u}) {
         map.rhs=rhs;
@@ -198,5 +199,71 @@ int main() {
       !rejected([](auto &r) { r.body[0].helper_calls.push_back(r.site); }) ||
       !rejected([](auto &r) { r.body[0].numerical_profile = cr::NumericalProfile::ReassociateF32; }))
     return 25;
+  using K = cr::Operation::Kind;
+  auto reduce = sum;
+  reduce.kind = K::ReduceAxis;
+  reduce.lhs = 1;
+  for (unsigned rank = 2; rank <= cr::maxDenseRank; ++rank) {
+    r.resources[0].type = cr::ValueType::tensor(cr::ElementType::F32, rank);
+    auto a = read(1, {2,3,4,5,6,7,8,9});
+    a.read_extents.resize(rank);
+    for (unsigned axis = 0; axis < rank; ++axis) {
+      reduce.axis = axis;
+      r.body = {a, reduce};
+      if (!cr::verifyProgram(p, error, &facts)) return 26;
+      const auto &out = facts.regions.front().at(reduce.result).shape.extents;
+      if (out.size() != rank - 1) return 27;
+      for (unsigned i = 0; i != out.size(); ++i)
+        if (out[i] != 2 + i + (i >= axis)) return 28;
+    }
+    if (!rejected([&](auto &r) { r.body[1].axis = rank; }) ||
+        !rejected([](auto &r) { r.body[1].axis2 = 1; }) ||
+        !rejected([](auto &r) { r.body[0].axis = 1; }) ||
+        !rejected([](auto &r) { r.body[1].rhs = 1; }) ||
+        !rejected([](auto &r) { r.body[1].numerical_profile = cr::NumericalProfile::ReassociateF32; }))
+      return 29;
+  }
+  r.resources[0].type = cr::ValueType::tensor(cr::ElementType::F32, 4);
+  r.resources[1].type = cr::ValueType::tensor(cr::ElementType::F32, 2);
+  auto project = gemv;
+  project.kind = K::Broadcast;
+  project.lhs = 2; project.rhs = 1; project.axis = 1;
+  auto product = gemv;
+  product.kind = K::Contract;
+  product.axis = 2; product.axis2 = 1; product.result = 4;
+  auto root = sum;
+  root.kind = K::Sqrt;
+  r.body = {read(1, {2,3,4,5}), read(2, {3,4}), project, product, root};
+  if (!cr::verifyProgram(p, error, &facts) ||
+      facts.regions.front().at(3).shape != cr::TensorShape{{2,3,4,5}} ||
+      facts.regions.front().at(4).shape != cr::TensorShape{{2,3,5,3}} ||
+      facts.regions.front().at(5) != facts.regions.front().at(4)) return 30;
+  if (!rejected([](auto &r) { r.body[2].axis = 0; }) ||
+      !rejected([](auto &r) { r.body[2].axis = ~std::uint64_t{0}; }) ||
+      !rejected([](auto &r) { r.body[2].lhs = 1; }) ||
+      !rejected([](auto &r) { r.body[2].axis2 = 1; }) ||
+      !rejected([](auto &r) { r.body[3].axis2 = 0; }) ||
+      !rejected([](auto &r) { r.body[3].axis = 4; }) ||
+      !rejected([](auto &r) { r.body[3].axis2 = 2; }) ||
+      !rejected([](auto &r) { r.body[4].lhs = 7; }) ||
+      !rejected([](auto &r) { r.body[4].rhs = 7; }) ||
+      !rejected([](auto &r) { r.body[4].axis = 1; }) ||
+      !rejected([](auto &r) { r.resources[0].type = cr::ValueType::tensor(cr::ElementType::F32, 9); }))
+    return 31;
+  // Known empty inputs do not authorize a statically overflowing output.
+  r.resources[0].type = t3;
+  reduce.axis = 1;
+  r.body = {read(1, {2,0,0x7fffffffffffffffULL}), reduce};
+  if (cr::verifyProgram(p, error, &facts) || !facts.regions.empty()) return 32;
+  product.axis = 1;
+  r.body = {read(1, {2,0,1}), read(2, {0x7fffffffffffffffULL,0}), product};
+  if (cr::verifyProgram(p, error, &facts) || !facts.regions.empty()) return 33;
+  r.body[1].read_extents[0] = {cr::Dimension::Kind::ShapeParameter,0,1};
+  if (!cr::verifyProgram(p, error, &facts) ||
+      facts.regions.front().at(4).shape != cr::TensorShape{{2,1,std::nullopt}}) return 34;
+  r.resources[0].type = cr::ValueType::tensor(cr::ElementType::F32, 8);
+  r.resources[1].type = t3;
+  r.body = {read(1, {1,1,1,1,1,1,1,1}), read(2, {1,1,1}), product};
+  if (cr::verifyProgram(p, error)) return 35; // nine-axis result
   return 0;
 }

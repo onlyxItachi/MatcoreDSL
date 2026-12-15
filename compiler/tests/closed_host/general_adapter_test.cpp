@@ -1,0 +1,249 @@
+// Adapter tests only. Strong doubles check invocation and damage unissued
+// scratch deliberately. This file neither implements nor qualifies real math.
+#include "closed_host_v1.h"
+#include "StrictTensorSpec.h"
+#include "../support/closed_fp_fixture.h"
+
+#include <bit>
+#include <cfenv>
+#include <cstdio>
+#include <cstdlib>
+#include <initializer_list>
+
+namespace h = matcore::mdslc::runtime::closed_host_v1;
+using h::Code;
+using h::Session;
+using h::Value;
+using h::tensorSpec;
+using Op = h::TensorOp;
+using I = h::Implementation;
+using U = std::uint64_t;
+constexpr auto forced = h::Candidate::generated_strict;
+static_assert(tensorSpec(Op::Contract, 4, 3, 2, 1) == 0x010203040aULL);
+static_assert(!tensorSpec(Op::Add, 257)); // no spill into the next byte
+
+static void check(bool value, const char *why) {
+  if (!value) { std::fprintf(stderr, "FAIL: %s\n", why); std::abort(); }
+}
+
+static Value snapshot(std::initializer_list<U> dims, float *data = nullptr) {
+  Session s;
+  Value x;
+  h::RankedResourceView view{data, dims.size(), dims.begin(), data ? 24u : 0u};
+  check(bool(s.readRanked(1, view, view.rank, view.extents, x)), "immutable snapshot");
+  return x;
+}
+
+static void refusals(const Value &x, const Value &empty, float *data) {
+  const auto other = snapshot({1, 3, 2, 2}, data);
+  const auto m = snapshot({1, 3}, data);
+  const auto badEmpty = snapshot({0, INT64_MAX, 1});
+  const auto rankZero = snapshot({}, data);
+  Value out = x, invalid;
+  float scalar = 177;
+  auto reject = [&](U spec, const Value &a, const Value *b, Code code = Code::invalid_value) {
+    Session s({forced});
+    check(s.strictTensor(5, spec, a, b, 0, &out, nullptr).code == code &&
+          s.status().failed_frontier == 5 && !s.candidateReport().value_issued &&
+          !s.candidateReport().invocation_attempted && !s.allocationAttemptsForTesting() &&
+          out.data() == x.data(), "invalid signature, operand or shape refused before allocation");
+  };
+  reject(0, x, nullptr);
+  reject(0xff04, x, nullptr);
+  reject(tensorSpec(Op::Sub, 4) | (U{1} << 40), x, nullptr);
+  reject(tensorSpec(Op::Mul, 9), x, nullptr);
+  reject(tensorSpec(Op::Mul, 0), rankZero, nullptr);
+  reject(tensorSpec(Op::Mul, 4), rankZero, nullptr, Code::shape_mismatch);
+  reject(tensorSpec(Op::Add, 4, 4), x, &invalid);
+  reject(tensorSpec(Op::Add, 4, 4), x, nullptr);
+  reject(tensorSpec(Op::Sqrt, 4), x, &x);
+  reject(tensorSpec(Op::Sum, 4), x, nullptr);
+  reject(tensorSpec(Op::SumAxis, 1), x, nullptr);
+  reject(tensorSpec(Op::SumAxis, 4, 0, 4), x, nullptr);
+  reject(tensorSpec(Op::Contract, 1, 1), x, &x);
+  reject(tensorSpec(Op::Contract, 6, 5), x, &x);
+  reject(tensorSpec(Op::Contract, 4, 4, 0, 4), x, &x);
+  reject(tensorSpec(Op::Contract, 4, 4, 1, 2), x, &x, Code::shape_mismatch);
+  reject(tensorSpec(Op::Broadcast, 4, 4), x, &x);
+  reject(tensorSpec(Op::Broadcast, 2, 4, 3), m, &x);
+  reject(tensorSpec(Op::Broadcast, 2, 4, 1), m, &x, Code::shape_mismatch);
+  reject(tensorSpec(Op::Div, 4, 4), x, &other, Code::shape_mismatch);
+  reject(tensorSpec(Op::Div, 3, 3), empty, &badEmpty, Code::shape_mismatch);
+  Session badOut({forced}), missing({forced}), automatic({h::Candidate::automatic});
+  check(badOut.strictTensor(1, tensorSpec(Op::Sum, 4), x, nullptr, 0, &out, &scalar).code ==
+            Code::invalid_value && scalar == 177 && out.data() == x.data() &&
+        missing.strictTensor(1, tensorSpec(Op::Add, 4), x, nullptr, 0, nullptr, nullptr).code ==
+            Code::invalid_value, "exactly one matching output slot");
+  check(automatic.strictTensor(1, tensorSpec(Op::Sum, 3), empty, nullptr, 0, nullptr, &scalar).code ==
+            Code::candidate_incompatible && scalar == 177, "no automatic fallback for an empty sum");
+}
+
+#if defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+struct M1;
+struct M2;
+extern "C" void _mlir_ciface___matcore_strict_gemm_f32_v1(M2*, M2*, M2*) { std::abort(); }
+extern "C" void _mlir_ciface___matcore_strict_gemv_normal_f32_v1(M2*, M1*, M1*) { std::abort(); }
+extern "C" void _mlir_ciface___matcore_strict_gemv_transpose_f32_v1(M2*, M1*, M1*) { std::abort(); }
+extern "C" float _mlir_ciface___matcore_strict_dot_f32_v1(M1*, M1*) { std::abort(); }
+extern "C" float __matcore_strict_scalar_add_f32_v1(float, float) { std::abort(); }
+extern "C" float __matcore_strict_scalar_mul_f32_v1(float, float) { std::abort(); }
+
+struct Expected {
+  U frontier, spec;
+  const Value *lhs, *rhs;
+  std::uint32_t result = 1;
+  bool corrupt = false;
+};
+static Expected expected;
+static unsigned calls;
+extern "C" std::uint32_t __matcore_strict_tensor_v1(
+    U f, U spec, const float *a, const float *b, float *out,
+    const U *lhs, const U *rhs, float scalar) noexcept {
+  ++calls;
+  check(f == expected.frontier && spec == expected.spec && scalar == 3 &&
+        std::fegetround() == FE_TONEAREST, "exact site, signature, scalar and FP controls");
+  auto inspect = [&](const Value *v, const float *data, const U *dims) {
+    if (!v) {
+      check(!data && !dims, "no phantom RHS");
+      return;
+    }
+    check(data && data == v->data() && data != out && dims && out, "private output, owned input");
+    for (U i = 0; i < v->rank(); ++i) check(dims[i] == v->extent(i), "dynamic extent");
+  };
+  inspect(expected.lhs, a, lhs);
+  inspect(expected.rhs, b, rhs);
+  out[0] = -813;
+  if (expected.corrupt) std::fesetround(FE_UPWARD);
+  return expected.result;
+}
+
+static void expectShape(const Value &out, std::initializer_list<U> dims) {
+  check(out.valid() && out.rank() == dims.size(), "output rank");
+  U axis = 0;
+  for (auto size : dims) check(size == out.extent(axis++), "output dimension order");
+}
+
+static void nonempty(const Value &x, float *data) {
+  Session s({forced});
+  U f = 0;
+  auto apply = [&](U spec, const Value &a, const Value *b, std::initializer_list<U> dims) {
+    Value result;
+    expected = {++f, spec, &a, b};
+    check(bool(s.strictTensor(f, spec, a, b, 3, &result, nullptr)) &&
+          s.candidateReport().actual == I::generated_strict_tensor &&
+          s.candidateReport().actual_threads == 1 && s.candidateReport().value_issued &&
+          s.candidateReport().invocation_attempted && result.data()[0] == -813,
+          "one matched general invocation");
+    expectShape(result, dims);
+  };
+  const auto high = snapshot({2, 1, 2, 1, 3, 1, 2, 1}, data);
+  const auto m = snapshot({2, 3}, data);
+  const auto v = snapshot({3}, data);
+  for (auto op : {Op::Add, Op::Mul, Op::Sub, Op::Div}) {
+    apply(tensorSpec(op, 8, 8), high, &high, {2, 1, 2, 1, 3, 1, 2, 1});
+    apply(tensorSpec(op, 4), x, nullptr, {1, 2, 3, 2});
+  }
+  apply(tensorSpec(Op::Sqrt, 1), v, nullptr, {3});
+  apply(tensorSpec(Op::SumAxis, 4, 0, 2), x, nullptr, {1, 2, 2});
+  apply(tensorSpec(Op::Contract, 4, 2, 2, 1), x, &m, {1, 2, 2, 2});
+  apply(tensorSpec(Op::Contract, 1, 2, 0, 1), v, &m, {2});
+  apply(tensorSpec(Op::Broadcast, 2, 4, 1), m, &x, {1, 2, 3, 2});
+  Session sum({forced});
+  sum.configureForTesting({1});
+  expected = {++f, tensorSpec(Op::Sum, 8), &high, nullptr};
+  float result = 99;
+  check(bool(sum.strictTensor(f, expected.spec, high, nullptr, 3, nullptr, &result)) &&
+        result == -813 && !sum.allocationAttemptsForTesting() && calls == f,
+        "no heap scalar, no extra invocation");
+}
+
+static void emptyCases(const Value &empty) {
+  const unsigned before = calls;
+  const auto a = snapshot({2, 0, 3}), b = snapshot({4, 0});
+  const auto c = snapshot({3, 0, 2}), d = snapshot({0, 2, 2});
+  Session s({forced});
+  Value out;
+  check(bool(s.strictTensor(1, tensorSpec(Op::Add, 3, 3), empty, &empty, 0, &out, nullptr)) &&
+        s.candidateReport().actual == I::empty_output, "huge empty map");
+  expectShape(out, {0, INT64_MAX, INT64_MAX});
+  check(bool(s.strictTensor(2, tensorSpec(Op::Contract, 3, 3, 2, 0), a, &c, 0, &out, nullptr)) &&
+        s.candidateReport().actual == I::empty_output, "K>0 and empty output");
+  expectShape(out, {2, 0, 0, 2});
+  check(bool(s.strictTensor(3, tensorSpec(Op::Contract, 3, 2, 1, 1), a, &b, 0, &out, nullptr)) &&
+        s.candidateReport().actual == I::zero_reduction, "K=0 contraction");
+  expectShape(out, {2, 3, 4});
+  for (unsigned i = 0; i < 24; ++i)
+    check(std::bit_cast<unsigned>(out.data()[i]) == 0, "contract positive zero");
+  check(bool(s.strictTensor(4, tensorSpec(Op::SumAxis, 3), d, nullptr, 0, &out, nullptr)) &&
+        s.candidateReport().actual == I::zero_reduction, "empty axis");
+  expectShape(out, {2, 2});
+  for (unsigned i = 0; i < 4; ++i)
+    check(std::bit_cast<unsigned>(out.data()[i]) == 0, "sum axis positive zero");
+  float scalar = -55;
+  check(bool(s.strictTensor(5, tensorSpec(Op::Sum, 3), empty, nullptr, 0, nullptr, &scalar)) &&
+        std::bit_cast<unsigned>(scalar) == 0 && !s.candidateReport().invocation_attempted &&
+        s.candidateReport().value_issued && calls == before, "empty sum, no leaf");
+  Session tooBig({forced});
+  const auto prior = out;
+  check(tooBig.strictTensor(1, tensorSpec(Op::SumAxis, 3), empty, nullptr, 0, &out, nullptr).code ==
+            Code::extent_overflow && !tooBig.allocationAttemptsForTesting() &&
+        out.data() == prior.data(), "dropped zero extent reveals oversized output");
+}
+
+static void faults(const Value &x) {
+  const U spec = tensorSpec(Op::Sqrt, 4);
+  Value out = x;
+  for (unsigned i = 1; i <= 3; ++i) {
+    Session fault({forced});
+    fault.configureForTesting({i});
+    check(fault.strictTensor(1, spec, x, nullptr, 3, &out, nullptr).code == Code::allocation_failure &&
+          !fault.candidateReport().invocation_attempted && out.data() == x.data(),
+          "handle, shape and element allocation failures precede the leaf");
+  }
+  const int rounding = std::fegetround();
+  check(rounding != -1 && !std::fesetround(FE_DOWNWARD), "set caller rounding");
+  const auto prior = closed_fp_fixture::snapshot();
+  for (unsigned result : {0u, 1u, 2u}) {
+    Session s({forced});
+    float published = 0;
+    h::RankedResourceView view{&published, 0, nullptr, 1, h::Access::read_write};
+    check(bool(s.publishScalar(1, 42, view)) && bool(s.observeRanked(2, view)), "earlier effects");
+    expected = {3, spec, &x, nullptr, result, result == 1};
+    const auto failure = s.strictTensor(3, spec, x, nullptr, 3, &out, nullptr);
+    check(failure.code == Code::candidate_failure && failure.failed_frontier == 3 &&
+          failure.completed_effect_frontier == 2 && !s.candidateReport().value_issued &&
+          s.candidateReport().invocation_attempted && closed_fp_fixture::snapshot() == prior &&
+          out.data() == x.data(), "unmatched leaf status or damaged controls discard private output");
+    check(!s.publishScalar(4, -66, view) && published == 42, "sticky failure prevents publication");
+    published = 0;
+    check(s.observation(0).data()[0] == 42, "earlier observation still owns its bytes");
+  }
+  Session sum({forced});
+  float scalar = 83;
+  expected = {1, tensorSpec(Op::Sum, 4), &x, nullptr, 0};
+  check(sum.strictTensor(1, expected.spec, x, nullptr, 3, nullptr, &scalar).code ==
+            Code::candidate_failure && scalar == 83 && closed_fp_fixture::snapshot() == prior,
+        "rejected scalar scratch not issued");
+  check(!std::fesetround(rounding), "restore caller rounding");
+}
+#endif
+
+int main() {
+  float data[24] = {2, -7, 4};
+  const auto x = snapshot({1, 2, 3, 2}, data);
+  const auto empty = snapshot({0, INT64_MAX, INT64_MAX});
+  refusals(x, empty, data);
+#if defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+  nonempty(x, data);
+  emptyCases(empty);
+  faults(x);
+#else
+  Session s({forced}), zero({forced});
+  Value out = x;
+  float scalar = -4;
+  check(s.strictTensor(1, tensorSpec(Op::Mul, 4), x, nullptr, 3, &out, nullptr).code ==
+            Code::candidate_unavailable && !s.allocationAttemptsForTesting() && out.data() == x.data() &&
+        zero.strictTensor(1, tensorSpec(Op::Sum, 3), empty, nullptr, 3, nullptr, &scalar).code ==
+            Code::candidate_unavailable && scalar == -4, "missing source kit rejects even empty math");
+#endif
+}

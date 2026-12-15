@@ -1,0 +1,306 @@
+#include "GeneralTensor.h"
+#include "../mlir/MatcoreClosedRegion.h"
+#include "mlir/Conversion/Passes.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Linalg/Passes.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Verifier.h"
+#include "mlir/Pass/PassManager.h"
+#include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
+#include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
+#include "mlir/Target/LLVMIR/Export.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Verifier.h"
+#include "llvm/IR/Operator.h"
+#include "llvm/Support/SHA256.h"
+
+namespace matcore::mdslc::codegen::tensor {
+using K = cr::Operation::Kind;
+using T = abi::TensorOp;
+using Sig = abi::TensorSignature;
+static_assert(cr::maxDenseRank == abi::maxTensorRank);
+
+bool operation(K k) {
+  return k == K::ElementwiseBinary || k == K::Sum || k == K::ReduceAxis ||
+         k == K::Sqrt || k == K::Broadcast || k == K::Contract;
+}
+
+bool required(const cr::Region &region, const cr::RegionValueTypes &types) {
+  return llvm::any_of(region.body, [&](const auto &op) {
+    if (!operation(op.kind)) return false;
+    if (op.kind != K::Sum && op.kind != K::ElementwiseBinary) return true;
+    return types.at(op.lhs).shape.extents.size() > 3 ||
+           (op.elementwise != cr::ElementwiseKind::Add && op.elementwise != cr::ElementwiseKind::Mul);
+  });
+}
+
+std::uint64_t signature(const cr::Operation &op, const cr::RegionValueTypes &types) {
+  T kind;
+  switch (op.kind) {
+  case K::Sum: kind=T::Sum; break;
+  case K::ReduceAxis: kind=T::SumAxis; break;
+  case K::Sqrt: kind=T::Sqrt; break;
+  case K::Broadcast: kind=T::Broadcast; break;
+  case K::Contract: kind=T::Contract; break;
+  case K::ElementwiseBinary:
+    switch (op.elementwise) {
+    case cr::ElementwiseKind::Add: kind=T::Add; break;
+    case cr::ElementwiseKind::Mul: kind=T::Mul; break;
+    case cr::ElementwiseKind::Sub: kind=T::Sub; break;
+    case cr::ElementwiseKind::Div: kind=T::Div; break;
+    default: return 0;
+    }
+    break;
+  default: return 0;
+  }
+  return abi::tensorSpec(kind,types.at(op.lhs).shape.extents.size(),
+      op.rhs ? types.at(op.rhs).shape.extents.size() : 0,op.axis,op.axis2);
+}
+
+static bool binary(Sig s) {
+  return s.op == T::Add || s.op == T::Sub || s.op == T::Mul || s.op == T::Div;
+}
+static bool reduction(Sig s) {
+  return s.op==T::Contract || s.op==T::Sum || s.op==T::SumAxis;
+}
+static unsigned outputRank(Sig s) {
+  switch (s.op) {
+  case T::Contract: return s.rank + s.rhs_rank - 2;
+  case T::Sum: return 0;
+  case T::SumAxis: return s.rank-1;
+  case T::Broadcast: return s.rhs_rank;
+  default: return s.rank;
+  }
+}
+
+// The shim knows only its private calling convention. No data pointer,
+// indirect callee, mutable shape or operation program crosses from the host.
+std::string shim(std::uint64_t spec) {
+  Sig s(spec);
+  bool scalar = s.op == T::Sum;
+  std::string text = scalar ? "int " : "void *";
+  text += bridge(spec) + "(mch::Session *session,std::uint64_t f,const mch::Value *x,";
+  if (s.rhs_rank) text += "const mch::Value *y,";
+  else if (binary(s)) text += "float y,";
+  text += scalar ? "float *out)" : "mch::Value *out)";
+  text += " noexcept {return session->strictTensor(f," + std::to_string(spec) + "ULL,*x,";
+  text += s.rhs_rank ? "y,0.0F," : binary(s) ? "nullptr,y," : "nullptr,0.0F,";
+  text += scalar ? "nullptr,out)?1:0;}\n" : "out,nullptr)?out:nullptr;}\n";
+  return text;
+}
+
+// A checked private destination already exists at each isolated frontier.
+// Use Linalg's memref DPS form directly: no synthesized allocation, no
+// unverified tensor-to-buffer alias promise and no C++ arithmetic loop.
+bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
+  auto *ctx=module.getContext();
+  ctx->getOrLoadDialect<mlir::math::MathDialect>();
+  ctx->getOrLoadDialect<mlir::memref::MemRefDialect>();
+  ctx->getOrLoadDialect<mlir::linalg::LinalgDialect>();
+  mlir::OpBuilder b(ctx);
+  auto loc=b.getUnknownLoc();
+  using It=mlir::utils::IteratorType;
+  for (const auto &[spec,sites] : recipes) {
+    Sig s(spec);
+    if (!s.valid() || sites.empty()) { error="invalid source tensor signature"; return false; }
+    auto buffer=[&](unsigned rank) {
+      return mlir::MemRefType::get(llvm::SmallVector<int64_t>(rank,mlir::ShapedType::kDynamic),b.getF32Type());
+    };
+    auto rank=outputRank(s);
+    bool second = s.op==T::Contract || binary(s);
+    llvm::SmallVector<mlir::Type> params{buffer(s.rank)};
+    if (second) params.push_back(s.rhs_rank ? mlir::Type(buffer(s.rhs_rank)) : b.getF32Type());
+    params.push_back(buffer(rank));
+    auto fn=mlir::func::FuncOp::create(loc,name(spec),b.getFunctionType(params,{}));
+    module.push_back(fn);
+    auto *block=fn.addEntryBlock();
+    b.setInsertionPointToStart(block);
+    auto dst=block->getArguments().back();
+    if (reduction(s)) {
+      auto zero=mlir::arith::ConstantOp::create(b,loc,b.getF32FloatAttr(0.0));
+      mlir::linalg::FillOp::create(b,loc,mlir::ValueRange{zero},mlir::ValueRange{dst});
+    }
+    // Preserve free-axis order. A contraction has one common, innermost
+    // reduction dimension. A full sum visits input axes in row-major order.
+    unsigned loops=rank+(reduction(s) ? (s.op==T::Sum ? s.rank : 1) : 0);
+    llvm::SmallVector<It> iters(loops,It::parallel);
+    for (unsigned i=rank;i<loops;++i) iters[i]=It::reduction;
+    llvm::SmallVector<mlir::AffineMap> maps;
+    auto map=[&](unsigned n,auto index) {
+      llvm::SmallVector<mlir::AffineExpr> exprs;
+      for(unsigned i=0;i<n;++i) exprs.push_back(b.getAffineDimExpr(index(i)));
+      maps.push_back(mlir::AffineMap::get(loops,0,exprs,ctx));
+    };
+    unsigned free=0;
+    map(s.rank,[&](unsigned i) -> unsigned {
+      if(s.op==T::Broadcast) return i+s.axis;
+      if((s.op==T::SumAxis || s.op==T::Contract) && i==s.axis) return rank;
+      return free++;
+    });
+    if (second) map(s.rhs_rank,[&](unsigned i) {
+      return s.op==T::Contract ? (i==s.axis2 ? rank : free++) : i;
+    });
+    map(rank,[](unsigned i) {return i;});
+    mlir::linalg::GenericOp::create(b,loc,mlir::TypeRange{},
+        block->getArguments().drop_back(),mlir::ValueRange{dst},maps,iters,"","",
+        [&](mlir::OpBuilder &at,mlir::Location l,mlir::ValueRange args) {
+          mlir::Value z=args[0];
+          switch(s.op) {
+          case T::Add: z=mlir::arith::AddFOp::create(at,l,z,args[1]); break;
+          case T::Sub: z=mlir::arith::SubFOp::create(at,l,z,args[1]); break;
+          case T::Div: z=mlir::arith::DivFOp::create(at,l,z,args[1]); break;
+          case T::Mul:
+          case T::Contract: z=mlir::arith::MulFOp::create(at,l,z,args[1]); break;
+          case T::Sqrt: z=mlir::math::SqrtOp::create(at,l,z); break;
+          case T::Sum:
+          case T::SumAxis:
+          case T::Broadcast: break;
+          }
+          if (reduction(s)) z=mlir::arith::AddFOp::create(at,l,args.back(),z);
+          mlir::linalg::YieldOp::create(at,l,mlir::ValueRange{z});
+        });
+    mlir::func::ReturnOp::create(b,loc);
+  }
+  return true;
+}
+
+namespace {
+using List=llvm::SmallVector<llvm::Value *>;
+// The checked session passes contiguous, nonempty storage. Materialize
+// upstream's expanded identity-memref ABI. No LLVM noalias or alignment
+// promise is inferred from different source descriptor identities.
+void expand(llvm::IRBuilder<> &b, List &args, llvm::Value *ptr, const List &dims) {
+  args.append({ptr,ptr,b.getInt64(0)});
+  args.append(dims);
+  List strides(dims.size());
+  llvm::Value *stride=b.getInt64(1);
+  for (unsigned i=dims.size();i>0;--i) {
+    strides[i-1]=stride;
+    if (i>1) stride=b.CreateMul(stride,dims[i-1]);
+  }
+  args.append(strides);
+}
+
+bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
+  auto &ctx=m.getContext();
+  llvm::IRBuilder<> b(ctx);
+  auto i64=b.getInt64Ty();
+  auto ptr=b.getPtrTy();
+  auto type=llvm::FunctionType::get(b.getInt32Ty(),{i64,i64,ptr,ptr,ptr,ptr,ptr,b.getFloatTy()},false);
+  auto *fn=llvm::Function::Create(type,llvm::GlobalValue::ExternalLinkage,"__matcore_strict_tensor_v1",m);
+  auto block=[&](const char *label) {return llvm::BasicBlock::Create(ctx,label,fn);};
+  auto *entry=block("entry"),*invalid=block("invalid");
+  b.SetInsertPoint(invalid);
+  b.CreateRet(b.getInt32(0));
+  b.SetInsertPoint(entry);
+  auto *select=b.CreateSwitch(fn->getArg(0),invalid);
+  for(const auto &[spec,sites]:recipes) {
+    Sig s(spec);
+    auto *kernel=m.getFunction(name(spec));
+    if (!kernel || kernel->isDeclaration() || !kernel->getReturnType()->isVoidTy()) return false;
+    kernel->setLinkage(llvm::GlobalValue::InternalLinkage);
+    auto *check=block("check"),*apply=block("apply");
+    for(auto site:sites) select->addCase(b.getInt64(site),check);
+    b.SetInsertPoint(check);
+    b.CreateCondBr(b.CreateICmpEQ(fn->getArg(1),b.getInt64(spec)),apply,invalid);
+    b.SetInsertPoint(apply);
+    auto dimensions=[&](unsigned arg,unsigned rank) {
+      List result;
+      for (unsigned i=0;i<rank;++i)
+        result.push_back(b.CreateLoad(i64,b.CreateGEP(i64,fn->getArg(arg),b.getInt64(i))));
+      return result;
+    };
+    auto x=dimensions(5,s.rank), y=dimensions(6,s.rhs_rank);
+    List args,dst;
+    expand(b,args,fn->getArg(2),x);
+    if (s.op==T::Contract || binary(s)) {
+      if (s.rhs_rank) expand(b,args,fn->getArg(3),y);
+      else args.push_back(fn->getArg(7));
+    }
+    if (s.op==T::Broadcast) dst=y;
+    else if (s.op!=T::Sum) {
+      for(unsigned i=0;i<x.size();++i)
+        if(!reduction(s) || s.axis!=i) dst.push_back(x[i]);
+      if(s.op==T::Contract) for(unsigned i=0;i<y.size();++i)
+        if (s.axis2!=i) dst.push_back(y[i]);
+    }
+    if (dst.size()!=outputRank(s)) return false;
+    expand(b,args,fn->getArg(4),dst);
+    if (kernel->arg_size()!=args.size()) return false;
+    for(unsigned i=0;i<args.size();++i)
+      if(kernel->getArg(i)->getType()!=args[i]->getType()) return false;
+    b.CreateCall(kernel,args);
+    b.CreateRet(b.getInt32(1));
+  }
+  for(auto &f:m) {
+    if(f.isDeclaration()) {
+      if (f.getIntrinsicID()!=llvm::Intrinsic::sqrt) return false;
+      continue;
+    }
+    if (sanitized) f.addFnAttr(llvm::Attribute::SanitizeAddress);
+    for(auto &block:f) for(auto &inst:block) {
+      if(const auto *fp=llvm::dyn_cast<llvm::FPMathOperator>(&inst);fp && fp->getFastMathFlags().any())
+        return false;
+      if(auto *call=llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        auto *callee=call->getCalledFunction();
+        if(!callee || (!callee->hasInternalLinkage() && callee->getIntrinsicID()!=llvm::Intrinsic::sqrt))
+          return false;
+      }
+    }
+  }
+  return !llvm::verifyModule(m,&llvm::errs());
+}
+} // namespace
+
+cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes,bool sanitized) {
+  cpu_candidate::GemmArtifactV1 a;
+  auto fail=[&](const char *error) { a.error=error; return a; };
+  auto *ctx=actual.getContext();
+  if(recipes.empty() || mlir::failed(mlir::verify(actual))) return fail("invalid tensor outline");
+  // The only producer is the native graph. Rebuild the prescribed structured
+  // forms from checked signatures to reject disconnected or mutated bodies.
+  mlir::OwningOpRef<mlir::ModuleOp> expected=mlir::ModuleOp::create(actual.getLoc());
+  if (!seed(*expected,recipes,a.error) || cr::printModule(*expected)!=cr::printModule(actual))
+    return fail("source tensor body differs from the strict indexing contract");
+  for (const auto &[spec,sites] : recipes)
+    for (auto site:sites) a.semantic_ir += "frontier="+std::to_string(site)+" signature="+std::to_string(spec)+"\n";
+  a.structured_ir=a.bufferized_ir=cr::printModule(actual);
+  mlir::OpBuilder b(ctx);
+  actual->setAttr("llvm.target_triple",b.getStringAttr(cpu_candidate::kCpuTargetV1));
+  mlir::PassManager loops(ctx);
+  loops.addNestedPass<mlir::func::FuncOp>(mlir::createConvertLinalgToLoopsPass());
+  loops.addPass(mlir::createLowerAffinePass());
+  if(mlir::failed(loops.run(actual))) return fail("upstream tensor iteration lowering failed");
+  a.scheduled_ir=cr::printModule(actual);
+  mlir::PassManager pm(ctx);
+  pm.addPass(mlir::createSCFToControlFlowPass());
+  pm.addPass(mlir::createConvertMathToLLVMPass());
+  pm.addPass(mlir::createArithToLLVMConversionPass());
+  pm.addPass(mlir::createFinalizeMemRefToLLVMConversionPass());
+  pm.addPass(mlir::createConvertFuncToLLVMPass());
+  pm.addPass(mlir::createConvertControlFlowToLLVMPass());
+  pm.addPass(mlir::createReconcileUnrealizedCastsPass());
+  if (mlir::failed(pm.run(actual))) return fail("upstream tensor LLVM conversion failed");
+  mlir::registerBuiltinDialectTranslation(*ctx);
+  mlir::registerLLVMDialectTranslation(*ctx);
+  llvm::LLVMContext lc;
+  auto obj=mlir::translateModuleToLLVMIR(actual,lc);
+  if(!obj || obj->getTargetTriple().str()!=cpu_candidate::kCpuTargetV1 ||
+     !dispatch(*obj,recipes,sanitized)) return fail("invalid strict tensor ABI or lowered effects");
+  { llvm::raw_string_ostream os(a.llvm_ir); obj->print(os,nullptr); }
+  auto digest=[](const std::string &s) {
+    return llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(s)),true);
+  };
+  a.manifest="schema=matcore-general-tensor-v1\nprofile=strict_f32\nstorage=checked_memref_dps\n"
+    "toolchain=21.1.8\ntarget="+std::string(cpu_candidate::kCpuTargetV1)+
+    "\naddress_sanitizer="+(sanitized ? "function_attributes" : "off")+
+    "\nsemantic_sha256="+digest(a.semantic_ir)+"\nstructured_sha256="+digest(a.structured_ir)+
+    "\nscheduled_sha256="+digest(a.scheduled_ir)+"\nllvm_sha256="+digest(a.llvm_ir)+"\n";
+  return a;
+}
+} // namespace matcore::mdslc::codegen::tensor

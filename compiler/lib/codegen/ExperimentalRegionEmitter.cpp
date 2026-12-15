@@ -83,15 +83,14 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
     return result;
   }
   using Kind = frontend::ClosedRegionParameterBinding::Kind;
-  const auto rankZero = closed_region::ValueType::tensor(closed_region::ElementType::F32, 0);
-  const auto vector = closed_region::ValueType::tensor(closed_region::ElementType::F32, 1);
-  const auto tensor3 = closed_region::ValueType::tensor(closed_region::ElementType::F32, 3);
   const auto matrix = closed_region::ValueType::tensor(closed_region::ElementType::F32, 2);
   std::map<std::uint64_t, Kind> kinds;
   for (const auto &resource : region.resources) {
     if (resource.parameter_index >= binding.parameters.size() ||
         binding.parameters[resource.parameter_index].type != resource.type ||
-        (resource.type != rankZero && resource.type != vector && resource.type != matrix && resource.type != tensor3)) {
+        resource.type.shape.extents.size() > closed_region::maxDenseRank ||
+        resource.type != closed_region::ValueType::tensor(closed_region::ElementType::F32,
+                                                         resource.type.shape.extents.size())) {
       result.error = "sealed ABI resource rank/type differs from verified semantic bindings";
       return result;
     }

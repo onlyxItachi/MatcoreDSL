@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Independent typed mathematical programs against strict external C++ oracles."""
+import hashlib
+import re
+from pathlib import Path
+
+import scalar
+
+b1 = scalar.b1
+
+
+def artifacts(exe, case, sdk):
+    bundle = Path(str(exe) + ".mdslc-private")
+    record = b1.fields(bundle / "source-pattern.manifest")
+    prefix, _, _ = (bundle / "source-pattern.manifest").read_text().partition("\nbinding_sha256=")
+    binding = (b"matcore-source-mlir-native-general-tensor-binding-v1", (prefix + "\n").encode())
+    identity = hashlib.sha256(b"".join(str(len(p)).encode() + b":" + p for p in binding)).hexdigest()
+    soname = record["candidate_soname"]
+    check = b1.require
+    check(record["binding_sha256"] == identity and soname == "libmdslc-pattern-" + identity + ".so"
+          and record["manifest_authority"] == "inspection_only_never_imported", "wrong closure")
+    stages = set()
+    for i in range(int(record["stage_count"])):
+        name = record[f"stage_{i}_name"]
+        check(name not in stages and record[f"stage_{i}_sha256"] == b1.sha(bundle / name), "stage " + name)
+        stages.add(name)
+    check({"tensor.ll", "tensor.ll.manifest", "tensor.ll.structured.mlir", "tensor.ll.sites.txt",
+           "tensor.ll.scheduled.mlir", "region.executable.mlir", "region.control.ll"} <= stages, "missing stages")
+    for key, name in (("llvm_sha256", "math.ll"), ("object_sha256", "math.o"), ("dso_sha256", soname)):
+        check(record[key] == b1.sha(bundle / name), "stale " + key)
+    sites = [(int(a), b) for a, b in re.findall(r"frontier=(\d+) signature=(\d+)",
+                                               (bundle / "tensor.ll.sites.txt").read_text())]
+    expected = [3, 7, 8, 9, 10, 11] if case == "energy" else [4, 5, 6, 7, 8, 9, 10, 13]
+    check(sorted(x for x, _ in sites) == expected, "lost or extra frontier")
+    ir = (bundle / "tensor.ll").read_text()
+    payload = (bundle / "tensor.ll.structured.mlir").read_text()
+    control = (bundle / "region.executable.mlir").read_text()
+    for _, spec in sites:
+        check("@__mdsl_native_checked_tensor_" + spec in control and
+              "func.func @__mdsl_tensor_body_" + spec in payload and
+              "call void @__mdsl_tensor_body_" + spec in ir, "disconnected body " + spec)
+    check("linalg.generic" in payload and '"reduction"' in payload and "math.sqrt" in payload
+          and "@llvm.sqrt.f32" in ir and not re.search(r"\b(fast|reassoc|contract|afn|arcp|nsz|nnan|ninf)\b", ir),
+          "wrong math or permissions")
+    check([n for n in b1.needed(exe) if n.startswith("libmdslc-pattern-")] == [soname] and
+          b1.STOCK not in b1.needed(exe), "wrong candidate")
+    host = b1.calls(b1.objdump(exe))
+    public = b1.reachable(host, [n for n in host if n.startswith("_Z8pipeline") and "." not in n])
+    methods = [s.removesuffix("@plt") for s in public if "SessionAbiV212strictTensorE" in s]
+    linked = b1.calls(b1.objdump(bundle / soname))
+    leaf = "__matcore_strict_tensor_v1"
+    check(len(methods) == 1 and leaf in b1.reachable(linked, methods), "missing actual tensor call path")
+    if record["address_sanitizer"] != "off":
+        reaches = {s.removesuffix("@plt") for s in b1.reachable(linked, [leaf])}
+        check({"__asan_report_load4", "__asan_report_store4"} <= reaches, "uninstrumented tensor arithmetic")
+    if sdk:
+        loaded = b1.cmd(["ldd", exe])
+        for dep, owner in ((soname, bundle), ("libmatcore_runtime.so.0", sdk)):
+            found = re.search(r"^\s*" + re.escape(dep) + r" => (.+?) \(0x", loaded, re.M)
+            check(found and Path(found[1]).resolve(strict=True).is_relative_to(owner), "wrong " + dep)
+
+
+def extent_case(driver, root):
+    # Matrix-only graphs must not require GEMV to import a dimension getter.
+    source = root / "extent.mdsl"
+    exe = root / "extent"
+    source.write_text(scalar.PRE + """MATCORE_REGION m::Result pipeline(m::Storage A,m::Storage B,m::Storage Out) noexcept {
+  auto a=m::read(A,1,2);
+  auto w=m::extent(a,1);
+  auto b=m::read(B,w,1);
+  auto y=m::gemm(a,b,m::Numerics::strict_f32);
+  m::publish(y,Out);
+  return m::complete();
+}
+int main(){
+  float x[]={2,3}, y[]={4,5}, z=0;
+  return !pipeline({x,1,2,2},{y,2,1,2},{&z,1,1,1,m::Access::read_write}) || z!=23;
+}
+""")
+    b1.cmd([driver, source, *scalar.FLAGS, "-o", exe])
+    b1.cmd([exe])
+
+
+def main():
+    driver, root, sdk = scalar.producer("general")
+    extent_case(driver, root)
+    bound = root / "bound"
+    b1.cmd([driver, scalar.HERE / "general_bound.mdsl", *scalar.FLAGS, "-o", bound])
+    b1.require(b1.cmd([bound]) == "bound oracle passed\n", "rank eight and repeated-signature sites")
+    for case in ("energy", "fit"):
+        source = root / (case + ".mdsl")
+        exe = root / case
+        stem = "general_unseen_" + case
+        source.write_text("".join((scalar.HERE / path).read_text() for path in
+                                  (stem + ".mdsl", "strict_oracle.h", stem + "_oracle.h")))
+        b1.cmd([driver, source, *scalar.FLAGS, "-o", exe])
+        b1.require(b1.cmd([exe]) == case + " oracle passed\n", "failed: " + case)
+        artifacts(exe, case, sdk)
+        print(case, "passed", flush=True)
+
+
+if __name__ == "__main__":
+    main()

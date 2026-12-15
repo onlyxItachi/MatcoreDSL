@@ -1,0 +1,61 @@
+#ifndef MATCORE_MDSLC_RUNTIME_STRICT_TENSOR_SPEC_H
+#define MATCORE_MDSLC_RUNTIME_STRICT_TENSOR_SPEC_H
+
+#include <cstdint>
+
+namespace matcore::mdslc::runtime::closed_host_v1 {
+
+// Private compiler/runtime calling convention, not a semantic operation ID or
+// an import format. The issued leaf additionally matches the source frontier.
+enum class TensorOp : std::uint8_t {
+  Add = 1, Mul = 2, Sub = 3, Div = 4, Sum = 5, SumAxis = 6, Sqrt = 7,
+  Contract = 10, Broadcast = 11
+};
+inline constexpr std::uint64_t maxTensorRank = 8;
+
+// Fields occupy successive bytes, low to high. Keep unused axes and the high
+// 24 bits zero. A zero RHS rank denotes no tensor RHS, never rank-zero storage.
+constexpr std::uint64_t tensorSpec(TensorOp op, std::uint64_t rank,
+                                   std::uint64_t rhs_rank = 0,
+                                   std::uint64_t axis = 0,
+                                   std::uint64_t axis2 = 0) noexcept {
+  if ((rank | rhs_rank | axis | axis2) > 0xff) return 0;
+  return static_cast<std::uint64_t>(op) | (rank << 8) | (rhs_rank << 16) |
+         (axis << 24) | (axis2 << 32);
+}
+
+struct TensorSignature {
+  TensorOp op;
+  std::uint64_t rank, rhs_rank, axis, axis2;
+
+  constexpr explicit TensorSignature(std::uint64_t bits) noexcept
+      : op(static_cast<TensorOp>(bits & 0xff)), rank((bits >> 8) & 0xff),
+        rhs_rank((bits >> 16) & 0xff), axis((bits >> 24) & 0xff),
+        axis2(bits >> 32) {}
+
+  constexpr bool valid() const noexcept {
+    // axis2 retains the reserved bits so every case below rejects them.
+    if (!rank || rank > maxTensorRank || rhs_rank > maxTensorRank) return false;
+    switch (op) {
+    case TensorOp::Add:
+    case TensorOp::Mul:
+    case TensorOp::Sub:
+    case TensorOp::Div:
+      return (!rhs_rank || rhs_rank == rank) && !axis && !axis2;
+    case TensorOp::Sum:
+    case TensorOp::Sqrt:
+      return !rhs_rank && !axis && !axis2;
+    case TensorOp::SumAxis:
+      return rank >= 2 && !rhs_rank && axis < rank && !axis2;
+    case TensorOp::Contract:
+      return axis < rank && axis2 < rhs_rank && rank + rhs_rank > 2 &&
+             rank + rhs_rank - 2 <= maxTensorRank;
+    case TensorOp::Broadcast:
+      return rank < rhs_rank && axis + rank <= rhs_rank && !axis2;
+    }
+    return false;
+  }
+};
+
+} // namespace matcore::mdslc::runtime::closed_host_v1
+#endif

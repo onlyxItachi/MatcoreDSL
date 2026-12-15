@@ -5,6 +5,7 @@
 // An MDSLC-compiled function returns a checked result; ordinary C++ callers
 // need no compiler internals. The intrinsics below have no runtime fallback.
 #include <matcore/detail/region_storage.h>
+#include <type_traits>
 
 #ifdef MATCORE_REGION
 #error "MATCORE_REGION must be defined only by the canonical Matcore header"
@@ -34,11 +35,13 @@ struct Storage {
 
 // Source-only immutable mathematical value. No buffer ownership, operator
 // overloading, expression templates, or executable proxy representation.
-struct Value { Value() = delete; };
+struct Value {
+  static constexpr unsigned rank = 2;
+  Value() = delete;
+};
 
 // Explicit dense host view and immutable, source-only mathematical value.
-// Only the concrete overloads below are admitted; naming a specialization
-// does not qualify an element type/rank, layout, or executable backend.
+// Naming a specialization alone does not qualify its rank or element type.
 template<class T, unsigned Rank> struct tensor_view {
   static_assert(Rank > 0, "only the explicit f32 specialization admits rank zero");
   T *data = nullptr;
@@ -52,7 +55,10 @@ template<> struct tensor_view<float,0> {
   Shape capacity_elements = 0;
   Access access = Access::read_only;
 };
-template<class T, unsigned Rank> struct tensor_value { tensor_value() = delete; };
+template<class T, unsigned Rank> struct tensor_value {
+  static constexpr unsigned rank = Rank;
+  tensor_value() = delete;
+};
 
 struct SourceLocation {
   const char *file = nullptr;
@@ -119,135 +125,169 @@ private:
   SourceLocation failure_;
 };
 
-#if defined(__clang__)
+// A rank-two result is always the original matrix Value. This spelling
+// only selects a C++ return type; admission rechecks the canonical Sema type
+// and the independent Program shape law before a value can be issued.
+namespace detail {
+template<unsigned Rank>
+using dense_result = std::conditional_t<Rank == 2, Value, tensor_value<float, Rank>>;
+template<class T>
+concept DenseValue = T::rank > 0 && T::rank <= 8 && std::is_same_v<T, dense_result<T::rank>>;
+} // namespace detail
+
 // Snapshot one external f32 object at this checked read frontier. The scalar
 // result preserves the object's bits and does not alias the view.
+#if defined(__clang__)
 [[clang::annotate("matcore.experimental.read.v1")]]
-float read(tensor_view<float,0>) noexcept;
-[[clang::annotate("matcore.experimental.read.v1")]]
-tensor_value<float,3> read(tensor_view<float,3>, Shape, Shape, Shape) noexcept;
-[[clang::annotate("matcore.experimental.read.v1")]]
-Value read(Storage, Shape, Shape) noexcept;
-// A dense rank-two view uses the same immutable matrix Value as Storage.
-// Requested rows and columns remain explicit and checked at the read site.
-[[clang::annotate("matcore.experimental.read.v1")]]
-Value read(tensor_view<float,2>, Shape, Shape) noexcept;
-[[clang::annotate("matcore.experimental.read.v1")]]
-tensor_value<float,1> read(tensor_view<float,1>, Shape) noexcept;
-[[clang::annotate("matcore.experimental.gemm.v1")]]
-Value gemm(Value, Value, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.gemv.v1")]]
-tensor_value<float,1> gemv(Value, tensor_value<float,1>, Orientation, Numerics) noexcept;
-// Dense maps preserve every logical axis. Only an f32 RHS may be projected
-// across the domain; two tensor operands require equal extents on every axis.
-[[clang::annotate("matcore.experimental.add.v1")]]
-Value add(Value, Value, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.add.v1")]]
-Value add(Value, float, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.mul.v1")]]
-Value mul(Value, Value, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.mul.v1")]]
-Value mul(Value, float, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.sum.v1")]]
-float sum(Value, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.add.v1")]]
-tensor_value<float,3> add(tensor_value<float,3>, tensor_value<float,3>, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.add.v1")]]
-tensor_value<float,3> add(tensor_value<float,3>, float, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.mul.v1")]]
-tensor_value<float,3> mul(tensor_value<float,3>, tensor_value<float,3>, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.mul.v1")]]
-tensor_value<float,3> mul(tensor_value<float,3>, float, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.add.v1")]]
-tensor_value<float,1> add(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.add.v1")]]
-tensor_value<float,1> add(tensor_value<float,1>, float, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.mul.v1")]]
-tensor_value<float,1> mul(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.mul.v1")]]
-tensor_value<float,1> mul(tensor_value<float,1>, float, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.sum.v1")]]
-float sum(tensor_value<float,3>, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.sum.v1")]]
-float sum(tensor_value<float,1>, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.dot.v1")]]
-float dot(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.mul.v1")]]
-float mul(float, float, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.add.v1")]]
-float add(float, float, Numerics) noexcept;
-[[clang::annotate("matcore.experimental.publish.v1")]]
-void publish(tensor_value<float,3>, tensor_view<float,3>) noexcept;
-[[clang::annotate("matcore.experimental.publish.v1")]]
-void publish(float, tensor_view<float,0>) noexcept;
-[[clang::annotate("matcore.experimental.observe.v1")]]
-void observe(tensor_view<float,3>) noexcept;
-[[clang::annotate("matcore.experimental.observe.v1")]]
-void observe(tensor_view<float,0>) noexcept;
-[[clang::annotate("matcore.experimental.extent.v1")]]
-Shape extent(tensor_value<float,3>, Shape) noexcept;
-[[clang::annotate("matcore.experimental.extent.v1")]]
-Shape extent(tensor_value<float,1>, Shape) noexcept;
-[[clang::annotate("matcore.experimental.publish.v1")]]
-void publish(Value, Storage) noexcept;
-[[clang::annotate("matcore.experimental.publish.v1")]]
-void publish(Value, tensor_view<float,2>) noexcept;
-[[clang::annotate("matcore.experimental.publish.v1")]]
-void publish(tensor_value<float,1>, tensor_view<float,1>) noexcept;
-[[clang::annotate("matcore.experimental.observe.v1")]]
-void observe(Storage) noexcept;
-[[clang::annotate("matcore.experimental.observe.v1")]]
-void observe(tensor_view<float,2>) noexcept;
-[[clang::annotate("matcore.experimental.observe.v1")]]
-void observe(tensor_view<float,1>) noexcept;
-[[clang::annotate("matcore.experimental.rows.v1")]]
-Shape rows(Value) noexcept;
-[[clang::annotate("matcore.experimental.cols.v1")]]
-Shape cols(Value) noexcept;
-[[clang::annotate("matcore.experimental.complete.v1")]]
-Result complete() noexcept;
-#else
-float read(tensor_view<float,0>) noexcept;
-Value add(Value, Value, Numerics) noexcept;
-Value add(Value, float, Numerics) noexcept;
-Value mul(Value, Value, Numerics) noexcept;
-Value mul(Value, float, Numerics) noexcept;
-float sum(Value, Numerics) noexcept;
-void observe(tensor_view<float,3>) noexcept;
-void publish(tensor_value<float,3>, tensor_view<float,3>) noexcept;
-float sum(tensor_value<float,3>, Numerics) noexcept;
-tensor_value<float,3> add(tensor_value<float,3>, tensor_value<float,3>, Numerics) noexcept;
-tensor_value<float,3> add(tensor_value<float,3>, float, Numerics) noexcept;
-tensor_value<float,3> mul(tensor_value<float,3>, tensor_value<float,3>, Numerics) noexcept;
-tensor_value<float,3> mul(tensor_value<float,3>, float, Numerics) noexcept;
-Shape extent(tensor_value<float,3>, Shape) noexcept;
-tensor_value<float,3> read(tensor_view<float,3>, Shape, Shape, Shape) noexcept;
-tensor_value<float,1> add(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
-tensor_value<float,1> add(tensor_value<float,1>, float, Numerics) noexcept;
-tensor_value<float,1> mul(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
-tensor_value<float,1> mul(tensor_value<float,1>, float, Numerics) noexcept;
-float sum(tensor_value<float,1>, Numerics) noexcept;
-float dot(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
-float mul(float, float, Numerics) noexcept;
-float add(float, float, Numerics) noexcept;
-void publish(float, tensor_view<float,0>) noexcept;
-void observe(tensor_view<float,0>) noexcept;
-Value read(Storage, Shape, Shape) noexcept;
-Value read(tensor_view<float,2>, Shape, Shape) noexcept;
-tensor_value<float,1> read(tensor_view<float,1>, Shape) noexcept;
-Value gemm(Value, Value, Numerics) noexcept;
-tensor_value<float,1> gemv(Value, tensor_value<float,1>, Orientation, Numerics) noexcept;
-Shape extent(tensor_value<float,1>, Shape) noexcept;
-void publish(Value, Storage) noexcept;
-void publish(Value, tensor_view<float,2>) noexcept;
-void publish(tensor_value<float,1>, tensor_view<float,1>) noexcept;
-void observe(Storage) noexcept;
-void observe(tensor_view<float,2>) noexcept;
-void observe(tensor_view<float,1>) noexcept;
-Shape rows(Value) noexcept;
-Shape cols(Value) noexcept;
-Result complete() noexcept;
 #endif
+float read(tensor_view<float,0>) noexcept;
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.read.v1")]]
+#endif
+Value read(Storage, Shape, Shape) noexcept;
+// The rank is static; extents remain explicit and checked at this read site.
+template<unsigned Rank, class... Dims>
+  requires (Rank > 0 && Rank <= 8 && sizeof...(Dims) == Rank)
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.read.v1")]]
+#endif
+detail::dense_result<Rank> read(tensor_view<float,Rank>, Dims...) noexcept;
+
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.gemm.v1")]]
+#endif
+Value gemm(Value, Value, Numerics) noexcept;
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.gemv.v1")]]
+#endif
+tensor_value<float,1> gemv(Value, tensor_value<float,1>, Orientation, Numerics) noexcept;
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.dot.v1")]]
+#endif
+float dot(tensor_value<float,1>, tensor_value<float,1>, Numerics) noexcept;
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.mul.v1")]]
+#endif
+float mul(float, float, Numerics) noexcept;
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.add.v1")]]
+#endif
+float add(float, float, Numerics) noexcept;
+
+// Dense maps preserve every logical axis. Two tensor operands require
+// equal extents on every axis. Only an f32 RHS can be implicitly projected.
+template<detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.add.v1")]]
+#endif
+X add(X, X, Numerics) noexcept;
+template<detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.add.v1")]]
+#endif
+X add(X, float, Numerics) noexcept;
+template<detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.mul.v1")]]
+#endif
+X mul(X, X, Numerics) noexcept;
+template<detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.mul.v1")]]
+#endif
+X mul(X, float, Numerics) noexcept;
+template<detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.sub.v1")]]
+#endif
+X sub(X, X, Numerics) noexcept;
+template<detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.sub.v1")]]
+#endif
+X sub(X, float, Numerics) noexcept;
+template<detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.div.v1")]]
+#endif
+X div(X, X, Numerics) noexcept;
+template<detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.div.v1")]]
+#endif
+X div(X, float, Numerics) noexcept;
+template<detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.sqrt.v1")]]
+#endif
+X sqrt(X, Numerics) noexcept;
+template<detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.sum.v1")]]
+#endif
+float sum(X, Numerics) noexcept;
+template<unsigned Axis, detail::DenseValue X>
+  requires (X::rank > 1 && Axis < X::rank)
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.sum_axis.v1")]]
+#endif
+detail::dense_result<X::rank - 1> sum_axis(X, Numerics) noexcept;
+
+// Match X to the contiguous axes of the higher-rank Y starting at Axis.
+// Y contributes its immutable shape, not its element values.
+template<unsigned Axis, detail::DenseValue X, detail::DenseValue Y>
+  requires (X::rank < Y::rank && Axis <= Y::rank - X::rank)
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.broadcast.v1")]]
+#endif
+Y broadcast(X, Y, Numerics) noexcept;
+// Drop the two matching axes. Keep all other X axes followed by Y axes.
+template<unsigned A, unsigned B, detail::DenseValue X, detail::DenseValue Y>
+  requires (A < X::rank && B < Y::rank && X::rank + Y::rank > 2 && X::rank + Y::rank - 2 <= 8)
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.contract.v1")]]
+#endif
+detail::dense_result<X::rank + Y::rank - 2> contract(X, Y, Numerics) noexcept;
+
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.publish.v1")]]
+#endif
+void publish(float, tensor_view<float,0>) noexcept;
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.publish.v1")]]
+#endif
+void publish(Value, Storage) noexcept;
+template<detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.publish.v1")]]
+#endif
+void publish(X, tensor_view<float,X::rank>) noexcept;
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.observe.v1")]]
+#endif
+void observe(Storage) noexcept;
+template<unsigned Rank> requires (Rank <= 8)
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.observe.v1")]]
+#endif
+void observe(tensor_view<float,Rank>) noexcept;
+template<detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.extent.v1")]]
+#endif
+Shape extent(X, Shape) noexcept;
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.rows.v1")]]
+#endif
+Shape rows(Value) noexcept;
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.cols.v1")]]
+#endif
+Shape cols(Value) noexcept;
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.complete.v1")]]
+#endif
+Result complete() noexcept;
 } // namespace matcore::mdsl
 
 #endif

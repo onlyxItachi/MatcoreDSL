@@ -20,6 +20,7 @@ public:
       gemm_pattern::OutputTilePatternV1 tiles = {},
       ClosedCpuPolicy policy = ClosedCpuPolicy::GeneratedStrict);
   const cpu_candidate::StrictGemmArtifactV1 &leaf() const { return leaf_; }
+  const cpu_candidate::GemmArtifactV1 &generalLeaf() const { return general_leaf_; }
   bool hasRankedMath() const { return !math_llvm_.empty(); }
   bool hasScalarMath() const { return scalar_math_; }
   bool hasVectorMath() const { return vector_math_; }
@@ -64,6 +65,7 @@ private:
   cpu_candidate::StrictGemmArtifactV1 leaf_;
   cpu_candidate::StrictFusedGemmArtifactV1 fused_leaf_;
   cpu_candidate::GemmArtifactV1 gemv_normal_, gemv_transpose_;
+  cpu_candidate::GemmArtifactV1 general_leaf_;
   bool scalar_math_ = false;
   bool vector_math_ = false;
   bool rank3_math_ = false;
