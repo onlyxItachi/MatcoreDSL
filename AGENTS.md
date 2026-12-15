@@ -94,16 +94,21 @@ in `context.md`.
   (including separately qualified pairs) traverse the generated MLIR/LLVM path.
   This is the current mechanism, not a permanent restriction on the separately
   derived whole-region pipeline authorized above.
-  The separately opt-in `--pipeline mlir-native` is qualified for one single-TU,
-  Linux x64, straight-line two-GEMM strict-f32 region with coherent 21.1.8,
-  stock scalar installation and forced `generated-strict`. Real MLIR control/value
-  flow and the actual Tensor/Linalg arithmetic outline reach the private owning
-  artifact; the thin C++ ABI shell is not the old whole-region helper. Keep the
-  original witness immutable, all required guards/FP/failure frontiers and the
-  native/hybrid defaults. This is not a general tensor DAG or fusion authority.
+  The opt-in `--pipeline mlir-native` derives a straight-line, source-ordered
+  graph from one authenticated region (Linux x64, coherent 21.1.8, scalar
+  installation and forced `generated-strict` for general math). Two GEMMs
+  were the [original proof](docs/mdslc/MLIR_NATIVE_REGION_V1.md), not a
+  universal graph limit. Keep [rank and operation legality](docs/mdslc/GENERAL_TENSOR_EXECUTION_V1.md)
+  in the verified Program, separate from private tensor signatures, MLIR
+  indexing maps and candidate machinery. Preserve strict f32 except for
+  explicitly permitted host expf, ordered checks even for dead values,
+  immutable snapshots, FP restoration, effect and failure prefixes. Never
+  infer arbitrary fusion or automatic reuse. Keep the original witness
+  immutable and native/hybrid defaults unchanged. An [issued library](docs/mdslc/REGION_SHARED_SDK_V1.md)
+  can link to ordinary C++ callers; it does not grant raw object, imported
+  IR, mixed SDK or cross-module optimization authority.
   Refuse helpers/shape control, program mode, unqualified
-  candidates/targets and imported IR in this bounded route. See
-  `docs/mdslc/MLIR_NATIVE_REGION_V1.md` and the current operator checkpoint.
+  candidates/targets and imported IR in this bounded route.
   Explicit baseline output-tiled/peeled source requests may use the same
   upstream schedules on the actual transported outline; keep source/request,
   recipe (including unit-N identity), object and private-DSO binding distinct.
