@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#165](https://github.com/onlyxItachi/MatcoreDSL/pull/165),
-normal merge `e5f7d5b156c2e3e7d1894fd5e0ed05a8276e672c`.
+Latest canonical engineering checkpoint: [#166](https://github.com/onlyxItachi/MatcoreDSL/pull/166),
+normal merge `1a4bf0c17850fde24ef2a4a2d885c3846559d68a`.
 
 ## Architecture
 
@@ -23,7 +23,7 @@ normal merge `e5f7d5b156c2e3e7d1894fd5e0ed05a8276e672c`.
 
 ## Material change
 
-Opt-in RHS broadcast projection keeps source checks while avoiding dense replication. [Packed aggregation](../performance/cpu/packed-attnres-projection-20261212.md) improved on the larger case; the smaller was inconclusive.
+The [external CMake project](../../compiler/examples/multitu/README.md) builds two independently issued libraries and links ordinary caller objects from the installed SDK.
 
 ## Unsupported or unproven
 
@@ -34,4 +34,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Make the two-library installed application reproducible from an ordinary CMake project with explicit build dependencies.
+Use an independently written mixed-rank consumer to validate the unchanged compiler, linked ownership and numerical contracts across three realizations.
