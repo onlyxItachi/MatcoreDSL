@@ -1,37 +1,32 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#156](https://github.com/onlyxItachi/MatcoreDSL/pull/156),
-normal merge `1a52c35141bd1ce96011d262b6a3d143e30f43ae`.
+Latest canonical engineering checkpoint: [#157](https://github.com/onlyxItachi/MatcoreDSL/pull/157),
+normal merge `61fbb1996622a0fe8f86c1485afcb14ad989df64`.
 
 ## Architecture
 
-- Clang/Sema authenticates closed mathematical regions and source/toolchain closure.
-- Backend-independent Program owns typed immutable values, MAY-alias resources,
-  numerical permissions, checks, publication, observation and failure order.
-- The original semantic witness is immutable, never execution input.
-- Pipeline selection is independent of target selection. Hybrid stays the default.
-- Opt-in [MLIR-native](MLIR_NATIVE_REGION_V1.md) derives actual control and
-  dataflow, structured math, bufferization as needed, LLVM and an owning DSO.
-- Runtime owns checked storage, FP scopes, guarded issuance and completion.
-- Baseline admits one or more strict GEMMs with source-derived dependencies.
-- Strict GEMV, DOT, by-value scalar f32, dense rank 1–3 add/multiply and
-  ordered full sum compose with existing matrix values.
-- Existing two-GEMM schedules, forwarding, AVX2, bounded pair fusion and shims
-  retain their specific gates. Other CPU, provider and GPU routes are separate.
+- Clang/Sema authenticates the closed C++ region, declarations and source closure.
+- The backend-independent Program owns immutable typed values, possible aliasing,
+  shape and numerical obligations, ordered failures, publication and observation.
+- The original MLIR witness stays immutable. It never authorizes imports.
+- Hybrid remains the default. Hardware choice and compiler pipeline are distinct.
+- Opt-in MLIR-native lowers checked control flow and structured math to LLVM;
+  the runtime owns guarded resources, FP scopes, issuance and completion.
+- GEMM, GEMV and DOT compose with f32 scalar SSA and checked rank-zero reads.
+- Rank 1–3 add/multiply and ordered full sum preserve each logical axis.
+- Pair fusion, CPU schedules, provider and GPU candidates keep separate gates.
 
 ## Material change
 
-All rank-one to rank-three dense [add/multiply signatures](agent-reports/dense-map-leaves-20261212.md)
-now execute for equal shapes or a scalar RHS, preserving each logical axis.
+A checked [rank-zero read](agent-reports/scalar-snapshot-semantics-20261212.md) now produces immutable f32 SSA. A later read can see a publication; the old scalar does not change.
 
 ## Unsupported or unproven
 
-New math: experimental single-TU, straight-line, Linux x86-64, coherent 21.1.8,
-scalar installation, generated-strict, baseline shims, optimization none.
-No general strided views, automatic fusion, imported execution or new target,
-ABI, speed or BLAS-parity claim. [Prior timings and limitations](../performance/cpu/mlir-native-pair-mkn-four-way-20261206.md) stand.
+General math: experimental straight-line Linux x86-64, coherent 21.1.8,
+scalar installation, generated-strict, one producer TU per region. No dynamic
+rank, general strides, cross-DSO optimization, new accelerated target,
+API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Allow a checked scalar snapshot to feed later expressions without confusing
-by-value arguments with reads of externally mutable rank-zero storage. See [mathematical expansion](MATHEMATICAL_EXPANSION_DIRECTION_V1.md).
+Connect rank-two typed views to the existing matrix path so a single typed source surface can span rank zero through three.

@@ -56,3 +56,12 @@ row/MLIR-off jobs combined plus one additional occurrence; #154 19 on PR;
 Push Debug skipped 19 AVX-512 tests, one additional packed AVX-512 skip
 on a separate push job. Retargeting changed the base commit, not either
 tree. No manual result promotion. Experimental Linux execution only.
+
+## General mathematics and installed users
+
+Last column: successful hosted job count / CTest skip occurrences across jobs.
+Skipped cases are not passes. See below for scope and retry details.
+
+| PR, head | Tested synthetic → landed merge | Common tree | Native runs (PR / push) | Jobs / skips |
+|---|---|---|---|---|
+| #157 `d0041d2828169e77362e0a208af4cc99547afd30` | `6257ed0b7411ad7c43ce6ced61dc2a1eeabaffbb` → `61fbb1996622a0fe8f86c1485afcb14ad989df64` | `c682fe0848d991687a0fd9310ffa347dcc807ca5` | 49613747169 / 49613734889 | 25 / 43 |
