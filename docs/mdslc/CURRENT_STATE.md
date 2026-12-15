@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#162](https://github.com/onlyxItachi/MatcoreDSL/pull/162),
-normal merge `f7cd1ff92f70cdf7df5034762b0b76ad51bec915`.
+Latest canonical engineering checkpoint: [#163](https://github.com/onlyxItachi/MatcoreDSL/pull/163),
+normal merge `e9bce0e674f31d1704d610c73fca6aa253451475`.
 
 ## Architecture
 
@@ -17,11 +17,12 @@ normal merge `f7cd1ff92f70cdf7df5034762b0b76ad51bec915`.
   explicit broadcast, single-axis contraction, ordered reductions and maps.
 - Only exp uses explicit host_libm_f32; it is not a general numerical relaxation.
 - [Issued libraries](REGION_SHARED_SDK_V1.md) link with matching ordinary C++ callers.
+- Private last-use reuse is opt-in.
 - Pair fusion, CPU schedules, provider and GPU candidates keep separate gates.
 
 ## Material change
 
-Ordered maxima and explicit host expf enable [packed Attention Residuals aggregation](agent-reports/axis-max-exp-and-packed-attnres-v1.md) using ordinary operations.
+Opt-in last-use reuse consumes eligible, uniquely owned private tensor destinations. [MSE](../performance/cpu/last-use-mse-20261212.md) improved on the small case; the large comparison was inconclusive.
 
 ## Unsupported or unproven
 
@@ -32,4 +33,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Test private last-use destination reuse to reduce temporary allocations in the measured [MSE path](../performance/cpu/region-sdk-mse-20261212.md).
+Close scalar, comparison and reindexing gaps in the same graph so reduction results and equal-shape alternatives compose without host workarounds.
