@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#158](https://github.com/onlyxItachi/MatcoreDSL/pull/158),
-normal merge `7f1a402b4298b6b03cfdabcce6b215e214a4adb1`.
+Latest canonical engineering checkpoint: [#160](https://github.com/onlyxItachi/MatcoreDSL/pull/160),
+normal merge `072507d09b9bfd6ace5adf833aa720fd404bdb4a`.
 
 ## Architecture
 
@@ -13,12 +13,13 @@ normal merge `7f1a402b4298b6b03cfdabcce6b215e214a4adb1`.
 - Opt-in MLIR-native lowers checked control flow and structured math to LLVM;
   the runtime owns guarded resources, FP scopes, issuance and completion.
 - GEMM, GEMV and DOT compose with f32 scalar SSA and checked rank-zero reads.
-- Rank 1–3 add/multiply and ordered full sum preserve each logical axis.
+- [Dense math](GENERAL_TENSOR_EXECUTION_V1.md) supports ranks 1–8, dynamic extents,
+  explicit broadcast, single-axis contraction, ordered reductions and maps.
 - Pair fusion, CPU schedules, provider and GPU candidates keep separate gates.
 
 ## Material change
 
-A typed rank-two resource now enters the existing matrix implementation. The [projection example](../../compiler/examples/experimental/typed_projection.mdsl) combines rank-zero snapshots, vectors, matrices and rank-three data.
+[Rank-parametric dense math](GENERAL_TENSOR_EXECUTION_V1.md) now uses one source-issued strict tensor slot. Dynamic axes, shapes, ordered reductions and contractions stay checked.
 
 ## Unsupported or unproven
 
@@ -29,4 +30,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Replace rank-specific growth with a checked, source-issued dense operation slot so ranks four and above need no handwritten kernel kits.
+Issue a separately linkable region library so ordinary C++ translation units can use these computations from an installed SDK.
