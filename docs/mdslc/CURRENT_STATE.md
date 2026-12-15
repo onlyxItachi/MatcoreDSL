@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#166](https://github.com/onlyxItachi/MatcoreDSL/pull/166),
-normal merge `1a4bf0c17850fde24ef2a4a2d885c3846559d68a`.
+Latest canonical engineering checkpoint: [#167](https://github.com/onlyxItachi/MatcoreDSL/pull/167),
+normal merge `0f38ab1a64b2c6a08d892a45e6af67fccb8044ae`.
 
 ## Architecture
 
@@ -11,7 +11,7 @@ normal merge `1a4bf0c17850fde24ef2a4a2d885c3846559d68a`.
 - The original MLIR witness stays immutable. It never authorizes imports.
 - Hybrid remains the default. Hardware choice and compiler pipeline are distinct.
 - Opt-in MLIR-native lowers checked control flow and structured math to LLVM;
-  the runtime owns guarded resources, FP scopes, issuance and completion.
+  the compiler issues the artifacts. Runtime guards resources, FP and completion.
 - GEMM, GEMV and DOT compose with f32 scalar SSA and checked rank-zero reads.
 - [Dense math](GENERAL_TENSOR_EXECUTION_V1.md) supports ranks 1–8, dynamic extents,
   explicit broadcast, single-axis contraction, ordered reductions and maps.
@@ -23,7 +23,7 @@ normal merge `1a4bf0c17850fde24ef2a4a2d885c3846559d68a`.
 
 ## Material change
 
-The [external CMake project](../../compiler/examples/multitu/README.md) builds two independently issued libraries and links ordinary caller objects from the installed SDK.
+An [independent filter bank](../../compiler/examples/filter_bank/README.md) now runs through three separately issued libraries with ordinary C++ callers. [Replay and evidence](agent-reports/general-math-candidate-replay.md).
 
 ## Unsupported or unproven
 
@@ -34,4 +34,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Use an independently written mixed-rank consumer to validate the unchanged compiler, linked ownership and numerical contracts across three realizations.
+Qualify projection plus last-use reuse together on packed aggregation. Projection extends an operand lifetime and displaces some storage takes; verify the combined plan and compare it with each separate policy.
