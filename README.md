@@ -8,8 +8,10 @@ x86 AVX/AVX2/AVX512F choices preserve strict arithmetic; optional staged GPU
 candidates run on the qualified RTX 4060 Laptop (`sm_89`) and Radeon 890M
 (`gfx1150`) tuples. Native and numerically legal x86 provider choices coexist.
 
-Start with the compact [current checkpoint](docs/mdslc/CURRENT_STATE.md) and
-[build/install guide](docs/mdslc/REGION_COMPILER_V1.md). Choose a path:
+Start with the compact [current checkpoint](docs/mdslc/CURRENT_STATE.md),
+[build/install guide](docs/mdslc/REGION_COMPILER_V1.md) or
+[candidate replay](docs/mdslc/agent-reports/general-math-candidate-replay.md).
+Choose a path:
 
 - **General mathematical regions** (opt-in Linux x86-64): see the
   [operation and shape rules](docs/mdslc/GENERAL_TENSOR_EXECUTION_V1.md),

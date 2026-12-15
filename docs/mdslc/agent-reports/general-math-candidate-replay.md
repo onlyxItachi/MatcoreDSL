@@ -1,7 +1,11 @@
 # Replaying the generalized math candidate
 
 This is an **engineering checkpoint**, not a version tag or a release. Use
-the exact engineering merge and tree in the [integration ledger](math-expansion-integration-20261212.md).
+the #167 engineering merge in the [integration ledger](math-expansion-integration-20261212.md).
+Its source tree must match the tested head
+`dbd9bfed8c3009a3505979934eba0e68d1aa157d`:
+`git rev-parse HEAD^{tree}` prints `56cbfa32d8dd5b54f3f7e01f9b118ec7fa61adac`
+at the engineering checkpoint, not at a later documentation commit.
 Keep producer and consumer on one trusted SDK. Do not install over another
 build, reuse a published output path or move a worktree under test.
 
@@ -10,11 +14,15 @@ build, reuse a published output path or move a worktree under test.
 The tested Linux x86-64 environment used Clang/LLVM/MLIR 21.1.8, Ninja,
 libstdc++, the native frontend, strict scalar CPU schedule and OpenBLAS
 off. Start with the [prerequisites](../REGION_COMPILER_V1.md#build-and-install)
-and set `mlir` to the matching MLIR CMake package directory. From a clean
-checkout, with a temporary directory **outside any Git tree**:
+and include Python 3, Git and matching LLVM tools (including llvm-nm,
+llvm-objdump and llc) for the tests. Set `mlir` to the matching MLIR CMake
+package directory. From the clean repository root, with a temporary
+directory **outside any Git tree**:
 
 ```sh
 set -eu
+repo=$PWD
+: "${mlir:?set mlir to the MLIR 21.1.8 CMake package directory}"
 scratch=$(mktemp -d /var/tmp/mdslc-verify-XXXXXXXX)
 export TMPDIR="$scratch"
 configure() {
@@ -46,6 +54,7 @@ directories outside the checkout. Use their commands without changing the
 producer, and no compiler-private headers. Also run the packed aggregation:
 
 ```sh
+cd "$repo"
 for policy in none reuse-last-use project-broadcast; do
   "$sdk/bin/mdslc-region" compiler/examples/experimental/attention_residuals.mdsl \
     --region pipeline --pipeline mlir-native --candidate generated-strict \
