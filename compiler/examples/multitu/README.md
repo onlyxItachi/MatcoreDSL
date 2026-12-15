@@ -30,3 +30,29 @@ not unload either or move the SDK during use. Reissue into a fresh output
 directory on source, header or toolchain changes. This is native linking,
 not cross-region optimization or a stable ABI. See
 [the shared SDK contract](../../../docs/mdslc/REGION_SHARED_SDK_V1.md).
+
+## CMake + Ninja
+
+Alternatively use the [consumer CMake project](CMakeLists.txt) in the
+same directory, with an out-of-tree build and the installed package.
+Example for the standard lib directory:
+
+```sh
+build=$(mktemp -d)
+cmake -G Ninja -S . -B "$build" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=/usr/bin/clang++-21 \
+  -DMatcoreDSL_DIR="$sdk/lib/cmake/MatcoreDSL"
+cmake --build "$build" -j1
+ctest --test-dir "$build" --output-on-failure
+```
+
+This uses the region driver next to the imported compiler and the matching
+SDK headers. It is a build recipe for these two producers and their shared
+`api.h`, not a general header scanner. A host-only edit rebuilds the affected
+object. A producer or interface edit regenerates the build and issues both
+regions into a new private directory. Configuring again also requests a
+fresh generation; prior outputs are not overwritten. Keep the SDK and
+toolchain fixed. Rerun the configure command after
+`ninja clean`, deleting a generated library, or any failed or interrupted
+issuance: private evidence directories survive clean. After a failed build do not use a stale detector.
+Use a new build tree for a different SDK.
