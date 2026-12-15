@@ -678,6 +678,19 @@ Status SessionAbiV2::readRanked(Frontier frontier, RankedResourceView view,
   result = std::move(value);
   return succeed(frontier);
 }
+Status SessionAbiV2::readScalar(Frontier frontier, RankedResourceView view,
+                               float &result) noexcept {
+  if (!begin(frontier)) return status_;
+  ActiveCall active(*this);
+  // As in readRanked, check the requested shape before the view. Rank zero
+  // has no axes to compare, but still requires one readable f32 object.
+  if (view.rank != 0) return fail(Code::shape_mismatch, frontier);
+  std::size_t count = 0;
+  const auto code = validate(view, false, count);
+  if (code != Code::ok) return fail(code, frontier);
+  std::memmove(&result, view.data, sizeof(float));
+  return succeed(frontier);
+}
 Status SessionAbiV2::read(Frontier frontier, ResourceView view,
                      std::uint64_t rows, std::uint64_t columns,
                      Value &result) noexcept {

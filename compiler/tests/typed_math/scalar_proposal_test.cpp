@@ -59,6 +59,39 @@ void run(const std::filesystem::path &source, const std::string &mode) {
             "orphan opaque-pointer getters did not fail at the source frontier: "+error);
     return;
   }
+  if (mode=="--snapshot") {
+    for (unsigned which : {0u,1u,2u,3u,4u}) {
+      mlir::OwningOpRef<mlir::ModuleOp> clone=graph->clone();
+      auto control=clone->lookupSymbol<mlir::func::FuncOp>("__mdsl_native_control_v1");
+      llvm::SmallVector<mlir::func::CallOp> reads;
+      mlir::func::CallOp add;
+      control.walk([&](mlir::func::CallOp call) {
+        if (call.getCallee()=="__mdsl_native_read_scalar_v1") reads.push_back(call);
+        if (call.getCallee()=="__mdsl_native_checked_scalar_add_v1") add=call;
+      });
+      require(reads.size()==3 && add,"missing scalar snapshot sites");
+      // The three resources may alias. No equivalence or permission to elide
+      // any late validation follows from equal types or observed addresses.
+      if (which==0) reads[1]->setOperand(2,reads[0].getOperand(2));
+      if (which==1) reads[1]->setOperand(3,reads[0].getOperand(3));
+      if (which==2) add->setOperand(4,add.getOperand(3));
+      if (which==3) reads[2]->setOperand(2,reads[1].getOperand(2));
+      if (which==4) {
+        // Rebind both ends consistently. Pointer agreement is insufficient:
+        // each immutable snapshot has its own compiler-assigned result slot.
+        auto *next=reads[1]->getBlock()->getNextNode();
+        auto load=mlir::dyn_cast<mlir::LLVM::LoadOp>(next->front());
+        require(load && load.getAddr()==reads[1].getOperand(3),"missing success load for late read");
+        reads[1]->setOperand(3,reads[0].getOperand(3));
+        load->setOperand(0,reads[0].getOperand(3));
+      }
+      require(mlir::succeeded(mlir::verify(*clone)),"snapshot probe must remain valid MLIR");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*clone),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:"),
+              "snapshot was not refused at the source frontier: "+error);
+    }
+    return;
+  }
   if (mode=="--dense") {
     for (unsigned which : {0u,1u,2u}) {
       mlir::OwningOpRef<mlir::ModuleOp> clone=graph->clone();
@@ -234,7 +267,8 @@ void run(const std::filesystem::path &source, const std::string &mode) {
 int main(int argc, char **argv) {
   try {
     if (argc!=2 && !(argc==3 && (std::string(argv[2])=="--vector" || std::string(argv[2])=="--rank3" ||
-                                 std::string(argv[2])=="--matrix" || std::string(argv[2])=="--dense"))) return 2;
+                                 std::string(argv[2])=="--matrix" || std::string(argv[2])=="--dense" ||
+                                 std::string(argv[2])=="--snapshot"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
     if (argc==3 && std::string(argv[2])=="--rank3")

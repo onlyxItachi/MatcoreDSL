@@ -162,7 +162,54 @@ int main(int argc, char **argv) {
       }
       paired(result, "scalar frozen source and witness");
     }
+    {
+      Fixture f(argv[1], argv[2], include, scalarSource(
+          "const float old=read(Y); publish(a,Y); auto late=read(Y); "
+          "auto z=add(old,late,Numerics::strict_f32); publish(z,Y); read(Y);"));
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "rank-zero snapshot source: " + result.error);
+      paired(result, "separate scalar reads before and after publication");
+      if (result) {
+        using K = cr::Operation::Kind;
+        const auto &r = result.evidence->program().regions.front();
+        const auto &ops = r.body;
+        const auto snapshot = [&](unsigned index) {
+          const auto &op = ops[index];
+          return op.kind == K::ReadScalar && op.resource == r.resources.at(1).id &&
+                 op.result && op.read_extents.empty() && !op.lhs && !op.rhs;
+        };
+        check(ops.size() == 6 && snapshot(0) && snapshot(2) && snapshot(5) &&
+              ops[0].result != ops[2].result && ops[1].kind == K::PublishScalar &&
+              ops[1].resource == ops[0].resource && ops[3].kind == K::ScalarAdd &&
+              ops[3].lhs == ops[0].result && ops[3].rhs == ops[2].result &&
+              ops[4].kind == K::PublishScalar && ops[4].lhs == ops[3].result,
+              "old and late f32 values are distinct and an unused read keeps its frontier");
+        if (ops.size() == 6) {
+          auto stale = result.evidence->program();
+          stale.regions.front().body[3].rhs = ops[0].result;
+          mlir::MLIRContext context;
+          auto witness = cr::buildModule(stale, context);
+          std::string error;
+          check(witness && cr::verifyModule(*witness.module, error) &&
+                !fe::verifyClosedRegionMatchesEvidence(*result.evidence, *witness.module, error) &&
+                error.find("does not match admitted source evidence") != std::string::npos,
+                "the older f32 is well typed but cannot replace the sealed late read");
+        }
+      }
+    }
+    for (const auto &source : {scalarSource("auto d=read(Y,k);"), scalarSource("auto d=read(X);"),
+                               scalarSource("auto d=read(a);"), scalarSource("auto d=extent(read(Y),0);")}) {
+      Fixture f(argv[1], argv[2], include, source);
+      const auto result = f.admit();
+      check(!result.syntax_valid && !result, "only rank-zero storage has an axis-free scalar read");
+    }
     for (const auto &source : {
+             scalarSource("Shape d=read(Y);"),
+             scalarSource("auto d=read(Y)+b;"),
+             scalarSource("auto d=read({Y.data,1,Y.access});"),
+             scalarSource("auto d=add(read(Y),b,Numerics::strict_f32);"),
+             scalarSource("auto d=read(Y);",
+                 "namespace matcore::mdsl { float read(tensor_view<float,0>) noexcept; }"),
              scalarSource("auto d=add(a,1.0f,Numerics::strict_f32);"),
              scalarSource("auto d=add(a,1.0,Numerics::strict_f32);"),
              scalarSource("auto d=mul(a,k,Numerics::strict_f32);"),

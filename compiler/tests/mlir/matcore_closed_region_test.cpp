@@ -435,6 +435,67 @@ int main() {
   }
   modelReject(scalar, [](auto &bad) { bad.regions[0].body[0].read_extents = {literal(2)}; },
               "known mismatched vector lengths reject DOT");
+  {
+    auto snapshots = scalar;
+    auto snapshot = [](unsigned result, unsigned offset) {
+      auto op = operation(cr::Operation::Kind::ReadScalar, offset);
+      op.resource = 3;
+      op.result = result;
+      return op;
+    };
+    auto overwrite = operation(cr::Operation::Kind::PublishScalar, 21);
+    overwrite.resource = 3;
+    overwrite.lhs = 10;
+    auto combine = bias;
+    combine.lhs = 6;
+    combine.rhs = 7;
+    snapshots.regions[0].body = {sr.body.front(), snapshot(6, 20), overwrite, snapshot(7, 22),
+                                 combine, sr.body.back(), snapshot(8, 23)};
+    auto builtReads = cr::buildModule(snapshots, context);
+    check(bool(builtReads), "scalar snapshot witness: " + builtReads.error);
+    if (!builtReads) return 1;
+    auto m = *builtReads.module;
+    auto reads = all(m, "read_scalar");
+    check(reads.size() == 3 && cr::verifyModuleMatchesProgram(snapshots, m, error),
+          "scalar reads retain their own order tokens, including an unused read");
+    if (reads.size() != 3) return 1;
+    auto *publishFirst = all(m, "publish_scalar").front();
+    check(reads[0]->getNumOperands() == 2 && reads[0]->getResult(0).getType().isF32() &&
+          reads[0]->getResult(1) == publishFirst->getOperand(0) &&
+          reads[1]->getOperand(0) == publishFirst->getResult(0) &&
+          reads[1]->getAttr("resource_epoch") == publishFirst->getAttr("output_epoch") &&
+          !reads[1]->hasAttr("numerical_profile") && reads[2]->getResult(0).use_empty(),
+          "read is a checked bit snapshot at the current resource epoch, not arithmetic");
+    reject(snapshots, m, [](mlir::ModuleOp m) {
+      auto *read = all(m, "read_scalar").back();
+      read->getResult(0).setType(mlir::RankedTensorType::get({}, mlir::Float32Type::get(m.getContext())));
+    }, "scalar read cannot return a rank-zero tensor");
+    reject(snapshots, m, [](mlir::ModuleOp m) {
+      auto *read = all(m, "read_scalar").back();
+      auto *vector = all(m, "read").front();
+      read->setOperand(1, vector->getOperand(1));
+      read->setAttr("resource_id", vector->getAttr("resource_id"));
+    }, "matching resource identity alone does not authorize a vector as a scalar");
+    reject(snapshots, m, [](mlir::ModuleOp m) {
+      all(m, "read_scalar")[1]->setAttr("resource_epoch", mlir::StringAttr::get(m.getContext(), "entry"));
+    }, "late scalar read cannot use the pre-publication epoch");
+    reject(snapshots, m, [](mlir::ModuleOp m) {
+      all(m, "read_scalar")[1]->setOperand(0, all(m, "read_scalar")[0]->getResult(1));
+    }, "late scalar read cannot bypass publication");
+    for (auto attr : {"read_semantics", "obligations"})
+      reject(snapshots, m, [=](mlir::ModuleOp m) {
+        all(m, "read_scalar").back()->setAttr(attr, all(m, "read").front()->getAttr(attr));
+      }, "scalar snapshot cannot borrow the tensor read contract");
+    reject(snapshots, m, [](mlir::ModuleOp m) {
+      all(m, "read_scalar").back()->removeAttr("failure");
+    }, "unused read retains failure attribution");
+    mlir::OwningOpRef<mlir::ModuleOp> shortened = m.clone();
+    auto *last = all(*shortened, "read_scalar").back();
+    last->getResult(1).replaceAllUsesWith(last->getOperand(0));
+    last->erase();
+    check(cr::verifyModule(*shortened, error) && !cr::verifyModuleMatchesProgram(snapshots, *shortened, error),
+          "an otherwise well-formed chain cannot omit an unused checked scalar read");
+  }
   auto mapProgram = scalar;
   auto &maps = mapProgram.regions.front().body;
   maps[2].kind = cr::Operation::Kind::ElementwiseBinary;

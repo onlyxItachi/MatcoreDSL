@@ -139,6 +139,96 @@ static void invalids() {
         h::Code::allocation_failure && value.rank() == 1, "shape OOM retains old handle");
 }
 
+static void scalarSnapshotBits() {
+  h::Session s;
+  s.configureForTesting({1});
+  std::fenv_t saved;
+  check(std::fegetenv(&saved) == 0 && std::fesetround(FE_DOWNWARD) == 0 &&
+        std::feclearexcept(FE_ALL_EXCEPT) == 0 && std::feraiseexcept(FE_INEXACT) == 0,
+        "prepare caller FP state for scalar snapshots");
+  closed_fp_fixture::enableFlush();
+  const auto before = closed_fp_fixture::snapshot();
+  U frontier = 0;
+  // Include both zeros, subnormals, infinities and quiet/signaling NaN payloads.
+  constexpr std::array patterns{0U, 0x80000000U, 1U, 0x80000001U, 0x7f800000U,
+                                0xff800000U, 0xffc12345U, 0x7f812345U};
+  for (unsigned bits : patterns) {
+    float data = std::bit_cast<float>(bits), slot = 37;
+    const auto st = s.readScalar(++frontier, ranked(&data, 0, nullptr, 1), slot);
+    check(st && st.completed_frontier == frontier && !st.completed_effect_frontier &&
+          !st.publications && !st.observations && std::bit_cast<unsigned>(slot) == bits &&
+          std::bit_cast<unsigned>(data) == bits, "scalar read copies exact bits without an effect");
+  }
+  check(closed_fp_fixture::snapshot() == before, "scalar read preserves caller controls and flags");
+  check(std::fesetenv(&saved) == 0, "restore caller FP state");
+  check(!s.allocationAttemptsForTesting() && !s.candidateReport().frontier,
+        "scalar snapshots require no owned allocation or candidate");
+  h::Value tensor;
+  float data = 1;
+  check(s.readRanked(++frontier, ranked(&data, 0, nullptr, 1), 0, nullptr, tensor).code ==
+            h::Code::allocation_failure && !tensor.valid(),
+        "rank-zero owned tensor still attempts the first allocation");
+}
+
+static void scalarSnapshotGuards() {
+  float data = 17;
+  auto reject = [](h::RankedResourceView input, h::Code expected) {
+    h::Session s, owned;
+    h::Value tensor;
+    float slot = -0.0F;
+    const auto st = s.readScalar(7, input, slot);
+    check(st.code == expected && st.failed_frontier == 7 && !st.completed_frontier &&
+          !s.allocationAttemptsForTesting() && std::bit_cast<unsigned>(slot) == 0x80000000U &&
+          owned.readRanked(7, input, 0, nullptr, tensor).code == expected,
+          "scalar and ranked reads share guard order, failure leaves scalar slot intact");
+  };
+  const U one = 1;
+  reject(ranked(&data, 1, &one, 1), h::Code::shape_mismatch);
+  auto malformed = ranked(nullptr, 1, nullptr, 0);
+  malformed.dtype = static_cast<h::DType>(99);
+  reject(malformed, h::Code::shape_mismatch);
+  malformed.rank = 0;
+  reject(malformed, h::Code::invalid_view);
+  malformed.dtype = h::DType::F32;
+  malformed.access = static_cast<h::Access>(99);
+  reject(malformed, h::Code::invalid_view);
+  reject(ranked(nullptr, 0, nullptr, 0), h::Code::insufficient_capacity);
+  reject(ranked(nullptr, 0, nullptr, 1), h::Code::invalid_view);
+  auto *unaligned = reinterpret_cast<float *>(reinterpret_cast<unsigned char *>(&data) + 1);
+  const auto lastAligned = std::numeric_limits<std::uintptr_t>::max() - (alignof(float) - 1);
+  reject(ranked(unaligned, 0, nullptr, 1), h::Code::invalid_view);
+  reject(ranked(reinterpret_cast<float *>(lastAligned), 0, nullptr, 1), h::Code::extent_overflow);
+  h::Session s;
+  float slot = 42;
+  check(s.readScalar(0, malformed, slot).code == h::Code::invalid_frontier && slot == 42,
+        "frontier check precedes view validation");
+}
+
+static void scalarSnapshotOrder() {
+  h::Session s;
+  float data[] = {3, 19}, early = 0, late = 0;
+  const auto output = ranked(data, 0, nullptr, 1);
+  auto input = ranked(data, 0, nullptr, 2);
+  input.access = h::Access::read_only;
+  check(s.readScalar(1, input, early) && s.publishScalar(2, 11, output) &&
+        s.observeRanked(3, output) && s.readScalar(4, input, late) &&
+        early == 3 && late == 11 && data[1] == 19, "late alias read sees the publication only at its frontier");
+  const auto attempts = s.allocationAttemptsForTesting();
+  input.capacity_elements = 0;
+  const auto failed = s.readScalar(5, input, early);
+  check(failed.code == h::Code::insufficient_capacity && failed.failed_frontier == 5 &&
+        failed.completed_frontier == 4 && failed.completed_effect_frontier == 3 &&
+        failed.publications == 1 && failed.observations == 1 && early == 3,
+        "late scalar read retains the successful effect prefix and old slot");
+  check(s.readScalar(6, output, early).failed_frontier == 5 && early == 3 &&
+        s.publishScalar(7, 99, output).failed_frontier == 5 && data[0] == 11 &&
+        s.allocationAttemptsForTesting() == attempts, "sticky failure blocks subsequent reads and effects");
+  data[0] = 73;
+  const auto held = s.observation(0);
+  check(held.valid() && held.rank() == 0 && held.data()[0] == 11 && late == 11,
+        "scalar and owning observation are independent of aliased storage");
+}
+
 static void operation() {
   const U three = 3, two = 2, zero = 0;
   float a[] = {2,3,5,7,11,13}, x[] = {17,19,23};
@@ -202,6 +292,8 @@ static void operation() {
 }
 
 int main() {
-  ownership(); invalids(); operation();
+  ownership(); invalids();
+  scalarSnapshotBits(); scalarSnapshotGuards(); scalarSnapshotOrder();
+  operation();
   std::printf("ranked GEMV adapter: %u checks passed (no generated source-execution claim)\n", checks);
 }

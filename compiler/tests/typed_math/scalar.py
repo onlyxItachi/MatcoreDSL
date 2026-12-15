@@ -125,7 +125,8 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
     graph = (bundle / "region.executable.mlir").read_text()
     control = (bundle / "region.control.ll").read_text()
     returns_scalar = {"dot", "mul", "add", "sum", "rank3_sum", "matrix_sum"}
-    expected = Counter(vector_operations if vector else SPEC[mode][0])
+    reads = 3 if mode == "snapshot" else 0
+    expected = Counter(("add",) if reads else vector_operations if vector else SPEC[mode][0])
     for op, leaf in symbol.items():
         refs = re.findall(r"(%[\w.$-]+) = (?:func\.)?constant @" + leaf + r"\s*:", graph)
         check(len(refs) == expected[op], "wrong number of issued mathematical references: " + op)
@@ -135,9 +136,10 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
                   "checked operation is not using its mathematical definition")
         check(control.count("call " + ("i32" if op in returns_scalar else "ptr") + " @__mdsl_native_" +
                             bridge[op] + "_v1(") == expected[op], "lowered invocation mismatch: " + op)
-    check(control.count("call void @__mdsl_native_complete_v1(") == 1 and
-          control.count("br i1 ") == (frontiers if vector else {"pure":5, "dot":7, "mixed":13}[mode]) and
-          len(re.findall(r"\bload float,", control)) == sum(expected[op] for op in returns_scalar),
+    check(control.count("call i32 @__mdsl_native_read_scalar_v1(") == reads and
+          control.count("call void @__mdsl_native_complete_v1(") == 1 and
+          control.count("br i1 ") == (frontiers if vector else {"pure":5, "dot":7, "mixed":13, "snapshot":10}[mode]) and
+          len(re.findall(r"\bload float,", control)) == reads + sum(expected[op] for op in returns_scalar),
           "lost ordered scalar status, guarded f32 issue, or completion")
     for stem, token in (("dot", "linalg.dot"), ("scalar-mul", "arith.mulf"), ("scalar-add", "arith.addf")):
         check(token in (bundle / (stem + ".ll.structured.mlir")).read_text(), "missing scalar math " + token)
@@ -213,6 +215,8 @@ def artifacts(exe, mode, sanitized, sdk=None, *, vector_operations=None, frontie
     roots = [name for name in host if name.startswith("_Z8pipeline") and "." not in name]
     check(len(roots) == 1, "missing unique compiled source entry")
     public = b1.reachable(host, roots)
+    check(any("SessionAbiV210readScalarE" in name and name.endswith("@plt") for name in public) == bool(reads),
+          "actual scalar read adapter does not match the source")
     methods = {"dot": "dot", "mul": "scalarMul", "add": "scalarAdd", "gemv": "gemv"}
     if vector:
         methods.update({"gemm": "gemm", "sum": "sum", "add_vv": "elementwiseAdd", "add_vs": "elementwiseAdd",

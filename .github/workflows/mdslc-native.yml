@@ -24,9 +24,10 @@ jobs:
   clang-21-release:
     name: Clang 21.1.8 Release (${{ matrix.openblas_label }}, ${{ matrix.mlir_label }})
     runs-on: ubuntu-24.04
-    # PR105's complete Release/install scope exceeded 60 minutes on hosted
-    # runners. Preserve every check and the two-job build limit; allow completion.
-    timeout-minutes: 90
+    # Native runs 49002257880 and 49003568766 reached the 90-minute cap
+    # during the production rebuild and test 410/416 respectively. Leave
+    # room for the added tensor cases and the separate production build.
+    timeout-minutes: 135
     strategy:
       fail-fast: false
       matrix:
@@ -461,11 +462,10 @@ jobs:
   clang-21-asan-ubsan-mlir:
     name: Clang 21.1.8 ASan+UBSan (Matcore MLIR enabled, OpenBLAS disabled)
     runs-on: ubuntu-24.04
-    # The additive scalar B1 gate reached source execution when #142's push
-    # exhausted 60 minutes; the earlier 236-test scope had also taken longer.
-    # Match Release/Debug's finite allowance without changing any test timeout,
-    # sanitizer setting, retained scope or build/test parallelism limit.
-    timeout-minutes: 90
+    # Run 49003625691 timed out at 90 minutes, after 46/53 in the final
+    # source-connected scope, before the added rank-generic programs.
+    # Keep all test timeouts, instrumentation and parallelism unchanged.
+    timeout-minutes: 135
 
     steps:
       - uses: actions/checkout@v4
@@ -617,10 +617,10 @@ jobs:
           cmake --build build-mdslc-asan-ubsan -- -j2
           grep -Fx 'schedule=scalar-mnk' \
             build-mdslc-asan-ubsan/lib/regions/strict-normal.ll.manifest
-          native_region_tests='^(frontend\.mlir_native_(proposal|faults|fused_proposal|fused_faults|avx2_report|(scalar|vector|rank3|matrix|dense)_proposal)|driver\.mlir_native_(execution|installed_relocated|schedules|shims|fused|avx2|graph)|driver\.typed_math_(gemv|scalar|vector|rank3|matrix|dense)(_installed_relocated)?|generated_cpu\.strict_(gemv|scalar|vector|rank3|matrix|dense)_candidate|runtime\.closed_host\.(ranked_resources_v1|gemv_strong_slot_test_doubles_v1|(scalar|vector|rank3|matrix|dense)_(unavailable|strong_slot_test_doubles)_v1))$'
+          native_region_tests='^(frontend\.mlir_native_(proposal|faults|fused_proposal|fused_faults|avx2_report|(scalar|vector|rank3|matrix|dense|snapshot)_proposal)|driver\.mlir_native_(execution|installed_relocated|schedules|shims|fused|avx2|graph)|driver\.typed_math_(gemv|scalar|vector|rank3|matrix|dense|snapshot)(_installed_relocated)?|generated_cpu\.strict_(gemv|scalar|vector|rank3|matrix|dense)_candidate|runtime\.closed_host\.(ranked_resources_v1|gemv_strong_slot_test_doubles_v1|(scalar|vector|rank3|matrix|dense)_(unavailable|strong_slot_test_doubles)_v1))$'
           ctest --test-dir build-mdslc-asan-ubsan -N -R "${native_region_tests}" \
             | tee build-mdslc-asan-ubsan/mlir-native-test-list.txt
-          grep -Fx 'Total Tests: 47' build-mdslc-asan-ubsan/mlir-native-test-list.txt
+          grep -Fx 'Total Tests: 50' build-mdslc-asan-ubsan/mlir-native-test-list.txt
           ctest --test-dir build-mdslc-asan-ubsan --output-on-failure -j1 \
             --no-tests=error -R "${native_region_tests}"
 

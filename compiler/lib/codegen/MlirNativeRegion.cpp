@@ -48,10 +48,13 @@ constexpr char gemvName[] = "__mdsl_native_gemv_v1";
 bool scalarOperation(Kind kind) {
   return kind == Kind::Dot || kind == Kind::ScalarMul || kind == Kind::ScalarAdd || kind == Kind::Sum;
 }
+// Result transport is independent of calculation. A checked snapshot uses a
+// private f32 result slot, never a math outline or an extra candidate.
+bool scalarResult(Kind kind) { return kind == Kind::ReadScalar || scalarOperation(kind); }
 bool vectorOperation(Kind kind) { return kind == Kind::ElementwiseBinary || kind == Kind::Sum; }
 bool valueOperation(Kind kind) {
   return kind == Kind::Read || kind == Kind::Gemm || kind == Kind::Gemv ||
-         scalarOperation(kind) || vectorOperation(kind);
+         scalarResult(kind) || vectorOperation(kind);
 }
 bool contraction(Kind kind) { return kind == Kind::Gemm || kind == Kind::Gemv; }
 bool mathematics(Kind kind) { return contraction(kind) || scalarOperation(kind) || vectorOperation(kind); }
@@ -207,6 +210,13 @@ int __mdsl_native_observe_scalar_v1(mch::Session *s, std::uint64_t f,
 }
 )cpp";
 
+constexpr char scalarReadShim[] = R"cpp(
+extern "C" int __mdsl_native_read_scalar_v1(mch::Session *s, std::uint64_t f,
+    const mch::RankedResourceView *r, float *out) noexcept {
+  return s->readScalar(f, *r, *out) ? 1 : 0;
+}
+)cpp";
+
 constexpr char forwardingShim[] = R"cpp(
 extern "C" void *__mdsl_native_read_forwarded_v1(mch::Session *s, std::uint64_t f,
     const mch::ResourceView *r, std::uint64_t m, std::uint64_t n,
@@ -308,7 +318,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     products += mathematics(op.kind);
     out.vector_math |= vectorOperation(op.kind);
     out.matrix_math |= vectorOperation(op.kind) && out.types.at(op.lhs).shape.extents.size()==2;
-    out.scalar |= scalarOperation(op.kind) || op.kind == Kind::PublishScalar;
+    out.scalar |= scalarResult(op.kind) || op.kind == Kind::PublishScalar;
     out.ranked |= op.kind == Kind::Gemv;
   }
   out.vector_math |= out.rank3_math;
@@ -367,6 +377,8 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   proto << shims;
   if (out.ranked) proto << rankedShims;
   if (out.scalar) proto << scalarShims;
+  if (llvm::any_of(region.body, [](const auto &op) { return op.kind == Kind::ReadScalar; }))
+    proto << scalarReadShim;
   if (out.vector_math) proto << vectorShims(out.rank3_math,out.matrix_math,out.dense_math);
   if (!plan.forwardedReads().empty()) proto << forwardingShim;
   if (fused) proto << pairShim;
@@ -413,8 +425,8 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     // The initial checked graph still has C; the derived pair removes its
     // private slot. Only the final control ABI is declared in the C++ shell.
     if (fused && op.result == plan.strictFusedPairs().front().intermediate) continue;
-    proto << (scalarOperation(op.kind) ? ", float*" : ", mch::Value*");
-    setup << (scalarOperation(op.kind) ? "  float slot_" : "  mch::Value slot_") << op.result << ";\n";
+    proto << (scalarResult(op.kind) ? ", float*" : ", mch::Value*");
+    setup << (scalarResult(op.kind) ? "  float slot_" : "  mch::Value slot_") << op.result << ";\n";
     args << ", &slot_" << op.result;
   }
   out.declarations = proto.str() + ") noexcept;\n";
@@ -462,6 +474,11 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     auto at = constant(++frontier);
     Value result;
     switch (op.kind) {
+    case Kind::ReadScalar:
+      result = call("__mdsl_native_read_scalar_v1",
+          {session, at, resources.at(op.resource), entry->getArgument(slotIndices.at(op.result))},
+          {i32}).getResult(0);
+      break;
     case Kind::Read: {
       llvm::SmallVector<Value> arguments{session, at, resources.at(op.resource)};
       for (const auto &extent : op.read_extents) arguments.push_back(dimension(extent));
@@ -538,7 +555,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     // A scalar's mathematical value is not a success sentinel or an owning
     // tensor handle. The adapter writes a private stack slot only on success;
     // this guarded load issues genuine f32 SSA for subsequent operations.
-    if (scalarOperation(op.kind))
+    if (scalarResult(op.kind))
       values.emplace(op.result, mlir::LLVM::LoadOp::create(b,loc,b.getF32Type(),
           entry->getArgument(slotIndices.at(op.result))).getResult());
   }
@@ -635,7 +652,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
       if (operation) return reject("extra checked call within one source frontier");
       operation = call;
     }
-    const bool returnsScalar = scalarOperation(op.kind);
+    const bool returnsScalar = scalarResult(op.kind);
     const bool returnsValue = valueOperation(op.kind) && !returnsScalar;
     const unsigned offset = mathematics(op.kind) ? 1 : 0;
     if (static_cast<unsigned>(std::distance(block->getOps<mlir::func::ConstantOp>().begin(),
@@ -661,7 +678,11 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
           *getter.getResult(0).getUsers().begin()!=operation.getOperation())
         return reject("dimension getter is not consumed exactly once by its checked read");
     }
-    if (op.kind == Kind::Read) {
+    if (op.kind == Kind::ReadScalar) {
+      if (operation.getCallee() != "__mdsl_native_read_scalar_v1" || args.size() != 2 ||
+          args[0] != resources.at(op.resource) || resourceRank(region,op.resource) != 0)
+        return reject("ordered scalar read identity");
+    } else if (op.kind == Kind::Read) {
       const bool selected = !permissions.empty() && permissions.front().read_frontier == frontier;
       const bool rewritten = selected && !collectForRewrite;
       const auto *callee = rewritten ? forwardedName : resourceRank(region,op.resource)==3 ?
