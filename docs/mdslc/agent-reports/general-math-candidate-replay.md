@@ -14,10 +14,16 @@ build, reuse a published output path or move a worktree under test.
 The tested Linux x86-64 environment used Clang/LLVM/MLIR 21.1.8, Ninja,
 libstdc++, the native frontend, strict scalar CPU schedule and OpenBLAS
 off. Start with the [prerequisites](../REGION_COMPILER_V1.md#build-and-install)
-and include Python 3, Git and matching LLVM tools (including llvm-nm,
-llvm-objdump and llc) for the tests. Set `mlir` to the matching MLIR CMake
-package directory. From the clean repository root, with a temporary
-directory **outside any Git tree**:
+and include Git, a recent Python 3 and matching LLVM tools (including
+llvm-nm, llvm-objdump and llc). Even Release tests need compiler-rt for
+sanitizer controls and C++ multilib for the ELF32 compile/link probe
+(`libclang-rt-21-dev`, `g++-multilib` on Ubuntu). Local tools: CMake
+4.3.2, Ninja 1.13.2, Python 3.14.3. Reproducing zero CTest skips needs
+host/OS support for the separate AVX, AVX2 and AVX-512F execution tests;
+those are not requirements for scalar general math.
+
+Set `mlir` to the matching MLIR CMake package directory. From the clean
+repository root, with a temporary directory **outside any Git tree**:
 
 ```sh
 set -eu
