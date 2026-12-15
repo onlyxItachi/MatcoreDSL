@@ -25,6 +25,8 @@ repo=$PWD
 : "${mlir:?set mlir to the MLIR 21.1.8 CMake package directory}"
 scratch=$(mktemp -d /var/tmp/mdslc-verify-XXXXXXXX)
 export TMPDIR="$scratch"
+# Keep local symbolization, without fetching remote debug info during ASan controls.
+export DEBUGINFOD_URLS=
 configure() {
   cmake -S compiler -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER=/usr/bin/clang-21 -DCMAKE_CXX_COMPILER=/usr/bin/clang++-21 \
