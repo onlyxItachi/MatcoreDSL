@@ -58,7 +58,8 @@ struct Dimension {
 enum class NumericalProfile { StrictF32, ReassociateF32 };
 enum class Comparison { Less, LessEqual, Equal, NotEqual, Greater, GreaterEqual };
 struct Operation {
-  enum class Kind { Read, Gemm, Publish, Observe, ShapeIf, Gemv, Dot, ScalarMul, ScalarAdd, PublishScalar, ElementwiseBinary, Sum };
+  enum class Kind { Read, Gemm, Publish, Observe, ShapeIf, Gemv, Dot, ScalarMul, ScalarAdd, PublishScalar,
+                    ElementwiseBinary, Sum, ReadScalar };
   Kind kind = Kind::Read;
   SourceSite site;
   // A helper's own source site remains `site`; its admitted call sites are
@@ -68,7 +69,9 @@ struct Operation {
   Id resource = 0;
   Id lhs = 0;
   Id rhs = 0;
-  std::vector<Dimension> read_extents; // one requested dimension per logical axis
+  // Read has one dimension per axis. ReadScalar snapshots the f32 bits of
+  // a rank-zero external resource into scalar SSA, without indexing or math.
+  std::vector<Dimension> read_extents;
   ElementwiseKind elementwise = ElementwiseKind::Add; // meaningful on ElementwiseBinary only
   MatrixOrientation orientation = MatrixOrientation::Normal;
   NumericalProfile numerical_profile = NumericalProfile::StrictF32;

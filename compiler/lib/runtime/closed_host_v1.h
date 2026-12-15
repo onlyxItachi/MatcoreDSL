@@ -149,6 +149,9 @@ public:
               std::uint64_t requested_columns, Value &) noexcept;
   Status readRanked(Frontier, RankedResourceView, std::uint64_t requested_rank,
                     const std::uint64_t *requested_extents, Value &) noexcept;
+  // Snapshot a rank-zero tensor into a private scalar SSA slot at this read
+  // frontier. No ownership allocation or arithmetic; failure leaves it intact.
+  Status readScalar(Frontier, RankedResourceView, float &) noexcept;
   // Compiler-derived same-resource/current-version reuse. This method alone
   // grants no source authority or alias proof. Validate the original read in
   // its original order before retaining the value; never hide a snapshot fallback.
