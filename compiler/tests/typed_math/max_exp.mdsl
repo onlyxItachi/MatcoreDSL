@@ -49,5 +49,9 @@ int main() {
   if (!run(0,3) || largest!=-inf) return 9;
   if (!run(1,12) || !std::isnan(peaks[0]) || !std::isnan(largest)) return 10;
   if (!run(1,8) || peaks[0]!=inf || largest!=inf) return 11;
+  x[0]=x[1]=-0.f;
+  if (!run(1,2) || !same(peaks[0],-0.f) || !same(largest,-0.f)) return 12;
+  x[0]=-9.f; x[1]=-3.f; x[2]=-1.f; x[3]=-4.f;
+  if (!run(2,2) || peaks[0]!=-3.f || peaks[1]!=-1.f || largest!=-1.f) return 13;
   std::puts("max and exp passed");
 }

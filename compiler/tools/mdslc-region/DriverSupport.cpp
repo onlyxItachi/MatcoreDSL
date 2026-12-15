@@ -147,9 +147,13 @@ codegen::ClosedHostOptimization parseOptimization(const std::string &name) {
     return codegen::ClosedHostOptimization::StrictFusedPair;
   if (name == "reuse-last-use")
     return codegen::ClosedHostOptimization::ReuseLastUse;
+  if (name == "project-broadcast")
+    return codegen::ClosedHostOptimization::ProjectBroadcast;
   reject("unknown region optimization: " + name);
 }
-const char *optimizationUsage() { return "none|publication-read-forwarding|strict-fused-pair|reuse-last-use"; }
+const char *optimizationUsage() {
+  return "none|publication-read-forwarding|strict-fused-pair|reuse-last-use|project-broadcast";
+}
 Installation::Installation() : Installation(layout()) {}
 Installation Installation::pinnedBuildTreeForTesting() {
   return Installation({REGION_BUILD_INCLUDE, REGION_BUILD_PRIVATE_HEADER,

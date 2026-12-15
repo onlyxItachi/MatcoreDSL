@@ -25,6 +25,9 @@ static_assert(tensorSpec(Op::Contract, 4, 3, 2, 1) == 0x010203040aULL);
 static_assert(tensorSpec(Op::SwapAxes, 6, 0, 1, 4) == 0x040100060dULL);
 static_assert(tensorSpec(Op::ReshapeLike, 6, 2) == 0x02060eULL);
 static_assert(tensorSpec(Op::SelectCmp, 4, 4, 5) == 0x0504040fULL);
+static_assert(tensorSpec(Op::Div, 4, 2, 1, 128) == 0x8001020404ULL);
+static_assert(h::TensorSignature(tensorSpec(Op::Div, 8, 1, 7, 128)).projected());
+static_assert(!h::TensorSignature(tensorSpec(Op::Div, 8, 8)).projected());
 static_assert(tensorSpec(Op::ScalarSub, 0) == 16 && tensorSpec(Op::ScalarDiv, 0) == 17 &&
               tensorSpec(Op::ScalarSqrt, 0) == 18 && tensorSpec(Op::ScalarExp, 0) == 19);
 static_assert(!tensorSpec(Op::Add, 257)); // no spill into the next byte
@@ -225,6 +228,9 @@ static void consumeRefusals(float *data) {
   reject(tensorSpec(Op::Div, 3), x, nullptr, out, Code::shape_mismatch);
   reject(tensorSpec(Op::Sub, 4, 0, 1), x, nullptr, out);
   reject(tensorRhs | (U{1} << 40), x, &y, out);
+  const auto small = snapshot({2, 3}, data);
+  for (auto op : {Op::Add, Op::Sub, Op::Mul, Op::Div})
+    reject(tensorSpec(op, 4, 2, 1, 128), x, &small, out);
   reject(tensorSpec(Op::Contract, 4, 4), x, &y, out);
   reject(tensorSpec(Op::SwapAxes, 4, 0, 1, 3), x, nullptr, out);
   reject(tensorSpec(Op::ReshapeLike, 4, 4), x, &y, out);
@@ -256,7 +262,81 @@ static void consumeRefusals(float *data) {
 #endif
 }
 
+static void projectionRefusals(float *data) {
+  auto large = snapshot({1, 2, 3, 2}, data), small = snapshot({2, 3}, data);
+  const auto wrong = snapshot({3, 2}, data), empty = snapshot({1, 0, 3, 2});
+  const auto zero = snapshot({0, 3}), wrongZero = snapshot({0, 2});
+  const U guard = tensorSpec(Op::Broadcast, 2, 4, 1);
+  const U map = tensorSpec(Op::Sub, 4, 2, 1, 128);
+  Value old = large, invalid;
+  auto rejectGuard = [&](U spec, const Value &a, const Value &b, Code code,
+                         h::Candidate candidate = forced) {
+    Session s({candidate});
+    const auto status = s.checkBroadcast(3, spec, a, b);
+    const auto report = s.candidateReport();
+    check(status.code == code && status.failed_frontier == 3 && !status.completed_frontier &&
+          report.code == code && report.frontier == 3 && !report.value_issued &&
+          !report.invocation_attempted && report.actual == I::none &&
+          !s.strictTensor(4, map, large, &small, 0, &old, nullptr) &&
+          !s.allocationAttemptsForTesting() && old.data() == large.data(),
+          "broadcast guard fails before allocation and blocks a later map");
+  };
+  rejectGuard(map, small, large, Code::invalid_value);
+  rejectGuard(tensorSpec(Op::Broadcast, 4, 4), large, large, Code::invalid_value);
+  rejectGuard(tensorSpec(Op::Broadcast, 2, 4, 3), small, large, Code::invalid_value);
+  rejectGuard(guard, invalid, large, Code::invalid_value);
+  rejectGuard(guard, small, invalid, Code::invalid_value);
+  rejectGuard(guard, large, small, Code::shape_mismatch);
+  rejectGuard(guard, wrong, large, Code::shape_mismatch, h::Candidate::automatic);
+  rejectGuard(guard, wrongZero, empty, Code::shape_mismatch);
+  rejectGuard(guard, zero, empty, Code::candidate_incompatible, h::Candidate::automatic);
+  Session injected({forced});
+  injected.configureForTesting({0, [](h::detail::CandidateInput, h::detail::CandidateInput,
+                                     h::detail::CandidateOutput, void *) -> Code { std::abort(); }});
+  check(injected.checkBroadcast(1, guard, small, large).code == Code::candidate_incompatible,
+        "test callback cannot authorize a projection");
+  auto rejectMap = [&](U spec, const Value &a, const Value *b, Code code) {
+    Session s({forced});
+    check(s.strictTensor(3, spec, a, b, 0, &old, nullptr).code == code &&
+          !s.allocationAttemptsForTesting() && !s.candidateReport().invocation_attempted &&
+          !s.candidateReport().value_issued && old.data() == large.data(),
+          "projected consumer independently checks the signature and both operands");
+  };
+  for (U spec : {tensorSpec(Op::Sub, 4, 2, 1), tensorSpec(Op::Add, 4, 0, 0, 128),
+                 tensorSpec(Op::Div, 4, 4, 0, 128), tensorSpec(Op::Mul, 2, 4, 0, 128),
+                 tensorSpec(Op::Sub, 4, 2, 3, 128), tensorSpec(Op::Sub, 4, 2, 1, 129),
+                 tensorSpec(Op::Contract, 4, 2, 1, 128), guard | (U{128} << 32),
+                 map | (U{1} << 40)}) {
+    check(!h::TensorSignature(spec).valid() && !h::TensorSignature(spec).projected(),
+          "malformed projection cannot select a recipe");
+    rejectMap(spec, large, &small, Code::invalid_value);
+  }
+  rejectMap(map, large, nullptr, Code::invalid_value);
+  rejectMap(map, large, &invalid, Code::invalid_value);
+  rejectMap(map, large, &wrong, Code::shape_mismatch);
+  rejectMap(map, empty, &wrongZero, Code::shape_mismatch);
+  Session lhs({forced}), rhs({forced});
+  check(lhs.strictTensor(1, map, large, &small, 0, &large, nullptr).code == Code::invalid_value &&
+        rhs.strictTensor(1, map, large, &small, 0, &small, nullptr).code == Code::invalid_value &&
+        large.data() == old.data() && small.data()[0] == 2,
+        "projection never replaces an input handle");
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+  rejectGuard(guard, small, large, Code::candidate_unavailable);
+  rejectGuard(guard, zero, empty, Code::candidate_unavailable);
+  rejectMap(map, large, &small, Code::candidate_unavailable);
+  rejectMap(map, empty, &zero, Code::candidate_unavailable);
+#endif
+}
+
 #if defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+// Exercise both real FP scopes, including the producer with no issued leaf.
+static unsigned failCapture;
+extern "C" int __real_fegetenv(std::fenv_t *) noexcept;
+extern "C" int __wrap_fegetenv(std::fenv_t *env) noexcept {
+  if (failCapture && !--failCapture) return -1;
+  return __real_fegetenv(env);
+}
+
 struct M1;
 struct M2;
 extern "C" void _mlir_ciface___matcore_strict_gemm_f32_v1(M2*, M2*, M2*) { std::abort(); }
@@ -296,6 +376,9 @@ extern "C" std::uint32_t __matcore_strict_tensor_v2(
           std::bit_cast<unsigned>(scalar) == (unary ? 0u : 0x80000001u),
           "two scalar inputs or a canonical unary +0, no descriptors, isolated scratch");
     std::feraiseexcept(FE_INVALID | FE_INEXACT);
+  } else if (sig.projected()) {
+    check(scalar == 0 && a && b && !expected.consumed, "two real inputs, no consumed buffer");
+    std::feraiseexcept(FE_INEXACT);
   } else check(scalar == 3, "tensor scalar RHS");
   auto inspect = [&](const Value *v, const float *data, const U *dims, bool shapeOnly) {
     if (!v) {
@@ -338,6 +421,85 @@ static void expectShape(const Value &out, std::initializer_list<U> dims) {
   check(out.valid() && out.rank() == dims.size(), "output rank");
   U axis = 0;
   for (auto size : dims) check(size == out.extent(axis++), "output dimension order");
+}
+
+static void projectedMaps(float *data) {
+  const auto large = snapshot({1, 2, 3, 2}, data), small = snapshot({2, 3}, data);
+  const U guard = tensorSpec(Op::Broadcast, 2, 4, 1);
+  const int rounding = std::fegetround();
+  check(rounding != -1 && !std::fesetround(FE_DOWNWARD), "set caller rounding for projections");
+  const auto prior = closed_fp_fixture::snapshot();
+  for (auto op : {Op::Add, Op::Sub, Op::Mul, Op::Div}) {
+    Session s({forced});
+    const auto before = calls;
+    expected = {2, tensorSpec(op, 4, 2, 1, 128), &large, &small};
+    check(bool(s.checkBroadcast(1, guard, small, large)) && s.status().completed_frontier == 1 &&
+          !s.allocationAttemptsForTesting() && calls == before && closed_fp_fixture::snapshot() == prior,
+          "producer retires its checks without a buffer or leaf");
+    const auto report = s.candidateReport();
+    check(report.frontier == 1 && report.requested == forced && report.actual == I::none &&
+          report.numeric == h::Numeric::strict_f32 && report.code == Code::ok &&
+          !report.invocation_attempted && !report.actual_threads && !report.value_issued,
+          "guard receipt does not claim an invocation or a physical value");
+    Value out;
+    check(bool(s.strictTensor(2, expected.spec, large, &small, 0, &out, nullptr)) &&
+          calls == before + 1 && s.allocationAttemptsForTesting() == 3 &&
+          s.candidateReport().actual == I::generated_strict_tensor &&
+          s.candidateReport().value_issued && s.status().completed_frontier == 2 &&
+          out.data()[0] == -813 && large.data()[0] == 2 && small.data()[0] == 2 &&
+          closed_fp_fixture::snapshot() == prior, "one fresh projected leaf at consumer frontier");
+    expectShape(out, {1, 2, 3, 2});
+  }
+  const auto empty = snapshot({INT64_MAX, INT64_MAX, 0, 2});
+  const auto tail = snapshot({2}, data);
+  Session zero({forced});
+  Value out;
+  const auto before = calls;
+  check(bool(zero.checkBroadcast(1, tensorSpec(Op::Broadcast, 1, 4, 3), tail, empty)) &&
+        !zero.allocationAttemptsForTesting() &&
+        bool(zero.strictTensor(2, tensorSpec(Op::Mul, 4, 1, 3, 128), empty, &tail, 0, &out, nullptr)) &&
+        zero.candidateReport().actual == I::empty_output && zero.candidateReport().value_issued &&
+        !zero.candidateReport().invocation_attempted && calls == before &&
+        closed_fp_fixture::snapshot() == prior, "huge empty projection never issues a leaf");
+  expectShape(out, {INT64_MAX, INT64_MAX, 0, 2});
+
+  // Keep one prior effect. The suppressed producer has no allocation fault
+  // opportunity, but both original numerical scopes remain fallible.
+  enum class Failure { producerFP, consumerFP, allocation, leaf, controls };
+  auto fault = [&](Failure failure, unsigned allocation = 0) {
+    Session s({forced});
+    s.configureForTesting({allocation});
+    float published = 0;
+    h::RankedResourceView sink{&published, 0, nullptr, 1, h::Access::read_write};
+    check(bool(s.publishScalar(1, 42, sink)), "earlier publication");
+    Value result = small;
+    const auto priorCalls = calls;
+    const bool first = failure == Failure::producerFP;
+    const bool fp = first || failure == Failure::consumerFP;
+    const bool invoke = failure == Failure::leaf || failure == Failure::controls;
+    const auto code = fp ? Code::unsupported_fp_environment :
+                      invoke ? Code::candidate_failure : Code::allocation_failure;
+    expected = {3, tensorSpec(Op::Div, 4, 2, 1, 128), &large, &small,
+                failure == Failure::leaf ? 0u : 1u, failure == Failure::controls};
+    failCapture = first ? 1 : fp ? 2 : 0;
+    check(bool(s.checkBroadcast(2, guard, small, large)) == !first &&
+          !s.allocationAttemptsForTesting(), "producer FP failure precedes consumer allocation");
+    const auto status = s.strictTensor(3, expected.spec, large, &small, 0, &result, nullptr);
+    const auto report = s.candidateReport();
+    check(!failCapture && status.code == code && status.failed_frontier == (first ? 2u : 3u) &&
+          status.completed_frontier + 1 == status.failed_frontier &&
+          status.completed_effect_frontier == 1 && report.frontier == status.failed_frontier &&
+          report.code == code && report.invocation_attempted == invoke && !report.value_issued &&
+          calls == priorCalls + invoke && result.data() == small.data() &&
+          !s.publishScalar(4, -5, sink) && published == 42 && closed_fp_fixture::snapshot() == prior,
+          "exact failure frontier, sticky prefix, caller state and old output preserved");
+  };
+  fault(Failure::producerFP);
+  fault(Failure::consumerFP);
+  for (unsigned i = 1; i <= 3; ++i) fault(Failure::allocation, i);
+  fault(Failure::leaf);
+  fault(Failure::controls);
+  check(!std::fesetround(rounding), "restore caller rounding after projections");
 }
 
 static void scalarMaps() {
@@ -693,8 +855,10 @@ int main() {
   selectRefusals(x, empty, data);
   scalarRefusals(data);
   consumeRefusals(data);
+  projectionRefusals(data);
 #if defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
   nonempty(x, data);
+  projectedMaps(data);
   scalarMaps();
   selections(data);
   emptyCases(empty);

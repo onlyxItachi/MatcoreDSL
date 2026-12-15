@@ -79,14 +79,15 @@ Invocation parse(int argc, char **argv) {
   }
   if (args.source.empty() || args.output.empty() || args.region.empty())
     reject(std::string("usage: mdslc-region source.mdsl --region qualified_name [-c | --shared-region] [--pipeline hybrid|mlir-native] [--native-shims baseline|optimized] [--candidate ") + candidatePolicyUsage() + "] [--optimization " + optimizationUsage() + "] [--gemm-output-tiles M,N | --gemm-output-tiles-peel-n M,N] -o NEW_OUTPUT [-- bounded C++ include/macro options]");
-  const bool reuse = args.optimization == codegen::ClosedHostOptimization::ReuseLastUse;
-  if (reuse && (!args.mlir_native || args.candidate_count != 1 ||
+  const bool tensorOpt = codegen::isGeneralTensorOptimization(args.optimization);
+  if (tensorOpt && (!args.mlir_native || args.candidate_count != 1 ||
       args.policy != codegen::ClosedCpuPolicy::GeneratedStrict || args.compile_only ||
       args.output_tiles || args.optimize_native_shims))
-    reject("reuse-last-use requires --pipeline mlir-native --candidate generated-strict with baseline shims, no tiles and no -c");
+    reject(std::string(codegen::closedHostOptimizationName(args.optimization)) +
+           " requires --pipeline mlir-native --candidate generated-strict with baseline shims, no tiles and no -c");
   if (args.shared_region && (!args.mlir_native || args.compile_only || args.output_tiles ||
       args.policy!=codegen::ClosedCpuPolicy::GeneratedStrict || args.optimize_native_shims ||
-      (args.optimization!=codegen::ClosedHostOptimization::None && !reuse)))
+      (args.optimization!=codegen::ClosedHostOptimization::None && !tensorOpt)))
     reject("--shared-region requires the baseline MLIR-native generated-strict profile without -c");
   if (args.native_shims_seen && !args.mlir_native)
     reject("--native-shims requires --pipeline mlir-native");
