@@ -1,0 +1,22 @@
+#include "api.h"
+
+// Compare filter banks by total squared prediction error per scene.
+MATCORE_REGION m::Result score(Field samples, Filters weights, Table target, Map predictions, Table loss,
+                               Shape scenes, Shape bands, Shape rows, Shape cols, Shape banks,
+                               Shape channels, Shape taps, Shape targetBanks, Shape targetChannels) noexcept {
+  auto field = m::read(samples, scenes, bands, rows, cols);
+  auto filters = m::read(weights, banks, channels, taps);
+  auto estimate = m::contract<1,2>(field, filters, m::Numerics::strict_f32);
+  m::publish(estimate, predictions);
+  m::observe(predictions);
+  auto reference = m::read(target, targetBanks, targetChannels);
+  auto grid = m::broadcast<3>(reference, estimate, m::Numerics::strict_f32);
+  auto residual = m::sub(estimate, grid, m::Numerics::strict_f32);
+  auto square = m::mul(residual, residual, m::Numerics::strict_f32);
+  auto pixel = m::sum_axis<4>(square, m::Numerics::strict_f32);
+  auto row = m::sum_axis<2>(pixel, m::Numerics::strict_f32);
+  auto total = m::sum_axis<1>(row, m::Numerics::strict_f32);
+  m::publish(total, loss);
+  m::observe(loss);
+  return m::complete();
+}

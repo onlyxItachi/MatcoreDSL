@@ -97,6 +97,42 @@ def external_program(driver, root, clang):
         b1.require({lib.name for lib in order} <= set(b1.needed(exe)), "one region did not link")
 
 
+def filter_bank(driver, root, clang):
+    """Use the same two ordinary callers against three isolated realizations."""
+    src = shutil.copytree(scalar.HERE.parents[1] / "examples" / "filter_bank", root / "filter bank")
+    callers = {
+        "check": "PASS: 10 independent filter-bank cases\n",
+        "rounding": "PASS: rounded contraction, ordered axis sum, caller flags and rounding mode\n",
+    }
+    for name in callers:
+        b1.cmd([*clang, "-O2", "-c", src / (name + ".cpp"), "-o", src / (name + ".o")])
+    for policy, reuse, projected in (("none", None, None), ("reuse-last-use", "8,9", None),
+                                     ("project-broadcast", None, "7")):
+        out = root / policy
+        out.mkdir()
+        lib = out / "libscore.so"
+        b1.cmd([driver, src / "score.mdsl", "--region", "score", *scalar.FLAGS[2:],
+                "--optimization", policy, "--shared-region", "-o", lib])
+        bundle = out / "libscore.so.mdslc-private"
+        pattern = b1.fields(bundle / "source-pattern.manifest")
+        b1.require(pattern["optimization"] == policy and pattern.get("reuse_lhs_frontiers") == reuse
+                   and pattern.get("projected_broadcast_frontiers") == projected,
+                   "incorrect filter-bank realization: " + policy)
+        receipt = b1.fields(bundle / "shared-region.manifest")
+        b1.require(receipt["library_sha256"] == b1.sha(lib) and
+                   receipt["source_candidate_sha256"] == pattern["dso_sha256"] ==
+                   b1.sha(bundle / pattern["candidate_soname"]),
+                   "wrong filter-bank library receipt")
+        b1.require(not any(x.startswith("libmdslc-") for x in b1.needed(lib)),
+                   "filter bank depends on a replaceable private candidate")
+        for name, expected in callers.items():
+            exe = out / name
+            b1.cmd([*clang, src / (name + ".o"), lib, "-Xlinker", "-rpath", "-Xlinker", out, "-o", exe])
+            loaded = re.search(r"libscore\.so => (.+?) \(0x", b1.cmd(["ldd", exe]))
+            b1.require(loaded and Path(loaded[1]).samefile(lib), "loaded the wrong filter-bank library")
+            b1.require(b1.cmd([exe]) == expected, f"{policy} filter-bank {name} failed")
+
+
 def main():
     driver, root, sdk = scalar.producer("shared")
     (root / "api.h").write_text(API)
@@ -122,6 +158,7 @@ def main():
             b1.require(dependency and Path(dependency[1]).resolve(strict=True).is_relative_to(sdk),
                        "application did not load relocated runtime")
     external_program(driver, root, clang)
+    filter_bank(driver, root, clang)
     output = root / "librefused.so"
     argv[-1] = output
     for flag in ("-c", "--shared-region"):
