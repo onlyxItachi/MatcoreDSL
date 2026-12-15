@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#157](https://github.com/onlyxItachi/MatcoreDSL/pull/157),
-normal merge `61fbb1996622a0fe8f86c1485afcb14ad989df64`.
+Latest canonical engineering checkpoint: [#158](https://github.com/onlyxItachi/MatcoreDSL/pull/158),
+normal merge `7f1a402b4298b6b03cfdabcce6b215e214a4adb1`.
 
 ## Architecture
 
@@ -18,7 +18,7 @@ normal merge `61fbb1996622a0fe8f86c1485afcb14ad989df64`.
 
 ## Material change
 
-A checked [rank-zero read](agent-reports/scalar-snapshot-semantics-20261212.md) now produces immutable f32 SSA. A later read can see a publication; the old scalar does not change.
+A typed rank-two resource now enters the existing matrix implementation. The [projection example](../../compiler/examples/experimental/typed_projection.mdsl) combines rank-zero snapshots, vectors, matrices and rank-three data.
 
 ## Unsupported or unproven
 
@@ -29,4 +29,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Connect rank-two typed views to the existing matrix path so a single typed source surface can span rank zero through three.
+Replace rank-specific growth with a checked, source-issued dense operation slot so ranks four and above need no handwritten kernel kits.

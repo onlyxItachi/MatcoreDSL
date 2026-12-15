@@ -65,3 +65,4 @@ Skipped cases are not passes. See below for scope and retry details.
 | PR, head | Tested synthetic → landed merge | Common tree | Native runs (PR / push) | Jobs / skips |
 |---|---|---|---|---|
 | #157 `d0041d2828169e77362e0a208af4cc99547afd30` | `6257ed0b7411ad7c43ce6ced61dc2a1eeabaffbb` → `61fbb1996622a0fe8f86c1485afcb14ad989df64` | `c682fe0848d991687a0fd9310ffa347dcc807ca5` | 49613747169 / 49613734889 | 25 / 43 |
+| #158 `766156896aa57130911f3f3f4aa454c6840a6c6c` | `583d1c0d69db18f08bcb82dab6ec3712c98c6630` → `7f1a402b4298b6b03cfdabcce6b215e214a4adb1` | `d807c66822588c8e0ed8cb46fd53ac0911bea398` | 49613750006, 49613751461 / 49613734845 | 40 / 41 |
