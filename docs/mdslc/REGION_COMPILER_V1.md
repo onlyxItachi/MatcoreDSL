@@ -6,12 +6,14 @@ untransformed witness and generated C++ orchestration below describe
 the retained hybrid route, not a permanent ban on another pipeline. Subsequent
 PR #140/#141 qualified the explicitly selected
 [bounded MLIR-native route](MLIR_NATIVE_REGION_V1.md), including checked
-publication/read forwarding. Its single-TU Linux x64/two-strict-GEMM envelope
-is narrower than this guide's hybrid source surface; hybrid remains the default.
+publication/read forwarding. Two strict GEMMs were the first proof, not a
+current graph-size restriction. See [general dense math](GENERAL_TENSOR_EXECUTION_V1.md)
+and [shared region libraries](REGION_SHARED_SDK_V1.md) for the later
+Linux x64 path. This guide describes the default hybrid route unless noted.
 
 `mdslc-region` compiles an authenticated mathematical region inside ordinary
 C++ into a native host executable with checked CPU or optional staged GPU
-candidates. The current implementation supports dense
+candidates. The hybrid implementation supports dense
 row-major rank-2 `float` GEMM, immutable logical values, and ordered host-storage
 effects. It is opt-in and experimental: **the source API, ABI and private
 compiler contracts are not frozen**. See [CURRENT_STATE](CURRENT_STATE.md) for
