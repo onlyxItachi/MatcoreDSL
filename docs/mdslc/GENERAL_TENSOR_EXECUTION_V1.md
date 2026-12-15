@@ -14,6 +14,11 @@ reads with R=1..8 compile-time axes and dynamically checked extents. R=0
 storage snapshots are distinct from ordinary f32 SSA. R=2 retains the matrix
 value. This is neither a strided-view API nor runtime-dynamic rank.
 
+The executable graph needs at least one supported mathematical operation.
+Reads, publications and observations alone do not qualify. An otherwise
+legacy GEMM-only graph cannot acquire vector I/O by adding a vector
+descriptor. See the [graph refusal tests](../../compiler/tests/mlir_native/proposal_test.cpp).
+
 - Add, subtract, multiply, divide: same-shape tensors or a right-hand f32
   scalar. Square root preserves the input shape. No implicit rank promotion.
 - `broadcast<I>(x,like,...)` matches x's complete shape to contiguous axes
@@ -65,7 +70,9 @@ eager arm pointers only for selection; old kits are not interchangeable.
 
 On a CPU-only scalar installation, `--optimization reuse-last-use` may
 consume a unique, dead private binary-map lhs, not an external resource.
-It rejects a plan with no eligible site. This does not eliminate mandatory
+It requires the general tensor path **and** an eligible site. For example,
+a rank-one add/multiply-only graph may execute normally but cannot request
+reuse merely because its lhs is dead. This does not eliminate mandatory
 checks, reorder effects or fuse reductions. See [gates](agent-reports/reuse-gating-v1.md)
 and [paired measurements](../performance/cpu/last-use-mse-20261212.md).
 For separate host compilation use [the shared SDK](REGION_SHARED_SDK_V1.md).
@@ -108,6 +115,11 @@ That is not a measurement of allocator overhead or memory traffic.
 See the [controlled latency comparison](../performance/cpu/packed-attnres-projection-20261212.md).
 
 ## Runnable compositions
+
+For an independent host application see the [filter bank](../../compiler/examples/filter_bank/README.md):
+one rank-four by rank-three contraction, a late potentially overlapping
+read, broadcast and three ordered axis reductions. Two ordinary C++ callers
+link against each [issued shared library](REGION_SHARED_SDK_V1.md).
 
 Replace the source path in the command above with any of:
 

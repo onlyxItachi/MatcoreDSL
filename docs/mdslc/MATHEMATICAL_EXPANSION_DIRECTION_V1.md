@@ -60,3 +60,13 @@ Keep exact-head qualification, independent review and normal integration. Work
 on independent implementation while hosted CI runs. Record new supported subsets
 and refusals in [CURRENT_STATE](CURRENT_STATE.md), without turning intermediate
 inspection success into the permanent endpoint.
+
+## Subsequent implementation
+
+The limitations and priorities above describe the December 6 starting point.
+The December 12 owner direction added general composition, installed external
+use and reproducible candidate validation. See the [executable envelope](GENERAL_TENSOR_EXECUTION_V1.md)
+and [SDK](REGION_SHARED_SDK_V1.md). The packed aggregation and pinned ATen
+MSE port are bounded applications of general operations, not built-in kernels
+or general model/framework support. The compiler remains experimental; a
+candidate checkpoint is not a release or a source/ABI freeze.
