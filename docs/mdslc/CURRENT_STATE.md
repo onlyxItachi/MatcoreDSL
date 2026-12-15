@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#160](https://github.com/onlyxItachi/MatcoreDSL/pull/160),
-normal merge `072507d09b9bfd6ace5adf833aa720fd404bdb4a`.
+Latest canonical engineering checkpoint: [#161](https://github.com/onlyxItachi/MatcoreDSL/pull/161),
+normal merge `c3b55a3185b8d39c2856aa148e280e4f5f539a90`.
 
 ## Architecture
 
@@ -15,11 +15,12 @@ normal merge `072507d09b9bfd6ace5adf833aa720fd404bdb4a`.
 - GEMM, GEMV and DOT compose with f32 scalar SSA and checked rank-zero reads.
 - [Dense math](GENERAL_TENSOR_EXECUTION_V1.md) supports ranks 1–8, dynamic extents,
   explicit broadcast, single-axis contraction, ordered reductions and maps.
+- [Issued libraries](REGION_SHARED_SDK_V1.md) link with matching ordinary C++ callers.
 - Pair fusion, CPU schedules, provider and GPU candidates keep separate gates.
 
 ## Material change
 
-[Rank-parametric dense math](GENERAL_TENSOR_EXECUTION_V1.md) now uses one source-issued strict tensor slot. Dynamic axes, shapes, ordered reductions and contractions stay checked.
+[Separately issued libraries](REGION_SHARED_SDK_V1.md) link into ordinary C++ hosts, including a [pinned ATen rank-four MSE consumer](../../compiler/examples/aten_mse/README.md).
 
 ## Unsupported or unproven
 
@@ -30,4 +31,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Issue a separately linkable region library so ordinary C++ translation units can use these computations from an installed SDK.
+Add ordered maximum and explicitly permitted exponential to express numerically shifted softmax in packed attention.
