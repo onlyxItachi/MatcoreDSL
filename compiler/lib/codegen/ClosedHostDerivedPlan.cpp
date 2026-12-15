@@ -30,8 +30,6 @@ bool lastUseInStraightLine(const closed_region::Region &region, closed_region::I
   }
   return true;
 }
-} // namespace
-
 bool mayConsumeLhs(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
                    std::uint64_t frontier) {
   using namespace closed_region;
@@ -76,6 +74,48 @@ bool mayProjectBroadcast(const closed_region::Region &region, const closed_regio
          lastUseInStraightLine(region, producer.result, frontier + 1);
 }
 
+} // namespace
+
+bool TensorFrontiers::projects(std::uint64_t frontier) const {
+  return std::binary_search(projected.begin(), projected.end(), frontier);
+}
+bool TensorFrontiers::consumes(std::uint64_t frontier) const {
+  return std::binary_search(consumed.begin(), consumed.end(), frontier);
+}
+
+bool deriveTensorFrontiers(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
+                           ClosedHostOptimization optimization, TensorFrontiers &out, std::string &error) {
+  TensorFrontiers sites;
+  const auto name = closedHostOptimizationName(optimization);
+  if (!name || !isGeneralTensorOptimization(optimization)) {
+    error = "expected a tensor optimization";
+    return false;
+  }
+  if (projectsBroadcast(optimization)) {
+    for (std::size_t f = 1; f <= region.body.size(); ++f)
+      if (mayProjectBroadcast(region, types, f)) sites.projected.push_back(f);
+    if (sites.projected.empty()) {
+      error = std::string(name) + " requires at least one eligible adjacent broadcast and binary map";
+      return false;
+    }
+  }
+  if (reusesLastUse(optimization)) {
+    // Projection extends the small operand's use from the guard p through
+    // the fresh consumer p+1. No site lies between them. For any other
+    // consuming map the original use at p already excludes earlier takes.
+    // This argument requires adjacency and straight-line source order.
+    for (std::size_t f = 1; f <= region.body.size(); ++f)
+      if (!sites.projects(f - 1) && mayConsumeLhs(region, types, f))
+        sites.consumed.push_back(f);
+    if (sites.consumed.empty()) {
+      error = std::string(name) + " requires at least one eligible last-use binary lhs";
+      return false;
+    }
+  }
+  out = std::move(sites);
+  return true;
+}
+
 namespace {
 namespace cr = closed_region;
 constexpr unsigned plan_revision = 2;
@@ -95,7 +135,7 @@ bool digest(const std::string &value) {
 struct Snapshot {
   std::string semantic_sha256;
   std::string host_context_identity;
-  std::vector<std::uint64_t> tensor_frontiers; // consuming maps or projected producers, never both
+  TensorFrontiers tensor_frontiers;
 };
 
 // These two historical optimizers were qualified only on the original
@@ -167,15 +207,8 @@ bool authenticatedSnapshot(
     }
     cr::VerifiedProgramTypes facts;
     if (!cr::verifyProgram(program,error,&facts)) return false;
-    const bool project = optimization == ClosedHostOptimization::ProjectBroadcast;
-    const auto eligible = project ? mayProjectBroadcast : mayConsumeLhs;
-    for (std::size_t i = 0; i < region.body.size(); ++i)
-      if (eligible(region, facts.regions.front(), i + 1)) snapshot.tensor_frontiers.push_back(i + 1);
-    if (snapshot.tensor_frontiers.empty()) {
-      error = project ? "project-broadcast requires at least one eligible adjacent broadcast and binary map" :
-                        "reuse-last-use requires at least one eligible last-use binary lhs";
-      return false;
-    }
+    if (!deriveTensorFrontiers(region, facts.regions.front(), optimization,
+                               snapshot.tensor_frontiers, error)) return false;
   } else if (optimization != ClosedHostOptimization::None &&
       (evidence.hasMatrixViewParameter() || !region.scalar_parameters.empty() || !legacyOptimizationBody(region.body) ||
        !std::all_of(region.resources.begin(), region.resources.end(), [](const auto &resource) {
@@ -382,10 +415,14 @@ std::string planIdentity(const Snapshot &snapshot, ClosedHostOptimization optimi
           << ':' << pair.intermediate << ':' << pair.result
           << ':' << pair.a_read_frontier << ':' << pair.b_read_frontier
           << ':' << pair.d_read_frontier;
-  if (isGeneralTensorOptimization(optimization)) {
-    bytes << (optimization == ClosedHostOptimization::ProjectBroadcast ?
-              ":project-broadcast-v1:" : ":consume-lhs-v1:") << snapshot.tensor_frontiers.size();
-    for (auto frontier : snapshot.tensor_frontiers) bytes << ':' << frontier;
+  const auto &sites = snapshot.tensor_frontiers;
+  if (projectsBroadcast(optimization)) {
+    bytes << ":project-broadcast-v1:" << sites.projected.size();
+    for (auto frontier : sites.projected) bytes << ':' << frontier;
+  }
+  if (reusesLastUse(optimization)) {
+    bytes << ":consume-lhs-v1:" << sites.consumed.size();
+    for (auto frontier : sites.consumed) bytes << ':' << frontier;
   }
   return hash(bytes.str());
 }
@@ -408,6 +445,7 @@ const char *closedHostOptimizationName(ClosedHostOptimization optimization) noex
   case ClosedHostOptimization::StrictFusedPair: return "strict-fused-pair";
   case ClosedHostOptimization::ReuseLastUse: return "reuse-last-use";
   case ClosedHostOptimization::ProjectBroadcast: return "project-broadcast";
+  case ClosedHostOptimization::ProjectThenReuse: return "project-then-reuse";
   }
   return nullptr;
 }
@@ -424,6 +462,10 @@ const std::vector<ClosedHostForwardedRead> &ClosedHostDerivedPlan::forwardedRead
 const std::vector<ClosedHostStrictFusedPair> &ClosedHostDerivedPlan::strictFusedPairs() const {
   if (!payload_) throw std::logic_error("moved-from closed host derivation has no authority");
   return payload_->pairs;
+}
+const TensorFrontiers &ClosedHostDerivedPlan::tensorFrontiers() const {
+  if (!payload_) throw std::logic_error("moved-from closed host derivation has no authority");
+  return payload_->snapshot.tensor_frontiers;
 }
 const std::string &ClosedHostDerivedPlan::identity() const {
   if (!payload_) throw std::logic_error("moved-from closed host derivation has no authority");

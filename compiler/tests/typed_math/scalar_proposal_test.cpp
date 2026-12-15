@@ -202,6 +202,21 @@ void run(const std::filesystem::path &source, const std::string &mode) {
     return;
   }
   if (mode=="--general") {
+    // Projection-only and composed proposals use the same guard and axes.
+    // The composed graph takes the difference at the subsequent self-map;
+    // neither graph can serve as the other's storage authorization.
+    const auto proj=cg::ClosedHostOptimization::ProjectBroadcast;
+    const auto both=cg::ClosedHostOptimization::ProjectThenReuse;
+    auto projected=cg::MlirNativeRegion::issue(e,proj,false,error);
+    require(bool(projected),error);
+    auto combined=cg::MlirNativeRegion::issue(e,both,false,error);
+    require(bool(combined),error);
+    require(cg::verifyMlirNativeRegionProposal(e,both,combined->structuredRegion(),error),error);
+    require(cg::verifyMlirNativeRegionProposal(e,proj,projected->structuredRegion(),error),error);
+    require(!cg::verifyMlirNativeRegionProposal(e,proj,combined->structuredRegion(),error),
+            "projection accepted an unrequested private take");
+    require(!cg::verifyMlirNativeRegionProposal(e,both,projected->structuredRegion(),error),
+            "composition accepted a missing private take");
     for (unsigned trial=0; trial<3; ++trial) {
       mlir::OwningOpRef<mlir::ModuleOp> clone = graph->clone();
       llvm::SmallVector<mlir::func::CallOp> sites;

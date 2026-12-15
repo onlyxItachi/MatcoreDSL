@@ -58,7 +58,8 @@ bool SourcePatternCompilationBinding::matches(
   if (isGeneralTensorOptimization(optimization) &&
       (!native_ || !native_->generalLeaf() || policy != ClosedCpuPolicy::GeneratedStrict ||
        inputs.optimize_native_shims || requires_worker_threads_)) {
-    error = "reuse-last-use or project-broadcast requires a baseline CPU-only MLIR-native general tensor binding";
+    error = std::string(closedHostOptimizationName(optimization)) +
+            " requires a baseline CPU-only MLIR-native general tensor binding";
     return false;
   }
   if (native_ && policy == ClosedCpuPolicy::GeneratedStrictAvx2 && inputs.optimize_native_shims) {

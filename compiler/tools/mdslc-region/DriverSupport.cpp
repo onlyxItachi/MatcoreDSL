@@ -149,10 +149,12 @@ codegen::ClosedHostOptimization parseOptimization(const std::string &name) {
     return codegen::ClosedHostOptimization::ReuseLastUse;
   if (name == "project-broadcast")
     return codegen::ClosedHostOptimization::ProjectBroadcast;
+  if (name == "project-then-reuse")
+    return codegen::ClosedHostOptimization::ProjectThenReuse;
   reject("unknown region optimization: " + name);
 }
 const char *optimizationUsage() {
-  return "none|publication-read-forwarding|strict-fused-pair|reuse-last-use|project-broadcast";
+  return "none|publication-read-forwarding|strict-fused-pair|reuse-last-use|project-broadcast|project-then-reuse";
 }
 Installation::Installation() : Installation(layout()) {}
 Installation Installation::pinnedBuildTreeForTesting() {

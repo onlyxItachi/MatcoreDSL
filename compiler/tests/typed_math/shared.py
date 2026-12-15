@@ -98,7 +98,7 @@ def external_program(driver, root, clang):
 
 
 def filter_bank(driver, root, clang):
-    """Use the same two ordinary callers against three isolated realizations."""
+    """Use the same two ordinary callers against each isolated realization."""
     src = shutil.copytree(scalar.HERE.parents[1] / "examples" / "filter_bank", root / "filter bank")
     callers = {
         "check": "PASS: 10 independent filter-bank cases\n",
@@ -107,7 +107,8 @@ def filter_bank(driver, root, clang):
     for name in callers:
         b1.cmd([*clang, "-O2", "-c", src / (name + ".cpp"), "-o", src / (name + ".o")])
     for policy, reuse, projected in (("none", None, None), ("reuse-last-use", "8,9", None),
-                                     ("project-broadcast", None, "7")):
+                                     ("project-broadcast", None, "7"),
+                                     ("project-then-reuse", "9", "7")):
         out = root / policy
         out.mkdir()
         lib = out / "libscore.so"

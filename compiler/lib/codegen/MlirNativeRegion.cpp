@@ -282,19 +282,13 @@ struct RegionGraph {
 
 constexpr char projectionCheck[] = "__mdsl_native_check_broadcast_v1";
 
-bool projectedAt(const cr::Region &region,const cr::RegionValueTypes &types,
-                 std::uint64_t at, ClosedHostOptimization optimization) {
-  return optimization==ClosedHostOptimization::ProjectBroadcast && at &&
-         mayProjectBroadcast(region,types,at);
-}
-
 tensor::Recipe siteRecipe(const cr::Region &region, const cr::RegionValueTypes &types,
-                          std::uint64_t frontier, ClosedHostOptimization optimization) {
+                          std::uint64_t frontier, const TensorFrontiers &tensorSites) {
   const auto &op=region.body.at(frontier-1);
   auto dst=tensor::Destination::Fresh;
-  if (projectedAt(region,types,frontier-1,optimization))
+  if (tensorSites.projects(frontier-1))
     return {tensor::projectedSignature(region.body.at(frontier-2),op,types),dst};
-  if (optimization==ClosedHostOptimization::ReuseLastUse && mayConsumeLhs(region,types,frontier))
+  if (tensorSites.consumes(frontier))
     dst = op.lhs==op.rhs ? tensor::Destination::LastSelf : tensor::Destination::LastLhs;
   return {tensor::signature(op,types),dst};
 }
@@ -302,6 +296,7 @@ tensor::Recipe siteRecipe(const cr::Region &region, const cr::RegionValueTypes &
 bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedRegionEvidence &e,
                 const ClosedHostDerivedPlan &plan, RegionGraph &out, std::string &error) {
   const auto optimization = plan.optimization();
+  const auto &tensorSites = plan.tensorFrontiers();
   const bool generalPlan = isGeneralTensorOptimization(optimization);
   const bool fused = plan.optimization() == ClosedHostOptimization::StrictFusedPair;
   if (!e.entryBinding() || e.program().regions.size() != 1 ||
@@ -339,8 +334,8 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     // Neutral semantic validity does not grant a pipeline implementation.
     // A future operation/rank admitted elsewhere must not select an old leaf.
     if (general && tensor::operation(op.kind)) {
-      if (!projectedAt(region,out.types,site,optimization))
-        out.recipes[siteRecipe(region,out.types,site,optimization)].push_back(site);
+      if (!tensorSites.projects(site))
+        out.recipes[siteRecipe(region,out.types,site,tensorSites)].push_back(site);
     } else if (vectorOperation(op.kind)) {
       const auto recipe = vectorPrimitive(op,out.types);
       if (!recipe) {
@@ -415,7 +410,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     proto << scalarReadShim;
   if (out.vector_math) proto << vectorShims(out.rank3_math,out.matrix_math,out.dense_math);
   proto << "extern \"C\" {\n";
-  if (optimization==ClosedHostOptimization::ProjectBroadcast)
+  if (!tensorSites.projected.empty())
     proto << "int " << projectionCheck
           << "(mch::Session *s,std::uint64_t f,std::uint64_t spec,const mch::Value *x,"
              "const mch::Value *like) noexcept {return s->checkBroadcast(f,spec,*x,*like)?1:0;}\n";
@@ -477,7 +472,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   std::map<cr::Id, unsigned> slotIndices;
   for (std::size_t i=0;i<region.body.size();++i) {
     const auto &op=region.body[i];
-    if (!valueOperation(op.kind) || projectedAt(region,out.types,i+1,optimization)) continue;
+    if (!valueOperation(op.kind) || tensorSites.projects(i+1)) continue;
     slotIndices.emplace(op.result, argTypes.size());
     argTypes.push_back(ptr);
     // The initial checked graph still has C; the derived pair removes its
@@ -576,17 +571,17 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
       if (general) {
         // No dense Value is fabricated for the projection. Its checked
         // success edge dominates the map using the original small operand.
-        if (projectedAt(region,out.types,frontier,optimization)) {
+        if (tensorSites.projects(frontier)) {
           result=call(projectionCheck,{session,at,constant(tensor::signature(op,out.types)),
                       values.at(op.lhs),values.at(op.rhs)},{i32}).getResult(0);
           break;
         }
-        const auto spec=siteRecipe(region,out.types,frontier,optimization);
+        const auto spec=siteRecipe(region,out.types,frontier,tensorSites);
         auto fn=out.module->lookupSymbol<mlir::func::FuncOp>(tensor::name(spec));
         auto body=mlir::func::ConstantOp::create(b,loc,fn.getFunctionType(),fn.getName());
         llvm::SmallVector<Value> operands{body,session,at,values.at(op.lhs)};
         if(op.rhs) {
-          auto rhs=projectedAt(region,out.types,frontier-1,optimization)
+          auto rhs=tensorSites.projects(frontier-1)
                      ? region.body.at(frontier-2).lhs : op.rhs;
           operands.push_back(values.at(rhs));
         }
@@ -666,7 +661,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
                      llvm::ArrayRef<ClosedHostForwardedRead> permissions,
                      std::string &error, ReadBindings *collectForRewrite = nullptr,
                      const ClosedHostStrictFusedPair *pair = nullptr,
-                     ClosedHostOptimization optimization = ClosedHostOptimization::None) {
+                     const TensorFrontiers &tensorSites = {}) {
   const bool general=tensor::required(region,types);
   auto reject = [&](llvm::StringRef reason) {
     error = "MLIR-native source frontier verification failed: " + reason.str();
@@ -683,7 +678,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
   unsigned slot = 1 + region.resources.size() + region.shape_parameters.size() + region.scalar_parameters.size();
   std::size_t valueCount = 0;
   for (std::size_t i=0;i<region.body.size();++i)
-    if (valueOperation(region.body[i].kind) && !projectedAt(region,types,i+1,optimization))
+    if (valueOperation(region.body[i].kind) && !tensorSites.projects(i+1))
       ++valueCount;
   if (control.getNumArguments() != slot + valueCount - bool(pair) || control.getNumResults() != 0)
     return reject("shell parameter/output-slot ABI");
@@ -747,7 +742,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
       if (operation) return reject("extra checked call within one source frontier");
       operation = call;
     }
-    const bool guard = projectedAt(region,types,frontier,optimization);
+    const bool guard = tensorSites.projects(frontier);
     const bool returnsScalar = scalarResult(op,types);
     const bool returnsValue = valueOperation(op.kind) && !returnsScalar && !guard;
     const unsigned offset = mathematics(op.kind) && !guard ? 1 : 0;
@@ -833,9 +828,9 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
           args[1]!=issued.at(op.lhs) || args[2]!=issued.at(op.rhs))
         return reject("broadcast guard signature, source or shape identity");
     } else if (general && tensor::operation(op.kind)) {
-      const auto spec=siteRecipe(region,types,frontier,optimization);
+      const auto spec=siteRecipe(region,types,frontier,tensorSites);
       auto rhs=op.rhs;
-      if (projectedAt(region,types,frontier-1,optimization)) {
+      if (tensorSites.projects(frontier-1)) {
         const auto &producer=region.body.at(frontier-2);
         if (producer.rhs!=op.lhs || producer.result!=op.rhs || issued.contains(op.rhs))
           return reject("projected map lacks exclusive broadcast source");
@@ -1066,7 +1061,7 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
   const auto &region = e.program().regions.front();
   const auto &permissions = plan.forwardedReads();
   if (!sourceFrontiers(*graph.module, region, graph.types, permissions, error, &bindings, nullptr,
-                       plan.optimization())) return false;
+                       plan.tensorFrontiers())) return false;
   if (plan.optimization() == ClosedHostOptimization::StrictFusedPair) {
     if (!fuseCheckedSites(graph, error)) return false;
     if (mlir::failed(mlir::verify(*graph.module))) { error = "invalid fused execution graph"; return false; }
@@ -1405,7 +1400,7 @@ bool verifyMlirNativeRegionProposal(const frontend::AuthenticatedClosedRegionEvi
   }
   const auto &pairs = plan.plan->strictFusedPairs();
   if (!sourceFrontiers(*supplied, e.program().regions.front(), expected.types, plan.plan->forwardedReads(), error,
-                       nullptr, pairs.empty() ? nullptr : &pairs.front(), optimization)) return false;
+                       nullptr, pairs.empty() ? nullptr : &pairs.front(), plan.plan->tensorFrontiers())) return false;
   if (cr::printModule(*supplied) != cr::printModule(*expected.module)) {
     error = "proposal differs from source-bound checked operations, branches, operands or strict payload";
     return false;
