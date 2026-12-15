@@ -139,6 +139,7 @@ struct DirectoryRecord {
 };
 struct LocalRecord { bool local = false; std::error_code error; };
 struct Records {
+  bool region_library = false;
   std::string cwd, input, source;
   std::vector<std::string> arguments;
   std::vector<BinaryInput> binaries;
@@ -638,6 +639,9 @@ bool configure(const Options &options, const std::string &cwd, Records &records,
   records.arguments = {MDSLC_HOST_CLANG_EXECUTABLE, "-x", "c++", "-std=c++20", "-fsyntax-only", "-fno-color-diagnostics",
                        "--no-default-config", "-fno-modules", "-fno-delayed-template-parsing",
                        "-resource-dir=" MDSLC_HOST_CLANG_RESOURCE_DIRECTORY};
+  // Bind PIC at preprocessing time too (__PIC__ / __PIE__ and symbol visibility).
+  records.region_library = options.region_library;
+  if (records.region_library) records.arguments.push_back("-fPIC");
   for (std::size_t index = 0; index < options.compiler_arguments.size(); ++index) {
     const std::string &argument = options.compiler_arguments[index];
     if (argument.empty() || argument.size() > 4096 || argument.find('\0') != std::string::npos ||
@@ -742,6 +746,7 @@ const std::string &HostInputSnapshot::sourceSnapshot() const { return impl_->rec
 const std::string &HostInputSnapshot::inputPath() const { return impl_->records.input; }
 const std::string &HostInputSnapshot::workingDirectory() const { return impl_->records.cwd; }
 const std::vector<std::string> &HostInputSnapshot::arguments() const { return impl_->records.arguments; }
+bool HostInputSnapshot::regionLibrary() const { return impl_->records.region_library; }
 const std::string &HostInputSnapshot::identity() const { return impl_->identity; }
 HostInputReplay HostInputSnapshot::replay() const {
   auto audit = std::make_shared<HostInputReplay::Audit>();

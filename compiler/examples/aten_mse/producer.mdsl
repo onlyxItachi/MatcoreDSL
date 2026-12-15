@@ -1,0 +1,15 @@
+#include "producer.h"
+
+namespace m = matcore::mdsl;
+
+MATCORE_REGION m::Result pipeline(m::tensor_view<float, 4> Input,
+                                  m::tensor_view<float, 4> Target,
+                                  m::tensor_view<float, 4> Loss,
+                                  m::Shape n, m::Shape c, m::Shape h, m::Shape w) noexcept {
+  auto x = m::read(Input, n, c, h, w);
+  auto y = m::read(Target, n, c, h, w);
+  auto difference = m::sub(x, y, m::Numerics::strict_f32);
+  auto squared = m::mul(difference, difference, m::Numerics::strict_f32);
+  m::publish(squared, Loss);
+  return m::complete();
+}

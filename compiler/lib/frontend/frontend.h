@@ -45,6 +45,8 @@ struct Options {
   // or generated execution; normal capture is unchanged when this is false.
   bool inspect_two_gemm_regions = false;
   bool verbose = false;
+  // Issuer-owned closed-region profile. Not a user compiler argument.
+  bool region_library = false;
 };
 
 enum class RecoveredGemmState {

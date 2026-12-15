@@ -190,6 +190,7 @@ static ExperimentalLLVMCompilationResult compileRegion(
   // other compilation options into private runtime orchestration. The adapter
   // owns its private ABI and the final link enforces its revision dependency.
   frontend::Options helper_options;
+  helper_options.region_library = compilation.host->regionLibrary();
   helper_options.input_path = helper_path.string();
   helper_options.clang_path = inputs.clang_path;
   helper_options.clang_resource_directory = inputs.clang_resource_directory;
@@ -228,6 +229,30 @@ static ExperimentalLLVMCompilationResult compileRegion(
     llvm::raw_string_ostream output(result.error);
     diagnostic.print("mdslc-region", output);
     return result;
+  }
+  if (compilation.host->regionLibrary()) {
+    // The library combines the sealed host thunk with the exact relink kit.
+    // Do not admit a second definition (even a weak one), hidden initializer,
+    // alias or module assembler into the private link. Put ordinary C++ and
+    // process startup in separate consumer TUs.
+    const auto *entry = original_module->getFunction(evidence.entryBinding()->mangled_name);
+    if (inputs.optimize_native_shims || !native || !entry || !entry->hasExternalLinkage() || entry->isDeclaration() ||
+        !entry->hasDefaultVisibility() || entry->hasComdat() || entry->hasSection() ||
+        !original_module->getModuleInlineAsm().empty() || !original_module->alias_empty() ||
+        !original_module->ifunc_empty()) {
+      result.error = "shared region requires one ordinary external source definition"; return result;
+    }
+    for (const auto &fn : *original_module)
+      if (&fn!=entry && !fn.isDeclaration()) {
+        result.error = "shared region producer cannot define other functions: "+fn.getName().str();
+        return result;
+      }
+    for (const auto &g : original_module->globals()) {
+      if ((g.hasPrivateLinkage() && g.isConstant()) ||
+          (g.hasAppendingLinkage() && g.getName()=="llvm.global.annotations")) continue;
+      result.error = "shared region producer cannot supply additional globals: "+g.getName().str();
+      return result;
+    }
   }
   if (native) {
     if (inputs.optimize_native_shims) {
