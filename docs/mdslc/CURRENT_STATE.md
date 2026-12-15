@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#163](https://github.com/onlyxItachi/MatcoreDSL/pull/163),
-normal merge `e9bce0e674f31d1704d610c73fca6aa253451475`.
+Latest canonical engineering checkpoint: [#164](https://github.com/onlyxItachi/MatcoreDSL/pull/164),
+normal merge `a463273a8bfe0951c62f9fe44a157e363e05a60a`.
 
 ## Architecture
 
@@ -16,13 +16,14 @@ normal merge `e9bce0e674f31d1704d610c73fca6aa253451475`.
 - [Dense math](GENERAL_TENSOR_EXECUTION_V1.md) supports ranks 1–8, dynamic extents,
   explicit broadcast, single-axis contraction, ordered reductions and maps.
 - Only exp uses explicit host_libm_f32; it is not a general numerical relaxation.
+- Selection is eager. Reshape and axis exchange are dense, not zero-copy views.
 - [Issued libraries](REGION_SHARED_SDK_V1.md) link with matching ordinary C++ callers.
 - Private last-use reuse is opt-in.
 - Pair fusion, CPU schedules, provider and GPU candidates keep separate gates.
 
 ## Material change
 
-Opt-in last-use reuse consumes eligible, uniquely owned private tensor destinations. [MSE](../performance/cpu/last-use-mse-20261212.md) improved on the small case; the large comparison was inconclusive.
+Scalar SSA now composes with sqrt, sub, div and explicit host expf. Dense comparison/select, axis exchange and shape-checked reshape support [calibrated detection](../../compiler/examples/experimental/calibrated_flicker.mdsl).
 
 ## Unsupported or unproven
 
@@ -33,4 +34,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Close scalar, comparison and reindexing gaps in the same graph so reduction results and equal-shape alternatives compose without host workarounds.
+Project eligible broadcasts into the consuming Linalg map to avoid full-size replication in [packed aggregation](../performance/cpu/packed-attnres-reuse-20261212.md).
