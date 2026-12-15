@@ -164,6 +164,46 @@ int main(int argc, char **argv) {
     }
     {
       Fixture f(argv[1], argv[2], include, scalarSource(
+          "const float old=read(Y); auto x=read(X,k); auto s=sum(x,Numerics::strict_f32);"
+          "auto d=m::sub(s,old,m::Numerics::strict_f32);"
+          "float r=m::div(d,a,m::Numerics::strict_f32);"
+          "auto q=m::sqrt(r,m::Numerics::strict_f32);"
+          "float e=m::exp(q,m::Numerics::host_libm_f32);"
+          "auto y=div(x,e,Numerics::strict_f32);publish(e,Y);publish(y,X);",
+          "namespace m=matcore::mdsl;"));
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "scalar snapshot, reduction and tensor map compose: " + result.error);
+      paired(result, "typed scalar closure");
+      if (result) {
+        using K = cr::Operation::Kind;
+        using E = cr::ElementwiseKind;
+        const auto &region = result.evidence->program().regions.front();
+        const auto &ops = region.body;
+        check(ops.size() == 10 && ops[0].kind == K::ReadScalar && ops[2].kind == K::Sum &&
+              ops[3].kind == K::ElementwiseBinary && ops[3].elementwise == E::Sub &&
+              ops[3].lhs == ops[2].result && ops[3].rhs == ops[0].result &&
+              ops[4].kind == K::ElementwiseBinary && ops[4].elementwise == E::Div &&
+              ops[4].lhs == ops[3].result && ops[4].rhs == region.scalar_parameters[0].id &&
+              ops[5].kind == K::Sqrt && ops[5].lhs == ops[4].result && !ops[5].rhs &&
+              ops[5].numerical_profile == cr::NumericalProfile::StrictF32 &&
+              ops[6].kind == K::Exp && ops[6].lhs == ops[5].result && !ops[6].rhs &&
+              ops[6].numerical_profile == cr::NumericalProfile::HostLibmF32 &&
+              ops[7].kind == K::ElementwiseBinary && ops[7].elementwise == E::Div &&
+              ops[7].lhs == ops[1].result && ops[7].rhs == ops[6].result &&
+              ops[8].kind == K::PublishScalar && ops[9].kind == K::Publish,
+              "scalar operation identities, argument order and typed tensor reuse");
+        auto changed = result.evidence->program();
+        changed.regions.front().body.at(3).elementwise = E::Div;
+        mlir::MLIRContext context;
+        auto module = cr::buildModule(changed, context);
+        std::string error;
+        check(module && cr::verifyModule(*module.module, error) &&
+              !fe::verifyClosedRegionMatchesEvidence(*result.evidence, *module.module, error),
+              "legal alternate scalar operator cannot replace the original");
+      }
+    }
+    {
+      Fixture f(argv[1], argv[2], include, scalarSource(
           "const float old=read(Y); publish(a,Y); auto late=read(Y); "
           "auto z=add(old,late,Numerics::strict_f32); publish(z,Y); read(Y);"));
       auto result = f.admit();
@@ -213,6 +253,25 @@ int main(int argc, char **argv) {
              scalarSource("auto d=add(a,1.0f,Numerics::strict_f32);"),
              scalarSource("auto d=add(a,1.0,Numerics::strict_f32);"),
              scalarSource("auto d=mul(a,k,Numerics::strict_f32);"),
+             scalarSource("auto d=sub(a,k,Numerics::strict_f32);"),
+             scalarSource("auto d=div(1.0,b,Numerics::strict_f32);"),
+             scalarSource("auto d=div(a,Proxy{},Numerics::strict_f32);",
+                 "struct Proxy { operator float() const {return 1.f;} };"),
+             scalarSource("auto d=sqrt(k,Numerics::strict_f32);"),
+             scalarSource("auto d=exp(static_cast<float>(k),Numerics::host_libm_f32);"),
+             scalarSource("auto d=sub(a,b,Numerics::reassociate_f32);"),
+             scalarSource("auto d=div(a,b,Numerics::host_libm_f32);"),
+             scalarSource("auto d=sqrt(a,Numerics::host_libm_f32);"),
+             scalarSource("auto d=exp(a,Numerics::strict_f32);"),
+             scalarSource("auto d=exp(a,Numerics::reassociate_f32);"),
+             scalarSource("auto d=exp(a,Numerics::host_libm_f32);",
+                 "namespace matcore::mdsl { float exp(float,Numerics) noexcept; }"),
+             scalarSource("auto d=sub(a,b,Numerics::strict_f32);",
+                 "namespace matcore::mdsl { float sub(float,float,Numerics) noexcept; }"),
+             scalarSource("auto d=div(a,b,Numerics::strict_f32);",
+                 "namespace matcore::mdsl { float div(float,float,Numerics) noexcept; }"),
+             scalarSource("auto d=sqrt(a,Numerics::strict_f32);",
+                 "namespace matcore::mdsl { float sqrt(float,Numerics) noexcept; }"),
              scalarSource("auto d=add(a,b,Numerics::reassociate_f32);"),
              scalarSource("auto x=read(X,k); auto d=dot(x,x,static_cast<Numerics>(0));"),
              scalarSource("float d=a+b;publish(d,Y);"),
@@ -397,6 +456,61 @@ int main(int argc, char **argv) {
           body + "return complete();}";
     };
     {
+      Fixture f(argv[1], argv[2], include, matrix(
+          "auto t=read(A,n,n);auto f=read(B,n,n);"
+          "Value a=m::select_cmp<m::Predicate::less>(x,y,t,f,m::Numerics::strict_f32);"
+          "auto c=select_cmp<Predicate::less_equal>(x,y,t,f,Numerics::strict_f32);"
+          "auto d=select_cmp<Predicate::equal>(x,y,t,f,Numerics::strict_f32);"
+          "auto e=select_cmp<Predicate::not_equal>(x,y,t,f,Numerics::strict_f32);"
+          "auto g=select_cmp<Predicate::greater>(x,y,t,f,Numerics::strict_f32);"
+          "auto h=select_cmp<Predicate::greater_equal>(x,y,t,f,Numerics::strict_f32);publish(h,A);",
+          "namespace m=matcore::mdsl;"));
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "canonical selection predicates: " + result.error);
+      paired(result, "eager four-tensor selection");
+      if (result) {
+        using C = cr::Comparison;
+        const auto &body = result.evidence->program().regions.front().body;
+        unsigned i = 4;
+        for (auto cmp : {C::Less, C::LessEqual, C::Equal, C::NotEqual, C::Greater, C::GreaterEqual}) {
+          const auto &op = body.at(i++);
+          check(body.size() == 11 && op.kind == cr::Operation::Kind::SelectCmp && op.comparison == cmp &&
+                op.lhs == body[0].result && op.rhs == body[1].result &&
+                op.on_true == body[2].result && op.on_false == body[3].result,
+                "selection captures the explicit predicate and all four operand identities");
+        }
+        auto altered = result.evidence->program();
+        auto &op = altered.regions.front().body.at(4);
+        std::swap(op.on_true, op.on_false);
+        mlir::MLIRContext context;
+        auto module = cr::buildModule(altered, context);
+        std::string error;
+        check(module && cr::verifyModule(*module.module, error) &&
+              !fe::verifyClosedRegionMatchesEvidence(*result.evidence, *module.module, error),
+              "legal true/false exchange fails exact source pairing");
+      }
+    }
+    for (const auto &source : {
+        vectorMap("auto z=select_cmp<Predicate::not_equal>(x,y,x,y,Numerics::strict_f32);publish(z,X);"),
+        preamble + "MATCORE_REGION Result region(tensor_view<float,8> X,Shape n) noexcept {"
+                   "auto x=read(X,n,2,3,4,5,6,7,8);"
+                   "auto z=select_cmp<Predicate::equal>(x,x,x,x,Numerics::strict_f32);"
+                   "publish(z,X);return complete();}"}) {
+      Fixture f(argv[1], argv[2], include, source);
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "selection accepts repeated operands: " + result.error);
+      paired(result, "dense selection at lower and upper rank bounds");
+    }
+    {
+      Fixture f(argv[1], argv[2], include, matrix(
+          "auto t=read(A,2,3);auto f=read(B,3,2);"
+          "auto d=select_cmp<Predicate::less>(x,y,t,f,Numerics::strict_f32);"));
+      auto result = f.admit();
+      check(result.syntax_valid && !result && result.error.find("source.mdsl:") != std::string::npos &&
+            result.error.find("select_cmp requires equal shapes") != std::string::npos,
+            "dynamic comparison cannot hide mismatched selection shapes: " + result.error);
+    }
+    {
       Fixture f(argv[1], argv[2], include, ranked(
           "auto p=broadcast<2>(v,x,Numerics::strict_f32);"
           "auto s=sub(x,p,Numerics::strict_f32);auto q=div(s,b,Numerics::strict_f32);"
@@ -440,6 +554,47 @@ int main(int argc, char **argv) {
       paired(result, "upper rank and literal axis");
     }
     {
+      Fixture f(argv[1], argv[2], include, preamble +
+          "MATCORE_REGION Result region(tensor_view<float,8> X,Storage Y,tensor_view<float,1> V,"
+          "Shape n,Shape q) noexcept {auto x=read(X,1,1,n,1,1,1,1,3);auto y=read(Y,3,n);"
+          "auto v=read(V,q);auto a=swap_axes<7,0>(x,Numerics::strict_f32);"
+          "Value b=reshape_like(a,y,Numerics::strict_f32);Value c=swap_axes<0,1>(b,Numerics::strict_f32);"
+          "auto d=reshape_like(c,v,Numerics::strict_f32);auto e=reshape_like(d,x,Numerics::strict_f32);"
+          "publish(e,X);return complete();}");
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "structural maps across matrix, vector and rank eight: " + result.error);
+      paired(result, "rank-changing structural maps");
+      if (result) {
+        using K = cr::Operation::Kind;
+        const auto &body = result.evidence->program().regions.front().body;
+        check(body.size() == 9 && body[3].kind == K::SwapAxes && !body[3].rhs &&
+              body[3].lhs == body[0].result && body[3].axis == 7 && !body[3].axis2 &&
+              body[4].kind == K::ReshapeLike && body[4].lhs == body[3].result &&
+              body[4].rhs == body[1].result && body[5].kind == K::SwapAxes &&
+              !body[5].axis && body[5].axis2 == 1 && body[6].rhs == body[2].result &&
+              body[7].rhs == body[0].result && body[8].lhs == body[7].result,
+              "structural maps keep ordered axes, element source and shape source distinct");
+        auto altered = result.evidence->program();
+        altered.regions.front().body.at(3).axis2 = 1;
+        mlir::MLIRContext context;
+        auto module = cr::buildModule(altered, context);
+        std::string error;
+        check(module && cr::verifyModule(*module.module, error) &&
+              !fe::verifyClosedRegionMatchesEvidence(*result.evidence, *module.module, error),
+              "an alternate legal swap cannot replace the admitted axis pair");
+      }
+    }
+    {
+      Fixture f(argv[1], argv[2], include, preamble +
+          "MATCORE_REGION Result region(Storage X,Storage Y) noexcept {"
+          "auto x=read(X,2,3);auto y=read(Y,2,4);auto z=reshape_like(x,y,Numerics::strict_f32);"
+          "return complete();}");
+      auto result = f.admit();
+      check(result.syntax_valid && !result && result.error.find("source.mdsl:") != std::string::npos &&
+            result.error.find("reshape_like requires equal element counts") != std::string::npos,
+            "different known element counts reject even when the result is dead: " + result.error);
+    }
+    {
       Fixture f(argv[1], argv[2], include, ranked(
           "auto top=max_axis<2>(x,Numerics::strict_f32);"
           "Value m=max_axis<0>(top,Numerics::strict_f32);"
@@ -470,6 +625,36 @@ int main(int argc, char **argv) {
         ranked("auto d=max(x,Numerics::host_libm_f32);"),
         ranked("auto d=sum(x,Numerics::host_libm_f32);"),
         ranked("auto d=sqrt(x,Numerics::host_libm_f32);"),
+        matrix("auto d=select_cmp<Predicate::less>(x,y,y,x,Numerics::host_libm_f32);"),
+        matrix("auto d=select_cmp<Predicate::less>(x,y,y,x,Numerics::reassociate_f32);"),
+        matrix("auto d=select_cmp<Predicate::less,Value>(x,y,y,x,Numerics::strict_f32);"),
+        matrix("auto d=select_cmp<static_cast<Predicate>(0)>(x,y,y,x,Numerics::strict_f32);"),
+        matrix("auto d=select_cmp<static_cast<Predicate>(99)>(x,y,y,x,Numerics::strict_f32);"),
+        matrix("auto d=select_cmp<alias>(x,y,y,x,Numerics::strict_f32);",
+               "constexpr Predicate alias=Predicate::less;"),
+        matrix("auto d=select_cmp<Proxy{}>(x,y,y,x,Numerics::strict_f32);",
+               "struct Proxy{constexpr operator Predicate() const {return Predicate::less;}};"),
+        matrix("auto d=select_cmp<Predicate::less>(x,y,y,x,Numerics::strict_f32);",
+               "namespace matcore::mdsl {enum class Predicate;}"),
+        matrix("auto d=select_cmp<Predicate::less>(x,y,y,x,Numerics::strict_f32);",
+               "namespace matcore::mdsl {template<> Value select_cmp<Predicate::less,Value>("
+               "Value,Value,Value,Value,Numerics) noexcept;}"),
+        matrix("auto d=select_cmp<Predicate::less>(x,y,y,x,Numerics::strict_f32);",
+               "namespace matcore::mdsl {extern template Value select_cmp<Predicate::less,Value>("
+               "Value,Value,Value,Value,Numerics) noexcept;}"),
+        matrix("auto d=select_cmp<Predicate::less>(x,y,add(x,y,Numerics::strict_f32),x,Numerics::strict_f32);"),
+        ranked("auto d=swap_axes<3,0>(x,Numerics::host_libm_f32);"),
+        ranked("auto d=swap_axes<1,2>(x,Numerics::reassociate_f32);"),
+        ranked("auto d=reshape_like(v,x,Numerics::host_libm_f32);"),
+        ranked("auto d=reshape_like(x,v,Numerics::reassociate_f32);"),
+        ranked("auto d=swap_axes<1,2,tensor_value<float,4>>(x,Numerics::strict_f32);"),
+        ranked("auto d=reshape_like<tensor_value<float,1>>(v,x,Numerics::strict_f32);"),
+        ranked("auto d=swap_axes<1,2>(x,Numerics::strict_f32);",
+               "namespace matcore::mdsl {template<> tensor_value<float,4> swap_axes<1,2,tensor_value<float,4>>("
+               "tensor_value<float,4>,Numerics) noexcept;}"),
+        ranked("auto d=reshape_like(v,x,Numerics::strict_f32);",
+               "namespace matcore::mdsl {template<> tensor_value<float,4> reshape_like("
+               "tensor_value<float,1>,tensor_value<float,4>,Numerics) noexcept;}"),
         ranked("auto d=exp(x,Numerics::strict_f32);"),
         ranked("auto d=exp(x,Numerics::reassociate_f32);"),
         ranked("auto d=exp(x,Numerics::host_libm_f32);",
@@ -497,16 +682,34 @@ int main(int argc, char **argv) {
       const auto refused = f.admit();
       check(refused.syntax_valid && !refused, "untrusted or unsupported ranked source refused: " + refused.error);
     }
+    {
+      Fixture f(argv[1], argv[2], include, ranked("auto d=exp(b,Numerics::host_libm_f32);"));
+      auto result = f.admit();
+      check(result.syntax_valid && bool(result), "direct scalar exp now has an explicit signature: " + result.error);
+      paired(result, "unused scalar exp retains its checked frontier");
+    }
     for (const auto &source : {ranked("auto d=sum_axis<4>(x,Numerics::strict_f32);"),
          ranked("auto d=max_axis<4>(x,Numerics::strict_f32);"),
          ranked("auto d=max_axis<0>(v,Numerics::strict_f32);"),
          ranked("auto d=max(b,Numerics::strict_f32);"),
-         ranked("auto d=exp(b,Numerics::host_libm_f32);"),
+         ranked("auto d=exp(Y,Numerics::host_libm_f32);"),
+         ranked("auto d=sub(b,x,Numerics::strict_f32);"),
+         ranked("auto d=div(b,v,Numerics::strict_f32);"),
+         scalarSource("auto d=sqrt(Y,Numerics::strict_f32);"),
          ranked("auto d=sum_axis<0>(v,Numerics::strict_f32);"),
          ranked("auto d=contract<0,0>(v,v,Numerics::strict_f32);"),
          ranked("auto d=contract<0,1>(x,v,Numerics::strict_f32);"),
          ranked("auto d=broadcast<4>(v,x,Numerics::strict_f32);"),
          ranked("auto d=broadcast<0>(x,x,Numerics::strict_f32);"),
+         ranked("auto d=swap_axes<2,2>(x,Numerics::strict_f32);"),
+         ranked("auto d=swap_axes<1,4>(x,Numerics::strict_f32);"),
+         ranked("auto d=swap_axes<0,1>(v,Numerics::strict_f32);"),
+         ranked("auto d=reshape_like(x,b,Numerics::strict_f32);"),
+         ranked("auto d=reshape_like(b,x,Numerics::strict_f32);"),
+         ranked("auto d=select_cmp<Predicate::less>(x,x,v,x,Numerics::strict_f32);"),
+         ranked("auto d=select_cmp<Predicate::less>(x,x,x,b,Numerics::strict_f32);"),
+         ranked("auto d=select_cmp<Predicate::less>(b,b,b,b,Numerics::strict_f32);"),
+         ranked("auto d=select_cmp(x,x,x,x,Numerics::strict_f32);"),
          ranked("auto d=read(X,1,2,3);")}) {
       Fixture f(argv[1], argv[2], include, source);
       const auto refused = f.admit();

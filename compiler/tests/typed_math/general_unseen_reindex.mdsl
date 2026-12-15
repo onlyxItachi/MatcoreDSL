@@ -1,0 +1,126 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Six = m::tensor_view<float,6>;
+using Matrix = m::tensor_view<float,2>;
+using Four = m::tensor_view<float,4>;
+using m::Shape;
+
+MATCORE_REGION m::Result pipeline(Six X, Matrix Grid, Four Layout, Matrix M, Four Y,
+                                  Shape a, Shape b, Shape c, Shape d, Shape e, Shape f,
+                                  Shape rows, Shape cols, Shape p, Shape q, Shape r, Shape s) noexcept {
+  auto x = m::read(X,a,b,c,d,e,f);
+  auto grid = m::read(Grid,rows,cols);
+  auto layout = m::read(Layout,p,q,r,s);
+  auto reordered = m::swap_axes<1,4>(x,m::Numerics::strict_f32);
+  auto matrix = m::reshape_like(reordered,grid,m::Numerics::strict_f32);
+  m::publish(matrix,M);
+  m::observe(M);
+  auto volume = m::reshape_like(matrix,layout,m::Numerics::strict_f32);
+  auto y = m::swap_axes<3,1>(volume,m::Numerics::strict_f32);
+  m::publish(y,Y);
+  m::observe(Y);
+  return m::complete();
+}
+
+#include <cfenv>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include <vector>
+
+using Word = std::uint32_t;
+using Bits = std::vector<Word>;
+static_assert(sizeof(float) == sizeof(Word));
+
+// Never perform FP arithmetic on payloads. Distinguish signed zeros, NaN
+// signs/payloads (including signaling), infinities, subnormals and normals.
+static Word pattern(Shape i) {
+  constexpr Word edge[] = {0,0x80000000,0x7fc12345,0xffc43210,0x7f812345,
+                           0x7f800000,0xff800000,1,0x807fffff};
+  if (i < sizeof(edge)/sizeof(Word)) return edge[i];
+  return (i % 2 ? 0xbf000000U : 0x3f000000U) + Word(i*173);
+}
+
+static bool observed(const m::Observation &o, std::initializer_list<Shape> dims,
+                     const Bits &expected) {
+  if (!o.valid() || o.rank() != dims.size()) return false;
+  Shape axis = 0;
+  for (auto dim : dims) if (o.extent(axis++) != dim) return false;
+  return expected.empty() ||
+         (o.data() && !std::memcmp(o.data(),expected.data(),expected.size()*sizeof(Word)));
+}
+
+enum class Trial { normal, badMatrix, badVolume, shortOutput };
+static bool exercise(Trial trial, Shape a, Shape b, Shape c, Shape d, Shape e, Shape f) {
+  const bool badMatrix = trial == Trial::badMatrix, badVolume = trial == Trial::badVolume;
+  const bool success = trial == Trial::normal;
+  const Shape n = a*b*c*d*e*f, rows = b*f, cols = a*c*d*e+badMatrix;
+  const Shape p = d, q = a*b, r = c*f, s = e+badVolume;
+  // Two unrelated shape witnesses. Their contents must never supply output.
+  std::vector<float> grid(rows*cols,-77.F), layout(p*q*r*s,83.F);
+  Bits cells(n+4,0xdeadbeefU);
+  for (Shape i = 0; i < n; ++i) cells[1+i] = pattern(i);
+  std::vector<float> storage(cells.size());
+  std::memcpy(storage.data(),cells.data(),cells.size()*sizeof(Word));
+
+  // Read X in [a,e,(c*d),b,f] order; the first reshape only groups this
+  // sequence into rows. The second swap transposes each [q,r,s] slab.
+  Bits matrix, output;
+  for (Shape i = 0; i < a; ++i)
+    for (Shape k = 0; k < e; ++k)
+      for (Shape plane = 0; plane < c*d; ++plane)
+        for (Shape j = 0; j < b; ++j)
+          for (Shape lane = 0; lane < f; ++lane)
+            matrix.push_back(cells[1+((((i*b+j)*c*d+plane)*e+k)*f+lane)]);
+  if (success)
+    for (Shape slab = 0; slab < p; ++slab)
+      for (Shape k = 0; k < s; ++k)
+        for (Shape lane = 0; lane < r; ++lane)
+          for (Shape j = 0; j < q; ++j)
+            output.push_back(matrix[((slab*q+j)*r+lane)*s+k]);
+  // M starts one element into X. Y in turn starts one element into M.
+  if (!badMatrix) for (Shape i = 0; i < n; ++i) cells[2+i] = matrix[i];
+  if (success) for (Shape i = 0; i < n; ++i) cells[3+i] = output[i];
+
+  constexpr auto rw = m::Access::read_write;
+  if (std::fesetenv(FE_DFL_ENV) || std::fesetround(FE_DOWNWARD) ||
+      std::feraiseexcept(FE_INEXACT)) return false;
+  const auto result = pipeline({storage.data()+1,{a,b,c,d,e,f},n},
+                               {grid.data(),{rows,cols},grid.size()},
+                               {layout.data(),{p,q,r,s},layout.size()},
+                               {storage.data()+2,{rows,cols},n,rw},
+                               {storage.data()+3,{p,s,r,q},trial == Trial::shortOutput ? 0 : n,rw},
+                               a,b,c,d,e,f,rows,cols,p,q,r,s);
+  if (std::fegetround() != FE_DOWNWARD || std::fetestexcept(FE_ALL_EXCEPT) != FE_INEXACT ||
+      std::fesetenv(FE_DFL_ENV)) return false;
+  if (success) {
+    if (!result.ok() || result.failed_frontier() || result.completed_frontier() != 12) return false;
+  } else {
+    if (result.ok() || !result.failure_location().file ||
+        result.failure_location().line != (badMatrix ? 15 : badVolume ? 18 : 20) ||
+        result.error() != (badMatrix || badVolume ? m::Error::shape_mismatch : m::Error::insufficient_capacity) ||
+        result.failed_frontier() != (badMatrix ? 5 : badVolume ? 8 : 10) ||
+        result.completed_frontier()+1 != result.failed_frontier()) return false;
+  }
+  const Shape effects = success ? 2 : badMatrix ? 0 : 1;
+  if (result.publication_count() != effects || result.observation_count() != effects ||
+      result.completed_effect_frontier() != (success ? 11 : badMatrix ? 0 : 7) ||
+      std::memcmp(storage.data(),cells.data(),cells.size()*sizeof(Word))) return false;
+  for (auto &cell : storage) cell = 42.F;
+  return (!effects || observed(result.observation(0),{rows,cols},matrix)) &&
+         (!success || observed(result.observation(1),{p,s,r,q},output));
+}
+
+int main() {
+  if (!exercise(Trial::normal,2,3,2,2,5,3)) return 1;
+  // Equal extents do not make a permutation an identity.
+  if (!exercise(Trial::normal,1,5,3,1,5,2)) return 2;
+  if (!exercise(Trial::normal,2,3,2,2,0,3)) return 3;
+  if (!exercise(Trial::normal,0,2,3,1,4,2)) return 4;
+  if (!exercise(Trial::badMatrix,2,3,2,2,5,3)) return 5;
+  if (!exercise(Trial::badVolume,2,3,2,2,5,3)) return 6;
+  if (!exercise(Trial::badVolume,2,3,2,2,0,3)) return 7;
+  if (!exercise(Trial::shortOutput,2,3,2,2,5,3)) return 8;
+  std::puts("reindex oracle passed");
+}

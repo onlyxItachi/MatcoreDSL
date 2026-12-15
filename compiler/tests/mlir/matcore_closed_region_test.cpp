@@ -498,6 +498,81 @@ int main() {
     check(cr::verifyModule(*shortened, error) && !cr::verifyModuleMatchesProgram(snapshots, *shortened, error),
           "an otherwise well-formed chain cannot omit an unused checked scalar read");
   }
+  {
+    using K = cr::Operation::Kind;
+    auto mixed = scalar;
+    auto &body = mixed.regions.front().body;
+    auto sub = operation(K::ElementwiseBinary, 21);
+    sub.result = 6; sub.lhs = 3; sub.rhs = 10; sub.elementwise = cr::ElementwiseKind::Sub;
+    auto div = sub;
+    div.result = 7; div.lhs = 6; div.elementwise = cr::ElementwiseKind::Div;
+    auto root = operation(K::Sqrt, 23);
+    root.result = 8; root.lhs = 7;
+    auto exponential = operation(K::Exp, 24);
+    exponential.result = 9; exponential.lhs = 8;
+    exponential.numerical_profile = cr::NumericalProfile::HostLibmF32;
+    auto tensorRoot = root;
+    tensorRoot.result = 11; tensorRoot.lhs = 1;
+    auto tensorExp = exponential;
+    tensorExp.result = 12; tensorExp.lhs = 11;
+    auto tensorDiv = div;
+    tensorDiv.result = 13; tensorDiv.lhs = 12; tensorDiv.rhs = 9;
+    body.insert(body.end()-1, {sub, div, root, exponential, tensorRoot, tensorExp, tensorDiv});
+    body.back().lhs = 9;
+    auto witness = cr::buildModule(mixed, context);
+    check(witness && cr::verifyModuleMatchesProgram(mixed, *witness.module, error),
+          "typed scalar operations compose with existing vector maps: " + witness.error);
+    if (witness) {
+      auto m = *witness.module;
+      auto binaries = all(m, "elementwise_binary");
+      auto *r = all(m, "sqrt").front(), *e = all(m, "exp").front();
+      auto text = [&](const char *s) { return mlir::StringAttr::get(&context, s); };
+      check(binaries.size() == 3 && binaries[0]->getAttr("elementwise") == text("sub") &&
+            binaries[1]->getAttr("elementwise") == text("div") &&
+            binaries[0]->getAttr("domain") == text("scalar") && binaries[1]->getAttr("domain") == text("scalar") &&
+            binaries[2]->getAttr("domain") == text("all") && binaries[2]->getOperand(2) == e->getResult(0) &&
+            !binaries[2]->getResult(0).getType().isF32(), "scalar arithmetic and vector-scalar maps stay distinct");
+      auto *previous = all(m, "scalar_add").front();
+      for (auto *op : {binaries[0], binaries[1], r, e}) {
+        check(op->getOperand(0) == previous->getResult(1) && op->getResult(0).getType().isF32() &&
+              op->getAttr("numerical_profile") == text(op == e ? "host_libm_f32" : "strict_f32") &&
+              op->getAttr("operation_boundary_rounding") ==
+                  text(op == e ? "host_expf_under_rne" : "f32_nearest_ties_even"),
+              "typed f32 SSA retains the order and exact per-operation permission");
+        previous = op;
+      }
+      check(r->getAttr("obligations") == all(m, "scalar_add").front()->getAttr("obligations") &&
+            e->getAttr("obligations") != r->getAttr("obligations"),
+            "no tensor allocation for scalar sqrt; exp retains host libm obligations");
+      for (auto name : {"elementwise_binary", "sqrt", "exp"}) {
+        reject(mixed, m, [&](mlir::ModuleOp c) {
+          auto ops = all(c, name);
+          ops.front()->setAttr("obligations", ops.back()->getAttr("obligations"));
+        }, "scalar operation cannot borrow tensor allocation obligations");
+        reject(mixed, m, [&](mlir::ModuleOp c) {
+          all(c, name).front()->getResult(0).setType(mlir::RankedTensorType::get({}, mlir::Float32Type::get(&context)));
+        }, "scalar result cannot become rank-zero storage");
+        reject(mixed, m, [&](mlir::ModuleOp c) {
+          all(c, name).front()->eraseOperand(1);
+        }, "missing scalar input rejects before type queries");
+      }
+      reject(mixed, m, [&](mlir::ModuleOp c) {
+        all(c, "elementwise_binary").front()->setAttr("domain", text("all"));
+      }, "scalar subtraction cannot masquerade as a tensor map");
+      reject(mixed, m, [](mlir::ModuleOp c) {
+        all(c, "elementwise_binary").front()->setOperand(2, all(c, "read").front()->getResult(0));
+      }, "scalar-tensor subtraction is not supported");
+      for (const char *name : {"add", "mul"})
+        reject(mixed, m, [&](mlir::ModuleOp c) {
+          all(c, "elementwise_binary").front()->setAttr("elementwise", text(name));
+        }, "dedicated scalar add and multiply have no alternate map encoding");
+      reject(mixed, m, [](mlir::ModuleOp c) {
+        auto *r = all(c, "sqrt").front(), *e = all(c, "exp").front();
+        for (auto key : {"numerical_profile", "obligations", "operation_boundary_rounding"})
+          e->setAttr(key, r->getAttr(key));
+      }, "scalar exp must retain explicit libm and errno requirements");
+    }
+  }
   auto mapProgram = scalar;
   auto &maps = mapProgram.regions.front().body;
   maps[2].kind = cr::Operation::Kind::ElementwiseBinary;
@@ -694,6 +769,142 @@ int main() {
         auto fn = *c.getOps<mlir::func::FuncOp>().begin();
         fn.setArgAttr(0, "mdsl_admission.resource_rank", mlir::Builder(&context).getI64IntegerAttr(9));
       }, "unsupported resource rank is not a witness");
+    }
+  }
+  {
+    using K = cr::Operation::Kind;
+    auto structural = program();
+    auto &region = structural.regions.front();
+    region.resources[0].type = cr::ValueType::tensor(cr::ElementType::F32, 3);
+    auto x = read(1, 1, 2, 3);
+    x.read_extents.push_back(literal(4));
+    auto swap = operation(K::SwapAxes, 5);
+    swap.lhs = 1; swap.result = 5; swap.axis = 2; swap.axis2 = 0;
+    auto reshape = operation(K::ReshapeLike, 6);
+    reshape.lhs = 5; reshape.rhs = 2; reshape.result = 6;
+    region.body = {x, read(2,2,8,3), read(3,3,8,3), read(4,4,7,3), swap, reshape, publish(6,5)};
+    auto witness = cr::buildModule(structural, context);
+    check(witness && cr::verifyModuleMatchesProgram(structural, *witness.module, error),
+          "structural tensor operations pair with their original witness: " + witness.error);
+    if (witness) {
+      auto m = *witness.module;
+      auto *a = all(m, "swap_axes").front();
+      auto *b = all(m, "reshape_like").front();
+      auto reads = all(m, "read");
+      const auto text = [&](const char *s) { return mlir::StringAttr::get(&context, s); };
+      check(a->getNumOperands() == 2 && b->getNumOperands() == 3 &&
+            b->getOperand(0) == a->getResult(1) && b->getOperand(1) == a->getResult(0) &&
+            b->getOperand(2) == reads[1]->getResult(0) &&
+            mlir::cast<mlir::RankedTensorType>(a->getResult(0).getType()).getShape() ==
+                llvm::ArrayRef<std::int64_t>{4,3,2} &&
+            b->getResult(0).getType() == reads[1]->getResult(0).getType() &&
+            cr::printModule(m).find("rhs_shape_only") != std::string::npos &&
+            cr::printModule(m).find("preserve_row_major_sequence") != std::string::npos,
+            "exchange changes dimensions and reshape keeps the ordered shape dependency");
+      for (const char *kind : {"swap_axes", "reshape_like"}) {
+        auto *op = all(m, kind).front();
+        check(op->getAttr("operation_boundary_rounding") == text("none") &&
+              op->getAttr("signed_zero") == text("preserved") && op->getAttr("nan_payload") == text("preserved") &&
+              op->getAttr("numerical_profile") == text("strict_f32"),
+              std::string(kind) + " preserves f32 representations without arithmetic");
+        for (const auto *key : {"signed_zero", "nan_payload", "operation_boundary_rounding", "numerical_profile"})
+          reject(structural, m, [&](mlir::ModuleOp c) {
+            all(c, kind).front()->setAttr(key, text("unspecified"));
+          }, std::string(kind) + " cannot discard " + key);
+      }
+      reject(structural, m, [](mlir::ModuleOp c) {
+        all(c, "swap_axes").front()->removeAttr("axis2");
+      }, "an axis with value zero is still mandatory");
+      reject(structural, m, [](mlir::ModuleOp c) {
+        auto *op = all(c, "swap_axes").front();
+        op->setAttr("axis", op->getAttr("axis2"));
+      }, "identity exchange is forbidden");
+      reject(structural, m, [](mlir::ModuleOp c) {
+        auto *op = all(c, "swap_axes").front();
+        op->getResult(0).setType(op->getOperand(1).getType());
+      }, "exchange cannot keep the unswapped nonsquare shape");
+      reject(structural, m, [](mlir::ModuleOp c) {
+        all(c, "reshape_like").front()->setAttr("axis", all(c, "swap_axes").front()->getAttr("axis"));
+      }, "reshape admits no extra axis");
+      reject(structural, m, [](mlir::ModuleOp c) {
+        all(c, "reshape_like").front()->setAttr("obligations", all(c, "swap_axes").front()->getAttr("obligations"));
+      }, "reshape cannot discard its flat-count comparison");
+      reject(structural, m, [](mlir::ModuleOp c) {
+        auto *op = all(c, "reshape_like").front();
+        auto smaller = all(c, "read")[3]->getResult(0);
+        op->setOperand(2, smaller);
+        op->getResult(0).setType(smaller.getType());
+      }, "reshape cannot invent a smaller tensor even when result and target match");
+      reject(structural, m, [](mlir::ModuleOp c) {
+        all(c, "reshape_like").front()->setOperand(2, all(c, "read")[2]->getResult(0));
+      }, "same-shape substitution still loses the authenticated RHS identity", false);
+    }
+  }
+  {
+    using C = cr::Comparison;
+    auto selection = program();
+    auto &body = selection.regions.front().body;
+    body = {read(1,1,2,3), read(2,2,2,3), read(3,3,2,3), read(4,4,2,3), read(5,5,3,2)};
+    for (auto cmp : {C::Less, C::LessEqual, C::Equal, C::NotEqual, C::Greater, C::GreaterEqual}) {
+      auto op = operation(cr::Operation::Kind::SelectCmp, body.size() + 1);
+      op.result = body.size() + 1; op.lhs = 1; op.rhs = 2;
+      op.on_true = 3; op.on_false = 4; op.comparison = cmp;
+      body.push_back(op);
+    }
+    auto witness = cr::buildModule(selection, context);
+    check(witness && cr::verifyModuleMatchesProgram(selection, *witness.module, error),
+          "eager selection pairs with the neutral model: " + witness.error);
+    if (witness) {
+      auto m = *witness.module;
+      auto reads = all(m, "read");
+      auto choices = all(m, "select_cmp");
+      const auto text = [&](const char *s) { return mlir::StringAttr::get(&context, s); };
+      const auto printed = cr::printModule(m);
+      check(choices.size() == 6 && all(m, "shape_if").empty() &&
+            printed.find("eager_operands") != std::string::npos &&
+            printed.find("all_four_shapes_equal") != std::string::npos &&
+            printed.find("preserve_selected_f32_object_representation") != std::string::npos,
+            "selection has no branch and retains all eager shape and representation obligations");
+      unsigned i = 0;
+      mlir::Value order = reads.back()->getResult(1);
+      for (auto pred : {"olt", "ole", "oeq", "une", "ogt", "oge"}) {
+        auto *op = choices[i++];
+        check(op->getNumOperands() == 5 && op->getOperand(0) == order &&
+              op->getOperand(1) == reads[0]->getResult(0) && op->getOperand(2) == reads[1]->getResult(0) &&
+              op->getOperand(3) == reads[2]->getResult(0) && op->getOperand(4) == reads[3]->getResult(0) &&
+              op->getNumResults() == 2 && op->getResult(0).getType() == op->getOperand(1).getType() &&
+              op->getAttr("predicate") == text(pred) && op->getAttr("domain") == text("all") &&
+              op->getAttr("numerical_profile") == text("strict_f32") &&
+              op->getAttr("operation_boundary_rounding") == text("none") &&
+              op->getAttr("nan_payload") == text("preserved") && op->getAttr("signed_zero") == text("preserved"),
+              std::string("exact eager comparison and selected f32 bits: ") + pred);
+        order = op->getResult(1);
+      }
+      for (unsigned edge = 1; edge <= 4; ++edge) {
+        reject(selection, m, [&](mlir::ModuleOp c) {
+          all(c, "select_cmp").front()->setOperand(edge, all(c, "read").back()->getResult(0));
+        }, "every operand requires the exact same shape, not just element count");
+        reject(selection, m, [&](mlir::ModuleOp c) {
+          auto *op = all(c, "select_cmp").front();
+          op->setOperand(edge, op->getOperand(edge % 4 + 1));
+          check(cr::verifyModule(c, error), "same-shape alternate operand remains well formed");
+        }, "changing an individual operand must break pairing", false);
+      }
+      reject(selection, m, [&](mlir::ModuleOp c) {
+        all(c, "select_cmp").front()->setAttr("predicate", text("une"));
+        check(cr::verifyModule(c, error), "another admitted predicate is well formed");
+      }, "another legal predicate cannot replace the admitted predicate", false);
+      for (auto pred : {"one", "ult", "ueq", "uno", "less"})
+        reject(selection, m, [&](mlir::ModuleOp c) {
+          all(c, "select_cmp").front()->setAttr("predicate", text(pred));
+        }, "unadmitted or wrong unordered semantics rejected");
+      for (auto key : {"predicate", "domain", "obligations", "nan_payload", "signed_zero", "numerical_profile"})
+        reject(selection, m, [&](mlir::ModuleOp c) {
+          all(c, "select_cmp").front()->removeAttr(key);
+        }, std::string("select_cmp requires ") + key);
+      reject(selection, m, [](mlir::ModuleOp c) {
+        all(c, "select_cmp").front()->eraseOperand(4);
+      }, "missing false operand rejected before access");
     }
   }
   auto conditionalEmpty=rank3;

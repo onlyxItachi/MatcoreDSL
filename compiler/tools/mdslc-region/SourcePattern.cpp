@@ -172,7 +172,7 @@ std::set<std::string> leafSymbols(SourcePatternRealizationV1 realization) {
         if (p==P::Dot) result.insert("_mlir_ciface_"+name);
       }
     }
-    if (realization == SourcePatternRealizationV1::GeneralTensor) result.insert("__matcore_strict_tensor_v1");
+    if (realization == SourcePatternRealizationV1::GeneralTensor) result.insert("__matcore_strict_tensor_v2");
     const bool dense = realization == SourcePatternRealizationV1::DenseMath;
     const bool matrix = dense || realization == SourcePatternRealizationV1::MatrixMath;
     const bool rank3 = matrix || realization == SourcePatternRealizationV1::Rank3Math;
@@ -213,7 +213,7 @@ void verifyKit(const Artifact &kit, SourcePatternRealizationV1 realization) {
   std::set<std::string> expectedImports, ownedImports;
   for (const auto &name : leaves)
     if (name.starts_with("_mlir_ciface_")) expectedImports.insert(name);
-  if (general) expectedImports.insert("__matcore_strict_tensor_v1");
+  if (general) expectedImports.insert("__matcore_strict_tensor_v2");
   if (scalar) {
     // These two have a plain C f32 ABI: do not manufacture descriptor
     // wrappers or permit kit imports of any of the expanded memref cores.
@@ -714,7 +714,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
       reject("source-issued math leaf lacks its real structured, bufferized or owning LLVM stages");
     stages.emplace_back(stem, leaf.llvm_ir); stages.emplace_back(stem + ".manifest", leaf.manifest);
     if (stem=="tensor.ll") {
-      // Already memory-DPS. No tensor bufferization or Transform stage ran.
+      // Scalar SSA or memory-DPS. No bufferization or Transform stage ran.
       stages.emplace_back(stem + ".sites.txt", leaf.semantic_ir);
       stages.emplace_back(stem + ".structured.mlir", leaf.structured_ir);
       stages.emplace_back(stem + ".scheduled.mlir", leaf.scheduled_ir);
@@ -822,7 +822,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (reuse) {
     std::string frontiers;
     for (std::size_t i = 0; i < body.size(); ++i)
-      if (codegen::mayConsumeLhs(source, i + 1))
+      if (codegen::mayConsumeLhs(source, facts.regions.front(), i + 1))
         frontiers += (frontiers.empty() ? "" : ",") + std::to_string(i + 1);
     if (frontiers.empty()) reject("reuse-last-use has no source-bound consumption sites");
     add("reuse_lhs_frontiers", frontiers);

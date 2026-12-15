@@ -65,6 +65,9 @@ ADMISSION_OP(MaxAxisOp, "max_axis");
 ADMISSION_OP(ExpOp, "exp");
 ADMISSION_OP(BroadcastOp, "broadcast");
 ADMISSION_OP(ContractOp, "contract");
+ADMISSION_OP(SwapAxesOp, "swap_axes");
+ADMISSION_OP(ReshapeLikeOp, "reshape_like");
+ADMISSION_OP(SelectCmpOp, "select_cmp");
 ADMISSION_OP(SqrtOp, "sqrt");
 ADMISSION_OP(PublishScalarOp, "publish_scalar");
 ADMISSION_OP(PublishOp, "publish");
@@ -87,7 +90,8 @@ public:
       : Dialect("mdsl_admission", context, mlir::TypeID::get<AdmissionDialect>()) {
     addOperations<BeginOp, ReadOp, ReadScalarOp, CheckOp, GemmOp, CheckGemvOp, GemvOp, PublishOp, ObserveOp,
                   ShapeIfOp, DimOp, YieldOp, DotOp, ScalarMulOp, ScalarAddOp, PublishScalarOp, ElementwiseBinaryOp,
-                  SumOp, ReduceAxisOp, MaxOp, MaxAxisOp, ExpOp, BroadcastOp, ContractOp, SqrtOp>();
+                  SumOp, ReduceAxisOp, MaxOp, MaxAxisOp, ExpOp, BroadcastOp, ContractOp, SqrtOp,
+                  SwapAxesOp, ReshapeLikeOp, SelectCmpOp>();
   }
   static llvm::StringRef getDialectNamespace() { return "mdsl_admission"; }
 };
@@ -119,14 +123,23 @@ struct Arithmetic {
   bool full() const { return kind == K::Sum || kind == K::Max; }
   bool selectedAxis() const { return kind == K::ReduceAxis || kind == K::MaxAxis; }
   bool maximumf() const { return kind == K::Max || kind == K::MaxAxis; }
-  bool unary() const { return full() || selectedAxis() || kind == K::Sqrt || kind == K::Exp; }
+  bool select() const { return kind == K::SelectCmp; }
+  bool preservesBits() const { return kind == K::SwapAxes || kind == K::ReshapeLike || select(); }
+  bool unary() const { return full() || selectedAxis() || kind == K::Sqrt || kind == K::Exp || kind == K::SwapAxes; }
   bool reduction() const { return full() || selectedAxis() || kind == K::Contract || kind == K::Dot; }
-  bool scalar() const { return full() || kind == K::Dot || kind == K::ScalarMul || kind == K::ScalarAdd; }
+  bool scalarInput(mlir::Operation *op) const {
+    return (kind == K::ElementwiseBinary || kind == K::Sqrt || kind == K::Exp) &&
+           op->getOperand(1).getType().isF32();
+  }
+  bool scalar(mlir::Operation *op) const {
+    return full() || kind == K::Dot || kind == K::ScalarMul || kind == K::ScalarAdd || scalarInput(op);
+  }
   const char *identity() const { return maximumf() ? "negative_infinity_f32" : "positive_zero_f32"; }
   unsigned axes() const {
-    return kind == K::Contract ? 2 : (selectedAxis() || kind == K::Broadcast) ? 1 : 0;
+    return (kind == K::Contract || kind == K::SwapAxes) ? 2 : (selectedAxis() || kind == K::Broadcast) ? 1 : 0;
   }
   llvm::StringRef obligation(mlir::Operation *op) const {
+    if (scalarInput(op)) return kind == K::Exp ? "scalar_exp" : "scalar";
     if (kind == K::ElementwiseBinary) return mapObligation(op->getOperand(1), op->getOperand(2));
     if (kind == K::ScalarAdd || kind == K::ScalarMul) return "scalar";
     return name.drop_front(llvm::StringRef("mdsl_admission.").size());
@@ -144,6 +157,9 @@ const Arithmetic arithmeticOps[] = {
     {Operation::Kind::Exp, ExpOp::getOperationName()},
     {Operation::Kind::Contract, ContractOp::getOperationName()},
     {Operation::Kind::Broadcast, BroadcastOp::getOperationName()},
+    {Operation::Kind::SwapAxes, SwapAxesOp::getOperationName()},
+    {Operation::Kind::ReshapeLike, ReshapeLikeOp::getOperationName()},
+    {Operation::Kind::SelectCmp, SelectCmpOp::getOperationName()},
     {Operation::Kind::Sqrt, SqrtOp::getOperationName()},
 };
 const Arithmetic *arithmeticOp(llvm::StringRef name) {
@@ -157,6 +173,8 @@ const Arithmetic &arithmeticOp(Operation::Kind kind) {
   llvm_unreachable("verified arithmetic kind");
 }
 constexpr std::array<llvm::StringLiteral, 4> mapNames{"add", "mul", "sub", "div"};
+// In Comparison order. Only not_equal is true on unordered f32 inputs.
+constexpr std::array<llvm::StringLiteral, 6> selectPredicates{"olt", "ole", "oeq", "une", "ogt", "oge"};
 mlir::DictionaryAttr obligations(mlir::Builder &b, llvm::StringRef kind) {
   if (kind == "read_scalar")
     return b.getDictionaryAttr({
@@ -171,10 +189,26 @@ mlir::DictionaryAttr obligations(mlir::Builder &b, llvm::StringRef kind) {
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", strings(b, {"contraction_shape_equal", "result_extent_product_representable", "rounding_nearest_ties_even", "gradual_underflow"})),
         b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
-  if (kind == "exp")
+  if (kind == "exp" || kind == "scalar_exp")
     return b.getDictionaryAttr({
-        b.getNamedAttr("runtime_required", strings(b, {"immutable_result_allocation", "rounding_nearest_ties_even", "gradual_underflow"})),
+        b.getNamedAttr("runtime_required", kind == "exp" ?
+            strings(b, {"immutable_result_allocation", "rounding_nearest_ties_even", "gradual_underflow"}) :
+            strings(b, {"rounding_nearest_ties_even", "gradual_underflow"})),
         b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "host_expf_f32", "errno_preservation", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
+  if (kind == "select_cmp")
+    return b.getDictionaryAttr({
+        b.getNamedAttr("runtime_required", strings(b, {"all_four_shapes_equal", "immutable_result_allocation", "gradual_underflow"})),
+        b.getNamedAttr("realization_required", strings(b, {"eager_operands", "pointwise_f32_comparison", "preserve_selected_f32_object_representation"})),
+        b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
+  if (kind == "swap_axes" || kind == "reshape_like")
+    return b.getDictionaryAttr({
+        b.getNamedAttr("runtime_required", kind == "reshape_like" ?
+            strings(b, {"element_counts_equal", "result_extent_product_representable", "immutable_result_allocation"}) :
+            strings(b, {"result_extent_product_representable", "immutable_result_allocation"})),
+        b.getNamedAttr("realization_required", kind == "reshape_like" ?
+            strings(b, {"rhs_shape_only", "preserve_row_major_sequence", "preserve_f32_object_representation"}) :
+            strings(b, {"exchange_selected_axes", "preserve_f32_object_representation"})),
+        b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
   if (kind == "broadcast" || kind == "sum_axis" || kind == "max_axis" || kind == "contract")
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", kind == "broadcast" ?
@@ -228,16 +262,17 @@ void addNumerics(mlir::Operation *op, mlir::Builder &b, NumericalProfile profile
   const bool reassociate = profile == NumericalProfile::ReassociateF32;
   const bool libm = profile == NumericalProfile::HostLibmF32;
   const bool maxFold = math && math->maximumf();
+  const bool exact = math && math->preservesBits();
   op->setAttr("numerical_profile", b.getStringAttr(libm ? "host_libm_f32" : reassociate ? "reassociate_f32" : "strict_f32"));
   op->setAttr("accumulator", b.getStringAttr(math && !math->reduction() ? "none" : "f32"));
   op->setAttr("reduction_order", b.getStringAttr(reductionOrder(op, reassociate, math)));
   op->setAttr("multiply_add_contraction", b.getStringAttr(reassociate ? "permitted" : "forbidden"));
   // Host expf under RNE is not a correct-rounding or cross-host promise.
-  op->setAttr("operation_boundary_rounding", b.getStringAttr(libm ? "host_expf_under_rne" : "f32_nearest_ties_even"));
+  op->setAttr("operation_boundary_rounding", b.getStringAttr(exact ? "none" : libm ? "host_expf_under_rne" : "f32_nearest_ties_even"));
   op->setAttr("cross_operation_reassociation", b.getStringAttr("forbidden"));
   op->setAttr("special_values", b.getStringAttr(maxFold ? "maximumf_propagate_nan" : "ieee_f32_no_finite_assumption"));
-  op->setAttr("signed_zero", b.getStringAttr(maxFold ? "positive_zero_wins_tie" : "not_ignored"));
-  op->setAttr("nan_payload", b.getStringAttr("unspecified"));
+  op->setAttr("signed_zero", b.getStringAttr(exact ? "preserved" : maxFold ? "positive_zero_wins_tie" : "not_ignored"));
+  op->setAttr("nan_payload", b.getStringAttr(exact ? "preserved" : "unspecified"));
   op->setAttr("fp_status_traps", b.getStringAttr("adaptation_unresolved_execution_forbidden"));
 }
 mlir::Operation *create(mlir::OpBuilder &b, llvm::StringRef name,
@@ -282,6 +317,16 @@ ValueType semanticType(mlir::RankedTensorType ranked) {
 ValueType issuedType(mlir::Value value) {
   if (value.getType().isF32()) return ValueType::scalar(ElementType::F32);
   return semanticType(mlir::cast<mlir::RankedTensorType>(value.getType()));
+}
+// The caller has checked all input types, the arity and the order edge.
+bool inferArithmetic(const Operation &op, mlir::ValueRange inputs, ValueType &result, std::string &error) {
+  const auto lhs = issuedType(inputs[1]);
+  if (op.kind == Operation::Kind::SelectCmp)
+    return detail::selectResultType(lhs, issuedType(inputs[2]), issuedType(inputs[3]),
+                                    issuedType(inputs[4]), result, error);
+  std::optional<ValueType> rhs;
+  if (inputs.size() == 3) rhs = issuedType(inputs[2]);
+  return detail::arithmeticResultType(op, lhs, rhs ? &*rhs : nullptr, result, error);
 }
 mlir::Type witnessType(mlir::OpBuilder &b, const ValueType &type) {
   if (type.kind == ValueKind::Scalar) return b.getF32Type();
@@ -347,12 +392,15 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
       break;
     }
     case Operation::Kind::ElementwiseBinary:
+    case Operation::Kind::SelectCmp:
     case Operation::Kind::ReduceAxis:
     case Operation::Kind::MaxAxis:
     case Operation::Kind::Max:
     case Operation::Kind::Exp:
     case Operation::Kind::Broadcast:
     case Operation::Kind::Contract:
+    case Operation::Kind::SwapAxes:
+    case Operation::Kind::ReshapeLike:
     case Operation::Kind::Sqrt:
     case Operation::Kind::Sum:
     case Operation::Kind::Dot:
@@ -360,20 +408,23 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
     case Operation::Kind::ScalarAdd: {
       const auto &math = arithmeticOp(source.kind);
       llvm::SmallVector<mlir::Value> inputs{state.order, state.values.at(source.lhs)};
-      std::optional<ValueType> rhs;
-      if (!math.unary()) {
-        inputs.push_back(state.values.at(source.rhs));
-        rhs = issuedType(inputs[2]);
+      if (!math.unary()) inputs.push_back(state.values.at(source.rhs));
+      if (math.select()) {
+        inputs.push_back(state.values.at(source.on_true));
+        inputs.push_back(state.values.at(source.on_false));
       }
       ValueType result{};
       std::string ignored;
-      if (!detail::arithmeticResultType(source, issuedType(inputs[1]), rhs ? &*rhs : nullptr, result, ignored))
+      if (!inferArithmetic(source, inputs, result, ignored))
         llvm_unreachable("verified Program arithmetic");
       op = create(b, math.name, inputs, {witnessType(b, result), orderType});
       addNumerics(op, b, source.numerical_profile, &math);
       if (source.kind == Operation::Kind::ElementwiseBinary) {
-        op->setAttr("domain", b.getStringAttr("all"));
+        op->setAttr("domain", b.getStringAttr(math.scalarInput(op) ? "scalar" : "all"));
         op->setAttr("elementwise", b.getStringAttr(mapNames[static_cast<unsigned>(source.elementwise)]));
+      } else if (math.select()) {
+        op->setAttr("domain", b.getStringAttr("all"));
+        op->setAttr("predicate", b.getStringAttr(selectPredicates[static_cast<unsigned>(source.comparison)]));
       }
       if (math.axes()) op->setAttr("axis", b.getI64IntegerAttr(source.axis));
       if (math.axes() == 2) op->setAttr("axis2", b.getI64IntegerAttr(source.axis2));
@@ -479,16 +530,17 @@ bool tensor(mlir::Type type) {
 bool numericsValid(mlir::Operation *op, const Arithmetic *math) {
   const bool libm = math && math->kind == Operation::Kind::Exp;
   const bool maxFold = math && math->maximumf();
+  const bool exact = math && math->preservesBits();
   const bool reassociate = !math && textIs(op, "numerical_profile", "reassociate_f32");
   return (reassociate || textIs(op, "numerical_profile", libm ? "host_libm_f32" : "strict_f32")) &&
          textIs(op, "accumulator", math && !math->reduction() ? "none" : "f32") &&
          textIs(op, "reduction_order", reductionOrder(op, reassociate, math)) &&
          textIs(op, "multiply_add_contraction", reassociate ? "permitted" : "forbidden") &&
-         textIs(op, "operation_boundary_rounding", libm ? "host_expf_under_rne" : "f32_nearest_ties_even") &&
+         textIs(op, "operation_boundary_rounding", exact ? "none" : libm ? "host_expf_under_rne" : "f32_nearest_ties_even") &&
          textIs(op, "cross_operation_reassociation", "forbidden") &&
          textIs(op, "special_values", maxFold ? "maximumf_propagate_nan" : "ieee_f32_no_finite_assumption") &&
-         textIs(op, "signed_zero", maxFold ? "positive_zero_wins_tie" : "not_ignored") &&
-         textIs(op, "nan_payload", "unspecified") &&
+         textIs(op, "signed_zero", exact ? "preserved" : maxFold ? "positive_zero_wins_tie" : "not_ignored") &&
+         textIs(op, "nan_payload", exact ? "preserved" : "unspecified") &&
          textIs(op, "fp_status_traps", "adaptation_unresolved_execution_forbidden");
 }
 bool attrsAre(mlir::Operation *op, llvm::ArrayRef<llvm::StringRef> allowed,
@@ -576,7 +628,8 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
     }
     const bool vector = name == CheckGemvOp::getOperationName() || name == GemvOp::getOperationName();
     const auto *arithmetic = arithmeticOp(name);
-    const bool unary = arithmetic && arithmetic->unary();
+    const bool select = arithmetic && arithmetic->select();
+    const unsigned operands = select ? 5u : arithmetic && arithmetic->unary() ? 2u : 3u;
     const bool scalarPublish = name == PublishScalarOp::getOperationName();
     const bool scalarRead = name == ReadScalarOp::getOperationName(),
                read = scalarRead || name == ReadOp::getOperationName(),
@@ -605,6 +658,14 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
     Operation math;
     if (arithmetic) math.kind = arithmetic->kind;
     if (check || gemm || arithmetic) {
+      if (op->getNumOperands() != operands || !numericsValid(op, arithmetic) ||
+          !llvm::all_of(op->getOperands().drop_front(), [&](mlir::Value value) {
+            return state.values.count(value) &&
+                   (tensor(value.getType()) || (arithmetic && value.getType().isF32()));
+          }))
+        return fail(error, "math lost operand values or numerical contract");
+      if (arithmetic && arithmetic->scalarInput(op) && !calls.empty())
+        return fail(error, "scalar elementwise operations require a region");
       for (auto attr : {"numerical_profile", "accumulator", "reduction_order", "multiply_add_contraction",
                         "operation_boundary_rounding", "cross_operation_reassociation", "special_values",
                         "signed_zero", "nan_payload", "fp_status_traps"})
@@ -619,9 +680,16 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
         allowed.append({"elementwise", "domain"});
         const auto found = std::find_if(mapNames.begin(), mapNames.end(),
             [&](llvm::StringRef value) { return textIs(op, "elementwise", value); });
-        if (found == mapNames.end() || !textIs(op, "domain", "all"))
-          return fail(error, "invalid whole-tensor arithmetic or domain");
+        if (found == mapNames.end() || !textIs(op, "domain", arithmetic->scalarInput(op) ? "scalar" : "all"))
+          return fail(error, "invalid elementwise operation or domain");
         math.elementwise = static_cast<ElementwiseKind>(found - mapNames.begin());
+      } else if (select) {
+        allowed.append({"predicate", "domain"});
+        const auto found = std::find_if(selectPredicates.begin(), selectPredicates.end(),
+            [&](llvm::StringRef value) { return textIs(op, "predicate", value); });
+        if (found == selectPredicates.end() || !textIs(op, "domain", "all") || !calls.empty())
+          return fail(error, "select_cmp requires a pointwise f32 predicate in a region");
+        math.comparison = static_cast<Comparison>(found - selectPredicates.begin());
       }
       for (unsigned i = 0; arithmetic && i != arithmetic->axes(); ++i) {
         const auto key = i ? "axis2" : "axis";
@@ -636,11 +704,6 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
         if (!textIs(op, "initial_accumulator", arithmetic->identity()))
           return fail(error, "reduction lost the required f32 identity");
       }
-      if (!numericsValid(op, arithmetic) ||
-          op->getNumOperands() != (unary ? 2u : 3u) ||
-          (!arithmetic && (!tensor(op->getOperand(1).getType()) || !tensor(op->getOperand(2).getType()))) ||
-          !state.values.count(op->getOperand(1)) || (!unary && !state.values.count(op->getOperand(2))))
-        return fail(error, "math lost operand values or numerical contract");
     }
     if (read || publish || observe) {
       allowed.push_back("resource_id");
@@ -664,7 +727,7 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
     }
     if (read || gemm || arithmetic) {
       allowed.push_back("value_id");
-      const bool scalarResult = scalarRead || (arithmetic && arithmetic->scalar());
+      const bool scalarResult = scalarRead || (arithmetic && arithmetic->scalar(op));
       std::int64_t id;
       if (!i64(op->getAttr("value_id"), id) || id <= 0 || !ids.insert(id).second ||
           op->getNumResults() != (gemm ? 1u : 2u) ||
@@ -697,18 +760,9 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
       state.order = op->getResult(1);
     } else if (arithmetic) {
       allowed.push_back("failure");
-      auto semantic = [](mlir::Type t) -> std::optional<ValueType> {
-        if (tensor(t)) return semanticType(mlir::cast<mlir::RankedTensorType>(t));
-        if (t.isF32()) return ValueType::scalar(ElementType::F32);
-        return std::nullopt;
-      };
-      const auto lhs = semantic(op->getOperand(1).getType());
-      const auto rhs = unary ? std::nullopt : semantic(op->getOperand(2).getType());
-      const auto actual = semantic(op->getResult(0).getType());
       ValueType result{};
-      if (!lhs || (!unary && !rhs) || !actual ||
-          !detail::arithmeticResultType(math, *lhs, rhs ? &*rhs : nullptr, result, error) ||
-          result != *actual || op->getResult(1).getType() != orderType ||
+      if (!inferArithmetic(math, op->getOperands(), result, error) ||
+          result != issuedType(op->getResult(0)) || op->getResult(1).getType() != orderType ||
           !textIs(op, "failure", "ordered_checked_failure_no_write"))
         return fail(error, "invalid element type, arithmetic result shape or checked frontier");
       state.order = op->getResult(1);

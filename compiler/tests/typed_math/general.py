@@ -30,7 +30,8 @@ def artifacts(exe, case, sdk):
         check(record[key] == b1.sha(bundle / name), "stale " + key)
     sites = [(int(a), b) for a, b in re.findall(r"frontier=(\d+) signature=(\d+)",
                                                (bundle / "tensor.ll.sites.txt").read_text())]
-    expected = [3, 7, 8, 9, 10, 11] if case == "energy" else [4, 5, 6, 7, 8, 9, 10, 13]
+    expected = {"energy": [3, 7, 8, 9, 10, 11], "fit": [4, 5, 6, 7, 8, 9, 10, 13],
+                "reindex": [4, 5, 8, 9], "select": [5, 6, 9, 12, 15, 18, 21, 24]}[case]
     check(sorted(x for x, _ in sites) == expected, "lost or extra frontier")
     ir = (bundle / "tensor.ll").read_text()
     payload = (bundle / "tensor.ll.structured.mlir").read_text()
@@ -39,16 +40,30 @@ def artifacts(exe, case, sdk):
         check("@__mdsl_native_checked_tensor_" + spec in control and
               "func.func @__mdsl_tensor_body_" + spec in payload and
               "call void @__mdsl_tensor_body_" + spec in ir, "disconnected body " + spec)
-    check("linalg.generic" in payload and '"reduction"' in payload and "math.sqrt" in payload
-          and "@llvm.sqrt.f32" in ir and not re.search(r"\b(fast|reassoc|contract|afn|arcp|nsz|nnan|ninf)\b", ir),
-          "wrong math or permissions")
+    if case == "select":
+        expected_specs = {5: "1026", 6: "1026", **{9+3*i: str(0x04040f + (i << 24)) for i in range(6)}}
+        check(dict(sites) == expected_specs and payload.count("arith.select ") == 6 and
+              all(payload.count("arith.cmpf " + op + ",") == 1
+                  for op in ("olt", "ole", "oeq", "une", "ogt", "oge")) and
+              not re.search(r"\b(fast|reassoc|contract|afn|arcp|nsz|nnan|ninf)\b", ir),
+              "selection predicate or FP permission drift")
+    elif case == "reindex":
+        check(dict(sites) == {4: "17196647949", 5: "132622", 8: "262670", 9: "4345299981"} and
+              payload.count("linalg.transpose") == 2 and payload.count("linalg.copy") == 2 and
+              payload.count("memref.collapse_shape") == 4 and
+              not re.search(r"\b(fadd|fsub|fmul|fdiv|fcmp|fpext|fptrunc)\b", ir),
+              "wrong reindex axes, reshape, or arithmetic on opaque payloads")
+    else:
+        check("linalg.generic" in payload and '"reduction"' in payload and "math.sqrt" in payload
+              and "@llvm.sqrt.f32" in ir and not re.search(r"\b(fast|reassoc|contract|afn|arcp|nsz|nnan|ninf)\b", ir),
+              "wrong math or permissions")
     check([n for n in b1.needed(exe) if n.startswith("libmdslc-pattern-")] == [soname] and
           b1.STOCK not in b1.needed(exe), "wrong candidate")
     host = b1.calls(b1.objdump(exe))
     public = b1.reachable(host, [n for n in host if n.startswith("_Z8pipeline") and "." not in n])
     methods = [s.removesuffix("@plt") for s in public if "SessionAbiV212strictTensorE" in s]
     linked = b1.calls(b1.objdump(bundle / soname))
-    leaf = "__matcore_strict_tensor_v1"
+    leaf = "__matcore_strict_tensor_v2"
     check(len(methods) == 1 and leaf in b1.reachable(linked, methods), "missing actual tensor call path")
     if record["address_sanitizer"] != "off":
         reaches = {s.removesuffix("@plt") for s in b1.reachable(linked, [leaf])}
@@ -81,9 +96,42 @@ int main(){
     b1.cmd([exe])
 
 
+def select_repeated(driver, root):
+    # An ordinary floating-point min/max rewrite can lose these payloads.
+    source = root / "self.mdsl"
+    exe = root / "self"
+    source.write_text(scalar.PRE + """MATCORE_REGION m::Result pipeline(V X,V Y,V Out) noexcept {
+  auto x=m::read(X,4);
+  auto y=m::read(Y,4);
+  auto value=m::select_cmp<m::Predicate::less>(x,y,x,y,m::Numerics::strict_f32);
+  auto result=m::select_cmp<m::Predicate::not_equal>(value,value,value,value,m::Numerics::strict_f32);
+  m::publish(result,Out);
+  return m::complete();
+}
+#include <bit>
+int main() {
+  float x[]={0.f,-0.f,0.5f,-3.f}, y[]={-0.f,0.f,std::bit_cast<float>(0x7f812345u),6.f};
+  if(!pipeline({x,{4},4},{y,{4},4},{x,{4},4,m::Access::read_write})) return 1;
+  unsigned expected[]={0x80000000u,0,0x7f812345u,0xc0400000u};
+  for(int i=0;i<4;++i) if(std::bit_cast<unsigned>(x[i])!=expected[i]) return 2;
+}
+""")
+    b1.cmd([driver, source, *scalar.FLAGS, "-o", exe])
+    b1.cmd([exe])
+
+
 def main():
     driver, root, sdk = scalar.producer("general")
     extent_case(driver, root)
+    reindex = root / "reindex"
+    b1.cmd([driver, scalar.HERE / "general_unseen_reindex.mdsl", *scalar.FLAGS, "-o", reindex])
+    b1.require(b1.cmd([reindex]) == "reindex oracle passed\n", "reindex failure")
+    artifacts(reindex, "reindex", sdk)
+    select = root / "select"
+    b1.cmd([driver, scalar.HERE / "general_unseen_select.mdsl", *scalar.FLAGS, "-o", select])
+    b1.require(b1.cmd([select]) == "select oracle passed\n", "selection failure")
+    artifacts(select, "select", sdk)
+    select_repeated(driver, root)
     bound = root / "bound"
     b1.cmd([driver, scalar.HERE / "general_bound.mdsl", *scalar.FLAGS, "-o", bound])
     b1.require(b1.cmd([bound]) == "bound oracle passed\n", "rank eight and repeated-signature sites")

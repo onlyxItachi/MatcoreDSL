@@ -1,0 +1,11 @@
+#include "api.h"
+
+MATCORE_REGION m::Result orient(Image Interleaved, Image Planar,
+                                Shape height, Shape width, Shape channels) noexcept {
+  auto hwc = m::read(Interleaved, height, width, channels);
+  auto cwh = m::swap_axes<0, 2>(hwc, m::Numerics::strict_f32);
+  auto chw = m::swap_axes<1, 2>(cwh, m::Numerics::strict_f32);
+  m::publish(chw, Planar);
+  m::observe(Planar);
+  return m::complete();
+}

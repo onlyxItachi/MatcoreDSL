@@ -88,23 +88,32 @@ static bool dimension(const Dimension &dim, const std::set<Id> &parameters,
   }
   return fail(error, "unknown dimension kind");
 }
-bool extentProduct(const TensorShape &shape, std::string &error) {
-  std::uint64_t product = 1;
+static bool checkedElementCount(const TensorShape &shape, Extent &count, std::string &error) {
+  bool empty = false, dynamic = false;
   for (auto extent : shape.extents) {
     if (extent && *extent > static_cast<std::uint64_t>(maximum))
       return fail(error, "extent overflows the semantic index domain");
+    if (!extent) dynamic = true;
+    else if (*extent == 0) empty = true;
   }
+  // A known zero determines the count even in a partially dynamic shape.
+  if (empty) { count = 0; return true; }
   // A dynamic axis may be zero. Even an overflowing product of *other*
   // static axes cannot prove this tensor overflows (e.g. [n, MAX, MAX]).
   // Retain the complete product check at the ordered read/allocation frontier.
-  if (std::any_of(shape.extents.begin(), shape.extents.end(),
-                  [](Extent e) { return !e || *e == 0; })) return true;
+  if (dynamic) { count.reset(); return true; }
+  std::uint64_t product = 1;
   for (auto extent : shape.extents) {
     if (*extent > static_cast<std::uint64_t>(maximum) / product)
       return fail(error, "static extent product overflows the semantic index domain");
     product *= *extent;
   }
+  count = product;
   return true;
+}
+bool extentProduct(const TensorShape &shape, std::string &error) {
+  Extent ignored;
+  return checkedElementCount(shape, ignored, error);
 }
 // Shared logical shape law for Program and its exact witness. This is not a
 // GEMV-by-GEMM rewrite; physical indexing maps are owned by the MLIR topology.
@@ -129,6 +138,24 @@ static bool denseTensor(const ValueType &type) {
   return type.kind == ValueKind::Tensor && type.element == ElementType::F32 &&
          !type.shape.extents.empty() && type.shape.extents.size() <= maxDenseRank;
 }
+bool selectResultType(const ValueType &lhs, const ValueType &rhs, const ValueType &onTrue,
+                      const ValueType &onFalse, ValueType &result, std::string &error) {
+  // A dynamic lhs must not hide conflicting known extents in the other
+  // operands. Keep the lhs type: equality at runtime is still required.
+  auto known = lhs.shape.extents;
+  for (const auto *operand : {&lhs, &rhs, &onTrue, &onFalse}) {
+    if (!denseTensor(*operand) || operand->shape.extents.size() != known.size())
+      return fail(error, "select_cmp requires four equal-rank dense f32 tensors");
+    for (std::size_t i = 0; i < known.size(); ++i) {
+      const auto extent = operand->shape.extents[i];
+      if (known[i] && extent && known[i] != extent)
+        return fail(error, "select_cmp requires equal shapes on all four operands");
+      if (extent) known[i] = extent;
+    }
+  }
+  result = lhs;
+  return true;
+}
 // Equal dynamic extents remain a checked obligation, never an alias/shape
 // proof. Result products are checked separately: an empty reduction domain
 // does not imply an empty or even representable output.
@@ -145,21 +172,45 @@ bool arithmeticResultType(const Operation &op, const ValueType &lhs,
                 op.elementwise == ElementwiseKind::Div)))
     return fail(error, "unknown or misplaced elementwise operation");
   result = scalar;
+  // Scalar SSA is distinct from rank-zero tensor storage. Scalar add and
+  // multiply keep their dedicated kinds, not alternate map spellings.
+  if (lhs == scalar && (map || kind == K::Sqrt || kind == K::Exp) && !op.helper_calls.empty())
+    return fail(error, "scalar elementwise operations require a region");
+  if (lhs == scalar && (kind == K::Sqrt || kind == K::Exp))
+    return !rhs || fail(error, "unary scalar operation requires one f32 SSA value");
+  if (lhs == scalar && map) {
+    if (op.elementwise != ElementwiseKind::Sub && op.elementwise != ElementwiseKind::Div)
+      return fail(error, "scalar elementwise operation must be subtraction or division");
+    return (rhs && *rhs == scalar) || fail(error, "scalar subtraction and division require two f32 SSA values");
+  }
   const bool full = kind == K::Sum || kind == K::Max;
   const bool axisReduction = kind == K::ReduceAxis || kind == K::MaxAxis;
-  if (full || axisReduction || kind == K::Sqrt || kind == K::Exp) {
+  if (full || axisReduction || kind == K::Sqrt || kind == K::Exp || kind == K::SwapAxes) {
     if (!dense || rhs) return fail(error, "unary operation requires one qualified f32 tensor");
     if (full) return true;
     result = lhs;
     if (axisReduction) {
       if (rank < 2 || op.axis >= rank) return fail(error, "invalid reduction axis or rank");
       result.shape.extents.erase(result.shape.extents.begin() + op.axis);
+    } else if (kind == K::SwapAxes) {
+      if (op.axis == op.axis2 || op.axis >= rank || op.axis2 >= rank)
+        return fail(error, "swap_axes requires two distinct axes within the input rank");
+      std::swap(result.shape.extents[op.axis], result.shape.extents[op.axis2]);
     }
     return extentProduct(result.shape, error);
   }
   if (!rhs) return fail(error, "missing binary operand");
-  if (kind == K::Broadcast || kind == K::Contract) {
+  if (kind == K::Broadcast || kind == K::Contract || kind == K::ReshapeLike) {
     if (!dense || !denseTensor(*rhs)) return fail(error, "expected two dense f32 tensors");
+    if (kind == K::ReshapeLike) {
+      Extent sourceCount, targetCount;
+      if (!checkedElementCount(lhs.shape, sourceCount, error) ||
+          !checkedElementCount(rhs->shape, targetCount, error)) return false;
+      if (sourceCount && targetCount && sourceCount != targetCount)
+        return fail(error, "reshape_like requires equal element counts");
+      result = *rhs;
+      return true;
+    }
     const auto &a = lhs.shape.extents, &b = rhs->shape.extents;
     if (kind == K::Broadcast) {
       if (rank >= b.size() || op.axis > b.size() - rank)
@@ -213,16 +264,20 @@ static bool verifyBody(const std::vector<Operation> &body,
                      [&](const SourceSite &site) { return siteValid(site, files); }))
       return fail(error, "invalid source or helper-call site");
     if (!profileValid(op) || !comparisonValid(op.comparison))
-      return fail(error, "unsupported numerical profile for operation or unknown shape comparison");
+      return fail(error, "unsupported numerical profile for operation or unknown comparison");
+    const bool select = op.kind == Operation::Kind::SelectCmp;
+    if (!select && (op.on_true || op.on_false))
+      return fail(error, "selection operand on unrelated operation");
     const bool hasControl = !op.then_body.empty() || !op.else_body.empty() ||
                             !emptyDimension(op.condition_lhs) ||
                             !emptyDimension(op.condition_rhs) ||
-                            op.comparison != Comparison::Equal;
+                            (!select && op.comparison != Comparison::Equal);
     const bool hasShape = !op.read_extents.empty();
     if (op.kind != Operation::Kind::ElementwiseBinary && op.elementwise != ElementwiseKind::Add)
       return fail(error, "elementwise operator on unrelated operation");
-    if ((op.kind != Operation::Kind::Contract && op.axis2) ||
-        (op.kind != Operation::Kind::Contract && op.kind != Operation::Kind::Broadcast &&
+    const bool twoAxes = op.kind == Operation::Kind::Contract || op.kind == Operation::Kind::SwapAxes;
+    if ((!twoAxes && op.axis2) ||
+        (!twoAxes && op.kind != Operation::Kind::Broadcast &&
          op.kind != Operation::Kind::ReduceAxis && op.kind != Operation::Kind::MaxAxis && op.axis))
       return fail(error, "axis on unrelated operation");
     if (op.orientation != MatrixOrientation::Normal &&
@@ -269,12 +324,15 @@ static bool verifyBody(const std::vector<Operation> &body,
       break;
     }
     case Operation::Kind::ElementwiseBinary:
+    case Operation::Kind::SelectCmp:
     case Operation::Kind::ReduceAxis:
     case Operation::Kind::MaxAxis:
     case Operation::Kind::Max:
     case Operation::Kind::Exp:
     case Operation::Kind::Broadcast:
     case Operation::Kind::Contract:
+    case Operation::Kind::SwapAxes:
+    case Operation::Kind::ReshapeLike:
     case Operation::Kind::Sqrt:
     case Operation::Kind::Sum:
     case Operation::Kind::Dot:
@@ -282,14 +340,25 @@ static bool verifyBody(const std::vector<Operation> &body,
     case Operation::Kind::ScalarAdd: {
       const bool unary = op.kind == Operation::Kind::Sum || op.kind == Operation::Kind::ReduceAxis ||
                          op.kind == Operation::Kind::Sqrt || op.kind == Operation::Kind::Exp ||
-                         op.kind == Operation::Kind::Max || op.kind == Operation::Kind::MaxAxis;
+                         op.kind == Operation::Kind::Max || op.kind == Operation::Kind::MaxAxis ||
+                         op.kind == Operation::Kind::SwapAxes;
       if (!knownValue(op.lhs) || (unary ? op.rhs != 0 : !knownValue(op.rhs)) ||
           op.resource || hasShape || hasControl)
         return fail(error, "arithmetic requires dominating operands only");
+      if (select && (!knownValue(op.on_true) || !knownValue(op.on_false) || !op.helper_calls.empty()))
+        return fail(error, "select_cmp requires two dominating selection operands in a region");
       ValueType result{};
-      if (!arithmeticResultType(op, values.at(op.lhs),
-                                unary ? nullptr : &values.at(op.rhs), result, error) ||
-          !newValue(result)) return false;
+      const bool valid = select ?
+          selectResultType(values.at(op.lhs), values.at(op.rhs), values.at(op.on_true),
+                           values.at(op.on_false), result, error) :
+          arithmeticResultType(op, values.at(op.lhs), unary ? nullptr : &values.at(op.rhs), result, error);
+      if (!valid) {
+        if (select || op.kind == Operation::Kind::SwapAxes || op.kind == Operation::Kind::ReshapeLike)
+          error = files[op.site.file_id - 1].path + ":" + std::to_string(op.site.line) + ":" +
+                  std::to_string(op.site.column) + ": " + error;
+        return false;
+      }
+      if (!newValue(result)) return false;
       break;
     }
     case Operation::Kind::PublishScalar:
