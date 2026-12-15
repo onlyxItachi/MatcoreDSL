@@ -12,7 +12,12 @@
 // batch >= 1 ms, each arm max/min <= 1.20, and ALL paired B/A times <= 0.95
 // or ALL >= 1.05 to name the lower wall time. Otherwise inconclusive. These
 // are local, warm, repeated-call measurements, not a general speed claim.
+// Define MDSLC_BENCH_REUSE to pair two checked regions instead, identical
+// except for entry name and --optimization. Link both with one installed SDK.
 #include "producer.h"
+#ifdef MDSLC_BENCH_REUSE
+decltype(pipeline) recycled;
+#endif
 
 #include <algorithm>
 #include <array>
@@ -80,12 +85,19 @@ void measure(Shape n, Shape c, Shape h, Shape w, int iterations) {
       fail("output or read-only input bit mismatch");
     return std::chrono::duration_cast<Nanoseconds>(stop - start).count();
   };
-  auto a = [&] { native(input.data, target.data, loss.data, count); };
-  auto b = [&] {
-    const auto result = pipeline(input, target, loss, n, c, h, w);
+  auto checked = [&](auto function) {
+    const auto result = function(input, target, loss, n, c, h, w);
     if (!result.ok())
       fail(result.message());
   };
+
+#ifdef MDSLC_BENCH_REUSE
+  auto a = [&] { checked(pipeline); };
+  auto b = [&] { checked(recycled); };
+#else
+  auto a = [&] { native(input.data, target.data, loss.data, count); };
+  auto b = [&] { checked(pipeline); };
+#endif
 
   // Single-call checks, then a fixed untabulated warmup of each path.
   batch(a, 1);
@@ -120,8 +132,8 @@ void measure(Shape n, Shape c, Shape h, Shape w, int iterations) {
   const bool bothStable = stable(&Pair::a) && stable(&Pair::b);
   std::fprintf(stderr, "%llux%llux%llux%llu: %s\n", n, c, h, w,
                !bothStable ? "inconclusive (floor or stability)"
-               : bLower    ? "issued region lower wall time"
-               : aLower    ? "native loop lower wall time"
+               : bLower    ? "B lower wall time"
+               : aLower    ? "A lower wall time"
                            : "inconclusive (separation)");
 }
 } // namespace
@@ -132,8 +144,13 @@ int main() {
     fail("use taskset -c with one allowed CPU");
   if (std::fesetenv(FE_DFL_ENV) != 0)
     fail("cannot set default FP environment");
+#ifdef MDSLC_BENCH_REUSE
+  std::fprintf(stderr, "CPU %d; A=fresh B=reuse; batch wall time\n", sched_getcpu());
+  std::puts("shape,iterations,pair,order,fresh_ns,reuse_ns");
+#else
   std::fprintf(stderr, "CPU %d; A=native B=issued; batch wall time\n", sched_getcpu());
   std::puts("shape,iterations,pair,order,native_ns,issued_ns");
+#endif
   measure(1, 1, 16, 16, 131072);
   measure(2, 8, 64, 64, 512);
 }

@@ -191,6 +191,13 @@ public:
   Status strictTensor(Frontier, std::uint64_t spec, const Value &x,
                       const Value *y, float scalar_rhs, Value *out,
                       float *scalar_out) noexcept;
+  // Only for a compiler-proved last use of x by a pointwise binary map.
+  // No outstanding borrows or subsequent reads of x are permitted; runtime
+  // additionally requires sole ownership and a distinct empty result slot.
+  // y may name x itself. Rejection before transfer leaves x intact. Once
+  // consumed, x stays invalid even if the leaf fails after a partial write.
+  Status consumeTensor(Frontier, std::uint64_t spec, Value &x,
+                       const Value *y, float scalar_rhs, Value &out) noexcept;
   // Compiler-derived adjacent C=A*B; E=C*D only, with private single-use C.
   // This entry grants no source authority. f2 must be f1+1 without wrap. It
   // retains full original f1 checks/FP scope before f2 checks and allocations;

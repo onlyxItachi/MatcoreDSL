@@ -90,17 +90,21 @@ static unsigned outputRank(Sig s) {
 
 // The shim knows only its private calling convention. No data pointer,
 // indirect callee, mutable shape or operation program crosses from the host.
-std::string shim(std::uint64_t spec) {
+std::string shim(Recipe recipe) {
+  const auto spec=recipe.spec;
+  const bool take=recipe.dst!=Destination::Fresh;
   Sig s(spec);
   bool scalar = full(s);
   std::string text = scalar ? "int " : "void *";
-  text += bridge(spec) + "(mch::Session *session,std::uint64_t f,const mch::Value *x,";
+  text += bridge(recipe) + "(mch::Session *session,std::uint64_t f,";
+  text += take ? "mch::Value *x," : "const mch::Value *x,";
   if (s.rhs_rank) text += "const mch::Value *y,";
   else if (binary(s)) text += "float y,";
   text += scalar ? "float *out)" : "mch::Value *out)";
-  text += " noexcept {return session->strictTensor(f," + std::to_string(spec) + "ULL,*x,";
+  text += take ? " noexcept {return session->consumeTensor(f," : " noexcept {return session->strictTensor(f,";
+  text += std::to_string(spec) + "ULL,*x,";
   text += s.rhs_rank ? "y,0.0F," : binary(s) ? "nullptr,y," : "nullptr,0.0F,";
-  text += scalar ? "nullptr,out)?1:0;}\n" : "out,nullptr)?out:nullptr;}\n";
+  text += take ? "*out)?out:nullptr;}\n" : scalar ? "nullptr,out)?1:0;}\n" : "out,nullptr)?out:nullptr;}\n";
   return text;
 }
 
@@ -116,14 +120,20 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
   auto loc=b.getUnknownLoc();
   using It=mlir::utils::IteratorType;
   for (const auto &[spec,sites] : recipes) {
-    Sig s(spec);
+    Sig s(spec.spec);
     if (!s.valid() || sites.empty()) { error="invalid source tensor signature"; return false; }
     auto buffer=[&](unsigned rank) {
       return mlir::MemRefType::get(llvm::SmallVector<int64_t>(rank,mlir::ShapedType::kDynamic),b.getF32Type());
     };
     auto rank=outputRank(s);
-    bool second = s.op==T::Contract || binary(s);
-    llvm::SmallVector<mlir::Type> params{buffer(s.rank)};
+    const bool take=spec.dst!=Destination::Fresh;
+    const bool self=spec.dst==Destination::LastSelf;
+    if (take && (!binary(s) || (self && !s.rhs_rank))) {
+      error="invalid consumption recipe"; return false;
+    }
+    bool second = (s.op==T::Contract || binary(s)) && !self;
+    llvm::SmallVector<mlir::Type> params;
+    if (!take) params.push_back(buffer(s.rank));
     if (second) params.push_back(s.rhs_rank ? mlir::Type(buffer(s.rhs_rank)) : b.getF32Type());
     params.push_back(buffer(rank));
     auto fn=mlir::func::FuncOp::create(loc,name(spec),b.getFunctionType(params,{}));
@@ -148,7 +158,7 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
       maps.push_back(mlir::AffineMap::get(loops,0,exprs,ctx));
     };
     unsigned free=0;
-    map(s.rank,[&](unsigned i) -> unsigned {
+    if (!take) map(s.rank,[&](unsigned i) -> unsigned {
       if(s.op==T::Broadcast) return i+s.axis;
       if((s.op==T::MaxAxis || s.op==T::SumAxis || s.op==T::Contract) && i==s.axis) return rank;
       return free++;
@@ -160,13 +170,16 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
     mlir::linalg::GenericOp::create(b,loc,mlir::TypeRange{},
         block->getArguments().drop_back(),mlir::ValueRange{dst},maps,iters,"","",
         [&](mlir::OpBuilder &at,mlir::Location l,mlir::ValueRange args) {
-          mlir::Value z=args[0];
+          // A consumed value appears exactly once: the old element of outs.
+          // For x*x both inputs are that element, never a second alias.
+          mlir::Value z=take ? args.back() : args.front();
+          auto rhs=[&] { return self ? args.back() : args[take ? 0 : 1]; };
           switch(s.op) {
-          case T::Add: z=mlir::arith::AddFOp::create(at,l,z,args[1]); break;
-          case T::Sub: z=mlir::arith::SubFOp::create(at,l,z,args[1]); break;
-          case T::Div: z=mlir::arith::DivFOp::create(at,l,z,args[1]); break;
+          case T::Add: z=mlir::arith::AddFOp::create(at,l,z,rhs()); break;
+          case T::Sub: z=mlir::arith::SubFOp::create(at,l,z,rhs()); break;
+          case T::Div: z=mlir::arith::DivFOp::create(at,l,z,rhs()); break;
           case T::Mul:
-          case T::Contract: z=mlir::arith::MulFOp::create(at,l,z,args[1]); break;
+          case T::Contract: z=mlir::arith::MulFOp::create(at,l,z,rhs()); break;
           case T::Exp: z=mlir::math::ExpOp::create(at,l,z); break;
           case T::Max:
           case T::MaxAxis:
@@ -245,7 +258,7 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
   b.SetInsertPoint(entry);
   auto *select=b.CreateSwitch(fn->getArg(0),invalid);
   for(const auto &[spec,sites]:recipes) {
-    Sig s(spec);
+    Sig s(spec.spec);
     auto *kernel=m.getFunction(name(spec));
     if (!kernel || kernel->isDeclaration() || !kernel->getReturnType()->isVoidTy()) return false;
     kernel->setLinkage(llvm::GlobalValue::InternalLinkage);
@@ -256,7 +269,18 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
     auto *check=block("check"),*apply=block("apply");
     for(auto site:sites) select->addCase(b.getInt64(site),check);
     b.SetInsertPoint(check);
-    b.CreateCondBr(b.CreateICmpEQ(fn->getArg(1),b.getInt64(spec)),apply,invalid);
+    auto *valid=b.CreateICmpEQ(fn->getArg(1),b.getInt64(spec.spec));
+    const bool take=spec.dst!=Destination::Fresh;
+    const bool self=spec.dst==Destination::LastSelf;
+    auto relation=[&](unsigned a,unsigned c,bool same) {
+      auto *eq=b.CreateICmpEQ(fn->getArg(a),fn->getArg(c));
+      valid=b.CreateAnd(valid,same ? eq : b.CreateNot(eq));
+    };
+    if (binary(s)) {
+      relation(2,4,take);
+      if (s.rhs_rank) relation(3,4,self);
+    }
+    b.CreateCondBr(valid,apply,invalid);
     b.SetInsertPoint(apply);
     auto dimensions=[&](unsigned arg,unsigned rank) {
       List result;
@@ -266,8 +290,8 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
     };
     auto x=dimensions(5,s.rank), y=dimensions(6,s.rhs_rank);
     List args,dst;
-    expand(b,args,fn->getArg(2),x);
-    if (s.op==T::Contract || binary(s)) {
+    if (!take) expand(b,args,fn->getArg(2),x);
+    if ((s.op==T::Contract || binary(s)) && !self) {
       if (s.rhs_rank) expand(b,args,fn->getArg(3),y);
       else args.push_back(fn->getArg(7));
     }
@@ -289,9 +313,9 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
   auto allowed=[&](llvm::Function &f) {
     if (f.getIntrinsicID()==llvm::Intrinsic::sqrt) return true;
     if (f.getIntrinsicID()==llvm::Intrinsic::maximum)
-      return llvm::any_of(recipes,[](const auto &r){return maximum(Sig(r.first));});
+      return llvm::any_of(recipes,[](const auto &r){return maximum(Sig(r.first.spec));});
     return f.getIntrinsicID()==llvm::Intrinsic::exp &&
-           llvm::any_of(recipes,[](const auto &r){return Sig(r.first).op==T::Exp;});
+           llvm::any_of(recipes,[](const auto &r){return Sig(r.first.spec).op==T::Exp;});
   };
   for(auto &f:m) {
     if(f.isDeclaration()) {
@@ -324,7 +348,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   if (!seed(*expected,recipes,a.error) || cr::printModule(*expected)!=cr::printModule(actual))
     return fail("source tensor body differs from the strict indexing contract");
   for (const auto &[spec,sites] : recipes)
-    for (auto site:sites) a.semantic_ir += "frontier="+std::to_string(site)+" signature="+std::to_string(spec)+"\n";
+    for (auto site:sites) a.semantic_ir += "frontier="+std::to_string(site)+" signature="+spec.suffix()+"\n";
   a.structured_ir=a.bufferized_ir=cr::printModule(actual);
   mlir::OpBuilder b(ctx);
   actual->setAttr("llvm.target_triple",b.getStringAttr(cpu_candidate::kCpuTargetV1));
@@ -352,7 +376,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   auto digest=[](const std::string &s) {
     return llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(s)),true);
   };
-  const bool libm=llvm::any_of(recipes,[](const auto &r){return Sig(r.first).op==T::Exp;});
+  const bool libm=llvm::any_of(recipes,[](const auto &r){return Sig(r.first.spec).op==T::Exp;});
   a.manifest=std::string("schema=matcore-general-tensor-v1\nprofile=")+
     (libm ? "strict_f32+explicit_host_libm_f32_exp" : "strict_f32")+"\nstorage=checked_memref_dps\n"
     "toolchain=21.1.8\ntarget="+std::string(cpu_candidate::kCpuTargetV1)+

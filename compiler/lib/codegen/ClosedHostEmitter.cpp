@@ -192,6 +192,8 @@ ClosedHostEmissionResult emitClosedHostV1(
   FrontierIds ids;
   auto result = ledger(evidence, plan, &ids);
   if (!result) return result;
+  if (plan.optimization() == ClosedHostOptimization::ReuseLastUse)
+    return {{}, "reuse-last-use requires MLIR-native execution, not hybrid emission"};
   auto &emission = *result.emission;
   const auto &program = evidence.program();
   // By-value descriptor bindings match the source parameter boundary. Resource
