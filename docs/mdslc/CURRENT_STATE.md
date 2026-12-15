@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#164](https://github.com/onlyxItachi/MatcoreDSL/pull/164),
-normal merge `a463273a8bfe0951c62f9fe44a157e363e05a60a`.
+Latest canonical engineering checkpoint: [#165](https://github.com/onlyxItachi/MatcoreDSL/pull/165),
+normal merge `e5f7d5b156c2e3e7d1894fd5e0ed05a8276e672c`.
 
 ## Architecture
 
@@ -18,12 +18,12 @@ normal merge `a463273a8bfe0951c62f9fe44a157e363e05a60a`.
 - Only exp uses explicit host_libm_f32; it is not a general numerical relaxation.
 - Selection is eager. Reshape and axis exchange are dense, not zero-copy views.
 - [Issued libraries](REGION_SHARED_SDK_V1.md) link with matching ordinary C++ callers.
-- Private last-use reuse is opt-in.
+- Private last-use reuse and broadcast projection are alternative opt-ins.
 - Pair fusion, CPU schedules, provider and GPU candidates keep separate gates.
 
 ## Material change
 
-Scalar SSA now composes with sqrt, sub, div and explicit host expf. Dense comparison/select, axis exchange and shape-checked reshape support [calibrated detection](../../compiler/examples/experimental/calibrated_flicker.mdsl).
+Opt-in RHS broadcast projection keeps source checks while avoiding dense replication. [Packed aggregation](../performance/cpu/packed-attnres-projection-20261212.md) improved on the larger case; the smaller was inconclusive.
 
 ## Unsupported or unproven
 
@@ -34,4 +34,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Project eligible broadcasts into the consuming Linalg map to avoid full-size replication in [packed aggregation](../performance/cpu/packed-attnres-reuse-20261212.md).
+Make the two-library installed application reproducible from an ordinary CMake project with explicit build dependencies.
