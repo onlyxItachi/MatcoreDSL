@@ -1,0 +1,109 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using T = m::tensor_view<float,4>;
+using m::Shape;
+
+// Three equal signatures. The first self-use cannot consume x. The second
+// map needs both original snapshots even when A has overwritten their bytes.
+MATCORE_REGION m::Result pipeline(T X, T Y, T A, T B, T C, Shape n, Shape c,
+                                  Shape h, Shape w, Shape p, Shape q) noexcept {
+  auto x = m::read(X,n,c,h,w);
+  auto y = m::read(Y,n,c,p,q);
+  auto first = m::div(x,x,m::Numerics::strict_f32);
+  m::publish(first,A);
+  auto ratio = m::div(x,y,m::Numerics::strict_f32);
+  m::publish(ratio,B);
+  auto last = m::div(ratio,ratio,m::Numerics::strict_f32);
+  m::publish(last,C);
+  return m::complete();
+}
+
+#include <bit>
+#include <cfenv>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <vector>
+
+using Buffer = std::vector<float>;
+using Limits = std::numeric_limits<float>;
+enum class Trial { normal, sameInput, wrongShape, shortLast };
+
+static float self(float value) {
+  // Classify independently of the generated division, including signed
+  // zero, infinities and subnormals. NaN payload and sign are unspecified.
+  return std::isfinite(value) && value != 0.F ? 1.F : Limits::quiet_NaN();
+}
+
+static bool matches(const Buffer &actual, const Buffer &expected) {
+  for (Shape i = 0; i < expected.size(); ++i)
+    if (std::isnan(expected[i]) ? !std::isnan(actual[i])
+                               : std::bit_cast<unsigned>(expected[i]) != std::bit_cast<unsigned>(actual[i]))
+      return false;
+  return true;
+}
+
+static bool exercise(Trial trial, Shape n, Shape c, Shape h, Shape w) {
+  if (std::fesetenv(FE_DFL_ENV)) return false;
+  constexpr float inf = Limits::infinity(), nan = Limits::quiet_NaN();
+  constexpr float tiny = Limits::denorm_min(), large = Limits::max();
+  constexpr float xs[] = {-0.F,0.F,7.F,-7.F,inf,-inf,nan,1.F,-1.F,2.F,
+                          Limits::min(),tiny,-tiny,large,-large,1.F,13.F};
+  constexpr float ys[] = {3.F,-4.F,-0.F,0.F,inf,2.F,-2.F,inf,-inf,nan,
+                          2.F,1.F,2.F,0.25F,0.5F,3.F,-7.F};
+  const Shape count = n*c*h*w;
+  const bool mismatch = trial == Trial::wrongShape, shortLast = trial == Trial::shortLast;
+  const Shape p = mismatch ? w : h, q = mismatch ? h : w;
+  // Either two disjoint input ranges or the very same range. The first
+  // publication starts inside X and in the disjoint case extends into Y.
+  const Shape x = 1, y = trial == Trial::sameInput ? x : x+count, a = x+count/2;
+  Buffer cells(2*count+3,-211.F), b(count+2,-311.F), last(count+2,-411.F);
+  for (Shape i = 0; i < count; ++i) {
+    cells[x+i] = xs[i%17];
+    cells[x+count+i] = ys[i%17];
+  }
+  auto expectedCells = cells, expectedB = b, expectedLast = last;
+  for (Shape i = 0; i < count; ++i) {
+    expectedCells[a+i] = self(cells[x+i]);
+    if (mismatch) continue;
+    volatile float ratio = cells[x+i] / cells[y+i];
+    expectedB[i+1] = ratio;
+    if (!shortLast) expectedLast[i+1] = self(ratio);
+  }
+
+  constexpr auto rw = m::Access::read_write;
+  if (std::fesetround(FE_DOWNWARD) || std::feclearexcept(FE_ALL_EXCEPT) ||
+      std::feraiseexcept(FE_INEXACT)) return false;
+  const auto result = pipeline({cells.data()+x,{n,c,h,w},count},
+                               {cells.data()+y,{n,c,p,q},count},
+                               {cells.data()+a,{n,c,h,w},count,rw},
+                               {b.data()+1,{n,c,h,w},count,rw},
+                               {last.data()+1,{n,c,h,w},shortLast ? 0 : count,rw},
+                               n,c,h,w,p,q);
+  if (std::fegetround() != FE_DOWNWARD || std::fetestexcept(FE_ALL_EXCEPT) != FE_INEXACT ||
+      std::fesetenv(FE_DFL_ENV)) return false;
+  if (mismatch || shortLast) {
+    if (result.ok() || !result.failure_location().file ||
+        result.failure_location().line != (mismatch ? 14 : 17) ||
+        result.error() != (mismatch ? m::Error::shape_mismatch : m::Error::insufficient_capacity) ||
+        result.failed_frontier() != (mismatch ? 5 : 8) ||
+        result.completed_frontier()+1 != result.failed_frontier()) return false;
+  } else if (!result.ok() || result.failed_frontier() || result.completed_frontier() != 9) {
+    return false;
+  }
+  return result.publication_count() == (mismatch ? 1 : shortLast ? 2 : 3) &&
+         result.completed_effect_frontier() == (mismatch ? 4 : shortLast ? 6 : 8) &&
+         !result.observation_count() && matches(cells,expectedCells) &&
+         matches(b,expectedB) && matches(last,expectedLast);
+}
+
+int main() {
+  if (!exercise(Trial::normal,1,1,1,17)) return 1;
+  if (!exercise(Trial::normal,2,3,4,3)) return 2;
+  if (!exercise(Trial::sameInput,2,1,3,5)) return 3;
+  if (!exercise(Trial::wrongShape,1,2,3,5)) return 4;
+  if (!exercise(Trial::shortLast,1,2,3,5)) return 5;
+  if (!exercise(Trial::normal,1,0,3,5)) return 6;
+  if (!exercise(Trial::wrongShape,1,0,3,5)) return 7;
+  std::puts("division oracle passed");
+}

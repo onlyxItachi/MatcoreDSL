@@ -28,7 +28,8 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   require(bool(input), input.error);
   const auto &e = *input.evidence;
   std::string error;
-  constexpr auto opt = cg::ClosedHostOptimization::None;
+  const auto opt = mode=="--reuse" ? cg::ClosedHostOptimization::ReuseLastUse :
+                                    cg::ClosedHostOptimization::None;
   auto native = cg::MlirNativeRegion::issue(e,opt,false,error);
   require(bool(native),error);
   require(cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error),error);
@@ -36,7 +37,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   auto seed = cpu::RegionStrictOutlineV1::seed(context); require(bool(seed.structured),seed.error);
   context.getOrLoadDialect<mlir::cf::ControlFlowDialect>();
   context.getOrLoadDialect<mlir::LLVM::LLVMDialect>();
-  if (mode=="--general") context.getOrLoadDialect<mlir::math::MathDialect>();
+  if (mode=="--general" || mode=="--reuse") context.getOrLoadDialect<mlir::math::MathDialect>();
   auto graph = mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(),&context);
   require(bool(graph),"could not parse actual scalar region");
   if (mode=="--repeated-axis") {
@@ -59,6 +60,28 @@ void run(const std::filesystem::path &source, const std::string &mode) {
     require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*clone),error) &&
             error.starts_with("MLIR-native source frontier verification failed:"),
             "orphan opaque-pointer getters did not fail at the source frontier: "+error);
+    return;
+  }
+  if (mode=="--reuse") {
+    const auto fresh=cg::ClosedHostOptimization::None;
+    auto baseline=cg::MlirNativeRegion::issue(e,fresh,false,error);
+    require(bool(baseline),error);
+    require(!cg::verifyMlirNativeRegionProposal(e,fresh,native->structuredRegion(),error),
+            "fresh plan accepted a consuming graph");
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,baseline->structuredRegion(),error),
+            "consuming plan accepted a fresh graph");
+    llvm::SmallVector<mlir::func::CallOp> sites;
+    graph->walk([&](mlir::func::CallOp op) {
+      if (op.getCallee().starts_with("__mdsl_native_checked_tensor_")) sites.push_back(op);
+    });
+    require(sites.size()==3 && !sites[0].getCallee().ends_with("_lhs") &&
+            sites[1].getCallee().ends_with("_lhs"),"last-use assignment");
+    // Both are !llvm.ptr, but the second difference consumed Y at frontier 7.
+    sites[2]->setOperand(3,sites[1].getOperand(3));
+    require(mlir::succeeded(mlir::verify(*graph)),"stale use must remain legal MLIR");
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*graph),error) &&
+            error.starts_with("MLIR-native source frontier verification failed:"),
+            "consumed value substituted for the live difference: "+error);
     return;
   }
   if (mode=="--general") {
@@ -325,7 +348,7 @@ int main(int argc, char **argv) {
     if (argc!=2 && !(argc==3 && (std::string(argv[2])=="--vector" || std::string(argv[2])=="--rank3" ||
                                  std::string(argv[2])=="--matrix" || std::string(argv[2])=="--dense" ||
                                  std::string(argv[2])=="--snapshot" || std::string(argv[2])=="--view2" ||
-                                 std::string(argv[2])=="--general"))) return 2;
+                                 std::string(argv[2])=="--reuse" || std::string(argv[2])=="--general"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
     if (argc==3 && std::string(argv[2])=="--rank3")

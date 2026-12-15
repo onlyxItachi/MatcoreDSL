@@ -38,6 +38,8 @@ ProgramInvocation parseProgram(int argc, char **argv) {
       if (result.optimization_seen) reject("duplicate --optimization");
       result.optimization_seen = true;
       result.optimization = parseOptimization(next());
+      if (result.optimization == codegen::ClosedHostOptimization::ReuseLastUse)
+        reject("reuse-last-use is unavailable for --program; use one MLIR-native source");
     }
     else if (argument == "--") {
       for (++i; i < argc; ++i) {
@@ -50,7 +52,7 @@ ProgramInvocation parseProgram(int argc, char **argv) {
   if (result.sources.size() < 2 || result.sources.size() > 8 || result.output.empty())
     reject(std::string("usage: mdslc-region --program --host SOURCE --region SOURCE NAME "
       "[--host SOURCE | --region SOURCE NAME ...] [-c] [--candidate ") +
-      candidatePolicyUsage() + "] [--optimization " + optimizationUsage() + "] -o NEW_OUTPUT [-- bounded C++ include/macro options]; 2..8 TUs");
+      candidatePolicyUsage() + "] [--optimization none|publication-read-forwarding|strict-fused-pair] -o NEW_OUTPUT [-- bounded C++ include/macro options]; 2..8 TUs");
   return result;
 }
 } // namespace

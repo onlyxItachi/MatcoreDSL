@@ -88,6 +88,66 @@ static void refusals(const Value &x, const Value &empty, float *data) {
             Code::invalid_value && scalar == 177, "exp profile not a permission on ordinary math");
 }
 
+static void consumeRefusals(float *data) {
+  const U scalarRhs = tensorSpec(Op::Sub, 4), tensorRhs = tensorSpec(Op::Mul, 4, 4);
+  auto x = snapshot({1, 2, 3, 2}, data);
+  auto y = snapshot({1, 2, 3, 2}, data);
+  auto wrong = snapshot({1, 3, 2, 2}, data);
+  auto empty = snapshot({1, 0, 3, 2}), other = snapshot({1, 0, 2, 3});
+  Value invalid, out;
+  auto reject = [](U spec, Value &a, const Value *b, Value &result, Code code = Code::invalid_value,
+                   h::Candidate candidate = forced) {
+    Session s({candidate});
+    const auto *before = a.data(), *old = result.data();
+    const bool valid = a.valid(), issued = result.valid();
+    check(s.consumeTensor(2, spec, a, b, 3, result).code == code &&
+          s.status().failed_frontier == 2 && !s.status().completed_frontier &&
+          s.candidateReport().code == code && s.candidateReport().actual == I::none &&
+          !s.candidateReport().invocation_attempted && !s.candidateReport().value_issued &&
+          !s.allocationAttemptsForTesting() && before == a.data() && a.valid() == valid &&
+          old == result.data() && result.valid() == issued, "consumption refused before transfer");
+  };
+  reject(scalarRhs, invalid, nullptr, out);
+  reject(tensorRhs, x, &invalid, out);
+  reject(tensorRhs, x, nullptr, out);
+  reject(scalarRhs, x, &x, out);
+  reject(scalarRhs, x, nullptr, x);
+  reject(tensorRhs, x, &y, y);
+  reject(scalarRhs, x, nullptr, wrong);
+  reject(scalarRhs, x, nullptr, empty);
+  reject(tensorRhs, x, &wrong, out, Code::shape_mismatch);
+  reject(tensorRhs, empty, &other, out, Code::shape_mismatch);
+  reject(tensorSpec(Op::Div, 3), x, nullptr, out, Code::shape_mismatch);
+  reject(tensorSpec(Op::Sub, 4, 0, 1), x, nullptr, out);
+  reject(tensorRhs | (U{1} << 40), x, &y, out);
+  reject(tensorSpec(Op::Contract, 4, 4), x, &y, out);
+  for (auto op : {Op::Sum, Op::SumAxis, Op::Sqrt, Op::Max, Op::MaxAxis, Op::Exp})
+    reject(tensorSpec(op, 4), x, nullptr, out);
+  reject(tensorRhs, x, &x, out, Code::candidate_incompatible, h::Candidate::generated_reassociate);
+  reject(scalarRhs, empty, nullptr, out, Code::candidate_incompatible, h::Candidate::automatic);
+  Session injected({forced});
+  injected.configureForTesting({0, [](h::detail::CandidateInput, h::detail::CandidateInput,
+                                      h::detail::CandidateOutput, void *) -> Code { std::abort(); }});
+  check(injected.consumeTensor(1, scalarRhs, x, nullptr, 3, out).code ==
+            Code::candidate_incompatible && x.valid() && !out.valid(),
+        "testing callback cannot authorize in-place production");
+  Value copy = x, sharedEmpty = empty;
+  reject(scalarRhs, x, nullptr, out);
+  reject(tensorRhs, x, &copy, out);
+  reject(tensorRhs, x, &x, out);
+  reject(scalarRhs, empty, nullptr, out);
+  check(copy.data()[0] == 2 && sharedEmpty.valid(), "additional owners preserved");
+  Session observed;
+  check(bool(observed.observe(1, {data, 2, 3, 6})), "owning observation before consumption");
+  auto held = observed.observation(0);
+  reject(tensorSpec(Op::Add, 2), held, nullptr, out);
+  check(observed.observation(0).data()[0] == 2, "no write through an observation");
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+  reject(tensorRhs, y, &y, out, Code::candidate_unavailable);
+  reject(scalarRhs, other, nullptr, out, Code::candidate_unavailable);
+#endif
+}
+
 #if defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
 struct M1;
 struct M2;
@@ -103,6 +163,10 @@ struct Expected {
   const Value *lhs, *rhs;
   std::uint32_t result = 1;
   bool corrupt = false;
+  const float *consumed = nullptr;
+  const U *consumed_dims = nullptr;
+  const Value *unissued = nullptr;
+  Session *reenter = nullptr;
 };
 static Expected expected;
 static unsigned calls;
@@ -117,12 +181,21 @@ extern "C" std::uint32_t __matcore_strict_tensor_v1(
       check(!data && !dims, "no phantom RHS");
       return;
     }
+    if (expected.consumed && v == expected.lhs) {
+      check(!v->valid() && !expected.unissued->valid() && data == expected.consumed &&
+            data == out && dims && data[0] == 2, "sole owner transferred before in-place write");
+      for (U i = 0; i < h::TensorSignature(spec).rank; ++i)
+        check(dims[i] == expected.consumed_dims[i], "consumed shape still live");
+      return;
+    }
     check(data && data == v->data() && data != out && dims && out, "private output, owned input");
     for (U i = 0; i < v->rank(); ++i) check(dims[i] == v->extent(i), "dynamic extent");
   };
   inspect(expected.lhs, a, lhs);
   inspect(expected.rhs, b, rhs);
   out[0] = -813;
+  if (expected.consumed) std::feraiseexcept(FE_INEXACT);
+  if (expected.reenter) check(!expected.reenter->complete(f + 1), "reentry rejected");
   if (h::TensorSignature(spec).op == Op::Exp) {
     std::feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
     errno = ERANGE;
@@ -135,6 +208,92 @@ static void expectShape(const Value &out, std::initializer_list<U> dims) {
   check(out.valid() && out.rank() == dims.size(), "output rank");
   U axis = 0;
   for (auto size : dims) check(size == out.extent(axis++), "output dimension order");
+}
+
+static void consumeMaps(float *data) {
+  const U dims[] = {2, 1, 2, 1, 3, 1, 2, 1};
+  const h::RankedResourceView source{data, 8, dims, 24};
+  const auto y = snapshot({2, 1, 2, 1, 3, 1, 2, 1}, data);
+  const int rounding = std::fegetround();
+  check(rounding != -1 && !std::fesetround(FE_DOWNWARD), "set caller rounding for consumption");
+  const auto prior = closed_fp_fixture::snapshot();
+  for (auto op : {Op::Add, Op::Mul, Op::Sub, Op::Div}) {
+    for (unsigned mode = 0; mode != 3; ++mode) {
+      Value out;
+      {
+        Session s({forced});
+        s.configureForTesting({4});
+        Value x;
+        check(bool(s.readRanked(1, source, 8, dims, x)) && s.allocationAttemptsForTesting() == 3,
+              "private read allocates handle, shape and payload");
+        const auto *original = x.data();
+        const Value *rhs = !mode ? nullptr : mode == 1 ? &y : &x;
+        expected = {2, tensorSpec(op, 8, rhs ? 8 : 0), &x, rhs, 1, false, original, dims, &out};
+        const auto before = calls;
+        check(bool(s.consumeTensor(2, expected.spec, x, rhs, 3, out)) &&
+              !x.valid() && out.data() == original && calls == before + 1 &&
+              s.allocationAttemptsForTesting() == 3 && s.status().completed_frontier == 2 &&
+              !s.status().completed_effect_frontier && closed_fp_fixture::snapshot() == prior,
+              "same buffer without allocation or early publication");
+        const auto report = s.candidateReport();
+        check(report.frontier == 2 && report.requested == forced &&
+              report.actual == I::generated_strict_tensor && report.numeric == h::Numeric::strict_f32 &&
+              report.code == Code::ok && report.actual_threads == 1 &&
+              report.invocation_attempted && report.value_issued, "consumed map receipt");
+        if (mode == 2) {
+          float sink[24]{};
+          check(bool(s.publishRanked(3, out, {sink, 8, dims, 24, h::Access::read_write})) &&
+                bool(s.complete(4)) && sink[0] == -813 && sink[1] == -7 &&
+                s.status().publications == 1 && s.allocationAttemptsForTesting() == 3,
+                "normal publication consumes no fresh allocation");
+        } else {
+          Value unused;
+          check(s.consumeTensor(3, expected.spec, x, rhs, 3, unused).code == Code::invalid_value &&
+                !unused.valid() && calls == before + 1, "dead input cannot be consumed twice");
+        }
+      }
+      expectShape(out, {2, 1, 2, 1, 3, 1, 2, 1});
+      check(out.data()[0] == -813 && out.data()[1] == -7 && y.data()[0] == 2 && data[0] == 2,
+            "output outlives session, contents do not alias caller or distinct RHS");
+    }
+  }
+  Session zero({forced});
+  zero.configureForTesting({1});
+  auto empty = snapshot({0, INT64_MAX, INT64_MAX});
+  Value out;
+  const auto before = calls;
+  check(bool(zero.consumeTensor(1, tensorSpec(Op::Add, 3, 3), empty, &empty, 3, out)) &&
+        !empty.valid() && zero.candidateReport().actual == I::empty_output &&
+        !zero.candidateReport().invocation_attempted && !zero.candidateReport().actual_threads &&
+        zero.candidateReport().value_issued && !zero.allocationAttemptsForTesting() &&
+        closed_fp_fixture::snapshot() == prior && calls == before, "empty transfer without a leaf");
+  expectShape(out, {0, INT64_MAX, INT64_MAX});
+
+  for (unsigned mode = 0; mode != 4; ++mode) {
+    Session s({forced});
+    float published = 0;
+    h::RankedResourceView sink{&published, 0, nullptr, 1, h::Access::read_write};
+    check(bool(s.publishScalar(1, 42, sink)) && bool(s.observeRanked(2, sink)), "prior effects");
+    const auto attempts = s.allocationAttemptsForTesting();
+    auto x = snapshot({2, 1, 2, 1, 3, 1, 2, 1}, data);
+    Value failed;
+    expected = {3, tensorSpec(Op::Mul, 8, 8), &x, &x, mode < 2 ? mode * 2 : 1u,
+                mode == 2, x.data(), dims, &failed, mode == 3 ? &s : nullptr};
+    const auto status = s.consumeTensor(3, expected.spec, x, &x, 3, failed);
+    const auto code = mode == 3 ? Code::reentrant_use : Code::candidate_failure;
+    check(status.code == code && status.failed_frontier == 3 && status.completed_frontier == 2 &&
+          status.completed_effect_frontier == 2 && status.publications == 1 && status.observations == 1 &&
+          s.candidateReport().invocation_attempted && !s.candidateReport().value_issued &&
+          s.candidateReport().code == code && !x.valid() && !failed.valid() &&
+          s.allocationAttemptsForTesting() == attempts && closed_fp_fixture::snapshot() == prior,
+          "partial write, damaged controls or reentry destroys unissued storage");
+    auto live = snapshot({1}, data);
+    check(!s.consumeTensor(4, tensorSpec(Op::Add, 1), live, nullptr, 3, failed) &&
+          !s.publishScalar(5, -1, sink) && live.valid() && published == 42 &&
+          s.candidateReport().frontier == 3 && s.observation(0).data()[0] == 42,
+          "sticky failure preserves live values, candidate receipt and prior effects");
+  }
+  check(calls == before + 4 && !std::fesetround(rounding), "one invocation per damaged map");
 }
 
 static void nonempty(const Value &x, float *data) {
@@ -282,10 +441,12 @@ int main() {
   const auto x = snapshot({1, 2, 3, 2}, data);
   const auto empty = snapshot({0, INT64_MAX, INT64_MAX});
   refusals(x, empty, data);
+  consumeRefusals(data);
 #if defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
   nonempty(x, data);
   emptyCases(empty);
   faults(x);
+  consumeMaps(data);
 #else
   Session s({forced}), zero({forced});
   Value out = x;

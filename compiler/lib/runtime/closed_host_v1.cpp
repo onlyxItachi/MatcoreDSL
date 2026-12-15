@@ -1212,6 +1212,67 @@ Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x
 #endif
 }
 
+Status SessionAbiV2::consumeTensor(Frontier f, std::uint64_t spec, Value &x,
+                                   const Value *y, float scalar_rhs, Value &out) noexcept {
+  if (!begin(f)) return status_;
+  ActiveCall active(*this);
+  candidate_report_ = {f, options_.candidate, Implementation::none, Numeric::strict_f32};
+  const auto reject = [&](Code code) {
+    candidate_report_.code = code;
+    return fail(code, f);
+  };
+  const TensorSignature sig(spec);
+  const bool map = sig.op == TensorOp::Add || sig.op == TensorOp::Sub ||
+                   sig.op == TensorOp::Mul || sig.op == TensorOp::Div;
+  if (!map || !sig.valid() || (y != nullptr) != (sig.rhs_rank != 0) ||
+      !x.valid() || (y && !y->valid()) || &out == &x || &out == y || out.valid() ||
+      x.storage_->references.load(std::memory_order_acquire) != 1)
+    return reject(Code::invalid_value);
+  TensorShape shape;
+  auto code = bindTensorShape(sig, x, y, shape);
+  if (code != Code::ok) return reject(code);
+  if (options_.candidate != Candidate::generated_strict)
+    return reject(Code::candidate_incompatible);
+#if defined(MDSLC_CLOSED_HOST_TESTING)
+  if (test_candidate_) return reject(Code::candidate_incompatible);
+#endif
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+  (void)scalar_rhs;
+  return reject(Code::candidate_unavailable);
+#else
+  std::size_t count = 0;
+  code = rankedExtent(shape.rank, shape.output.data(), count);
+  if (code != Code::ok) return reject(code);
+  if (count != x.storage_->elements.size() || (y && count != y->storage_->elements.size()))
+    return reject(Code::invalid_value);
+  ScopedFp fp;
+  if (!fp.valid()) return reject(Code::unsupported_fp_environment);
+
+  // x and y may be two uses of the very same handle. Capture both views
+  // before moving the sole owner. Never expose partially overwritten bytes.
+  auto *data = x.storage_->elements.data();
+  const auto *rhs = y ? y->data() : nullptr;
+  Value scratch = std::move(x);
+  if (!count) {
+    candidate_report_.actual = Implementation::empty_output;
+  } else {
+    candidate_report_.actual = Implementation::generated_strict_tensor;
+    candidate_report_.invocation_attempted = true;
+    candidate_report_.actual_threads = 1;
+    if (__matcore_strict_tensor_v1(f, spec, data, rhs, data, shape.lhs.data(),
+                                   y ? shape.rhs.data() : nullptr, scalar_rhs) != 1)
+      code = Code::candidate_failure;
+  }
+  if (!fp.controlsUnchanged()) code = Code::candidate_failure;
+  fp.restore();
+  if (!status_) { candidate_report_.code = status_.code; return status_; }
+  if (code != Code::ok) return reject(code);
+  out = std::move(scratch);
+  candidate_report_.value_issued = true;
+  return succeed(f);
+#endif
+}
+
 namespace {
 // The private implementation, not a caller descriptor or an inferred rank,
 // determines the strong slot. Older kits own only their original signatures.
