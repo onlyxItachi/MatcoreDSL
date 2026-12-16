@@ -78,6 +78,25 @@ with tempfile.TemporaryDirectory(prefix="mdslc-clang-diagnostics-") as directory
         if list(root.iterdir()):
             raise AssertionError("duplicate candidate created an artifact")
 
+    # Well-formed C++ with statically invalid mathematical shapes. Neither
+    # a dead use nor an empty result suppresses validation at the real site.
+    for name, call, message in [
+        ("broadcast", "broadcast<2>(y,x,m::Numerics::strict_f32)", "statically incompatible broadcast axes"),
+        ("contract", "contract<3,0>(x,y,m::Numerics::strict_f32)", "statically incompatible contraction axes"),
+        ("product", "read(X,4294967296ULL,4294967296ULL,1,1)", "static extent product overflows"),
+    ]:
+        source = root / (name + ".mdsl")
+        prefix = "  auto bad = "
+        source.write_text(
+            '#include <matcore/region.h>\nnamespace m = matcore::mdsl;\n'
+            '#line 8123 "presumed-math"\n'
+            'MATCORE_REGION m::Result region(m::tensor_view<float,4> X,m::tensor_view<float,1> Y) noexcept {\n'
+            '  auto x = m::read(X,2,0,3,4);\n'
+            '  auto y = m::read(Y,5);\n'
+            f'{prefix}m::{call};\n'
+            '  return m::complete();\n}\n', encoding="utf-8")
+        refusal(source, message, [f"{source}:7:{len(prefix)+1}: {message}"])
+
     header = root / "helper.hpp"
     header.write_text(
         '#line 7000 "presumed-header"\n'
