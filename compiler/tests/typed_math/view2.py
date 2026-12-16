@@ -66,7 +66,8 @@ def pair_controls(driver, root, sanitized):
         refuse(source, label + "-shims", [*scalar.FLAGS, "--native-shims", "optimized"],
                "expanded native graph requires baseline private shims")
         hybrid = ["--region", "pipeline", "--pipeline", "hybrid", "--candidate", "generated-strict"]
-        refuse(source, label + "-hybrid", hybrid, "hybrid execution")
+        refuse(source, label + "-hybrid", hybrid,
+               r"hybrid execution [^\n]+\nFor general tensor math .*--pipeline mlir-native --candidate generated-strict")
         refuse(source, label + "-hybrid-tiles", [*hybrid, "--gemm-output-tiles", "3,5"],
                "hybrid execution cannot issue a source pattern")
     relaxed = root / "relaxed.mdsl"
