@@ -294,6 +294,14 @@ def main():
     inspect(output, {i: "_lhs" if i in (6, 7, 12, 16, 20, 22) else "" for i in range(4, 24)})
     projection.exercise(driver, root, sdk, checked_binding)
     composed_attention(driver, root, source.with_name("attention_residuals.mdsl"))
+    energy = root / "composed-energy"
+    b1.cmd([driver, root / "energy.mdsl", *COMPOSE, "-o", energy])
+    b1.require(b1.cmd([energy]) == "energy oracle passed\n", "composed numerical and effect oracle")
+    inspect(energy, {3: "", 8: "", 9: "_self", 10: "", 11: ""}, projected=(7,))
+    lifetime = root / "composed-lifetime"
+    b1.cmd([driver, scalar.HERE / "composed_lifetime.mdsl", *COMPOSE, "-o", lifetime])
+    b1.require(b1.cmd([lifetime]) == "projected lifetimes passed\n", "projection changed a live snapshot")
+    inspect(lifetime, {3: "", 7: "", 9: "", 10: "_lhs"}, projected=(6, 8))
     shared_mse(driver, root, sdk)
     print("last-use eligibility, oracles and shared caller passed")
 
