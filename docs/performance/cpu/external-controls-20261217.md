@@ -66,3 +66,52 @@ stdout and `host-profiles/mv-measure1/`; preflight SHA-256
 `c782266a37a762dba1d787767f1b979a70511738e9ae33517db48b7559535d63`.
 Subsequent independent protocols requiring pidfds check the system
 interpreter before launch.
+
+## Residual RMS normalization and affine map
+
+Same compiler as the pair trial. A separate ordinary C++ consumer links
+four MLIR-native `generated-strict` producers; H means **no optimization**,
+not hybrid. D uses ordinary checked C++ with the same tested read, alias,
+shape, effect and FP obligations. It puts the math in one FP scope, uses
+row loops and overwrites a private input snapshot. It is not a complete
+SDK or allocation-failure emulator. N assumes valid disjoint buffers and
+is **descriptive only**. External TUs use -O3, no fast math, FP contraction
+or LTO, with rounding-math. Compare real calls, not identical machine flags.
+
+Warm disjoint successful calls, including status, two publications, owning
+observations and destruction except the last retained handles. Time per
+call in µs, median [min, max] over 12 balanced blocks per size. Shapes
+`2×3×4×17` (4,096 calls/batch) and `2×96×8×64` (16). No retiming.
+
+| Arm | Small | Large |
+| --- | ---: | ---: |
+| H none | 6.106 [5.998, 6.180] | 1066.762 [992.612, 1280.889] |
+| R reuse-last-use | 5.748 [5.654, 6.254] | 718.177 [674.083, 870.891] |
+| P project-broadcast | 5.672 [5.616, 5.751] | 781.023 [739.357, 922.080] |
+| C project-then-reuse | 5.549 [5.437, 5.771] | 693.508 [657.332, 784.432] |
+| D checked Clang | 1.322 [1.303, 1.342] | 463.417 [455.738, 534.559] |
+| N direct Clang | 1.129 [1.109, 1.140] | 315.492 [310.047, 326.033] |
+
+All 144 batches passed clocks, ordered output, checksums, CPU and
+receipt checks. Ratios are paired by block, not ratios of table entries.
+Require max/min ≤1.20 on both arms and **all** 12 ratios ≤0.95 or ≥1.05.
+Ranges are not confidence intervals.
+
+- Small: C/H 0.912 [0.880, 0.945], P/H 0.929 [0.926, 0.941] lower.
+  C/D 4.189 [4.100, 4.364] and H/D 4.619 [4.529, 4.670] **higher**.
+  C/R, C/P and R/H inconclusive.
+- Large: C/D 1.480 [1.261, 1.699] **higher**. H, R and P each exceed
+  the spread gate. All six other comparisons inconclusive.
+- A separate untimed allocation probe found H/R/P/C counts of 55/37/46/37;
+  large peak requested bytes 4,745,136/3,159,520/3,565,248/3,159,520.
+  All retained 786,656 bytes. Not RSS or a timing attribution. Reducing
+  materialization is useful here but insufficient to match D.
+
+See `external-contract/{precommit.txt,envelope.md,build.sh}`, `run1/`
+and `storage-probe/untimed-MIX-khnksgwk/` (result SHA-256
+`d09eb9980945ee2c97263c2942b1aa3172a7852d4cb5773182c9d54aa6af2b65`).
+Replay in the original environment from `external-contract`:
+
+```sh
+python3 -IB analyze.py "$PWD/run1/raw.json" f2b3be2c99bb1b4e1823fe9af0800f121e0590c24d9348d604b7ec5e3dc2cdd9 a0e53f5756fed4eeb3b32b6f27d3ebe2538c3eee9e22861ce0bf97c308607e6d
+```
