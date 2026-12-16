@@ -192,6 +192,10 @@ oracle before measuring performance.
   In the example `square` feeds the row sum; `delta` can still be
   read twice. The check on the map remains. No faster math is implied.
 
+Optionally request [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)
+to drop eligible dead handles before completion in general tensor code.
+This does not shorten the required lifetime of your storage.
+
 Legacy `Storage` GEMMs have separate options. In MLIR-native mode the
 following are limited to specific two-GEMM executables:
 [`--optimization publication-read-forwarding`](PUBLICATION_READ_FORWARDING_V1.md),
