@@ -110,11 +110,33 @@ Invocation parse(int argc, char **argv) {
     if (args.candidate_count != 1) reject(option + " requires exactly one --candidate generated-strict");
     validateSourcePatternInvocation(args.policy, args.optimization, args.compile_only,
         args.output_tiles->realization);
+  } else if (args.candidate_count > 1) {
+    reject("duplicate --candidate; select one candidate per invocation");
   }
   return args;
 }
 
 int run(int argc, char **argv) {
+  if (argc == 2 && std::string(argv[1]) == "--help") {
+    std::cout
+        << "MDSLC experimental C++ regions (<matcore/region.h>)\n"
+        << "usage: mdslc-region SOURCE --region QUALIFIED_NAME -o NEW_OUTPUT [options]\n"
+        << "       mdslc-region --program --help   (multi-source hybrid)\n\n"
+        << "  --pipeline hybrid|mlir-native  (default hybrid)\n"
+        << "  --candidate " << candidatePolicyUsage() << "  (default automatic in hybrid)\n"
+        << "  --optimization " << optimizationUsage() << "  (default none)\n"
+        << "  --native-shims baseline|optimized  (MLIR-native only)\n"
+        << "  --gemm-output-tiles M,N | --gemm-output-tiles-peel-n M,N  (eligible GEMMs only)\n"
+        << "  -c  (hybrid object without source tiling) | --shared-region  (MLIR-native library)\n"
+        << "  --  bounded C++ include/macro options\n\n"
+        << "General tensor math requires Linux x86-64, the scalar stock schedule and\n"
+        << "  --pipeline mlir-native --candidate generated-strict\n"
+        << "For a shared producer use --shared-region -o libNAME.so (baseline shims).\n"
+        << "Use a fresh output path; retain any .mdslc-private directory beside it.\n"
+        << "Installed stock schedule: " << REGION_STOCK_GEMM_SCHEDULE << ". Listed choices are\n"
+        << "subject to source, build and hardware checks. See --version for the build profile.\n";
+    return 0;
+  }
   if (argc == 2 && std::string(argv[1]) == "--version") {
 #if defined(__aarch64__)
     std::cout << "MDSLC experimental regions: native Linux AArch64 strict-only candidates, Clang/MLIR 21.1.8, "
@@ -151,7 +173,14 @@ int run(int argc, char **argv) {
   compiler_inputs.optimize_native_shims = args.optimize_native_shims;
   auto compilation = codegen::compileExperimentalRegionToLLVM(*admitted.evidence,
       compiler_inputs, args.policy, args.optimization);
-  if (!compilation) reject(compilation.error);
+  if (!compilation) {
+    // Only the single-source driver can offer this alternative. Do not
+    // change the selected pipeline or imply the source is already eligible.
+    if (!args.mlir_native && compilation.error.starts_with("hybrid execution "))
+      reject(compilation.error + "\nFor general tensor math see mdslc-region --help "
+             "(--pipeline mlir-native --candidate generated-strict on a matching scalar installation).");
+    reject(compilation.error);
+  }
   auto unchanged = [&] {
     std::string error;
     if (!compilation.compilation->inputsUnchanged(error)) reject(error);
