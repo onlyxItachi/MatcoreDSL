@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Independent physical lifetimes, success-edge operands and measured payload peaks."""
+from pathlib import Path
+import re
+
+import scalar
+import map_sum
+import reuse
+
+b1 = scalar.b1
+check = b1.require
+FLAG = "--retire-temporaries"
+RESET = "__mdsl_native_retire_v1"
+SOURCE = scalar.HERE / "retirement.mdsl"
+
+
+def control_edges(exe, record, count, expected):
+    bundle = Path(str(exe) + ".mdslc-private")
+    prefix = (bundle / "source-pattern.manifest").read_text().partition("\nbinding_sha256=")[0]
+    key = "retired_tensor_handles"
+    if expected:
+        check(record.get(key) == expected and f"{key}={expected}" in prefix.splitlines(),
+              f"unbound or wrong retirement schedule: {record.get(key)} != {expected}")
+    else:
+        check(key not in record, "default acquired a retirement policy")
+    stages = {record[f"stage_{i}_name"]: record[f"stage_{i}_sha256"]
+              for i in range(int(record["stage_count"]))}
+    for name in ("region.control.ll", "region.executable.mlir", "tensor.ll.sites.txt"):
+        check(stages[name] == b1.sha(bundle / name), "stale " + name)
+    check(record["object_sha256"] == b1.sha(bundle / "math.o"), "stale math object")
+
+    # Each checked operation branches to its success block or the sticky
+    # exit. Recover each handle from that block's PHI, not the plan or a
+    # guessed stack-slot number. Include dead producers and repeated uses.
+    ir = (bundle / "region.control.ll").read_text()
+    graph = (bundle / "region.executable.mlir").read_text()
+    edges = re.findall(r"br i1 %[\w.$-]+, label %([\w.$-]+), label %([\w.$-]+)", ir)
+    blocks = dict(re.findall(r"^([\w.$-]+):[^\n]*\n((?:[ \t]+[^\n]*\n)+)", ir, re.M))
+    check(len(edges) == graph.count("cf.cond_br ") == count and len(set(edges)) == count and
+          len({bad for _, bad in edges}) == 1 and blocks[edges[0][1]].strip() == "ret void",
+          "wrong checked edges or sticky exit")
+    issued, actual = {}, []
+    for frontier, (ok, _) in enumerate(edges, 1):
+        block = blocks[ok]
+        for value in re.findall(r"(%[\w.$-]+) = phi ptr ", block):
+            issued[value] = frontier
+        for value in re.findall(r"call void @" + RESET + r"\(ptr (%[\w.$-]+)\)", block):
+            check(value in issued, "retired a non-issued or scalar handle")
+            actual.append(f"{frontier}:{issued[value]}")
+    check(",".join(actual) == expected and
+          ir.count("call void @" + RESET + "(") == graph.count("call @" + RESET + "(") == len(actual),
+          f"{exe}: wrong physical success-edge releases: {actual}")
+
+    host = b1.calls(b1.objdump(exe))
+    entries = [n for n in host if n.startswith("_Z8pipeline") and "." not in n]
+    check(len(entries) == 1 and (RESET in b1.reachable(host, entries)) == bool(expected),
+          "wrong retirement reachability from public entry")
+    dso = record["candidate_soname"]
+    check([n for n in b1.needed(exe) if n.startswith("libmdslc-pattern-")] == [dso],
+          "wrong private dependency")
+    if expected:
+        moves = [n.removesuffix("@plt") for n in b1.reachable(host, [RESET]) if "ValueAbiV2aSEO" in n]
+        linked = b1.calls(b1.objdump(bundle / dso))
+        check(moves and all(n in linked for n in moves), "reset not connected to owning Value move assignment")
+
+
+def payloads(driver, root):
+    # f4 never feeds another op. f3 is needed only for the deferred f10
+    # dimensions. Both arms and the twice-used z survive to f13. The final
+    # use of f14 at f17 falls through to normal scope cleanup.
+    fresh = "4:4,6:5,8:2,9:8,10:3,11:9,13:1,13:10,13:11,14:12,14:13"
+    # f8 becomes a guard: hold the original bias through f9. f11 and f14
+    # transfer ownership, so neither moved-from slot gets reset again.
+    composed = "4:4,6:5,9:2,10:3,13:1,13:10,13:11,14:12"
+    identities, fresh_math = set(), set()
+    for name, flags, expected, allocations, peak in (
+        ("baseline", scalar.FLAGS, "", 13, 13),
+        ("retired", [*scalar.FLAGS, FLAG], fresh, 13, 6),
+        ("combined", [*reuse.COMPOSE, FLAG], composed, 10, 6),
+    ):
+        exe = root / name
+        b1.cmd([driver, SOURCE, *flags, "-o", exe])
+        result = b1.cmd([exe])
+        check(result == f"matrix allocations={allocations} peak={peak}\n", f"{name}: unexpected {result}")
+        print(name, result.strip(), flush=True)
+        sites = dict.fromkeys((4, 5, 8, 9, 11, 12, 13, 14), "")
+        combined = name == "combined"
+        if combined:
+            del sites[8]
+            sites[11], sites[14] = "_self", "_lhs"
+        record = reuse.inspect(exe, sites, projected=(8,) if combined else ())
+        bundle = Path(str(exe) + ".mdslc-private")
+        if combined:
+            projected = 3 | (2 << 8) | (1 << 16) | (1 << 24) | (128 << 32)
+            dense = (2 << 8) | (2 << 16)
+            rows = (bundle / "tensor.ll.sites.txt").read_text().splitlines()
+            check({f"frontier=9 signature={projected}", f"frontier=11 signature={dense | 2}_self",
+                   f"frontier=14 signature={dense | 3}_lhs"} <= set(rows), "wrong combined signatures")
+        else:
+            fresh_math.add(b1.sha(bundle / "tensor.ll"))
+        identities.add(record["binding_sha256"])
+        control_edges(exe, record, 17, expected)
+    check(len(fresh_math) == 1, "retiring handles changed the fresh tensor arithmetic")
+    check(len(identities) == 3, "retirement requests collapsed into the same binding")
+
+
+def mapped(driver, root, sdk):
+    text = (scalar.HERE / "map_sum.mdsl").read_text()
+    for name, token in (("mapLine", "m::sub("), ("dotLine", "m::publish(p, Dot)")):
+        line = next(i for i, t in enumerate(text.splitlines(), 1) if token in t)
+        text += f"constexpr unsigned {name} = {line};\n"
+    source = root / "mapped.mdsl"
+    source.write_text(text + (scalar.HERE / "strict_oracle.h").read_text() +
+                      (scalar.HERE / "map_sum_oracle.h").read_text())
+    exe = root / "mapped"
+    b1.cmd([driver, source, FLAG, *map_sum.FLAGS, "-o", exe])
+    check(b1.cmd([exe]) == "map sums passed\n", "fused reduction oracle")
+    spec = map_sum.mapped
+    record = map_sum.inspect(exe, {5: spec(3, 3, 1), 9: spec(3, 4, 0), 12: spec(3, 2, 2),
+                                   15: spec(3, 1), 18: spec(3, 2)}, sdk)
+    # Only three axis sums own tensor results. Two full sums return SSA
+    # scalars; both original inputs are still read by the final reducer.
+    control_edges(exe, record, 19, "6:5,10:9,13:12,18:1,18:2")
+
+
+def main():
+    driver, root, sdk = scalar.producer("retirement")
+    out = root / "refused"
+    for args in (["--region", "pipeline", "--pipeline", "hybrid", "--candidate", "generated-strict"],
+                 [*scalar.FLAGS, "-c"], [*scalar.FLAGS, "--native-shims", "optimized"],
+                 [*scalar.FLAGS, "--gemm-output-tiles", "2,3"], [*scalar.FLAGS, FLAG]):
+        b1.cmd([driver, SOURCE, *args, FLAG, "-o", out], refuse="retire-temporaries")
+        check(not out.exists() and not Path(str(out) + ".mdslc-private").exists(),
+              "refused retirement request published output")
+    payloads(driver, root)
+    mapped(driver, root, sdk)
+    print("Success-edge tensor retirement passed")
+
+
+if __name__ == "__main__":
+    main()
