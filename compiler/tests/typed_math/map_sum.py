@@ -109,7 +109,7 @@ def inspect(output, expected, sdk, *, shared=False):
     return record
 
 
-def shared(driver, root, sdk):
+def shared(driver, root, sdk, *, extra=()):
     # Two uses of one recipe, including a repeated argument. The first
     # publication may overwrite both inputs before the second pair runs.
     header = root / "products.h"
@@ -136,7 +136,7 @@ MATCORE_REGION m::Result pipeline(High X,High Y,S U,S V,m::Shape k) noexcept {
 }
 """)
     lib = root / "libproducts.so"
-    b1.cmd([driver, producer, *FLAGS, "--shared-region", "-o", lib])
+    b1.cmd([driver, producer, *FLAGS, *extra, "--shared-region", "-o", lib])
     inspect(lib, {4: mapped(8, 2), 8: mapped(8, 2)}, sdk, shared=True)
     host = root / "products.cpp"
     host.write_text("""#include "products.h"
@@ -171,6 +171,7 @@ int main() {
         runtime = re.search(r"libmatcore_runtime\.so\.0 => (.+?) \(0x", loaded)
         b1.require(runtime and Path(runtime[1]).resolve(strict=True).is_relative_to(sdk), "wrong SDK runtime")
     b1.cmd([exe])
+    return lib
 
 
 def main():

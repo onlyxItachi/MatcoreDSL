@@ -56,7 +56,7 @@ bool SourcePatternCompilationBinding::matches(
     return false;
   }
   if (inputs.retire_temporaries != (native_ && !native_->retiredHandles().empty())) {
-    error = "source-issued private tensor lifetimes differ from the requested controls";
+    error = "source-pattern private tensor lifetimes differ from the requested controls";
     return false;
   }
   if ((isGeneralTensorOptimization(optimization) || inputs.retire_temporaries) &&

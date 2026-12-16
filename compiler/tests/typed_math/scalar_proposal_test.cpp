@@ -55,6 +55,24 @@ void run(const std::filesystem::path &source, const std::string &mode) {
     require(!cg::verifyMlirNativeRegionProposal(e,opt,retired->structuredRegion(),error) &&
             !cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error,true),
             "retirement and scope-cleanup proposals are not interchangeable");
+    // A real issuer with lifetime shortening cannot be re-presented to
+    // compileRegion as an ordinary lexical-scope instance.
+    if (sdk.accelerators.empty()) {
+      dr::Staging fixture(std::filesystem::temp_directory_path());
+      dr::SourcePatternBundle bundle(fixture.path/"program");
+      const auto stage=fixture.path/"helper";
+      std::filesystem::create_directory(stage);
+      const auto policy=cg::ClosedCpuPolicy::GeneratedStrict;
+      auto instance=dr::SourcePatternInstance::issue(sdk,bundle,e,"pipeline",policy,opt,
+          {0,0,dr::SourcePatternRealizationV1::ScalarMNK,cg::ExperimentalCompilerPipeline::MlirNative},true);
+      auto inputs=instance.compilerInputs(stage,e);
+      require(inputs.retire_temporaries,"issuer lost the lifetime request");
+      inputs.retire_temporaries=false;
+      auto rejected=cg::compileExperimentalRegionToLLVM(e,inputs,policy,opt);
+      require(!rejected && rejected.error=="source-pattern private tensor lifetimes differ from the requested controls" &&
+              !std::filesystem::exists(stage/"region-helper.cpp"),
+              "missing pre-emission lifetime refusal: "+rejected.error);
+    }
     for (unsigned trial=0;trial<6;++trial) {
       auto copy=mlir::parseSourceString<mlir::ModuleOp>(retired->structuredRegion(),&context);
       require(bool(copy),"cannot parse retired graph");

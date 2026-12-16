@@ -14,7 +14,7 @@ RESET = "__mdsl_native_retire_v1"
 SOURCE = scalar.HERE / "retirement.mdsl"
 
 
-def control_edges(exe, record, count, expected):
+def control_edges(exe, record, count, expected, *, shared=False):
     bundle = Path(str(exe) + ".mdslc-private")
     prefix = (bundle / "source-pattern.manifest").read_text().partition("\nbinding_sha256=")[0]
     key = "retired_tensor_handles"
@@ -52,15 +52,20 @@ def control_edges(exe, record, count, expected):
           f"{exe}: wrong physical success-edge releases: {actual}")
 
     host = b1.calls(b1.objdump(exe))
-    entries = [n for n in host if n.startswith("_Z8pipeline") and "." not in n]
+    entries = ([b1.fields(bundle / "shared-region.manifest")["entry"]] if shared else
+               [n for n in host if n.startswith("_Z8pipeline") and "." not in n])
     check(len(entries) == 1 and (RESET in b1.reachable(host, entries)) == bool(expected),
           "wrong retirement reachability from public entry")
     dso = record["candidate_soname"]
-    check([n for n in b1.needed(exe) if n.startswith("libmdslc-pattern-")] == [dso],
+    check([n for n in b1.needed(exe) if n.startswith("libmdslc-pattern-")] == ([] if shared else [dso]),
           "wrong private dependency")
+    if shared:
+        exports = b1.cmd(["nm", "-D", "--defined-only", exe])
+        check(RESET not in exports and "ValueAbiV2aSEO" not in exports,
+              "private lifetime method leaked into the shared API")
     if expected:
         moves = [n.removesuffix("@plt") for n in b1.reachable(host, [RESET]) if "ValueAbiV2aSEO" in n]
-        linked = b1.calls(b1.objdump(bundle / dso))
+        linked = host if shared else b1.calls(b1.objdump(bundle / dso))
         check(moves and all(n in linked for n in moves), "reset not connected to owning Value move assignment")
 
 
@@ -121,6 +126,8 @@ def mapped(driver, root, sdk):
     # Only three axis sums own tensor results. Two full sums return SSA
     # scalars; both original inputs are still read by the final reducer.
     control_edges(exe, record, 19, "6:5,10:9,13:12,18:1,18:2")
+    lib = map_sum.shared(driver, root, sdk, extra=[FLAG])
+    control_edges(lib, reuse.checked_binding(lib), 9, "8:1,8:2", shared=True)
 
 
 def main():
@@ -132,6 +139,27 @@ def main():
         b1.cmd([driver, SOURCE, *args, FLAG, "-o", out], refuse="retire-temporaries")
         check(not out.exists() and not Path(str(out) + ".mdslc-private").exists(),
               "refused retirement request published output")
+    # A last operation has no remaining caller work before ordinary cleanup.
+    # Both controls execute without the flag, so admission failures cannot
+    # masquerade as lifetime refusals.
+    for rank, why in ((1, "requires general tensor math"), (4, "requires a private tensor")):
+        source = root / f"rank{rank}.mdsl"
+        dims = ",".join(["1"] * rank)
+        source.write_text(f"""#include <matcore/region.h>
+namespace m=matcore::mdsl;
+MATCORE_REGION m::Result pipeline(m::tensor_view<float,{rank}> X) noexcept {{
+  auto x=m::read(X,{dims});
+  auto a=m::sum(x,m::Numerics::strict_f32);
+  return m::complete();
+}}
+int main() {{ float x=1; return !pipeline({{&x,{{{dims}}},1}}); }}
+""")
+        control = root / f"control{rank}"
+        b1.cmd([driver, source, *scalar.FLAGS, "-o", control])
+        b1.cmd([control])
+        b1.cmd([driver, source, *scalar.FLAGS, FLAG, "-o", out], refuse="--retire-temporaries " + why)
+        check(not out.exists() and not Path(str(out) + ".mdslc-private").exists(),
+              "published an unsupported policy")
     payloads(driver, root)
     mapped(driver, root, sdk)
     print("Success-edge tensor retirement passed")

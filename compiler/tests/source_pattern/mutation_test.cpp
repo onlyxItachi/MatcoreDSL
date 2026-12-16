@@ -346,7 +346,8 @@ int main(int argc, char **argv) {
       const auto stage = [&](const char *name) { return bound.outputs->path() / name; };
       for (const auto *name : {"positive", "wrong-source-factory", "other-source-direct-consumer",
                               "candidate-policy-change", "optimization-change", "sanitizer-profile-change",
-                              "valid-candidate-bytes-change", "worker-contract-change"})
+                              "valid-candidate-bytes-change", "worker-contract-change",
+                              "lifetime-control-change"})
         fs::create_directory(stage(name));
       auto a = bound.admit(installation), b = other.admit(installation);
       if (!a || !b) throw std::runtime_error(a.error + b.error);
