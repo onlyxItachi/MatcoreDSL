@@ -5,6 +5,14 @@
 
 namespace matcore::mdslc::driver {
 namespace {
+std::string programUsage() {
+  return std::string("usage: mdslc-region --program --region SOURCE NAME "
+      "(--host SOURCE | --region SOURCE NAME)... -o NEW_OUTPUT\n  [-c] [--candidate ") +
+      candidatePolicyUsage() + "]\n  [--optimization none|publication-read-forwarding|strict-fused-pair]\n"
+      "  [-- bounded C++ include/macro options]\n"
+      "Hybrid only; 2..8 TUs in any order, at least one region, exactly one ordinary C++ main.";
+}
+
 struct ProgramInvocation {
   struct Source { fs::path path; std::string region; };
   std::vector<Source> sources;
@@ -56,22 +64,14 @@ ProgramInvocation parseProgram(int argc, char **argv) {
     } else reject("unknown or unsupported program argument: " + argument);
   }
   if (result.sources.size() < 2 || result.sources.size() > 8 || result.output.empty())
-    reject(std::string("usage: mdslc-region --program --host SOURCE --region SOURCE NAME "
-      "[--host SOURCE | --region SOURCE NAME ...] [-c] [--candidate ") +
-      candidatePolicyUsage() + "] [--optimization none|publication-read-forwarding|strict-fused-pair] -o NEW_OUTPUT [-- bounded C++ include/macro options]; 2..8 TUs");
+    reject(programUsage());
   return result;
 }
 } // namespace
 
 int runProgram(int argc, char **argv) {
   if (argc == 3 && std::string(argv[2]) == "--help") {
-    std::cout
-        << "usage: mdslc-region --program --host SOURCE --region SOURCE NAME "
-           "[--host SOURCE | --region SOURCE NAME ...] -o NEW_OUTPUT\n"
-        << "  [-c] [--candidate " << candidatePolicyUsage() << "]\n"
-        << "  [--optimization none|publication-read-forwarding|strict-fused-pair]\n"
-        << "  [-- bounded C++ include/macro options]\n"
-        << "Hybrid only; 2..8 translation units. For general tensor math, issue a\n"
+    std::cout << programUsage() << "\nFor general tensor math, issue a\n"
         << "single --shared-region and link ordinary host objects (see mdslc-region --help).\n";
     return 0;
   }

@@ -62,7 +62,8 @@ with tempfile.TemporaryDirectory(prefix="mdslc-clang-diagnostics-") as directory
     for mode, expected in [
         ([], ["default hybrid", "--pipeline mlir-native --candidate generated-strict",
               "libNAME.so", ".mdslc-private", "stock schedule:"]),
-        (["--program"], ["--host SOURCE", "--region SOURCE NAME", "2..8", "Hybrid only"]),
+        (["--program"], ["--host SOURCE", "--region SOURCE NAME", "2..8", "Hybrid only",
+                         "at least one region", "exactly one ordinary C++ main"]),
     ]:
         help_result = subprocess.run([sys.argv[1], *mode, "--help"], cwd=root, capture_output=True, text=True)
         if (help_result.returncode or help_result.stderr or
@@ -95,7 +96,7 @@ with tempfile.TemporaryDirectory(prefix="mdslc-clang-diagnostics-") as directory
             '  auto y = m::read(Y,5);\n'
             f'{prefix}m::{call};\n'
             '  return m::complete();\n}\n', encoding="utf-8")
-        refusal(source, message, [f"{source}:7:{len(prefix)+1}: {message}"])
+        refusal(source, message, [f"{source}:7:{len(prefix)+1}: closed-region admission: {message}"])
 
     header = root / "helper.hpp"
     header.write_text(
