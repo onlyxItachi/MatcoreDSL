@@ -377,6 +377,10 @@ int main(int argc, char **argv) {
           cg::ClosedHostOptimization::None, "candidate-policy-change");
       reject_consumer(*a.evidence, inputs, cg::ClosedCpuPolicy::GeneratedStrict,
           cg::ClosedHostOptimization::PublicationReadForwarding, "optimization-change");
+      auto lifetime = inputs;
+      lifetime.retire_temporaries = true;
+      reject_consumer(*a.evidence, lifetime, cg::ClosedCpuPolicy::GeneratedStrict,
+          cg::ClosedHostOptimization::None, "lifetime-control-change");
       auto profile = inputs;
       profile.address_undefined_sanitizers = !profile.address_undefined_sanitizers;
       reject_consumer(*a.evidence, profile, cg::ClosedCpuPolicy::GeneratedStrict,
