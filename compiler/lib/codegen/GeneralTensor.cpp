@@ -417,8 +417,9 @@ bool fuseMappedSum(mlir::ModuleOp module, Recipe recipe) {
   mlir::OpBuilder b(fn.getContext());
   for (unsigned i=0;i<3;++i) {
     llvm::SmallVector<int64_t> shape(i<2 ? s.rank : outputRank(s),mlir::ShapedType::kDynamic);
+    auto attrs=fn.getArgAttrDict(i);
     if (fn.getArgument(i).getType()!=mlir::MemRefType::get(shape,b.getF32Type()) ||
-        !fn.getArgAttrs(i).empty()) return false;
+        (attrs && !attrs.empty())) return false;
   }
   // Only +0, fill(dst), fused(x,y,dst), return dst may remain. In
   // particular, compare BOTH input maps with the original sum permutation.
@@ -474,6 +475,26 @@ bool orderedMappedLoops(mlir::func::FuncOp fn, Sig s) {
   if (!x || !y || x.getMemRef()!=fn.getArgument(0) || y.getMemRef()!=fn.getArgument(1) ||
       x.getIndices()!=y.getIndices()) return false;
   const unsigned rank=outputRank(s);
+  // A second store is not sufficient: resetting the accumulator INSIDE
+  // the reduction produces the last element, not the ordered sum. Require
+  // the separate positive-zero fill of the entire checked destination.
+  auto zero=init.getValue().getDefiningOp<ar::ConstantFloatOp>();
+  if (!zero || !zero.value().isPosZero() || init.getIndices().size()!=rank ||
+      write.getIndices().size()!=rank || x.getIndices().size()!=s.rank) return false;
+  mlir::Operation *fillRoot=init.getOperation(), *fillParent=fn;
+  for (auto [i,index]:llvm::enumerate(init.getIndices())) {
+    auto iv=mlir::dyn_cast<mlir::BlockArgument>(index);
+    auto loop=iv ? mlir::dyn_cast<mlir::scf::ForOp>(iv.getOwner()->getParentOp()) : mlir::scf::ForOp{};
+    if (!loop || loop->getParentOp()!=fillParent || loop.getInductionVar()!=iv) return false;
+    auto start=loop.getLowerBound().getDefiningOp<ar::ConstantIndexOp>();
+    auto step=loop.getStep().getDefiningOp<ar::ConstantIndexOp>();
+    auto end=loop.getUpperBound().getDefiningOp<mem::DimOp>();
+    if (!start || start.value()!=0 || !step || step.value()!=1 || !end ||
+        end.getSource()!=dst || end.getConstantIndex()!=int64_t(i)) return false;
+    if (!i) fillRoot=loop;
+    fillParent=loop;
+  }
+  if (init->getParentOp()!=fillParent) return false;
   mlir::Operation *parent=fn;
   for (unsigned i=0;i<s.rank;++i) {
     const unsigned axis=full(s) ? i : i==rank ? s.axis : i+unsigned(i>=s.axis);
@@ -481,6 +502,8 @@ bool orderedMappedLoops(mlir::func::FuncOp fn, Sig s) {
     auto loop=iv ? mlir::dyn_cast<mlir::scf::ForOp>(iv.getOwner()->getParentOp()) : mlir::scf::ForOp{};
     if (!loop || loop->getParentOp()!=parent || loop.getInductionVar()!=iv ||
         (i<rank && write.getIndices()[i]!=iv)) return false;
+    if (!i && (fillRoot->getBlock()!=loop->getBlock() || fillRoot==loop.getOperation() ||
+               !fillRoot->isBeforeInBlock(loop.getOperation()))) return false;
     auto start=loop.getLowerBound().getDefiningOp<ar::ConstantIndexOp>();
     auto step=loop.getStep().getDefiningOp<ar::ConstantIndexOp>();
     auto end=loop.getUpperBound().getDefiningOp<mem::DimOp>();
