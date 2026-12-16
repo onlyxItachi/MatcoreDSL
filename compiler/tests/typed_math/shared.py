@@ -77,7 +77,24 @@ MATCORE_REGION m::Result {name}({args}) noexcept {{
     return dest, argv
 
 
-def external_program(driver, root, clang):
+def check_owners(app, sdk, libraries):
+    # SONAMEs alone do not identify a policy: e.g. every realization
+    # below is named libscore.so. Include paths with spaces in the check.
+    loaded = b1.cmd(["ldd", app])
+
+    def owner(name):
+        locations = re.findall(r"^\s*" + re.escape(name) + r" => (.+?) \(0x", loaded, re.MULTILINE)
+        b1.require(len(locations) == 1, f"{name} has no unique owner in {loaded}")
+        return Path(locations[0]).resolve(strict=True)
+
+    for library in libraries:
+        b1.require(owner(library.name).samefile(library), "wrong issued library " + library.name)
+    if sdk:
+        b1.require(owner("libmatcore_runtime.so.0").is_relative_to(sdk),
+                   "application did not load relocated runtime")
+
+
+def external_program(driver, root, clang, sdk):
     # Sources shared with the SDK walkthrough; no generated C++ or private
     # compiler headers. Two independent producers and two ordinary objects.
     example = shutil.copytree(scalar.HERE.parents[1] / "examples" / "multitu", root / "external project")
@@ -95,10 +112,11 @@ def external_program(driver, root, clang):
         b1.cmd([*clang, *objects, *order, "-Xlinker", "-rpath", "-Xlinker", root, "-o", exe])
         b1.require(b1.cmd([exe]) == "PASS\n", "installed multi-TU execution")
         b1.require({lib.name for lib in order} <= set(b1.needed(exe)), "one region did not link")
+        check_owners(exe, sdk, order)
 
 
-def filter_bank(driver, root, clang):
-    """Use the same two ordinary callers against three isolated realizations."""
+def filter_bank(driver, root, clang, sdk):
+    """Use the same two ordinary callers against each isolated realization."""
     src = shutil.copytree(scalar.HERE.parents[1] / "examples" / "filter_bank", root / "filter bank")
     callers = {
         "check": "PASS: 10 independent filter-bank cases\n",
@@ -107,7 +125,8 @@ def filter_bank(driver, root, clang):
     for name in callers:
         b1.cmd([*clang, "-O2", "-c", src / (name + ".cpp"), "-o", src / (name + ".o")])
     for policy, reuse, projected in (("none", None, None), ("reuse-last-use", "8,9", None),
-                                     ("project-broadcast", None, "7")):
+                                     ("project-broadcast", None, "7"),
+                                     ("project-then-reuse", "9", "7")):
         out = root / policy
         out.mkdir()
         lib = out / "libscore.so"
@@ -128,8 +147,7 @@ def filter_bank(driver, root, clang):
         for name, expected in callers.items():
             exe = out / name
             b1.cmd([*clang, src / (name + ".o"), lib, "-Xlinker", "-rpath", "-Xlinker", out, "-o", exe])
-            loaded = re.search(r"libscore\.so => (.+?) \(0x", b1.cmd(["ldd", exe]))
-            b1.require(loaded and Path(loaded[1]).samefile(lib), "loaded the wrong filter-bank library")
+            check_owners(exe, sdk, [lib])
             b1.require(b1.cmd([exe]) == expected, f"{policy} filter-bank {name} failed")
 
 
@@ -152,13 +170,9 @@ def main():
         app = root / ("app-" + first.stem)
         b1.cmd([*clang, *objects, first, second, "-Xlinker", "-rpath", "-Xlinker", root, "-o", app])
         b1.cmd([app])
-        if sdk:
-            loaded = b1.cmd(["ldd", app])
-            dependency = re.search(r"libmatcore_runtime\.so\.0 => (.+?) \(0x", loaded)
-            b1.require(dependency and Path(dependency[1]).resolve(strict=True).is_relative_to(sdk),
-                       "application did not load relocated runtime")
-    external_program(driver, root, clang)
-    filter_bank(driver, root, clang)
+        check_owners(app, sdk, [first, second])
+    external_program(driver, root, clang, sdk)
+    filter_bank(driver, root, clang, sdk)
     output = root / "librefused.so"
     argv[-1] = output
     for flag in ("-c", "--shared-region"):

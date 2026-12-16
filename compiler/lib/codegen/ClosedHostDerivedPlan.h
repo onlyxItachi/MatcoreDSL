@@ -4,29 +4,37 @@
 #include "../frontend/ClosedRegionAdmission.h"
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace matcore::mdslc::codegen {
 
 // Private compilation choice, orthogonal to candidate/target selection. None
 // retains the original read-at-frontier snapshot realization.
 enum class ClosedHostOptimization {
-  None, PublicationReadForwarding, StrictFusedPair, ReuseLastUse, ProjectBroadcast
+  None, PublicationReadForwarding, StrictFusedPair, ReuseLastUse, ProjectBroadcast,
+  ProjectThenReuse
 };
 const char *closedHostOptimizationName(ClosedHostOptimization) noexcept;
+constexpr bool projectsBroadcast(ClosedHostOptimization opt) noexcept {
+  return opt == ClosedHostOptimization::ProjectBroadcast || opt == ClosedHostOptimization::ProjectThenReuse;
+}
+constexpr bool reusesLastUse(ClosedHostOptimization opt) noexcept {
+  return opt == ClosedHostOptimization::ReuseLastUse || opt == ClosedHostOptimization::ProjectThenReuse;
+}
 constexpr bool isGeneralTensorOptimization(ClosedHostOptimization optimization) noexcept {
-  return optimization == ClosedHostOptimization::ReuseLastUse ||
-         optimization == ClosedHostOptimization::ProjectBroadcast;
+  return reusesLastUse(optimization) || projectsBroadcast(optimization);
 }
 
-// One-based frontier in an already verified, straight-line Program. This
-// answers only source liveness, not pipeline, shape or storage eligibility.
-bool mayConsumeLhs(const closed_region::Region &, const closed_region::RegionValueTypes &,
-                   std::uint64_t frontier);
-// One-based producer in a verified Program. Only the adjacent strict map
-// like OP broadcast(small, like) may consume this broadcast. This permits an
-// indexing projection, not storage reuse or omission of the first guard.
-bool mayProjectBroadcast(const closed_region::Region &, const closed_region::RegionValueTypes &,
-                         std::uint64_t frontier);
+// Ordered one-based sites of an already verified straight-line Program.
+// Projection records a guarded producer, reuse the actual consuming map.
+struct TensorFrontiers {
+  std::vector<std::uint64_t> projected, consumed;
+  bool projects(std::uint64_t frontier) const;
+  bool consumes(std::uint64_t frontier) const;
+  bool operator==(const TensorFrontiers &) const = default;
+};
+bool deriveTensorFrontiers(const closed_region::Region &, const closed_region::RegionValueTypes &,
+                           ClosedHostOptimization, TensorFrontiers &, std::string &error);
 
 struct ClosedHostForwardedRead {
   std::uint64_t read_frontier = 0;
@@ -61,6 +69,7 @@ public:
   ClosedHostOptimization optimization() const;
   const std::vector<ClosedHostForwardedRead> &forwardedReads() const;
   const std::vector<ClosedHostStrictFusedPair> &strictFusedPairs() const;
+  const TensorFrontiers &tensorFrontiers() const;
   const std::string &identity() const;
   const std::string &semanticIdentity() const;
 
