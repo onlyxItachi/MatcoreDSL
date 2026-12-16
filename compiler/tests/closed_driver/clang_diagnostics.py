@@ -59,6 +59,45 @@ for status, suffix in [(86, ""), (1, "ERROR: AddressSanitizer: fixture"),
 
 with tempfile.TemporaryDirectory(prefix="mdslc-clang-diagnostics-") as directory:
     root = Path(directory).resolve()
+    for mode, expected in [
+        ([], ["default hybrid", "--pipeline mlir-native --candidate generated-strict",
+              "libNAME.so", ".mdslc-private", "stock schedule:"]),
+        (["--program"], ["--host SOURCE", "--region SOURCE NAME", "2..8", "Hybrid only",
+                         "at least one region", "exactly one ordinary C++ main"]),
+    ]:
+        help_result = subprocess.run([sys.argv[1], *mode, "--help"], cwd=root, capture_output=True, text=True)
+        if (help_result.returncode or help_result.stderr or
+                not all(word in help_result.stdout for word in expected) or list(root.iterdir())):
+            raise AssertionError(f"unexpected help response: {help_result}")
+        inputs = ["--host", "caller.cpp", "--region"] if mode else []
+        region = ["example.mdsl", "region"] if mode else ["example.mdsl", "--region", "region"]
+        duplicate = subprocess.run([sys.argv[1], *mode, *inputs, *region,
+                                    "--candidate", "generated-strict", "--candidate", "automatic",
+                                    "-o", "app"], cwd=root, capture_output=True, text=True)
+        check_diagnostics(duplicate.returncode, duplicate.stdout, duplicate.stderr,
+                          "duplicate --candidate", ["select one candidate per invocation"])
+        if list(root.iterdir()):
+            raise AssertionError("duplicate candidate created an artifact")
+
+    # Well-formed C++ with statically invalid mathematical shapes. Neither
+    # a dead use nor an empty result suppresses validation at the real site.
+    for name, call, message in [
+        ("broadcast", "broadcast<2>(y,x,m::Numerics::strict_f32)", "statically incompatible broadcast axes"),
+        ("contract", "contract<3,0>(x,y,m::Numerics::strict_f32)", "statically incompatible contraction axes"),
+        ("product", "read(X,4294967296ULL,4294967296ULL,1,1)", "static extent product overflows"),
+    ]:
+        source = root / (name + ".mdsl")
+        prefix = "  auto bad = "
+        source.write_text(
+            '#include <matcore/region.h>\nnamespace m = matcore::mdsl;\n'
+            '#line 8123 "presumed-math"\n'
+            'MATCORE_REGION m::Result region(m::tensor_view<float,4> X,m::tensor_view<float,1> Y) noexcept {\n'
+            '  auto x = m::read(X,2,0,3,4);\n'
+            '  auto y = m::read(Y,5);\n'
+            f'{prefix}m::{call};\n'
+            '  return m::complete();\n}\n', encoding="utf-8")
+        refusal(source, message, [f"{source}:7:{len(prefix)+1}: closed-region admission: {message}"])
+
     header = root / "helper.hpp"
     header.write_text(
         '#line 7000 "presumed-header"\n'
