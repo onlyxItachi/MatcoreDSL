@@ -109,6 +109,11 @@ Staging::Staging(const fs::path &parent) {
     fs::create_directory(path / "tool-tmp");
   }
 Staging::~Staging() { std::error_code ignored; fs::remove_all(path, ignored); }
+Artifact Staging::captureHostIR(const std::string &issued) const {
+  // The first snapshot must match the compiler's bytes, not merely remain
+  // unchanged from whatever reached the staging directory.
+  return Artifact::capture(path / "host.ll", digest(issued).c_str());
+}
 
 void write(const fs::path &path, const std::string &bytes) {
   std::ofstream out(path, std::ios::binary); out << bytes; out.close();
@@ -216,14 +221,14 @@ static void compileAndPublishImpl(const Installation &installation, const Stagin
     const SourcePatternInstance *source_pattern) {
   const auto &installed = installation.installed;
   const auto &provider = installation.provider;
-  const auto ir = staging.path / "host.ll", binary = staging.path / "result";
+  const auto binary = staging.path / "result";
   auto unchanged = [&] {
     inputs_unchanged(); installation.unchanged();
     if (source_pattern) source_pattern->unchanged();
   };
   unchanged();
-  write(ir, derived_ir);
-  auto issued_ir = Artifact::capture(ir);
+  write(staging.path / "host.ll", derived_ir);
+  const auto issued_ir = staging.captureHostIR(derived_ir);
   support::ProcessRequestV1 process;
   process.working_directory = staging.path;
   process.environment = support::compiler_environment_sanitization_v1();
@@ -239,7 +244,7 @@ static void compileAndPublishImpl(const Installation &installation, const Stagin
        "LD_RUN_PATH", "LDEMULATION", "GNUTARGET", "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH"})
     process.environment.push_back({name, std::nullopt});
   process.argv = {REGION_CLANG, "--no-default-config", "-resource-dir=" REGION_RESOURCE_DIR,
-                  "-x", "ir", ir.string(), "-O2", "-o", binary.string()};
+                  "-x", "ir", issued_ir.path.string(), "-O2", "-o", binary.string()};
   if (REGION_SANITIZED) process.argv.push_back("-fsanitize=address,undefined");
   if (compile_only) process.argv.push_back("-c");
   else {

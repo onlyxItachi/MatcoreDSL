@@ -227,7 +227,11 @@ def validate_bundle(binary, tiles, region, optimization, sanitized, invoke):
     dso = bundle / info["candidate_soname"]
     if digest(dso) != info["dso_sha256"]:
         raise ValueError("source instance DSO differs from bound bytes")
-    binary_needed = needed(invoke(["readelf", "-d", binary]).stdout)
+    executable = invoke(["readelf", "-d", binary]).stdout
+    paths = re.findall(r"\((RUNPATH|RPATH)\).*?\[(.*)\]", executable)
+    if len(paths) != 1 or paths[0][0] != "RUNPATH" or paths[0][1].split(":")[1:2] != [str(bundle)]:
+        raise ValueError("source executable does not pin the private bundle after Runtime")
+    binary_needed = needed(executable)
     if info["candidate_soname"] not in binary_needed or "libmatcore_runtime.so.0" not in binary_needed:
         raise ValueError("source executable does not directly depend on requested DSO and Runtime")
     if "libmatcore_closed_candidates_isolated_v1.so" in binary_needed:
@@ -331,6 +335,10 @@ def main():
         if args.case == "refusals":
             base = [source / "connected.mdsl", "--region", "source_pattern_pipeline",
                     "--candidate", "generated-strict"]
+            for label in ("trial:combined", "trial;split", "trial$ORIGIN"):
+                refusal = reject(label, [*base, "--gemm-output-tiles", "3,5"])
+                if "unsupported source-pattern executable runtime search directory" not in refusal.stderr:
+                    raise ValueError("unsafe runtime search directory refused for another reason: " + label)
             bad_tiles = ("0,5", "3,0", "65,5", "3,65", "-1,5", "3,-1", "03,5", "3,05",
                          "+3,5", "3,+5", "3", "3,5,1", ",5", "3,", "3,5x",
                          "18446744073709551616,5", "3,18446744073709551616")
@@ -438,7 +446,7 @@ def main():
                 compile(rhs_binary, "rhs.mdsl", "source_pattern_rhs", tiles)
                 validate_bundle(rhs_binary, tiles, "source_pattern_rhs", "none", args.sanitized, invoke)
                 invoke([rhs_binary], stdout="Source pattern RHS carry: 8 cases; 256 checks; 0 failures\n")
-            forwarded = root / "forwarded-3-5"
+            forwarded = root / "forwarded + (3,5)"
             compile(forwarded, optimization="publication-read-forwarding")
             validate_bundle(forwarded, (3, 5), "source_pattern_pipeline", "publication-read-forwarding", args.sanitized, invoke)
             semantic_summary(invoke([forwarded]).stdout, args.sanitized)
