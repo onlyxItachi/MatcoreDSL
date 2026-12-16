@@ -78,7 +78,7 @@ private:
   std::shared_ptr<const frontend::closed_region_host::HostInputSnapshot> host_;
   Artifact kit_, exports_, candidates_;
   std::vector<Artifact> issued_;
-  std::string soname_, executable_runpath_;
+  std::string soname_, runtime_soname_, executable_runpath_;
   SourcePatternRealizationV1 realization_ = SourcePatternRealizationV1::ScalarMNK;
   fs::path object_;
   std::shared_ptr<const codegen::SourcePatternCompilationBinding> compilation_binding_;

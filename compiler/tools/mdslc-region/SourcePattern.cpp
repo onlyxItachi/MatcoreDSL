@@ -389,8 +389,8 @@ void verifyLocalLeaves(const ElfObject &elf, SourcePatternRealizationV1 realizat
   if (!leaves.empty()) reject("source-pattern DSO lacks its local issued leaf/wrapper");
 }
 
-void verifyCandidate(const Artifact &issued, const Installation &installation,
-                     const std::string &soname, SourcePatternRealizationV1 realization) {
+std::string verifyCandidate(const Artifact &issued, const Installation &installation,
+                            const std::string &soname, SourcePatternRealizationV1 realization) {
   auto parsed = nativeObject(issued, llvm::ELF::ET_DYN);
   auto original = nativeObject(installation.candidates, llvm::ELF::ET_DYN);
   const auto &elf = *llvm::cast<ElfObject>(parsed.get());
@@ -409,6 +409,7 @@ void verifyCandidate(const Artifact &issued, const Installation &installation,
     reject("source-pattern DSO dependencies differ from the pinned runtime/adapter closure: expected=" +
         dependencyNames(allowed) + "; observed=" + dependencyNames(dynamic.needed));
   verifyLocalLeaves(elf,realization);
+  return runtime_soname;
 }
 
 void boundField(std::string &text, const std::string &value) {
@@ -926,7 +927,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   for (const auto &accelerator : installation.accelerators) process.argv.push_back(accelerator.path.string());
   runCompiler(process, "private candidate link");
   candidates_ = Artifact::capture(dso_path);
-  verifyCandidate(candidates_, installation, soname_, tiles.realization);
+  runtime_soname_ = verifyCandidate(candidates_, installation, soname_, tiles.realization);
   if (hooks.after_dso) hooks.after_dso(bundle.path());
   unchanged();
   add("dso_sha256", candidates_.sha);
@@ -1038,6 +1039,7 @@ void SourcePatternInstance::publishLibrary(const Staging &stage,
       kit_.path.string(), "-Xlinker", "--no-whole-archive", object_.string(), "-Xlinker", "-Bsymbolic",
       "-Xlinker", "--version-script="+script.string(), "-Xlinker", "-soname", "-Xlinker", name,
       "-Xlinker", "--push-state", "-Xlinker", "--no-as-needed", installation_->runtime.path.string(),
+      "-Xlinker", "--enable-new-dtags",
       "-Xlinker", "-rpath", "-Xlinker", installation_->runtime.path.parent_path().string()};
   if (installation_->provider) {
     const auto &path = installation_->provider->path;
@@ -1089,6 +1091,9 @@ void SourcePatternInstance::verifyExecutable(const Artifact &artifact) const {
   const auto dynamic = dynamicInfo(*elf);
   if (executable_runpath_.empty() || dynamic.legacy_rpath || dynamic.runpath != executable_runpath_)
     reject("source-pattern executable RUNPATH differs from its pinned runtime search directories");
+  // The executable's RUNPATH is not inherited by the private candidate.
+  if (!dynamic.needed.contains(runtime_soname_))
+    reject("source-pattern executable lacks its direct Runtime dependency");
   unsigned selected = 0;
   for (const auto &needed : dynamic.needed) {
     selected += needed == soname_;

@@ -530,6 +530,15 @@ int main(int argc, char **argv) {
       catch (const std::exception &failure) { runpath_error = failure.what(); }
       check(runpath_error.starts_with("source-pattern executable RUNPATH differs"),
             "correct candidate SONAME cannot substitute for the pinned private directory");
+      auto missing = dr::Artifact::capture(a_fixture.output);
+      const auto needed = missing.bytes.find("libmatcore_runtime.so.0");
+      if (needed == std::string::npos) throw std::runtime_error("missing Runtime SONAME in executable");
+      missing.bytes[needed] = 'x';
+      std::string runtime_error;
+      try { a_instance.verifyExecutable(missing); }
+      catch (const std::exception &failure) { runtime_error = failure.what(); }
+      check(runtime_error == "source-pattern executable lacks its direct Runtime dependency",
+            "candidate dependency cannot substitute for executable's direct Runtime dependency");
       support::ProcessRequestV1 request;
       request.argv = {a_fixture.output.string()};
       request.working_directory = a_fixture.outputs->path();

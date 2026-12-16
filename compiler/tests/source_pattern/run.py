@@ -324,6 +324,9 @@ def main():
                                    "exit": result.returncode, "stdout": result.stdout,
                                    "stderr": result.stderr})
         save()
+        if re.search(r"(?:ERROR|SUMMARY): (?:LeakSanitizer|AddressSanitizer|UndefinedBehaviorSanitizer)"
+                     r"|AddressSanitizer:DEADLYSIGNAL|Sanitizer CHECK failed|: runtime error:", result.stderr):
+            raise ValueError("sanitizer finding in rejected request: " + result.stderr)
         if result.returncode != 1 or not result.stderr.startswith("mdslc-region:") or binary.exists() or Path(str(binary) + ".mdslc-private").exists():
             raise ValueError("invalid source request did not fail cleanly without publication: " + label)
         return result

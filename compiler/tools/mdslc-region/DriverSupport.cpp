@@ -249,6 +249,8 @@ static void compileAndPublishImpl(const Installation &installation, const Stagin
   if (compile_only) process.argv.push_back("-c");
   else {
     process.argv.push_back("--ld-path=" REGION_LINKER);
+    if (source_pattern)
+      process.argv.insert(process.argv.end(), {"-Xlinker", "--enable-new-dtags"});
     // Both owning DSOs are explicit dependencies. Runtime is not an indirect
     // RUNPATH search through the private library's installation directory.
     process.argv.insert(process.argv.end(), {"-x", "none", "-Xlinker", "--no-as-needed",
