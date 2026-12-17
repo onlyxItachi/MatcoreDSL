@@ -16,19 +16,29 @@ set -eu
 out=$(mktemp -d)
 /usr/bin/clang++-21 --no-default-config -std=c++20 -O2 -ffp-model=strict \
   -ffp-contract=off -I"$sdk/include" -c client.cpp -o "$out/client.o"
-for policy in none reuse-last-use project-broadcast; do
-  dir="$out/$policy"
+run_case() {
+  dir="$out/$1"
+  shift
   mkdir "$dir"
   "$sdk/bin/mdslc-region" region.mdsl --region row_distance \
-    --pipeline mlir-native --candidate generated-strict --optimization "$policy" \
+    --pipeline mlir-native --candidate generated-strict --optimization "$@" \
     --shared-region -o "$dir/librow_distance.so"
   /usr/bin/clang++-21 --no-default-config "$out/client.o" "$dir/librow_distance.so" \
     -Xlinker -rpath -Xlinker "$dir" -o "$dir/client"
   "$dir/client"
-done
+  grep -E '^(optimization|reuse_lhs_frontiers|projected_broadcast_frontiers|fused_map_frontiers|retired_tensor_handles)=' \
+    "$dir/librow_distance.so.mdslc-private/source-pattern.manifest"
+}
+run_case baseline none
+run_case reuse reuse-last-use
+run_case project project-broadcast
+run_case combined project-then-reuse
+run_case fused fuse-map-sum
+run_case lifetime fuse-map-sum --retire-temporaries
 ```
 
-Expect `PASS` three times. For a first build, keep just `none` in the loop.
+Expect `PASS` six times, each followed by the requested policy and any
+selected source sites. For a first build, run just `run_case baseline none`.
 These are alternative implementations, each in its own process. Keep the
 SDK in place and use fresh outputs if you rebuild.
 
