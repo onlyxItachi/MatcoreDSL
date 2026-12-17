@@ -1,0 +1,30 @@
+#include "carry_reductions.h"
+
+MATCORE_REGION m::Result pipeline(Signal X, Filters W, Signal Projected,
+                                  Scalar Sum, Scalar Peak, Scalar Raw,
+                                  m::Shape n, m::Shape k, m::Shape c,
+                                  m::Shape t, m::Shape wk) noexcept {
+  auto x = m::read(X,n,k,c);
+  auto w = m::read(W,t,wk);
+  auto p = m::contract<1,1>(x,w,m::Numerics::strict_f32);
+  m::publish(p,Projected);
+  m::observe(Projected);
+
+  auto lanes = m::sum_axis<1>(p,m::Numerics::strict_f32);
+  auto rows = m::sum_axis<1>(lanes,m::Numerics::strict_f32);
+  auto total = m::sum(rows,m::Numerics::strict_f32);
+  m::publish(total,Sum);
+  m::observe(Sum);
+
+  // Same two sum recipes, different applications. Neither this maximum
+  // nor the final full rank-three sum may acquire a carried loop.
+  auto peaks = m::max_axis<1>(p,m::Numerics::strict_f32);
+  auto maxima = m::sum_axis<1>(peaks,m::Numerics::strict_f32);
+  auto peak = m::sum(maxima,m::Numerics::strict_f32);
+  m::publish(peak,Peak);
+  m::observe(Peak);
+  auto raw = m::sum(x,m::Numerics::strict_f32);
+  m::publish(raw,Raw);
+  m::observe(Raw);
+  return m::complete();
+}
