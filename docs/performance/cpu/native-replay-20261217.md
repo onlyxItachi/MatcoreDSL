@@ -81,6 +81,39 @@ Independent read/recomputation matched all rows. SHA-256 of read_stdout.txt
 636c835c06b0eaecea37ff4b1428ccf0b525d4266d74d853e9020a4f363feae5.
 This diagnostic deliberately uses M6's 2/7, not #15's broader protocol.
 
+## Which parts of the old path actually survived?
+
+The 417-byte compiler-vectorized V leaf has identical relocatable
+symbol bytes (SHA-256 `b19a6b897b43a4d19c695358cb473771556d3b7de0babb834aed10a00f66e0e8`).
+So do the v1 plan and execute functions. The AVX-512 checked 4×16 leaf
+also matches (745 bytes, `9bcb8e5facd0636153d3834f03184650ce894dd72455d209d2a6bc648591f1bb`).
+To reproduce on these exact Clang objects, use `llvm-nm-21 -SC` and
+`llvm-readelf-21 -SW`, then hash the symbol's file slice, not the
+entire section. In the two `planner_runner.cpp.o` files V starts at
+0xf760/0xfc60; in `cpu_packed_avx512.cpp.o` 4×16 starts at 0x150/0x270.
+Linked V and 4×16 differ in call displacements to memset and memcpy
+respectively. This does not establish unchanged performance.
+
+- V still includes forced v1 planning. Reusing workspace does not remove
+  the per-invocation RunnerPlan copy. See `planner_runner.cpp:1064` and
+  `benchmark.cpp:958` in B under `compiler/tools/matcore-bench/`.
+- Serial packed AVX2 in B runs checked v1, **not** the parallel v2
+  entry. The v1 full tile itself changed. AVX-512 can now route two
+  adjacent full tiles to one 4×32 body. For 256³ this predicts 512 wide
+  calls instead of 1,024 narrow calls, not a measured instruction count.
+  See `cpu_packed_avx2.cpp:204,346` and `cpu_packed_avx512.cpp:190`
+  in B under `compiler/lib/runtime/`. The provider adapter also changed.
+- Each JSON reports one worker but two starts across separate contexts.
+  On this exact single-shape setup let v be untimed validations checked
+  (= 7 × aggregate repetitions). Subtract 12 validation submissions,
+  two warmups and 2v from total submissions. The remainder covers probes
+  plus aggregate calibration. A always probes once. For B, repetition
+  count >1 implies three probes by threshold; otherwise the remainder
+  itself counts probes. Across the 272 files per arm this accounts for
+  27,776/24,549 timed invocations and 2,246/1,750 extra calibration calls.
+  B used three probes in 220 cases (133 still used a single repetition).
+  Inference by counter balance, not measured per-probe durations.
+
 ## All endpoints
 
 Archive: ratio of two-pass mean seconds (O/native). A → B throughput:
