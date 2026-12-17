@@ -60,17 +60,20 @@ large calls justify testing elimination of redundant initialization and
 copies. These addresses cannot identify the originating allocation or
 attribute a speedup. A single hoisted FP scope is not justified: see
 `compiler/lib/platform/closed_fp_environment_v1.cpp` (capture, neutral
-environment, restoration) and the two injected failure sites even for
-empty tensors in `compiler/tests/closed_host/general_adapter_test.cpp`.
+environment, restoration) and `compiler/tests/closed_host/general_adapter_test.cpp`.
+At measured `7b5a6dc` the latter injects FP failures separately at a
+nonempty projected broadcast and its consumer. A **later** revision
+(`61f33f9`) also tests both captures on an empty mapped sum.
 The checked external implementation uses a different scope boundary.
 
 ## Retained local evidence
 
-In `benchmark_reports/alpha-advancement-20261217/` (ignored), use
-`/usr/bin/python3 -IB` in the indicated subdirectory with the recorded
-preparation and result SHA-256, retaining all original inputs. Both
-decoders verified the same raw data twice; these are not portable
-performance fixtures. The RMS preparation initially rejected a loader
+In `benchmark_reports/alpha-advancement-20261217/` (ignored), inspect
+each saved `attribution.json` with `sha256sum` and compare against the
+digests below. The original invocations used `/usr/bin/python3 -IB` in
+the indicated directory, with the preparation and result digests. They
+check receipts before and after a single decode and exclusively create
+their output. Do not rerun in place. These are local diagnostics. The RMS preparation initially rejected a loader
 parser on spaces in paths. The first decoder used the wrong receipt key;
 the second stopped on D small. The final decoder marks that cell
 ineligible without changing the threshold or resampling.
