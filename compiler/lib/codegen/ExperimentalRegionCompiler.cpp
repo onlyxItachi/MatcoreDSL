@@ -55,11 +55,11 @@ bool SourcePatternCompilationBinding::matches(
   if (native_ && !native_->matches(evidence, optimization, inputs.address_undefined_sanitizers, error, policy)) {
     return false;
   }
-  if (inputs.retire_temporaries != (native_ && !native_->retiredHandles().empty())) {
+  if (inputs.tensor_lifetime != (native_ ? native_->tensorLifetime() : TensorLifetime::Standard)) {
     error = "source-pattern private tensor lifetimes differ from the requested controls";
     return false;
   }
-  if ((isGeneralTensorOptimization(optimization) || inputs.retire_temporaries) &&
+  if ((isGeneralTensorOptimization(optimization) || inputs.tensor_lifetime != TensorLifetime::Standard) &&
       (!native_ || !native_->generalLeaf() || policy != ClosedCpuPolicy::GeneratedStrict ||
        inputs.optimize_native_shims || requires_worker_threads_)) {
     error = std::string(closedHostOptimizationName(optimization)) +
@@ -147,7 +147,11 @@ static ExperimentalLLVMCompilationResult compileRegion(
     return result;
   }
   const auto *native = inputs.source_pattern_binding ? inputs.source_pattern_binding->nativeRegion().get() : nullptr;
-  if (inputs.retire_temporaries && !native) {
+  if (inputs.tensor_lifetime == TensorLifetime::Borrow && !native) {
+    result.error = "borrow-inputs requires the source-issued MLIR-native pipeline";
+    return result;
+  }
+  if (inputs.tensor_lifetime == TensorLifetime::Retire && !native) {
     result.error = "retire-temporaries requires the source-issued MLIR-native pipeline";
     return result;
   }

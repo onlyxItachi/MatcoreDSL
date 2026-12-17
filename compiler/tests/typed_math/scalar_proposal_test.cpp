@@ -47,13 +47,13 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   require(bool(graph),"could not parse actual scalar region");
   if (mode=="--retire") {
     auto retired=cg::MlirNativeRegion::issue(e,opt,false,error,cpu::StrictGemmScheduleV1::ScalarMNK,
-        {},cg::ClosedCpuPolicy::GeneratedStrict,true);
+        {},cg::ClosedCpuPolicy::GeneratedStrict,cg::TensorLifetime::Retire);
     require(bool(retired),error);
     require(native->retiredHandles().empty() && retired->retiredHandles()=="6:5,10:9,13:12,18:1,18:2" &&
             native->mathLLVM()==retired->mathLLVM(),"retirement changed the leaf or its operand lifetimes");
-    require(cg::verifyMlirNativeRegionProposal(e,opt,retired->structuredRegion(),error,true),error);
+    require(cg::verifyMlirNativeRegionProposal(e,opt,retired->structuredRegion(),error,cg::TensorLifetime::Retire),error);
     require(!cg::verifyMlirNativeRegionProposal(e,opt,retired->structuredRegion(),error) &&
-            !cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error,true),
+            !cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error,cg::TensorLifetime::Retire),
             "retirement and scope-cleanup proposals are not interchangeable");
     // A real issuer with lifetime shortening cannot be re-presented to
     // compileRegion as an ordinary lexical-scope instance.
@@ -64,10 +64,10 @@ void run(const std::filesystem::path &source, const std::string &mode) {
       std::filesystem::create_directory(stage);
       const auto policy=cg::ClosedCpuPolicy::GeneratedStrict;
       auto instance=dr::SourcePatternInstance::issue(sdk,bundle,e,"pipeline",policy,opt,
-          {0,0,dr::SourcePatternRealizationV1::ScalarMNK,cg::ExperimentalCompilerPipeline::MlirNative},true);
+          {0,0,dr::SourcePatternRealizationV1::ScalarMNK,cg::ExperimentalCompilerPipeline::MlirNative},cg::TensorLifetime::Retire);
       auto inputs=instance.compilerInputs(stage,e);
-      require(inputs.retire_temporaries,"issuer lost the lifetime request");
-      inputs.retire_temporaries=false;
+      require(inputs.tensor_lifetime == cg::TensorLifetime::Retire,"issuer lost the lifetime request");
+      inputs.tensor_lifetime=cg::TensorLifetime::Standard;
       auto rejected=cg::compileExperimentalRegionToLLVM(e,inputs,policy,opt);
       require(!rejected && rejected.error=="source-pattern private tensor lifetimes differ from the requested controls" &&
               !std::filesystem::exists(stage/"region-helper.cpp"),
@@ -101,7 +101,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
       }
       }
       require(mlir::succeeded(mlir::verify(*copy)),"malformed retirement probe");
-      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error,true) &&
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error,cg::TensorLifetime::Retire) &&
               error.find("source frontier")!=std::string::npos,
               "a valid but unsafe lifetime graph passed source verification: "+error);
     }

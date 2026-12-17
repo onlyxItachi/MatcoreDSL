@@ -379,7 +379,7 @@ int main(int argc, char **argv) {
       reject_consumer(*a.evidence, inputs, cg::ClosedCpuPolicy::GeneratedStrict,
           cg::ClosedHostOptimization::PublicationReadForwarding, "optimization-change");
       auto lifetime = inputs;
-      lifetime.retire_temporaries = true;
+      lifetime.tensor_lifetime = cg::TensorLifetime::Retire;
       reject_consumer(*a.evidence, lifetime, cg::ClosedCpuPolicy::GeneratedStrict,
           cg::ClosedHostOptimization::None, "lifetime-control-change");
       auto profile = inputs;

@@ -619,21 +619,21 @@ SourcePatternBundle::~SourcePatternBundle() {
 SourcePatternInstance SourcePatternInstance::issue(const Installation &installation,
     SourcePatternBundle &bundle, const frontend::AuthenticatedClosedRegionEvidence &evidence,
     const std::string &region, codegen::ClosedCpuPolicy policy,
-    codegen::ClosedHostOptimization optimization, OutputTileRequest tiles, bool retire) {
-  return SourcePatternInstance(installation, bundle, evidence, region, policy, optimization, tiles, {}, retire);
+    codegen::ClosedHostOptimization optimization, OutputTileRequest tiles, codegen::TensorLifetime lifetime) {
+  return SourcePatternInstance(installation, bundle, evidence, region, policy, optimization, tiles, {}, lifetime);
 }
 SourcePatternInstance SourcePatternInstance::issueForTesting(const Installation &installation,
     SourcePatternBundle &bundle, const frontend::AuthenticatedClosedRegionEvidence &evidence,
     const std::string &region, codegen::ClosedCpuPolicy policy,
     codegen::ClosedHostOptimization optimization, OutputTileRequest tiles,
-    const SourcePatternTestHooks &hooks, bool retire) {
-  return SourcePatternInstance(installation, bundle, evidence, region, policy, optimization, tiles, hooks, retire);
+    const SourcePatternTestHooks &hooks, codegen::TensorLifetime lifetime) {
+  return SourcePatternInstance(installation, bundle, evidence, region, policy, optimization, tiles, hooks, lifetime);
 }
 SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     SourcePatternBundle &bundle, const frontend::AuthenticatedClosedRegionEvidence &evidence,
     const std::string &region, codegen::ClosedCpuPolicy policy,
     codegen::ClosedHostOptimization optimization, OutputTileRequest tiles,
-    const SourcePatternTestHooks &hooks, bool retire)
+    const SourcePatternTestHooks &hooks, codegen::TensorLifetime lifetime)
     : installation_(&installation), bundle_(&bundle),
       host_(frontend::detail::ClosedRegionCompilationAccess::host(evidence)),
       exports_(Artifact::capture(installation.installed.build_tree ? fs::path(REGION_BUILD_EXPORTS) :
@@ -662,7 +662,15 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   const bool fuseSum = optimization == codegen::ClosedHostOptimization::FuseMapSum;
   const bool general=fuseSum || codegen::tensor::required(source,facts.regions.front());
   const bool tensorOpt = codegen::isGeneralTensorOptimization(optimization);
-  if (retire && (!general || !installation.accelerators.empty() ||
+  if (lifetime == codegen::TensorLifetime::Borrow &&
+      (!general || !installation.accelerators.empty() ||
+       tiles.pipeline != codegen::ExperimentalCompilerPipeline::MlirNative ||
+       policy != codegen::ClosedCpuPolicy::GeneratedStrict ||
+       (!fuseSum && optimization != codegen::ClosedHostOptimization::None)))
+    reject("--borrow-inputs requires CPU-only MLIR-native generated-strict general math with none or fuse-map-sum");
+  if (lifetime != codegen::TensorLifetime::Standard && lifetime != codegen::TensorLifetime::Retire &&
+      lifetime != codegen::TensorLifetime::Borrow) reject("unknown tensor lifetime request");
+  if (lifetime == codegen::TensorLifetime::Retire && (!general || !installation.accelerators.empty() ||
       tiles.pipeline != codegen::ExperimentalCompilerPipeline::MlirNative))
     reject("--retire-temporaries requires general tensor math on a CPU-only MLIR-native installation");
   if (tensorOpt && (!general || !installation.accelerators.empty()))
@@ -722,10 +730,10 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (native) {
     std::string error;
     mlir_native_ = codegen::MlirNativeRegion::issue(evidence, optimization,
-        bool(REGION_SANITIZED), error, schedule, {tiles.m, tiles.n}, policy, retire);
+        bool(REGION_SANITIZED), error, schedule, {tiles.m, tiles.n}, policy, lifetime);
     if (!mlir_native_) reject(error);
-    if (retire != !mlir_native_->retiredHandles().empty())
-      reject("issued tensor lifetimes differ from --retire-temporaries request");
+    if (lifetime != mlir_native_->tensorLifetime())
+      reject("issued tensor lifetimes differ from the requested policy");
     if (bool(mlir_native_->generalLeaf()) != general || mlir_native_->hasRankedMath() != math || mlir_native_->hasScalarMath() != scalarMath ||
         mlir_native_->hasVectorMath() != vectorMath || mlir_native_->hasRank3Math()!=rank3Math ||
         mlir_native_->hasMatrixMath()!=matrixMath || mlir_native_->hasDenseMath()!=denseMath)
@@ -859,7 +867,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   else if (pair) add("realization", "strict-fused-pair-row-panel-4");
   else if (peel_n || (native && !scalar)) add("realization", peel_n ? "output-tiled-peel-n-mkn" : "output-tiled-mkn");
   add("optimization", codegen::closedHostOptimizationName(optimization));
-  if (retire) add("retired_tensor_handles", mlir_native_->retiredHandles());
+  if (lifetime == codegen::TensorLifetime::Retire) add("retired_tensor_handles", mlir_native_->retiredHandles());
+  if (lifetime == codegen::TensorLifetime::Borrow) add("borrowed_tensor_reads", mlir_native_->borrowedReads());
   if (tensorOpt) {
     codegen::TensorFrontiers sites;
     std::string siteError;
@@ -979,7 +988,7 @@ codegen::ExperimentalCompilerInputs SourcePatternInstance::compilerInputs(const 
       artifact.bytes = llvm::MemoryBufferRef(candidates_.bytes, "source-issued isolated private candidates");
   inputs.source_pattern_binding = compilation_binding_;
   if (mlir_native_) inputs.pipeline = codegen::ExperimentalCompilerPipeline::MlirNative;
-  inputs.retire_temporaries = mlir_native_ && !mlir_native_->retiredHandles().empty();
+  if (mlir_native_) inputs.tensor_lifetime = mlir_native_->tensorLifetime();
   std::string error;
   if (!compilation_binding_ || !compilation_binding_->matches(evidence, inputs,
           compilation_binding_->policy_,

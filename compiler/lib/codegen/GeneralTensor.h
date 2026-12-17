@@ -35,6 +35,6 @@ std::uint64_t projectedSignature(const cr::Operation &broadcast, const cr::Opera
 std::uint64_t mappedSumSignature(const cr::Operation &map, const cr::Operation &sum,
                                 const cr::RegionValueTypes &);
 bool seed(mlir::ModuleOp, const Recipes &, std::string &);
-std::string shim(Recipe recipe);
+std::string shim(Recipe recipe, unsigned borrowed_inputs = 0);
 cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp, const Recipes &, bool sanitized);
 } // namespace matcore::mdslc::codegen::tensor

@@ -18,9 +18,14 @@ public:
       bool address_sanitizer, std::string &error,
       cpu_candidate::StrictGemmScheduleV1 schedule = cpu_candidate::StrictGemmScheduleV1::ScalarMNK,
       gemm_pattern::OutputTilePatternV1 tiles = {},
-      ClosedCpuPolicy policy = ClosedCpuPolicy::GeneratedStrict, bool retire_temporaries = false);
+      ClosedCpuPolicy policy = ClosedCpuPolicy::GeneratedStrict, TensorLifetime lifetime = TensorLifetime::Standard);
   // Sorted last-success:producer pairs. Empty for ordinary scope lifetimes.
   const std::string &retiredHandles() const { return retired_handles_; }
+  const std::string &borrowedReads() const { return borrowed_reads_; }
+  TensorLifetime tensorLifetime() const {
+    if (!borrowed_reads_.empty()) return TensorLifetime::Borrow;
+    return retired_handles_.empty() ? TensorLifetime::Standard : TensorLifetime::Retire;
+  }
   const cpu_candidate::StrictGemmArtifactV1 &leaf() const { return leaf_; }
   const cpu_candidate::GemmArtifactV1 &generalLeaf() const { return general_leaf_; }
   bool hasRankedMath() const { return !math_llvm_.empty(); }
@@ -76,7 +81,7 @@ private:
   std::array<cpu_candidate::GemmArtifactV1,3> scalar_leaves_;
   std::array<cpu_candidate::GemmArtifactV1,cpu_candidate::kStrictVectorPrimitiveCountV1> vector_leaves_;
   std::string structured_, llvm_, identity_, plan_, declarations_, invocation_;
-  std::string retired_handles_;
+  std::string retired_handles_, borrowed_reads_;
   std::string math_llvm_, math_manifests_;
 };
 
@@ -84,5 +89,5 @@ private:
 // not a derivation. The proposal never reaches an artifact issuer or linker.
 bool verifyMlirNativeRegionProposal(const frontend::AuthenticatedClosedRegionEvidence &,
                                     ClosedHostOptimization, const std::string &proposal,
-                                    std::string &error, bool retire_temporaries = false);
+                                    std::string &error, TensorLifetime lifetime = TensorLifetime::Standard);
 } // namespace matcore::mdslc::codegen

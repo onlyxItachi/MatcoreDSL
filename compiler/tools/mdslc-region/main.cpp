@@ -19,7 +19,7 @@ struct Invocation {
   bool mlir_native = false;
   bool native_shims_seen = false;
   bool optimize_native_shims = false;
-  bool retire_temporaries = false;
+  codegen::TensorLifetime lifetime = codegen::TensorLifetime::Standard;
   unsigned candidate_count = 0;
   std::optional<OutputTileRequest> output_tiles;
 };
@@ -34,9 +34,13 @@ Invocation parse(int argc, char **argv) {
     if (argument == "-o") { if (!args.output.empty()) reject("duplicate -o"); args.output = value(); }
     else if (argument == "--region") { if (!args.region.empty()) reject("duplicate --region"); args.region = value(); }
     else if (argument == "-c") args.compile_only = true;
-    else if (argument == "--retire-temporaries") {
-      if (args.retire_temporaries) reject("duplicate --retire-temporaries");
-      args.retire_temporaries = true;
+    else if (argument == "--retire-temporaries" || argument == "--borrow-inputs") {
+      const auto choice = argument == "--retire-temporaries" ? codegen::TensorLifetime::Retire
+                                                            : codegen::TensorLifetime::Borrow;
+      if (args.lifetime == choice) reject("duplicate " + std::string(argument));
+      if (args.lifetime != codegen::TensorLifetime::Standard)
+        reject("--borrow-inputs does not combine with --retire-temporaries");
+      args.lifetime = choice;
     }
     else if (argument == "--shared-region") {
       if (args.shared_region) reject("duplicate --shared-region");
@@ -85,7 +89,14 @@ Invocation parse(int argc, char **argv) {
   if (args.source.empty() || args.output.empty() || args.region.empty())
     reject(std::string("usage: mdslc-region source.mdsl --region qualified_name [-c | --shared-region] [--pipeline hybrid|mlir-native] [--native-shims baseline|optimized] [--candidate ") + candidatePolicyUsage() + "] [--optimization " + optimizationUsage() + "] [--gemm-output-tiles M,N | --gemm-output-tiles-peel-n M,N] -o NEW_OUTPUT [-- bounded C++ include/macro options]");
   const bool tensorOpt = codegen::isGeneralTensorOptimization(args.optimization);
-  if (args.retire_temporaries && (!args.mlir_native || args.candidate_count != 1 ||
+  if (args.lifetime == codegen::TensorLifetime::Borrow &&
+      (!args.mlir_native || args.candidate_count != 1 ||
+       args.policy != codegen::ClosedCpuPolicy::GeneratedStrict || args.compile_only ||
+       args.output_tiles || args.optimize_native_shims ||
+       (args.optimization != codegen::ClosedHostOptimization::None &&
+        args.optimization != codegen::ClosedHostOptimization::FuseMapSum)))
+    reject("--borrow-inputs requires baseline MLIR-native generated-strict with none or fuse-map-sum");
+  if (args.lifetime == codegen::TensorLifetime::Retire && (!args.mlir_native || args.candidate_count != 1 ||
       args.policy != codegen::ClosedCpuPolicy::GeneratedStrict || args.compile_only ||
       args.output_tiles || args.optimize_native_shims ||
       (!tensorOpt && args.optimization != codegen::ClosedHostOptimization::None)))
@@ -135,6 +146,7 @@ int run(int argc, char **argv) {
         << "  --pipeline hybrid|mlir-native  (default hybrid)\n"
         << "  --candidate " << candidatePolicyUsage() << "  (default automatic in hybrid)\n"
         << "  --optimization " << optimizationUsage() << "  (default none)\n"
+        << "  --borrow-inputs  (general MLIR-native; checked reads ending before any write)\n"
         << "  --retire-temporaries  (general tensor MLIR-native; release dead private handles)\n"
         << "  --native-shims baseline|optimized  (MLIR-native only)\n"
         << "  --gemm-output-tiles M,N | --gemm-output-tiles-peel-n M,N  (eligible GEMMs only)\n"
@@ -178,11 +190,11 @@ int run(int argc, char **argv) {
   if (args.output_tiles)
     source_pattern.emplace(SourcePatternInstance::issue(installation, *bundle,
         *admitted.evidence, args.region, args.policy, args.optimization,
-        *args.output_tiles, args.retire_temporaries));
+        *args.output_tiles, args.lifetime));
   auto compiler_inputs = source_pattern ? source_pattern->compilerInputs(staging.path / "helper", *admitted.evidence)
                                        : installation.compilerInputs(staging.path / "helper");
   compiler_inputs.optimize_native_shims = args.optimize_native_shims;
-  compiler_inputs.retire_temporaries = args.retire_temporaries;
+  compiler_inputs.tensor_lifetime = args.lifetime;
   auto compilation = codegen::compileExperimentalRegionToLLVM(*admitted.evidence,
       compiler_inputs, args.policy, args.optimization);
   if (!compilation) {
