@@ -184,6 +184,13 @@ oracle before measuring performance.
   broadcast immediately followed by a binary map, as in `grid` then
   `delta`. The broadcast must be the right operand; its shape source must
   be the exact left value. Both checks remain.
+- `project-then-reuse`: project first; allow reuse at other eligible
+  maps. Requires both mechanisms to apply. The projected map itself needs
+  a fresh output.
+- [`fuse-map-sum`](GENERAL_TENSOR_EXECUTION_V1.md#strict-mapped-sums):
+  a tensor/tensor binary map feeds only the immediately following sum.
+  In the example `square` feeds the row sum; `delta` can still be
+  read twice. The check on the map remains. No faster math is implied.
 
 Legacy `Storage` GEMMs have separate options. In MLIR-native mode the
 following are limited to specific two-GEMM executables:

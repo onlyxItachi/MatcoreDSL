@@ -59,7 +59,10 @@ not imply execution support.
 6. **Optimize after the control passes.** Start with none. For an adjacent
    sole-use RHS broadcast whose like input is the map lhs, investigate
    `project-broadcast`; for a dead private lhs at an eligible binary map,
-   investigate `reuse-last-use`. Check flags on the actual build. Don't
+   investigate `reuse-last-use`. `project-then-reuse` needs both
+   opportunities at distinct maps. For a sole-use tensor/tensor binary
+   map followed immediately by a strict sum, try `fuse-map-sum`.
+   Select at most one policy. Check flags on the actual build. Don't
    change noncommuting operands, suppress effects, or invent new policies.
    Confirm the selected mechanism in the issued artifacts, rerun the oracle,
    and measure matched complete calls before claiming a speedup. Record

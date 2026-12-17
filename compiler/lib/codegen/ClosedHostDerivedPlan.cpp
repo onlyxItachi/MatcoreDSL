@@ -41,6 +41,44 @@ bool mayConsumeLhs(const closed_region::Region &region, const closed_region::Reg
          lastUseInStraightLine(region, site.lhs, frontier);
 }
 
+// A disappearing map result is internal only. Its validation cannot move,
+// and delaying its arithmetic is legal only across the immediate success
+// edge to the single strict fold. No reads of external storage move here.
+bool mayFuseMapSum(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
+                   std::uint64_t frontier) {
+  using namespace closed_region;
+  if (!frontier || frontier >= region.body.size()) return false;
+  const auto &map = region.body[frontier - 1];
+  const auto &sum = region.body[frontier];
+  if (map.kind != Operation::Kind::ElementwiseBinary ||
+      (sum.kind != Operation::Kind::Sum && sum.kind != Operation::Kind::ReduceAxis) ||
+      map.numerical_profile != NumericalProfile::StrictF32 ||
+      sum.numerical_profile != NumericalProfile::StrictF32 ||
+      !map.result || sum.lhs != map.result || sum.rhs)
+    return false;
+  switch (map.elementwise) {
+  case ElementwiseKind::Add:
+  case ElementwiseKind::Sub:
+  case ElementwiseKind::Mul:
+  case ElementwiseKind::Div: break;
+  default: return false;
+  }
+  const auto result = types.find(map.result);
+  if (result == types.end() || result->second.kind != ValueKind::Tensor ||
+      result->second.element != ElementType::F32) return false;
+  // The result inherits the lhs type. A dynamic rhs extent can match
+  // a known lhs extent (or vice versa). The Program verifier rejects
+  // static contradictions; the checked map still compares every extent.
+  const auto rank = result->second.shape.extents.size();
+  const auto lhs = types.find(map.lhs), rhs = types.find(map.rhs);
+  return map.lhs && map.rhs && lhs != types.end() && rhs != types.end() &&
+         lhs->second == result->second && rhs->second.kind == ValueKind::Tensor &&
+         rhs->second.element == ElementType::F32 && rhs->second.shape.extents.size() == rank &&
+         rank && rank <= maxDenseRank &&
+         (sum.kind == Operation::Kind::Sum || (rank > 1 && sum.axis < rank)) &&
+         lastUseInStraightLine(region, map.result, frontier + 1);
+}
+
 bool mayProjectBroadcast(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
                          std::uint64_t frontier) {
   using namespace closed_region;
@@ -82,6 +120,9 @@ bool TensorFrontiers::projects(std::uint64_t frontier) const {
 bool TensorFrontiers::consumes(std::uint64_t frontier) const {
   return std::binary_search(consumed.begin(), consumed.end(), frontier);
 }
+bool TensorFrontiers::mapsToSum(std::uint64_t frontier) const {
+  return std::binary_search(mapped.begin(), mapped.end(), frontier);
+}
 
 bool deriveTensorFrontiers(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
                            ClosedHostOptimization optimization, TensorFrontiers &out, std::string &error) {
@@ -90,6 +131,14 @@ bool deriveTensorFrontiers(const closed_region::Region &region, const closed_reg
   if (!name || !isGeneralTensorOptimization(optimization)) {
     error = "expected a tensor optimization";
     return false;
+  }
+  if (optimization == ClosedHostOptimization::FuseMapSum) {
+    for (std::size_t f = 1; f < region.body.size(); ++f)
+      if (mayFuseMapSum(region, types, f)) sites.mapped.push_back(f);
+    if (sites.mapped.empty()) {
+      error = "fuse-map-sum requires an adjacent sole-use tensor-tensor binary map and strict sum";
+      return false;
+    }
   }
   if (projectsBroadcast(optimization)) {
     for (std::size_t f = 1; f <= region.body.size(); ++f)
@@ -416,6 +465,10 @@ std::string planIdentity(const Snapshot &snapshot, ClosedHostOptimization optimi
           << ':' << pair.a_read_frontier << ':' << pair.b_read_frontier
           << ':' << pair.d_read_frontier;
   const auto &sites = snapshot.tensor_frontiers;
+  if (optimization == ClosedHostOptimization::FuseMapSum) {
+    bytes << ":fuse-map-sum-v1:" << sites.mapped.size();
+    for (auto frontier : sites.mapped) bytes << ':' << frontier;
+  }
   if (projectsBroadcast(optimization)) {
     bytes << ":project-broadcast-v1:" << sites.projected.size();
     for (auto frontier : sites.projected) bytes << ':' << frontier;
@@ -446,6 +499,7 @@ const char *closedHostOptimizationName(ClosedHostOptimization optimization) noex
   case ClosedHostOptimization::ReuseLastUse: return "reuse-last-use";
   case ClosedHostOptimization::ProjectBroadcast: return "project-broadcast";
   case ClosedHostOptimization::ProjectThenReuse: return "project-then-reuse";
+  case ClosedHostOptimization::FuseMapSum: return "fuse-map-sum";
   }
   return nullptr;
 }

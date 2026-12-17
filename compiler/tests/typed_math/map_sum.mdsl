@@ -1,0 +1,30 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Cube = m::tensor_view<float, 3>;
+using Matrix = m::tensor_view<float, 2>;
+using Scalar = m::tensor_view<float, 0>;
+
+MATCORE_REGION m::Result pipeline(Cube X, Cube Y, Cube Early, Matrix Middle, Matrix First,
+                                   Matrix Last, Scalar Total, Scalar Dot, m::Shape b,
+                                   m::Shape r, m::Shape k, m::Shape s) noexcept {
+  auto x = m::read(X, b, r, k);
+  auto y = m::read(Y, b, s, k);
+  m::publish(x, Early);
+  auto delta = m::sub(x, y, m::Numerics::strict_f32);
+  auto d = m::sum_axis<1>(delta, m::Numerics::strict_f32);
+  m::publish(d, Middle);
+  m::observe(Middle);
+  auto ratio = m::div(y, x, m::Numerics::strict_f32);
+  auto q = m::sum_axis<0>(ratio, m::Numerics::strict_f32);
+  m::publish(q, First);
+  auto square = m::mul(x, x, m::Numerics::strict_f32);
+  auto e = m::sum_axis<2>(square, m::Numerics::strict_f32);
+  m::publish(e, Last);
+  auto pair = m::add(x, y, m::Numerics::strict_f32);
+  auto a = m::sum(pair, m::Numerics::strict_f32);
+  m::publish(a, Total);
+  auto product = m::mul(x, y, m::Numerics::strict_f32);
+  auto p = m::sum(product, m::Numerics::strict_f32);
+  m::publish(p, Dot);
+  return m::complete();
+}

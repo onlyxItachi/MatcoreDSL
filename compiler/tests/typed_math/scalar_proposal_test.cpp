@@ -31,6 +31,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   const auto &e = *input.evidence;
   std::string error;
   const auto opt = mode=="--reuse" ? cg::ClosedHostOptimization::ReuseLastUse :
+                   mode=="--map-sum" ? cg::ClosedHostOptimization::FuseMapSum :
                    mode=="--project" ? cg::ClosedHostOptimization::ProjectBroadcast :
                                        cg::ClosedHostOptimization::None;
   auto native = cg::MlirNativeRegion::issue(e,opt,false,error);
@@ -44,6 +45,57 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   if (mode=="--reindex") context.getOrLoadDialect<mlir::memref::MemRefDialect>();
   auto graph = mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(),&context);
   require(bool(graph),"could not parse actual scalar region");
+  if (mode=="--map-sum") {
+    auto fresh=cg::MlirNativeRegion::issue(e,cg::ClosedHostOptimization::None,false,error);
+    require(bool(fresh),error);
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,fresh->structuredRegion(),error),
+            "mapped-sum plan accepted an unfused payload");
+    require(!cg::verifyMlirNativeRegionProposal(e,cg::ClosedHostOptimization::None,
+                                                native->structuredRegion(),error),
+            "fresh plan accepted a mapped sum");
+    for (unsigned trial=0;trial<6;++trial) {
+      mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone();
+      llvm::SmallVector<mlir::func::CallOp> guards, sums;
+      copy->walk([&](mlir::func::CallOp call) {
+        if (call.getCallee()=="__mdsl_native_check_map_v1") guards.push_back(call);
+        if (call.getCallee().starts_with("__mdsl_native_checked_tensor_")) sums.push_back(call);
+      });
+      require(guards.size()==5 && sums.size()==5 && guards[0].getOperand(3)!=guards[0].getOperand(4),
+              "wrong map/sum structure");
+      // The sub is not commutative. A consistent substitution even on
+      // both sides of a success edge must disagree with the source.
+      for (auto call : {guards[0],sums[0]}) {
+        if (trial==2 || (trial==0 && call==guards[0]) || (trial==1 && call==sums[0])) {
+          auto lhs=call.getOperand(3);
+          call->setOperand(3,call.getOperand(4));
+          call->setOperand(4,lhs);
+        }
+      }
+      if (trial==3) guards[0]->setOperand(2,guards[0].getOperand(1));
+      if (trial==4) {
+        auto guard=guards[0];
+        mlir::OpBuilder b(guard.getOperation());
+        auto truth=mlir::arith::ConstantOp::create(b,guard.getLoc(),b.getI32IntegerAttr(1));
+        guard.getResult(0).replaceAllUsesWith(truth.getResult());
+        guard.erase();
+      }
+      if (trial==5) {
+        unsigned changed=0;
+        copy->walk([&](mlir::arith::SubFOp sub) {
+          auto lhs=sub.getOperand(0);
+          sub->setOperand(0,sub.getOperand(1));
+          sub->setOperand(1,lhs);
+          ++changed;
+        });
+        require(changed==1,"missing single subtraction in transported map");
+      }
+      require(mlir::succeeded(mlir::verify(*copy)),"map-sum probe must remain valid MLIR");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:")==(trial!=5),
+              "substituted mapped sum accepted or refused at wrong gate: "+error);
+    }
+    return;
+  }
   if (mode=="--project") {
     const auto fresh=cg::ClosedHostOptimization::None;
     auto baseline=cg::MlirNativeRegion::issue(e,fresh,false,error);
@@ -497,7 +549,7 @@ int main(int argc, char **argv) {
                                  std::string(argv[2])=="--matrix" || std::string(argv[2])=="--dense" ||
                                  std::string(argv[2])=="--snapshot" || std::string(argv[2])=="--view2" ||
                                  std::string(argv[2])=="--reuse" || std::string(argv[2])=="--project" ||
-                                 std::string(argv[2])=="--general"))) return 2;
+                                 std::string(argv[2])=="--map-sum" || std::string(argv[2])=="--general"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
     if (argc==3 && std::string(argv[2])=="--general")
