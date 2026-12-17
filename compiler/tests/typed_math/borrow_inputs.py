@@ -136,8 +136,31 @@ int main() {
     deny(scalar.HERE / "map_sum.mdsl", [*scalar.FLAGS, "--shared-region", "--optimization", "fuse-map-sum"])
 
 
+def masks(driver, root, sdk):
+    exe = root / "same-recipe"
+    b1.cmd([driver, scalar.HERE / "borrow_masks.mdsl", *scalar.FLAGS, FLAG,
+            "--optimization", "fuse-map-sum", "-o", exe])
+    b1.cmd([exe])
+    record = reuse.checked_binding(exe)
+    bundle = Path(str(exe) + ".mdslc-private")
+    control = (bundle / "region.control.ll").read_text()
+    check(record.get(KEY) == "1:6" and record["region_control_llvm_sha256"] == b1.sha(bundle / "region.control.ll"),
+          "mapped loan did not reach f6")
+    names = re.findall(r"\bcall (?:ptr|i32|void) @__mdsl_native_(\w+)\(", control)
+    check(len(names) == 8 and names[0] == "borrow_rank1_v1" and names[3].startswith("tensor_") and
+          "borrow" not in names[3] and names[1] == names[3] + "_borrow_3" and
+          names[2] == names[3] + "_borrow_2" and names[4] == "check_map_v1_borrow_2" and
+          names[5].endswith("_borrow_2"), "operand bindings collapsed by recipe: " + str(names))
+    dso = bundle / record["candidate_soname"]
+    private = b1.cmd(["nm", "-D", "--defined-only", dso])
+    check(all(method in private for method in ("borrowRanked", "borrowE", "strictTensorInputs", "checkMapInputs")),
+          "missing issued input adapter")
+    shared.check_owners(exe, sdk, [dso])
+
+
 def main():
     driver, root, sdk = scalar.producer("borrow-inputs")
+    masks(driver, root, sdk)
     producer = scalar.HERE / "borrow_inputs.mdsl"
     caller = producer.with_suffix(".cpp")
     for header in ("borrow_inputs.h", "strict_oracle.h"):
