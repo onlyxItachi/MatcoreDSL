@@ -1,0 +1,28 @@
+#include "borrow_inputs.h"
+
+// Integrate weighted samples, tag changes against a previous frame, and
+// score the changes. The new frame may only partially overlap its readers.
+MATCORE_REGION m::Result pipeline(Cube X, Cube Y, Matrix Previous, Matrix Frame, Matrix Current,
+                                  Matrix Up, Matrix Down, Vector Gain, Scalar Score, Matrix Tags,
+                                  Shape b, Shape k, Shape c, Shape t, Shape g) noexcept {
+  auto x = m::read(X,b,k,c);
+  auto y = m::read(Y,b,t,c);
+  auto weighted = m::mul(x,y,m::Numerics::strict_f32);
+  auto integrated = m::sum_axis<1>(weighted,m::Numerics::strict_f32);
+  auto old = m::read(Previous,b,c);
+  m::publish(integrated,Frame);
+  m::observe(Frame);
+  auto now = m::read(Current,b,c);
+  auto up = m::read(Up,b,c);
+  auto down = m::read(Down,b,c);
+  auto delta = m::sub(now,old,m::Numerics::strict_f32);
+  auto tags = m::select_cmp<m::Predicate::greater>(now,old,up,down,m::Numerics::strict_f32);
+  auto gain = m::read(Gain,g);
+  auto totals = m::sum_axis<0>(delta,m::Numerics::strict_f32);
+  auto scores = m::mul(totals,gain,m::Numerics::strict_f32);
+  auto score = m::sum(scores,m::Numerics::strict_f32);
+  m::publish(score,Score);
+  m::publish(tags,Tags);
+  m::observe(Tags);
+  return m::complete();
+}
