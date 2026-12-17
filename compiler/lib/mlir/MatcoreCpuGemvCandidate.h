@@ -20,7 +20,7 @@ GemmArtifactV1 issueStrictGemvArtifactV1(mlir::MLIRContext &,
 class RegionStrictGemvOutlineV1 {
   friend class matcore::mdslc::codegen::MlirNativeRegion;
   static GemmArtifactV1 lower(mlir::MLIRContext &, mlir::OwningOpRef<mlir::ModuleOp>,
-                             closed_region::MatrixOrientation, bool address_sanitizer);
+                             closed_region::MatrixOrientation, bool address_sanitizer, bool carry);
 public:
   static mlir::OwningOpRef<mlir::ModuleOp> seed(mlir::MLIRContext &, closed_region::MatrixOrientation);
 };

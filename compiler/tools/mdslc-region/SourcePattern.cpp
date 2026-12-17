@@ -535,6 +535,11 @@ void validateSourcePatternInvocation(codegen::ClosedCpuPolicy policy,
   const bool pair = realization == SourcePatternRealizationV1::StrictFusedPair;
   const bool avx2 = realization == SourcePatternRealizationV1::StrictAvx2;
   const bool tensorOpt = codegen::isGeneralTensorOptimization(optimization);
+  const bool mathOpt = codegen::isSourceMathOptimization(optimization);
+  if (optimization == codegen::ClosedHostOptimization::CarryReductions &&
+      (!native || policy != codegen::ClosedCpuPolicy::GeneratedStrict ||
+       (realization != SourcePatternRealizationV1::ScalarMNK && !isSourceMath(realization))))
+    reject("carry-reductions requires baseline MLIR-native generated-strict ranked mathematics");
   // ScalarMNK is the CLI's provisional unscheduled request. The issuer must
   // independently select GeneralTensor from the authenticated Program below.
   if (tensorOpt && (!native || policy != codegen::ClosedCpuPolicy::GeneratedStrict ||
@@ -547,7 +552,7 @@ void validateSourcePatternInvocation(codegen::ClosedCpuPolicy policy,
     reject("MLIR-native forced AVX2 requires its exact candidate and optimization none");
   if (isSourceMath(realization) &&
       (!native || policy != codegen::ClosedCpuPolicy::GeneratedStrict ||
-       (optimization != codegen::ClosedHostOptimization::None && !tensorOpt)))
+       (optimization != codegen::ClosedHostOptimization::None && !mathOpt)))
     reject("ranked mathematics requires baseline MLIR-native generated-strict and optimization none");
   if (pair && (!native || optimization != codegen::ClosedHostOptimization::StrictFusedPair))
     reject("source pair requires MLIR-native and the source-bound strict-fused-pair optimization");
@@ -557,7 +562,7 @@ void validateSourcePatternInvocation(codegen::ClosedCpuPolicy policy,
   if (!avx2 && policy != codegen::ClosedCpuPolicy::GeneratedStrict)
     reject(option + " requires explicit --candidate generated-strict");
   if (compile_only) reject(option + " is unavailable with -c; its private DSO requires complete executable linking");
-  if (!pair && !tensorOpt && optimization != codegen::ClosedHostOptimization::None &&
+  if (!pair && !mathOpt && optimization != codegen::ClosedHostOptimization::None &&
       optimization != codegen::ClosedHostOptimization::PublicationReadForwarding)
     reject(option + " is incompatible with strict-fused-pair");
   if (native) {
@@ -662,6 +667,9 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   const bool fuseSum = optimization == codegen::ClosedHostOptimization::FuseMapSum;
   const bool general=fuseSum || codegen::tensor::required(source,facts.regions.front());
   const bool tensorOpt = codegen::isGeneralTensorOptimization(optimization);
+  const bool carry = optimization == codegen::ClosedHostOptimization::CarryReductions;
+  if (carry && (retire || !installation.accelerators.empty()))
+    reject("carry-reductions requires CPU-only math without retirement");
   if (retire && (!general || !installation.accelerators.empty() ||
       tiles.pipeline != codegen::ExperimentalCompilerPipeline::MlirNative))
     reject("--retire-temporaries requires general tensor math on a CPU-only MLIR-native installation");
@@ -859,6 +867,11 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   else if (pair) add("realization", "strict-fused-pair-row-panel-4");
   else if (peel_n || (native && !scalar)) add("realization", peel_n ? "output-tiled-peel-n-mkn" : "output-tiled-mkn");
   add("optimization", codegen::closedHostOptimizationName(optimization));
+  if (carry) {
+    if (!mlir_native_ || mlir_native_->carriedReductions().empty())
+      reject("carry-reductions requires at least one scheduled source reduction");
+    add("carried_reduction_frontiers", mlir_native_->carriedReductions());
+  }
   if (retire) add("retired_tensor_handles", mlir_native_->retiredHandles());
   if (tensorOpt) {
     codegen::TensorFrontiers sites;
@@ -875,7 +888,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     bindSites("reuse_lhs_frontiers", sites.consumed);
     bindSites("fused_map_frontiers", sites.mapped);
   }
-  add("pattern_parameters", math ? "none;baseline-only" : avx2 ? "none;row-contiguous-mkn" : pair ? "none;serial-row-panel-4" : scalar ? "none;scalar-mnk" :
+  add("pattern_parameters", carry ? "none;strict-reduction-carry-v1" : math ? "none;baseline-only" : avx2 ? "none;row-contiguous-mkn" : pair ? "none;serial-row-panel-4" : scalar ? "none;scalar-mnk" :
       "M:" + std::to_string(tiles.m) + ",N:" + std::to_string(tiles.n) + ",K:untiled");
   add("toolchain", "21.1.8"); add("target", candidate::cpuTargetTripleV1(target));
   add("address_sanitizer", REGION_SANITIZED ? "function_attributes_and_object" : "off");
@@ -1023,7 +1036,9 @@ void SourcePatternInstance::publishLibrary(const Staging &stage,
       compilation_binding_->policy_!=codegen::ClosedCpuPolicy::GeneratedStrict ||
       (compilation_binding_->optimization_!=codegen::ClosedHostOptimization::None &&
        !(codegen::isGeneralTensorOptimization(compilation_binding_->optimization_) &&
-         realization_==SourcePatternRealizationV1::GeneralTensor)) ||
+         realization_==SourcePatternRealizationV1::GeneralTensor) &&
+       !(compilation_binding_->optimization_==codegen::ClosedHostOptimization::CarryReductions &&
+         isSourceMath(realization_) && !mlir_native_->carriedReductions().empty())) ||
       !installation_->accelerators.empty())
     reject("shared region requires an authenticated PIC producer and baseline CPU-only installation");
   const auto &output = bundle_->output_;

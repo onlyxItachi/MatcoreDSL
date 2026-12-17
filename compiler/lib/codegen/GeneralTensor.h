@@ -28,6 +28,7 @@ inline std::string checked(Recipe recipe) { return "__mdsl_native_checked_tensor
 inline std::string bridge(Recipe recipe) { return "__mdsl_native_tensor_" + recipe.suffix(); }
 
 bool operation(cr::Operation::Kind);
+bool carryEligible(Recipe);
 bool required(const cr::Region &, const cr::RegionValueTypes &);
 std::uint64_t signature(const cr::Operation &, const cr::RegionValueTypes &);
 std::uint64_t projectedSignature(const cr::Operation &broadcast, const cr::Operation &map,
@@ -36,5 +37,5 @@ std::uint64_t mappedSumSignature(const cr::Operation &map, const cr::Operation &
                                 const cr::RegionValueTypes &);
 bool seed(mlir::ModuleOp, const Recipes &, std::string &);
 std::string shim(Recipe recipe);
-cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp, const Recipes &, bool sanitized);
+cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp, const Recipes &, bool sanitized, bool carry = false);
 } // namespace matcore::mdslc::codegen::tensor

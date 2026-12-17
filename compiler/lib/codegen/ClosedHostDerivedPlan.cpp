@@ -248,7 +248,7 @@ bool authenticatedSnapshot(
   if (!frontend::verifyClosedRegionMatchesEvidence(evidence, *witness.module, error))
     return false;
   const auto &region = program.regions.front();
-  if (isGeneralTensorOptimization(optimization)) {
+  if (isSourceMathOptimization(optimization)) {
     if (!evidence.entryBinding() || !evidence.entryBinding()->value_helpers.empty()) {
       error = std::string(closedHostOptimizationName(optimization)) +
               " requires one named straight-line region without helpers";
@@ -256,7 +256,8 @@ bool authenticatedSnapshot(
     }
     cr::VerifiedProgramTypes facts;
     if (!cr::verifyProgram(program,error,&facts)) return false;
-    if (!deriveTensorFrontiers(region, facts.regions.front(), optimization,
+    if (isGeneralTensorOptimization(optimization) &&
+        !deriveTensorFrontiers(region, facts.regions.front(), optimization,
                                snapshot.tensor_frontiers, error)) return false;
   } else if (optimization != ClosedHostOptimization::None &&
       (evidence.hasMatrixViewParameter() || !region.scalar_parameters.empty() || !legacyOptimizationBody(region.body) ||
@@ -500,6 +501,7 @@ const char *closedHostOptimizationName(ClosedHostOptimization optimization) noex
   case ClosedHostOptimization::ProjectBroadcast: return "project-broadcast";
   case ClosedHostOptimization::ProjectThenReuse: return "project-then-reuse";
   case ClosedHostOptimization::FuseMapSum: return "fuse-map-sum";
+  case ClosedHostOptimization::CarryReductions: return "carry-reductions";
   }
   return nullptr;
 }

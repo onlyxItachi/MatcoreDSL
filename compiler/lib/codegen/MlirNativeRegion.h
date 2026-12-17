@@ -20,6 +20,7 @@ public:
       gemm_pattern::OutputTilePatternV1 tiles = {},
       ClosedCpuPolicy policy = ClosedCpuPolicy::GeneratedStrict, bool retire_temporaries = false);
   // Sorted last-success:producer pairs. Empty for ordinary scope lifetimes.
+  const std::string &carriedReductions() const { return carried_reductions_; }
   const std::string &retiredHandles() const { return retired_handles_; }
   const cpu_candidate::StrictGemmArtifactV1 &leaf() const { return leaf_; }
   const cpu_candidate::GemmArtifactV1 &generalLeaf() const { return general_leaf_; }
@@ -76,7 +77,7 @@ private:
   std::array<cpu_candidate::GemmArtifactV1,3> scalar_leaves_;
   std::array<cpu_candidate::GemmArtifactV1,cpu_candidate::kStrictVectorPrimitiveCountV1> vector_leaves_;
   std::string structured_, llvm_, identity_, plan_, declarations_, invocation_;
-  std::string retired_handles_;
+  std::string retired_handles_, carried_reductions_;
   std::string math_llvm_, math_manifests_;
 };
 

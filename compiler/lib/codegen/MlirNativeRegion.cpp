@@ -281,6 +281,8 @@ struct RegionGraph {
   bool matrix_math = false;
   bool dense_math = false;
   tensor::Recipes recipes;
+  std::string carried;
+  bool carry_normal=false, carry_transpose=false, carry_tensor=false;
   cr::RegionValueTypes types;
   std::string declarations, invocation;
 };
@@ -311,7 +313,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   if (!e.entryBinding() || e.program().regions.size() != 1 ||
       (plan.optimization() != ClosedHostOptimization::None &&
        plan.optimization() != ClosedHostOptimization::PublicationReadForwarding &&
-       !generalPlan && !(fused && plan.strictFusedPairs().size() == 1))) {
+       !isSourceMathOptimization(optimization) && !(fused && plan.strictFusedPairs().size() == 1))) {
     error = "MLIR-native v1 requires one named region and a supported source-derived plan";
     return false;
   }
@@ -369,7 +371,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
       })) {
     error = "typed vector descriptors require a source GEMV graph"; return false;
   }
-  if (out.ranked && !generalPlan && plan.optimization() != ClosedHostOptimization::None) {
+  if (out.ranked && !isSourceMathOptimization(optimization) && plan.optimization() != ClosedHostOptimization::None) {
     error = "ranked native math requires optimization none"; return false;
   }
   // General control follows the complete authenticated source graph. The
@@ -1169,6 +1171,27 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
   const auto &permissions = plan.forwardedReads();
   if (!sourceFrontiers(*graph.module, region, graph.types, permissions, error, &bindings, nullptr,
                        plan.tensorFrontiers())) return false;
+  if (plan.optimization() == ClosedHostOptimization::CarryReductions) {
+    // Choose only source-consumed bodies, not every member of a linked kit.
+    // deriveExecutionGraph also runs in paired proposal verification.
+    std::uint64_t site=0;
+    for (const auto &op : region.body) {
+      ++site;
+      if (op.kind == Kind::Gemv) {
+        graph.carry_normal |= op.orientation == cr::MatrixOrientation::Normal;
+        graph.carry_transpose |= op.orientation == cr::MatrixOrientation::Transpose;
+      } else if (!graph.recipes.empty() && tensor::operation(op.kind) &&
+                 tensor::carryEligible(siteRecipe(region,graph.types,site,plan.tensorFrontiers()))) {
+        graph.carry_tensor=true;
+      } else continue;
+      if (!graph.carried.empty()) graph.carried+=',';
+      graph.carried+=std::to_string(site);
+    }
+    if (retire || graph.carried.empty()) {
+      error = "carry-reductions requires GEMV or eligible general tensor reductions without retirement";
+      return false;
+    }
+  }
   if (retire) {
     if (graph.recipes.empty() || !bindings.empty() || !permissions.empty() ||
         (plan.optimization() != ClosedHostOptimization::None &&
@@ -1241,7 +1264,7 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   if ((sourceProducts != 2 || graph.ranked || evidence.hasMatrixViewParameter()) &&
       (policy != ClosedCpuPolicy::GeneratedStrict ||
       schedule != cpu::StrictGemmScheduleV1::ScalarMNK || tiles.tile_m || tiles.tile_n ||
-      (optimization != ClosedHostOptimization::None && !isGeneralTensorOptimization(optimization)))) {
+      (optimization != ClosedHostOptimization::None && !isSourceMathOptimization(optimization)))) {
     error = "expanded native graph requires baseline scalar generated-strict and optimization none"; return {};
   }
   auto result = std::shared_ptr<MlirNativeRegion>(new MlirNativeRegion(evidence));
@@ -1254,6 +1277,7 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   result->matrix_math_ = graph.matrix_math;
   result->dense_math_ = graph.dense_math;
   result->plan_ = plan.plan->identity();
+  result->carried_reductions_ = graph.carried;
   for (auto [after, producer] : graph.retirements) {
     if (!result->retired_handles_.empty()) result->retired_handles_ += ',';
     result->retired_handles_ += std::to_string(after) + ":" + std::to_string(producer);
@@ -1343,7 +1367,8 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
       mlir::OwningOpRef<mlir::ModuleOp> transported = mlir::ModuleOp::create(fn.getLoc());
       fn->moveBefore(transported->getBody(), transported->getBody()->end());
       auto &artifact = orientation == cr::MatrixOrientation::Normal ? result->gemv_normal_ : result->gemv_transpose_;
-      artifact = cpu::RegionStrictGemvOutlineV1::lower(context, std::move(transported), orientation, sanitized);
+      const bool carry = orientation == cr::MatrixOrientation::Normal ? graph.carry_normal : graph.carry_transpose;
+      artifact = cpu::RegionStrictGemvOutlineV1::lower(context, std::move(transported), orientation, sanitized, carry);
       if (!artifact) { error = artifact.error; return {}; }
     }
     // Strip only the checked application's body reference. The exact function
@@ -1431,7 +1456,7 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
         auto fn=*transported->getOps<mlir::func::FuncOp>().begin();
         fn->moveBefore(kernels->getBody(),kernels->getBody()->end());
       }
-      result->general_leaf_=tensor::lower(*kernels,graph.recipes,sanitized);
+      result->general_leaf_=tensor::lower(*kernels,graph.recipes,sanitized,graph.carry_tensor);
       if(!result->general_leaf_) {error=result->general_leaf_.error; return {};}
     }
     // The source-private adapter imports the compiler-owned primitive slots.
@@ -1489,7 +1514,8 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
       schedule == cpu::StrictGemmScheduleV1::ScalarMNK ? std::string("mdsl-native-scalar-v1:") :
       "mdsl-native-output-schedule-v1:" + result->leaf_.manifest + ":";
   const auto lifetime = retire ? "retire-temporaries-v1:" + result->retired_handles_ + ":" : "";
-  const auto binding = domain + lifetime + result->plan_ + ":" + evidence.entryBinding()->signature_sha256
+  const auto carried = graph.carried.empty() ? "" : "carry-reductions-v1:" + graph.carried + ":";
+  const auto binding = domain + lifetime + carried + result->plan_ + ":" + evidence.entryBinding()->signature_sha256
       + ":" + result->structured_ + ":" + result->llvm_ + ":" + (graph.ranked ? result->math_llvm_ :
           fused ? result->fused_leaf_.llvm_ir : result->leaf_.llvm_ir);
   result->identity_ = llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(binding)), true);
