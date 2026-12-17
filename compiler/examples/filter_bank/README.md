@@ -56,8 +56,10 @@ reuse alone. That is not a timing claim.
 
 ## Compare with two ordinary C++ implementations
 
-From the same copy, with the same uninstrumented SDK (standard `lib/` layout)
-and its `clang++-21` and `x86_64-linux-gnu-ld.bfd` on PATH:
+Use a matching uninstrumented SDK (standard `lib/` layout) with both
+`project-then-reuse` and `fuse-map-sum` in `mdslc-region --help`.
+The 21.1.8 toolchain alone does not guarantee those options. From the same
+copy, with its `clang++-21` and `x86_64-linux-gnu-ld.bfd` on PATH:
 
 ```sh
 work=$(mktemp -d)
