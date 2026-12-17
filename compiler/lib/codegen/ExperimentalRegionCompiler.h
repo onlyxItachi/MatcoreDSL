@@ -75,6 +75,8 @@ struct ExperimentalCompilerInputs {
   // Experimental shell codegen only. Never changes host capture, semantic
   // optimization, math issuance, target selection or installed defaults.
   bool optimize_native_shims = false;
+  // Lifetime is independent of the selected arithmetic/storage recipe.
+  bool retire_temporaries = false;
 };
 
 struct ExperimentalLLVMCompilation {
