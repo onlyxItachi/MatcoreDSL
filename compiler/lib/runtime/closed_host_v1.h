@@ -193,9 +193,9 @@ public:
   // map's lhs. No Value, allocation, candidate invocation or borrowed pointer.
   Status checkBroadcast(Frontier, std::uint64_t spec, const Value &small,
                         const Value &like) noexcept;
-  // Guard-only dense tensor/tensor map. The compiler binds the original
-  // opcode and the same two live inputs (possibly x twice) to the adjacent
-  // sole consumer (sum or self-map). No value or pending state.
+  // Guard-only dense tensor/tensor map. A checked broadcast or preceding
+  // self-map may supply its shape through x twice. The compiler keeps the
+  // original operands live for the terminal leaf. No value or pending state.
   Status checkMap(Frontier, std::uint64_t spec, const Value &x,
                   const Value &y) noexcept;
   // Source-issued strict f32 tensor operations and the separately authorized
@@ -204,9 +204,9 @@ public:
   // SelectCmp alone requires both arms, with the exact same shape as x and y.
   // A projected map rechecks the small y against x and writes fresh storage
   // through an output handle distinct from both inputs. It cannot consume x.
-  // A mapped sum rechecks the full shapes of x and y before removing any
-  // axis. A map pair rechecks x and y and retains the input shape. Both
-  // require any tensor destination to be distinct from both inputs.
+  // A mapped sum or map pair rechecks equal shapes (or every aligned
+  // dimension of the smaller y for projected fusion) before removing any
+  // reduction axis. Any tensor destination must be distinct from both inputs.
   // Exactly one out-slot is required (scalar only for a full reduction).
   Status strictTensor(Frontier, std::uint64_t spec, const Value &x,
                       const Value *y, float scalar_rhs, Value *out,

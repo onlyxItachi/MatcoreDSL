@@ -16,6 +16,7 @@ namespace h = matcore::mdslc::runtime::closed_host_v1;
 using h::Code;
 using h::Session;
 using h::Value;
+using h::projectedFusionSpec;
 using h::tensorSpec;
 using Op = h::TensorOp;
 using I = h::Implementation;
@@ -34,6 +35,9 @@ static_assert(!tensorSpec(Op::Add, 257)); // no spill into the next byte
 static_assert(tensorSpec(Op::MappedSum, 1, 1, 0, U(Op::Mul)) == 0x0200010114ULL);
 static_assert(tensorSpec(Op::MappedSumAxis, 8, 8, 7, U(Op::Div)) == 0x0407080815ULL);
 static_assert(tensorSpec(Op::MapPair, 8, 8, U(Op::Sub), U(Op::Div)) == 0x0403080816ULL);
+static_assert(projectedFusionSpec(0x0403080816ULL, 3, 5) == 0x050403030817ULL);
+static_assert(projectedFusionSpec(0x0200080814ULL, 1, 7) == 0x070200010818ULL);
+static_assert(projectedFusionSpec(0x0407080815ULL, 2, 0) == 0x0407020819ULL);
 
 static void check(bool value, const char *why) {
   if (!value) { std::fprintf(stderr, "FAIL: %s\n", why); std::abort(); }
@@ -238,9 +242,12 @@ static void consumeRefusals(float *data) {
   reject(tensorSpec(Op::SwapAxes, 4, 0, 1, 3), x, nullptr, out);
   reject(tensorSpec(Op::ReshapeLike, 4, 4), x, &y, out);
   reject(tensorSpec(Op::SelectCmp, 4, 4), x, &y, out);
-  reject(tensorSpec(Op::MappedSum, 4, 4, 0, U(Op::Mul)), x, &y, out);
-  reject(tensorSpec(Op::MappedSumAxis, 4, 4, 1, U(Op::Mul)), x, &y, out);
-  reject(tensorSpec(Op::MapPair, 4, 4, U(Op::Add), U(Op::Mul)), x, &y, out);
+  for (U spec : {tensorSpec(Op::MapPair, 4, 4, U(Op::Add), U(Op::Mul)),
+                 tensorSpec(Op::MappedSum, 4, 4, 0, U(Op::Mul)),
+                 tensorSpec(Op::MappedSumAxis, 4, 4, 1, U(Op::Mul))}) {
+    reject(spec, x, &y, out);
+    reject(projectedFusionSpec(spec, 2, 1), x, &small, out);
+  }
   for (auto op : {Op::Sum, Op::SumAxis, Op::Sqrt, Op::Max, Op::MaxAxis, Op::Exp})
     reject(tensorSpec(op, 4), x, nullptr, out);
   reject(tensorRhs, x, &x, out, Code::candidate_incompatible, h::Candidate::generated_reassociate);
@@ -334,20 +341,50 @@ static void projectionRefusals(float *data) {
 #endif
 }
 
+static void projectedFusionSignatures() {
+  constexpr U pair = tensorSpec(Op::MapPair, 8, 8, U(Op::Div), U(Op::Sub));
+  for (U invalid : {tensorSpec(Op::Add, 8, 8), tensorSpec(Op::Div, 8, 1, 7, 128),
+                    tensorSpec(Op::MappedSum, 8, 7, 0, U(Op::Div)),
+                    tensorSpec(Op::MappedSumAxis, 8, 8, 8, U(Op::Sub)),
+                    tensorSpec(Op::MapPair, 8, 8, 0, U(Op::Sub)),
+                    pair | (U{1} << 40), projectedFusionSpec(pair, 2, 0)})
+    check(!projectedFusionSpec(invalid, 1, 2), "project only a valid dense fused signature");
+  for (U invalid : {U{0}, U{8}, U{257}, std::numeric_limits<U>::max()})
+    check(!projectedFusionSpec(pair, invalid, 0), "projection requires a strict nonzero subrank");
+  for (U invalid : {U{6}, U{256}, U{1} << 24, std::numeric_limits<U>::max()})
+    check(!projectedFusionSpec(pair, 3, invalid), "reject oversized offset before packing");
+  for (U spec : {tensorSpec(Op::ProjectedMapPair, 8, 0, 1, 1),
+                 tensorSpec(Op::ProjectedMapPair, 8, 8, 1, 1),
+                 tensorSpec(Op::ProjectedMapPair, 8, 2, 5, 2),
+                 tensorSpec(Op::ProjectedMappedSum, 8, 2, 1, 2),
+                 tensorSpec(Op::ProjectedMappedSumAxis, 8, 2, 8, 2),
+                 tensorSpec(Op::ProjectedMappedSumAxis, 8, 2, 7, 128),
+                 tensorSpec(Op::ProjectedMappedSumAxis, 9, 1, 7, 1)}) {
+    const h::TensorSignature sig(spec);
+    check(sig.projectedFusion() && !sig.fusedMap() && !sig.valid() && !sig.scalarValid(),
+          "a projection tag alone cannot authorize a rank, axis or opcode");
+  }
+}
+
 static void fusedMapRefusals(float *data) {
   auto x = snapshot({2, 3, 4}, data), y = snapshot({2, 3, 4}, data);
+  auto small = snapshot({3, 4}, data);
   const auto other = snapshot({3, 2, 4}, data), flat = snapshot({24}, data);
   const auto zero = snapshot({2, 0, 4}), different = snapshot({2, 0, 3});
   constexpr U guard = tensorSpec(Op::Div, 3, 3);
   constexpr U full = tensorSpec(Op::MappedSum, 3, 3, 0, U(Op::Div));
   constexpr U axis = tensorSpec(Op::MappedSumAxis, 3, 3, 1, U(Op::Div));
   constexpr U pair = tensorSpec(Op::MapPair, 3, 3, U(Op::Mul), U(Op::Div));
+  constexpr U projectedFull = projectedFusionSpec(full, 2, 1);
+  constexpr U projectedAxis = projectedFusionSpec(axis, 2, 1);
+  constexpr U projectedPair = projectedFusionSpec(pair, 2, 1);
   Value invalid, result = x;
   float scalar = -57;
   auto reject = [&](U spec, const Value &a, const Value *b, Code code,
                     bool producer = false, h::Candidate candidate = forced) {
     Session s({candidate});
-    const bool reduction = h::TensorSignature(spec).op == Op::MappedSum;
+    const auto op = h::TensorSignature(spec).op;
+    const bool reduction = op == Op::MappedSum || op == Op::ProjectedMappedSum;
     const auto status = producer ? s.checkMap(2, spec, a, *b)
         : s.strictTensor(2, spec, a, b, 0, reduction ? nullptr : &result,
                          reduction ? &scalar : nullptr);
@@ -359,7 +396,8 @@ static void fusedMapRefusals(float *data) {
           !s.allocationAttemptsForTesting() && result.data() == x.data() && scalar == -57,
           "invalid map or fused consumer fails before work and blocks later issuance");
   };
-  for (U spec : {full, axis, pair, tensorSpec(Op::Sub, 3), tensorSpec(Op::Mul, 3, 1, 0, 128),
+  for (U spec : {full, axis, pair, projectedFull, projectedAxis, projectedPair,
+                 tensorSpec(Op::Sub, 3), tensorSpec(Op::Mul, 3, 1, 0, 128),
                  tensorSpec(Op::Add, 3, 3, 1), tensorSpec(Op::Broadcast, 1, 3),
                  tensorSpec(Op::SelectCmp, 3, 3), guard | (U{1} << 40)})
     reject(spec, x, &y, Code::invalid_value, true);
@@ -407,17 +445,53 @@ static void fusedMapRefusals(float *data) {
     reject(spec, zero, &zero, Code::candidate_unavailable, producer);
 #endif
   }
-  for (U spec : {axis, pair}) {
+  const auto shortened = snapshot({1, 4}, data), trailing = snapshot({3, 1}, data);
+  const auto emptyRhs = snapshot({0, 4}), wrongEmpty = snapshot({0, 3});
+  for (U spec : {projectedFull, projectedAxis, projectedPair}) {
+    for (unsigned bit : {41, 48, 63}) {
+      const U malformed = spec | (U{1} << bit);
+      const h::TensorSignature sig(malformed);
+      check(!sig.valid() && !sig.fusedMap(), "reject out-of-bounds offset and reserved bits");
+      reject(malformed, x, &small, Code::invalid_value);
+    }
+    reject(spec, x, nullptr, Code::invalid_value);
+    reject(spec, x, &invalid, Code::invalid_value);
+    reject(spec, small, &small, Code::shape_mismatch);
+    reject(spec, x, &x, Code::shape_mismatch);
+    reject(spec, x, &shortened, Code::shape_mismatch); // Even the disappearing axis.
+    reject(spec, x, &trailing, Code::shape_mismatch);
+    reject(spec, zero, &wrongEmpty, Code::shape_mismatch, false, h::Candidate::automatic);
+    reject(spec, zero, &emptyRhs, Code::candidate_incompatible, false, h::Candidate::automatic);
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+    reject(spec, x, &small, Code::candidate_unavailable);
+    reject(spec, zero, &emptyRhs, Code::candidate_unavailable);
+#else
+    Session changed({forced});
+    const bool fullSum = spec == projectedFull;
+    check(changed.checkBroadcast(1, tensorSpec(Op::Broadcast, 2, 3, 1), small, x) &&
+          changed.checkMap(2, guard, x, x) &&
+          changed.strictTensor(3, spec, x, &shortened, 0, fullSum ? nullptr : &result,
+                               fullSum ? &scalar : nullptr).code == Code::shape_mismatch &&
+          changed.status().completed_frontier == 2 && changed.status().failed_frontier == 3 &&
+          !changed.allocationAttemptsForTesting() && !changed.candidateReport().invocation_attempted &&
+          result.data() == x.data() && scalar == -57,
+          "earlier guards cannot waive the terminal check of the actual RHS");
+#endif
+  }
+  for (U spec : {axis, pair, projectedAxis, projectedPair}) {
+    auto &rhsValue = h::TensorSignature(spec).projectedFusion() ? small : y;
     Session lhs({forced}), rhs({forced}), badOut({forced});
-    check(lhs.strictTensor(1, spec, x, &y, 0, &x, nullptr).code == Code::invalid_value &&
-          rhs.strictTensor(1, spec, x, &y, 0, &y, nullptr).code == Code::invalid_value &&
-          badOut.strictTensor(1, spec, x, &y, 0, nullptr, &scalar).code == Code::invalid_value &&
+    check(lhs.strictTensor(1, spec, x, &rhsValue, 0, &x, nullptr).code == Code::invalid_value &&
+          rhs.strictTensor(1, spec, x, &rhsValue, 0, &rhsValue, nullptr).code == Code::invalid_value &&
+          badOut.strictTensor(1, spec, x, &rhsValue, 0, nullptr, &scalar).code == Code::invalid_value &&
           !lhs.allocationAttemptsForTesting() && !rhs.allocationAttemptsForTesting() &&
-          result.data() == x.data() && y.data()[0] == 2 && scalar == -57,
+          result.data() == x.data() && rhsValue.data()[0] == 2 && scalar == -57,
           "a tensor-valued fused map requires a distinct tensor slot");
   }
-  Session badFull({forced});
+  Session badFull({forced}), badProjected({forced});
   check(badFull.strictTensor(1, full, x, &y, 0, &result, nullptr).code == Code::invalid_value &&
+        badProjected.strictTensor(1, projectedFull, x, &small, 0, &result, nullptr).code ==
+            Code::invalid_value &&
         result.data() == x.data(), "a full mapped sum requires a scalar slot");
 }
 
@@ -562,30 +636,43 @@ static void fusedMaps(float *data) {
   const auto v = snapshot({24}, data);
   const auto x = snapshot({2, 1, 1, 3, 1, 4, 1, 1}, data);
   const auto y = snapshot({2, 1, 1, 3, 1, 4, 1, 1}, data);
+  const auto middle = snapshot({3, 1, 4}, data), head = snapshot({2, 1}, data);
+  const auto tail = snapshot({1}, data);
   const int rounding = std::fegetround();
   check(rounding != -1 && !std::fesetround(FE_DOWNWARD), "set caller rounding for fused maps");
   const auto prior = closed_fp_fixture::snapshot();
-  auto apply = [&](Op map, const Value &a, const Value &b, Op kind, U axis = 0) {
+  auto apply = [&](Op map, const Value &a, const Value &b, Op kind, U axis = 0, U offset = 0) {
     Session s({forced});
     const bool full = kind == Op::MappedSum;
+    const bool project = b.rank() < a.rank();
     const auto before = calls;
-    expected = {2, tensorSpec(kind, a.rank(), b.rank(), axis, U(map)), &a, &b};
+    const U dense = tensorSpec(kind, a.rank(), a.rank(), axis, U(map));
+    const U terminal = project ? 3 : 2;
+    expected = {terminal, project ? projectedFusionSpec(dense, b.rank(), offset) : dense, &a, &b};
     const h::TensorSignature sig(expected.spec);
     check(sig.valid() && sig.fusedMap() && !sig.binaryMap() && !sig.projected() &&
+          sig.projectedFusion() == project && sig.projection_axis == offset &&
+          sig.rank == a.rank() && sig.rhs_rank == b.rank() && sig.axis == axis && sig.axis2 == U(map) &&
           sig.mapPair() == (kind == Op::MapPair) && sig.mappedSum() == (kind != Op::MapPair),
           "fused signatures are distinct from maps and only mapped sums reduce");
-    const auto status = s.checkMap(1, tensorSpec(map, a.rank(), b.rank()), a, b);
+    if (project) {
+      check(s.checkBroadcast(1, tensorSpec(Op::Broadcast, b.rank(), a.rank(), offset), b, a) &&
+            s.status().completed_frontier == 1 && !s.candidateReport().value_issued &&
+            !s.allocationAttemptsForTesting() && calls == before && closed_fp_fixture::snapshot() == prior,
+            "broadcast checks retire before the dense shape guard");
+    }
+    const auto status = s.checkMap(terminal - 1, tensorSpec(map, a.rank(), a.rank()), a, project ? a : b);
     const auto guard = s.candidateReport();
-    check(status && status.completed_frontier == 1 && calls == before &&
-          guard.frontier == 1 && guard.actual == I::none && guard.numeric == h::Numeric::strict_f32 &&
+    check(status && status.completed_frontier == terminal - 1 && calls == before &&
+          guard.frontier == terminal - 1 && guard.actual == I::none && guard.numeric == h::Numeric::strict_f32 &&
           !guard.invocation_attempted && !guard.actual_threads && !guard.value_issued &&
           !s.allocationAttemptsForTesting() && closed_fp_fixture::snapshot() == prior,
           "map checks retire without scratch, invocation or a value");
     Value out;
     float scalar = 53;
-    check(bool(s.strictTensor(2, expected.spec, a, &b, 0, full ? nullptr : &out,
+    check(bool(s.strictTensor(terminal, expected.spec, a, &b, 0, full ? nullptr : &out,
                               full ? &scalar : nullptr)) &&
-          calls == before + 1 && s.status().completed_frontier == 2 &&
+          calls == before + 1 && s.status().completed_frontier == terminal &&
           s.allocationAttemptsForTesting() == (full ? 0u : out.rank() > 2 ? 3u : 2u) &&
           s.candidateReport().actual == I::generated_strict_tensor &&
           s.candidateReport().numeric == h::Numeric::strict_f32 &&
@@ -597,11 +684,15 @@ static void fusedMaps(float *data) {
   for (auto map : {Op::Add, Op::Mul, Op::Sub, Op::Div}) {
     apply(map, v, v, Op::MappedSum);
     apply(map, x, y, Op::MappedSum);
+    apply(map, x, tail, Op::MappedSum, 0, 7);
+    expectShape(apply(map, x, middle, Op::MappedSumAxis, 5, 3), {2, 1, 1, 3, 1, 1, 1});
+    expectShape(apply(map, x, head, Op::MappedSumAxis, 3), {2, 1, 1, 1, 4, 1, 1});
     expectShape(apply(map, x, y, Op::MappedSumAxis, 3), {2, 1, 1, 1, 4, 1, 1});
     expectShape(apply(map, x, x, Op::MappedSumAxis, 7), {2, 1, 1, 3, 1, 4, 1});
     for (auto consumer : {Op::Add, Op::Mul, Op::Sub, Op::Div}) {
       expectShape(apply(map, v, v, Op::MapPair, U(consumer)), {24});
       expectShape(apply(map, x, y, Op::MapPair, U(consumer)), {2, 1, 1, 3, 1, 4, 1, 1});
+      expectShape(apply(map, x, middle, Op::MapPair, U(consumer), 3), {2, 1, 1, 3, 1, 4, 1, 1});
     }
   }
   check(!std::fesetround(rounding), "restore caller rounding after fused maps");
@@ -680,19 +771,71 @@ static void emptyMapPairs() {
   }
 }
 
+static void emptyProjectedFusions(float *data) {
+  const auto huge = snapshot({INT64_MAX, INT64_MAX, 0}), tail = snapshot({0});
+  const auto zero = snapshot({2, 3, 0}), head = snapshot({2, 3}, data);
+  const auto before = calls;
+  constexpr U map = tensorSpec(Op::Div, 3, 3);
+  constexpr U full = tensorSpec(Op::MappedSum, 3, 3, 0, U(Op::Div));
+  constexpr U axis = tensorSpec(Op::MappedSumAxis, 3, 3, 2, U(Op::Div));
+  constexpr U pair = tensorSpec(Op::MapPair, 3, 3, U(Op::Mul), U(Op::Div));
+  const auto guards = [&](Session &s) {
+    return s.checkBroadcast(1, tensorSpec(Op::Broadcast, 1, 3, 2), tail, huge) &&
+           s.checkMap(2, map, huge, huge) && !s.allocationAttemptsForTesting();
+  };
+  for (unsigned capture : {0u, 1u, 2u, 3u}) {
+    Session s({forced});
+    float scalar = -47;
+    failCapture = capture;
+    check(guards(s) == (!capture || capture == 3), "empty projection guards retain FP checks");
+    const auto status = s.strictTensor(3, projectedFusionSpec(full, 1, 2), huge, &tail,
+                                       0, nullptr, &scalar);
+    check(!failCapture && !s.allocationAttemptsForTesting() && calls == before &&
+          !s.candidateReport().invocation_attempted, "empty projected fold has no leaf or allocation");
+    if (capture) {
+      check(status.code == Code::unsupported_fp_environment && status.failed_frontier == capture &&
+            status.completed_frontier + 1 == capture && !s.candidateReport().value_issued && scalar == -47,
+            "FP failure at any original site blocks the scalar result");
+    } else {
+      check(status && s.candidateReport().actual == I::zero_reduction &&
+            std::bit_cast<unsigned>(scalar) == 0, "full projected empty sum is scalar +0");
+    }
+  }
+  Session empty({forced}), overflow({forced}), reduction({forced});
+  Value out = head;
+  check(guards(overflow) &&
+        overflow.strictTensor(3, projectedFusionSpec(axis, 1, 2), huge, &tail, 0, &out, nullptr).code ==
+            Code::extent_overflow && overflow.status().completed_frontier == 2 &&
+        overflow.status().failed_frontier == 3 && !overflow.allocationAttemptsForTesting() &&
+        out.data() == head.data(), "only the sink loses the zero and exposes overflow");
+  check(guards(empty) &&
+        empty.strictTensor(3, projectedFusionSpec(pair, 1, 2), huge, &tail, 0, &out, nullptr) &&
+        empty.candidateReport().actual == I::empty_output, "empty projected map pair");
+  expectShape(out, {INT64_MAX, INT64_MAX, 0});
+  check(reduction.checkBroadcast(1, tensorSpec(Op::Broadcast, 2, 3), head, zero) &&
+        reduction.checkMap(2, map, zero, zero) &&
+        reduction.strictTensor(3, projectedFusionSpec(axis, 2, 0), zero, &head, 0, &out, nullptr) &&
+        reduction.candidateReport().actual == I::zero_reduction && calls == before,
+        "empty reduction outside the projection skips even a nonempty RHS");
+  expectShape(out, {2, 3});
+  for (unsigned i = 0; i != 6; ++i)
+    check(std::bit_cast<unsigned>(out.data()[i]) == 0, "projected empty axis fold starts at +0");
+}
+
 static void producerFaults(float *data) {
   const auto x = snapshot({1, 2, 3, 2}, data), small = snapshot({2, 3}, data);
   const int rounding = std::fegetround();
   check(rounding != -1 && !std::fesetround(FE_DOWNWARD), "set caller rounding before faults");
   const auto prior = closed_fp_fixture::snapshot();
 
-  // Keep one prior effect. The suppressed producer has no allocation fault
-  // opportunity, but both original numerical scopes remain fallible.
+  // Keep one prior effect. Suppressed producers have no allocation fault
+  // opportunity, but their original numerical scopes remain fallible.
   enum class Failure { producerFP, consumerFP, allocation, leaf, controls };
   auto fault = [&](U spec, Failure failure, unsigned allocation = 0) {
-    const bool projected = h::TensorSignature(spec).projected();
-    const bool full = h::TensorSignature(spec).op == Op::MappedSum;
-    const auto &rhs = projected ? small : x;
+    const h::TensorSignature sig(spec);
+    const bool full = sig.op == Op::MappedSum || sig.op == Op::ProjectedMappedSum;
+    const auto &rhs = sig.projected() || sig.projectedFusion() ? small : x;
+    const U terminal = sig.projectedFusion() ? 4 : 3;
     Session s({forced});
     s.configureForTesting({allocation});
     float published = 0;
@@ -706,33 +849,39 @@ static void producerFaults(float *data) {
     const bool invoke = failure == Failure::leaf || failure == Failure::controls;
     const auto code = fp ? Code::unsupported_fp_environment :
                       invoke ? Code::candidate_failure : Code::allocation_failure;
-    expected = {3, spec, &x, &rhs, failure == Failure::leaf ? 0u : 1u,
+    expected = {terminal, spec, &x, &rhs, failure == Failure::leaf ? 0u : 1u,
                 failure == Failure::controls};
+    if (sig.projectedFusion())
+      check(bool(s.checkBroadcast(2, tensorSpec(Op::Broadcast, 2, 4, 1), small, x)),
+            "projection precedes the map guard");
     failCapture = first ? 1 : fp ? 2 : 0;
-    const auto guard = projected
+    const auto guard = sig.projected()
         ? s.checkBroadcast(2, tensorSpec(Op::Broadcast, 2, 4, 1), small, x)
-        : s.checkMap(2, tensorSpec(Op::Div, 4, 4), x, rhs);
+        : s.checkMap(terminal - 1, tensorSpec(Op::Div, 4, 4), x, x);
     check(bool(guard) == !first &&
           !s.allocationAttemptsForTesting(), "producer FP failure precedes consumer allocation");
-    const auto status = s.strictTensor(3, spec, x, &rhs, 0, full ? nullptr : &result,
+    const auto status = s.strictTensor(terminal, spec, x, &rhs, 0, full ? nullptr : &result,
                                        full ? &scalar : nullptr);
     const auto report = s.candidateReport();
-    check(!failCapture && status.code == code && status.failed_frontier == (first ? 2u : 3u) &&
+    check(!failCapture && status.code == code && status.failed_frontier == terminal - first &&
           status.completed_frontier + 1 == status.failed_frontier &&
           status.completed_effect_frontier == 1 && report.frontier == status.failed_frontier &&
           report.code == code && report.invocation_attempted == invoke && !report.value_issued &&
           calls == priorCalls + invoke && result.data() == small.data() && scalar == 53 &&
           x.data()[0] == 2 && s.allocationAttemptsForTesting() ==
               (allocation ? allocation : (first || full) ? 0u : 3u) &&
-          !s.publishScalar(4, -5, sink) && published == 42 && closed_fp_fixture::snapshot() == prior,
+          !s.publishScalar(terminal + 1, -5, sink) && published == 42 && closed_fp_fixture::snapshot() == prior,
           "exact failure frontier, sticky prefix, caller state and old output preserved");
   };
-  for (U spec : {tensorSpec(Op::Div, 4, 2, 1, 128), tensorSpec(Op::MappedSum, 4, 4, 0, U(Op::Div)),
-                 tensorSpec(Op::MappedSumAxis, 4, 4, 1, U(Op::Div)),
-                 tensorSpec(Op::MapPair, 4, 4, U(Op::Sub), U(Op::Div))}) {
+  constexpr U full = tensorSpec(Op::MappedSum, 4, 4, 0, U(Op::Div));
+  constexpr U axis = tensorSpec(Op::MappedSumAxis, 4, 4, 1, U(Op::Div));
+  constexpr U pair = tensorSpec(Op::MapPair, 4, 4, U(Op::Sub), U(Op::Div));
+  for (U spec : {tensorSpec(Op::Div, 4, 2, 1, 128), full, axis, pair,
+                 projectedFusionSpec(full, 2, 1), projectedFusionSpec(axis, 2, 1),
+                 projectedFusionSpec(pair, 2, 1)}) {
     fault(spec, Failure::producerFP);
     fault(spec, Failure::consumerFP);
-    if (h::TensorSignature(spec).op != Op::MappedSum)
+    if (spec != full && spec != projectedFusionSpec(full, 2, 1))
       for (unsigned i = 1; i <= 3; ++i) fault(spec, Failure::allocation, i);
     fault(spec, Failure::leaf);
     fault(spec, Failure::controls);
@@ -1094,6 +1243,7 @@ int main() {
   scalarRefusals(data);
   consumeRefusals(data);
   projectionRefusals(data);
+  projectedFusionSignatures();
   fusedMapRefusals(data);
 #if defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
   nonempty(x, data);
@@ -1101,6 +1251,7 @@ int main() {
   fusedMaps(data);
   emptyMappedSums();
   emptyMapPairs();
+  emptyProjectedFusions(data);
   producerFaults(data);
   scalarMaps();
   selections(data);
