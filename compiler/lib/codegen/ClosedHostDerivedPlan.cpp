@@ -138,7 +138,32 @@ bool deriveTensorFrontiers(const closed_region::Region &region, const closed_reg
     error = "expected a tensor optimization";
     return false;
   }
-  if (fusesTensorMap(optimization)) {
+  if (optimization == ClosedHostOptimization::FuseMapChain) {
+    // An edge p -> q can be represented virtually only after the usual
+    // independent pair proof. In particular any later use (even for a
+    // dimension) cuts the chain. Reductions may only be terminals.
+    for (std::size_t first = 1; first < region.body.size(); ) {
+      auto last = first;
+      while (mayFuseMap(region, types, last, ClosedHostOptimization::FuseMapPair) ||
+             mayFuseMap(region, types, last, ClosedHostOptimization::FuseMapSum)) {
+        ++last;
+        if (last - first + 1 > maxMapChainOperations) {
+          error = "fuse-map-chain exceeds the eight-operation issuance bound";
+          return false;
+        }
+      }
+      // Standalone pairs have separate policies. Do not silently satisfy
+      // this request by issuing only an already-supported two-op recipe.
+      if (last > first + 1)
+        for (auto f = first; f < last; ++f) sites.mapped.push_back(f);
+      first = last + 1;
+    }
+    if (sites.mapped.empty()) {
+      error = "fuse-map-chain requires three or more adjacent strict tensor operations "
+              "(a binary map, self-maps, optional terminal sum)";
+      return false;
+    }
+  } else if (fusesTensorMap(optimization)) {
     for (std::size_t f = 1; f < region.body.size(); ++f) {
       if (!mayFuseMap(region, types, f, optimization)) continue;
       sites.mapped.push_back(f);
@@ -512,6 +537,7 @@ const char *closedHostOptimizationName(ClosedHostOptimization optimization) noex
   case ClosedHostOptimization::ProjectThenReuse: return "project-then-reuse";
   case ClosedHostOptimization::FuseMapSum: return "fuse-map-sum";
   case ClosedHostOptimization::FuseMapPair: return "fuse-map-pair";
+  case ClosedHostOptimization::FuseMapChain: return "fuse-map-chain";
   }
   return nullptr;
 }

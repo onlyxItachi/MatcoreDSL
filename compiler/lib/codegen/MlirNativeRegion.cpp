@@ -289,14 +289,31 @@ constexpr char projectionCheck[] = "__mdsl_native_check_broadcast_v1";
 constexpr char mapCheck[] = "__mdsl_native_check_map_v1";
 constexpr char retireName[] = "__mdsl_native_retire_v1";
 
+static_assert(maxMapChainOperations == tensor::maxMapPrefix + 2);
+
+// A run of consecutive virtual producers has exactly one materialized
+// consumer. Its first map supplies both physical inputs to the issued leaf.
+std::uint64_t mapRoot(const TensorFrontiers &sites, std::uint64_t f) {
+  while (f > 1 && sites.fusesMap(f-1)) --f;
+  return f;
+}
+
 tensor::Recipe siteRecipe(const cr::Region &region, const cr::RegionValueTypes &types,
                           std::uint64_t frontier, const TensorFrontiers &tensorSites) {
   const auto &op=region.body.at(frontier-1);
   auto dst=tensor::Destination::Fresh;
   if (tensorSites.projects(frontier-1))
     return {tensor::projectedSignature(region.body.at(frontier-2),op,types),dst};
-  if (tensorSites.fusesMap(frontier-1))
-    return {tensor::fusedMapSignature(region.body.at(frontier-2),op,types),dst};
+  if (tensorSites.fusesMap(frontier-1)) {
+    // The last two operations describe the private checked ABI. Distinct
+    // prefixes with this same ABI must not share a symbol or an outline.
+    tensor::Recipe recipe{tensor::fusedMapSignature(region.body.at(frontier-2),op,types),dst};
+    for (auto f=mapRoot(tensorSites,frontier); f<frontier-1; ++f) {
+      tensor::abi::TensorSignature first(tensor::signature(region.body.at(f-1),types));
+      recipe.prefix.push_back(first.op);
+    }
+    return recipe;
+  }
   if (tensorSites.consumes(frontier))
     dst = op.lhs==op.rhs ? tensor::Destination::LastSelf : tensor::Destination::LastLhs;
   return {tensor::signature(op,types),dst};
@@ -588,14 +605,19 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
         // consumer. The internal producer has no physical result or slot.
         if (tensorSites.guardOnly(frontier)) {
           const auto *guard=tensorSites.projects(frontier) ? projectionCheck : mapCheck;
+          // A subsequent map uses its predecessor twice. The successful
+          // first guard established that every such value has x's shape.
+          // Use x as the shape witness, never as the mathematical result.
+          const auto root=mapRoot(tensorSites,frontier);
+          const auto &input=region.body.at(root-1);
           result=call(guard,{session,at,constant(tensor::signature(op,out.types)),
-                      values.at(op.lhs),values.at(op.rhs)},{i32}).getResult(0);
+                      values.at(input.lhs),values.at(root==frontier ? input.rhs : input.lhs)},{i32}).getResult(0);
           break;
         }
         const auto spec=siteRecipe(region,out.types,frontier,tensorSites);
         auto fn=out.module->lookupSymbol<mlir::func::FuncOp>(tensor::name(spec));
         auto body=mlir::func::ConstantOp::create(b,loc,fn.getFunctionType(),fn.getName());
-        const auto &inputs = tensorSites.fusesMap(frontier-1) ? region.body.at(frontier-2) : op;
+        const auto &inputs = region.body.at(mapRoot(tensorSites,frontier)-1);
         llvm::SmallVector<Value> operands{body,session,at,values.at(inputs.lhs)};
         if (inputs.rhs)
           operands.push_back(values.at(tensorSites.projects(frontier-1)
@@ -797,6 +819,9 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
   std::optional<mlir::Liveness> liveness;
   llvm::SmallPtrSet<mlir::Operation *, 8> checkedRetirements;
   if (!retirements.empty()) liveness.emplace(control.getOperation());
+  // Reconstruct virtual producers in source order, independently of the
+  // builder's backward lookup. References here are to immutable Program ops.
+  llvm::SmallVector<const cr::Operation *, maxMapChainOperations> pendingMaps;
   mlir::Operation *incomingScalar = nullptr;
   for (const auto &op : region.body) {
     ++frontier;
@@ -825,6 +850,15 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
       operation = call;
     }
     const bool guard = tensorSites.guardOnly(frontier);
+    if (tensorSites.fusesMap(frontier-1) != !pendingMaps.empty())
+      return reject("broken map chain");
+    if (!pendingMaps.empty()) {
+      const auto id=pendingMaps.back()->result;
+      const bool self=op.kind==Kind::ElementwiseBinary && op.rhs==id;
+      const bool sum=!guard && (op.kind==Kind::Sum || op.kind==Kind::ReduceAxis) && !op.rhs;
+      if (op.lhs!=id || (!self && !sum) || issued.contains(id) || tensorSites.projects(frontier))
+        return reject("map chain lost its virtual operand");
+    }
     const bool returnsScalar = scalarResult(op,types);
     const bool returnsValue = valueOperation(op.kind) && !returnsScalar && !guard;
     const unsigned offset = mathematics(op.kind) && !guard ? 1 : 0;
@@ -905,10 +939,17 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
           args[1] != issued.at(op.rhs) || !literal(args[2], op.orientation == cr::MatrixOrientation::Normal ? 0 : 1))
         return reject("GEMV mathematical operands/orientation/outline");
     } else if (guard) {
+      auto lhs=op.lhs, rhs=op.rhs;
+      if (tensorSites.fusesMap(frontier)) {
+        if (op.kind!=Kind::ElementwiseBinary || pendingMaps.size()+1 >= maxMapChainOperations)
+          return reject("unbounded or non-map guard");
+        if (!pendingMaps.empty()) lhs=rhs=pendingMaps.front()->lhs;
+        pendingMaps.push_back(&op);
+      }
       if (operation.getCallee()!=(tensorSites.projects(frontier) ? projectionCheck : mapCheck) ||
           args.size()!=3 ||
           !literal(args[0],tensor::signature(op,types)) ||
-          args[1]!=issued.at(op.lhs) || args[2]!=issued.at(op.rhs))
+          args[1]!=issued.at(lhs) || args[2]!=issued.at(rhs))
         return reject(tensorSites.projects(frontier) ? "broadcast guard signature, source or shape identity"
                                                      : "map guard signature or operand identity");
     } else if (general && tensor::operation(op.kind)) {
@@ -919,14 +960,19 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
         if (producer.rhs!=op.lhs || producer.result!=op.rhs || issued.contains(op.rhs))
           return reject("projected map lacks exclusive broadcast source");
         rhs=producer.lhs;
-      } else if (tensorSites.fusesMap(frontier-1)) {
-        const auto &producer=region.body.at(frontier-2);
-        const bool sum = (op.kind==Kind::Sum || op.kind==Kind::ReduceAxis) && !op.rhs;
-        const bool pair = op.kind==Kind::ElementwiseBinary && op.rhs==producer.result;
-        if (producer.result!=op.lhs || issued.contains(op.lhs) || (!sum && !pair))
-          return reject("consumer lacks its exclusive unmaterialized map operand");
-        lhs=producer.lhs;
-        rhs=producer.rhs;
+      } else if (!pendingMaps.empty()) {
+        // Two chains may have identical ABI fields but distinct arithmetic.
+        // Authenticate every earlier opcode against this site's guards.
+        if (spec.dst!=tensor::Destination::Fresh || spec.prefix.size()+1!=pendingMaps.size() ||
+            spec.spec!=tensor::fusedMapSignature(*pendingMaps.back(),op,types))
+          return reject("map chain recipe or destination");
+        for (std::size_t i=0; i<spec.prefix.size(); ++i) {
+          tensor::abi::TensorSignature input(tensor::signature(*pendingMaps[i],types));
+          if (!input.valid() || input.op!=spec.prefix[i]) return reject("map prefix order");
+        }
+        lhs=pendingMaps.front()->lhs;
+        rhs=pendingMaps.front()->rhs;
+        pendingMaps.clear();
       }
       auto ref=operation.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
       if (operation.getCallee()!=tensor::checked(spec) || args.size()!=(op.kind==Kind::SelectCmp ? 5u : rhs ? 3u : 2u) ||
@@ -1026,6 +1072,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
       retirements = retirements.drop_front();
     }
   }
+  if (!pendingMaps.empty()) return reject("unterminated map chain");
   if (!retirements.empty()) return reject("incomplete private tensor retirements");
   auto calls = block->getOps<mlir::func::CallOp>();
   if (!permissions.empty()) return reject("incomplete planned forwarded reads");

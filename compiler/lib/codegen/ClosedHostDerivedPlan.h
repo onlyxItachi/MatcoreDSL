@@ -12,7 +12,7 @@ namespace matcore::mdslc::codegen {
 // retains the original read-at-frontier snapshot realization.
 enum class ClosedHostOptimization {
   None, PublicationReadForwarding, StrictFusedPair, ReuseLastUse, ProjectBroadcast,
-  ProjectThenReuse, FuseMapSum, FuseMapPair
+  ProjectThenReuse, FuseMapSum, FuseMapPair, FuseMapChain
 };
 const char *closedHostOptimizationName(ClosedHostOptimization) noexcept;
 constexpr bool projectsBroadcast(ClosedHostOptimization opt) noexcept {
@@ -22,12 +22,18 @@ constexpr bool reusesLastUse(ClosedHostOptimization opt) noexcept {
   return opt == ClosedHostOptimization::ReuseLastUse || opt == ClosedHostOptimization::ProjectThenReuse;
 }
 constexpr bool fusesTensorMap(ClosedHostOptimization opt) noexcept {
-  return opt == ClosedHostOptimization::FuseMapSum || opt == ClosedHostOptimization::FuseMapPair;
+  return opt == ClosedHostOptimization::FuseMapSum || opt == ClosedHostOptimization::FuseMapPair ||
+         opt == ClosedHostOptimization::FuseMapChain;
 }
 constexpr bool isGeneralTensorOptimization(ClosedHostOptimization optimization) noexcept {
   return reusesLastUse(optimization) || projectsBroadcast(optimization) ||
          fusesTensorMap(optimization);
 }
+
+// Delimit physical work, not the length of a mathematical Program. The
+// last edge supplies the private runtime shape signature; earlier opcodes
+// remain part of the issuer's recipe, not an extension of the ABI.
+inline constexpr unsigned maxMapChainOperations = 8;
 
 // Ordered one-based sites of an already verified straight-line Program.
 // Projection and fusion record the guarded producer; reuse the consuming map.
