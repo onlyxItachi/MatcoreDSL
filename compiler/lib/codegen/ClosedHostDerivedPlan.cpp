@@ -138,7 +138,8 @@ bool deriveTensorFrontiers(const closed_region::Region &region, const closed_reg
     error = "expected a tensor optimization";
     return false;
   }
-  if (optimization == ClosedHostOptimization::FuseMapChain) {
+  const bool projectChain = optimization == ClosedHostOptimization::ProjectMapChain;
+  if (optimization == ClosedHostOptimization::FuseMapChain || projectChain) {
     // An edge p -> q can be represented virtually only after the usual
     // independent pair proof. In particular any later use (even for a
     // dimension) cuts the chain. Reductions may only be terminals.
@@ -152,11 +153,19 @@ bool deriveTensorFrontiers(const closed_region::Region &region, const closed_reg
           return false;
         }
       }
-      // Standalone pairs have separate policies. Do not silently satisfy
-      // this request by issuing only an already-supported two-op recipe.
-      if (last > first + 1)
+      // Only a projection directly feeding the first map is part of a
+      // chain. Two maps (or map + sum) suffice with that third operation.
+      // A separate projection elsewhere cannot satisfy the combined policy.
+      const bool project = projectChain && last > first && mayProjectBroadcast(region, types, first - 1);
+      if (project) sites.projected.push_back(first - 1);
+      if (project || last > first + 1)
         for (auto f = first; f < last; ++f) sites.mapped.push_back(f);
       first = last + 1;
+    }
+    if (projectChain && sites.projected.empty()) {
+      error = "project-broadcast+fuse-map-chain requires a sole-use broadcast into the first "
+              "binary map followed by a self-map or an ordered sum";
+      return false;
     }
     if (sites.mapped.empty()) {
       error = "fuse-map-chain requires three or more adjacent strict tensor operations "
@@ -505,7 +514,7 @@ std::string planIdentity(const Snapshot &snapshot, ClosedHostOptimization optimi
     bytes << ':' << closedHostOptimizationName(optimization) << "-v1:" << sites.mapped.size();
     for (auto frontier : sites.mapped) bytes << ':' << frontier;
   }
-  if (projectsBroadcast(optimization)) {
+  if (!sites.projected.empty()) {
     bytes << ":project-broadcast-v1:" << sites.projected.size();
     for (auto frontier : sites.projected) bytes << ':' << frontier;
   }
@@ -538,6 +547,7 @@ const char *closedHostOptimizationName(ClosedHostOptimization optimization) noex
   case ClosedHostOptimization::FuseMapSum: return "fuse-map-sum";
   case ClosedHostOptimization::FuseMapPair: return "fuse-map-pair";
   case ClosedHostOptimization::FuseMapChain: return "fuse-map-chain";
+  case ClosedHostOptimization::ProjectMapChain: return "project-broadcast+fuse-map-chain";
   }
   return nullptr;
 }
