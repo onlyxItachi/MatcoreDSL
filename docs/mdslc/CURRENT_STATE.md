@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#170](https://github.com/onlyxItachi/MatcoreDSL/pull/170),
-normal merge `9a90fb2311ff386bae700d4ff7030507c6dbdc59`.
+Latest canonical engineering checkpoint: [#171](https://github.com/onlyxItachi/MatcoreDSL/pull/171),
+normal merge `1201ebdf9594540ee200d79322a74955f1935d7a`.
 
 ## Architecture
 
@@ -18,14 +18,14 @@ normal merge `9a90fb2311ff386bae700d4ff7030507c6dbdc59`.
 - Only exp uses explicit host_libm_f32; it is not a general numerical relaxation.
 - Selection is eager. Reshape and axis exchange are dense, not zero-copy views.
 - [Issued libraries](REGION_SHARED_SDK_V1.md) link with matching ordinary C++ callers.
-- Private last-use reuse and broadcast projection are alternative opt-ins.
+- Last-use reuse and broadcast projection are opt-in, separately or together.
 - Pair fusion, CPU schedules, provider and GPU candidates keep separate gates.
 
 ## Material change
 
-The [application guide](WRITING_REGIONS.md), repository skill and
-[row distance consumer](../../compiler/examples/row_distance/README.md)
-now show separate compilation. Diagnostics identify malformed shapes and flags.
+[Projection then reuse](agent-reports/composed-storage-v1.md) now skips eligible
+broadcast results and reuses last-use left inputs on other maps. A projected
+consumer gets fresh output; a request must realize both parts.
 
 ## Unsupported or unproven
 
@@ -36,5 +36,5 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Qualify projection and last-use reuse together on packed aggregation. Extending
-a broadcast operand’s lifetime can invalidate a storage take.
+Fuse a sole-use map into its ordered sum. This can remove an intermediate that
+cannot be eliminated just by changing its storage lifetime.
