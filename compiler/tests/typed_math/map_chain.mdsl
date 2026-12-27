@@ -4,12 +4,12 @@ using T = m::tensor_view<float,8>;
 using R = m::tensor_view<float,7>;
 using S = m::tensor_view<float,0>;
 using m::Shape;
-m::Result pipeline(T, T, T, T, R, S, Shape, Shape, Shape) noexcept;
+m::Result pipeline(T, T, T, T, R, S, R, Shape, Shape, Shape, Shape) noexcept;
 
 MATCORE_REGION m::Result pipeline(T X, T Y, T Early, T Ratio, R Rows, S Total,
-                                  Shape n, Shape rows, Shape k) noexcept {
-  auto x = m::read(X,1,2,1,1,1,1,1,n);
-  auto y = m::read(Y,1,rows,1,1,1,1,1,k);
+                                  R Middle, Shape n, Shape rows, Shape k, Shape depth) noexcept {
+  auto x = m::read(X,1,2,1,1,depth,1,1,n);
+  auto y = m::read(Y,1,rows,1,1,depth,1,1,k);
   m::publish(x,Early);
   m::observe(Early);
 
@@ -43,5 +43,6 @@ MATCORE_REGION m::Result pipeline(T X, T Y, T Early, T Ratio, R Rows, S Total,
   auto total = m::sum(g,m::Numerics::strict_f32);
   m::publish(total,Total);
   m::observe(Total);
+  // Driver-only middle chain.
   return m::complete();
 }
