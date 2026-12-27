@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """A projected operand must survive through each checked fused terminal."""
+import re
+
 import map_chain
 import scalar
 import reuse
@@ -48,7 +50,7 @@ def main():
 int main() {{ return 0; }}
 """
             probe.write_text(text.partition("  auto v=")[0] + "  auto gain=m::read(Gain,g);\n" + body)
-            b1.cmd([driver, probe, *FLAGS, "-o", bad], refuse=FLAGS[-1] + " requires a sole-use broadcast")
+            b1.cmd([driver, probe, *FLAGS, "-o", bad], refuse=re.escape(FLAGS[-1]) + " requires a sole-use broadcast")
             check(not bad.exists() and not bad.with_suffix(".mdslc-private").exists(), "output on refusal")
     print("Projected chain tests passed")
 
