@@ -50,6 +50,27 @@ std::unique_ptr<llvm::object::ObjectFile> nativeObject(const Artifact &artifact,
   return std::move(*parsed);
 }
 
+// Linker search paths retain the first occurrence of each directory. Only
+// executables load the private bundle; a shared region embeds its leaves.
+std::string runtimeSearchPath(const Installation &installation, const fs::path &bundle) {
+  std::string result;
+  std::set<std::string> seen;
+  auto append = [&](const fs::path &directory) {
+    const auto dir = directory.string();
+    if (!directory.is_absolute() || dir.find_first_of(":;$") != std::string::npos)
+      reject(bundle.empty() ? "unsupported shared region runtime search directory"
+                            : "unsupported source-pattern executable runtime search directory");
+    if (!seen.insert(dir).second) return;
+    if (!result.empty()) result += ':';
+    result += dir;
+  };
+  append(installation.runtime.path.parent_path());
+  if (!bundle.empty()) append(bundle);
+  if (installation.provider) append(installation.provider->path.parent_path());
+  for (const auto &artifact : installation.accelerators) append(artifact.path.parent_path());
+  return result;
+}
+
 struct DynamicInfo {
   std::string soname;
   std::set<std::string> needed;
@@ -368,8 +389,8 @@ void verifyLocalLeaves(const ElfObject &elf, SourcePatternRealizationV1 realizat
   if (!leaves.empty()) reject("source-pattern DSO lacks its local issued leaf/wrapper");
 }
 
-void verifyCandidate(const Artifact &issued, const Installation &installation,
-                     const std::string &soname, SourcePatternRealizationV1 realization) {
+std::string verifyCandidate(const Artifact &issued, const Installation &installation,
+                            const std::string &soname, SourcePatternRealizationV1 realization) {
   auto parsed = nativeObject(issued, llvm::ELF::ET_DYN);
   auto original = nativeObject(installation.candidates, llvm::ELF::ET_DYN);
   const auto &elf = *llvm::cast<ElfObject>(parsed.get());
@@ -388,6 +409,7 @@ void verifyCandidate(const Artifact &issued, const Installation &installation,
     reject("source-pattern DSO dependencies differ from the pinned runtime/adapter closure: expected=" +
         dependencyNames(allowed) + "; observed=" + dependencyNames(dynamic.needed));
   verifyLocalLeaves(elf,realization);
+  return runtime_soname;
 }
 
 void boundField(std::string &text, const std::string &value) {
@@ -597,21 +619,21 @@ SourcePatternBundle::~SourcePatternBundle() {
 SourcePatternInstance SourcePatternInstance::issue(const Installation &installation,
     SourcePatternBundle &bundle, const frontend::AuthenticatedClosedRegionEvidence &evidence,
     const std::string &region, codegen::ClosedCpuPolicy policy,
-    codegen::ClosedHostOptimization optimization, OutputTileRequest tiles) {
-  return SourcePatternInstance(installation, bundle, evidence, region, policy, optimization, tiles, {});
+    codegen::ClosedHostOptimization optimization, OutputTileRequest tiles, bool retire) {
+  return SourcePatternInstance(installation, bundle, evidence, region, policy, optimization, tiles, {}, retire);
 }
 SourcePatternInstance SourcePatternInstance::issueForTesting(const Installation &installation,
     SourcePatternBundle &bundle, const frontend::AuthenticatedClosedRegionEvidence &evidence,
     const std::string &region, codegen::ClosedCpuPolicy policy,
     codegen::ClosedHostOptimization optimization, OutputTileRequest tiles,
-    const SourcePatternTestHooks &hooks) {
-  return SourcePatternInstance(installation, bundle, evidence, region, policy, optimization, tiles, hooks);
+    const SourcePatternTestHooks &hooks, bool retire) {
+  return SourcePatternInstance(installation, bundle, evidence, region, policy, optimization, tiles, hooks, retire);
 }
 SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     SourcePatternBundle &bundle, const frontend::AuthenticatedClosedRegionEvidence &evidence,
     const std::string &region, codegen::ClosedCpuPolicy policy,
     codegen::ClosedHostOptimization optimization, OutputTileRequest tiles,
-    const SourcePatternTestHooks &hooks)
+    const SourcePatternTestHooks &hooks, bool retire)
     : installation_(&installation), bundle_(&bundle),
       host_(frontend::detail::ClosedRegionCompilationAccess::host(evidence)),
       exports_(Artifact::capture(installation.installed.build_tree ? fs::path(REGION_BUILD_EXPORTS) :
@@ -622,6 +644,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (host_->regionLibrary() && (tiles.pipeline!=codegen::ExperimentalCompilerPipeline::MlirNative ||
       tiles.realization!=SourcePatternRealizationV1::ScalarMNK || tiles.m || tiles.n))
     reject("shared region requires the baseline MLIR-native recipe");
+  if (!host_->regionLibrary()) executable_runpath_ = runtimeSearchPath(installation, bundle.path());
   if (isSourceMath(tiles.realization))
     reject("typed mathematics is derived from source, not a submitted schedule");
   if (tiles.pipeline != codegen::ExperimentalCompilerPipeline::MlirNative && evidence.hasMatrixViewParameter())
@@ -633,8 +656,15 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (!closed_region::verifyProgram(evidence.program(),typeError,&facts)) reject(typeError);
   // Independently derive the smallest qualified kit from semantic signatures.
   // A rank-three capture alone still selects the original rank-three closure.
-  const bool general=codegen::tensor::required(source,facts.regions.front());
+  // The mapped sum itself is a general recipe. Its source map and sum
+  // considered in isolation may each fit an older kit. No implicit upgrade
+  // for those sources without a requested and legally derived pair.
+  const bool fuseSum = optimization == codegen::ClosedHostOptimization::FuseMapSum;
+  const bool general=fuseSum || codegen::tensor::required(source,facts.regions.front());
   const bool tensorOpt = codegen::isGeneralTensorOptimization(optimization);
+  if (retire && (!general || !installation.accelerators.empty() ||
+      tiles.pipeline != codegen::ExperimentalCompilerPipeline::MlirNative))
+    reject("--retire-temporaries requires general tensor math on a CPU-only MLIR-native installation");
   if (tensorOpt && (!general || !installation.accelerators.empty()))
     reject(std::string(codegen::closedHostOptimizationName(optimization)) +
            " requires source-derived general tensor math and a CPU-only installation");
@@ -692,8 +722,10 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (native) {
     std::string error;
     mlir_native_ = codegen::MlirNativeRegion::issue(evidence, optimization,
-        bool(REGION_SANITIZED), error, schedule, {tiles.m, tiles.n}, policy);
+        bool(REGION_SANITIZED), error, schedule, {tiles.m, tiles.n}, policy, retire);
     if (!mlir_native_) reject(error);
+    if (retire != !mlir_native_->retiredHandles().empty())
+      reject("issued tensor lifetimes differ from --retire-temporaries request");
     if (bool(mlir_native_->generalLeaf()) != general || mlir_native_->hasRankedMath() != math || mlir_native_->hasScalarMath() != scalarMath ||
         mlir_native_->hasVectorMath() != vectorMath || mlir_native_->hasRank3Math()!=rank3Math ||
         mlir_native_->hasMatrixMath()!=matrixMath || mlir_native_->hasDenseMath()!=denseMath)
@@ -716,9 +748,15 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
       reject("source-issued math leaf lacks its real structured, bufferized or owning LLVM stages");
     stages.emplace_back(stem, leaf.llvm_ir); stages.emplace_back(stem + ".manifest", leaf.manifest);
     if (stem=="tensor.ll") {
-      // Scalar SSA or memory-DPS. No bufferization or Transform stage ran.
+      // Only mapped sums cross Linalg fusion and One-Shot Bufferize.
+      // Other recipes start as scalar SSA or operate directly on memrefs.
       stages.emplace_back(stem + ".sites.txt", leaf.semantic_ir);
       stages.emplace_back(stem + ".structured.mlir", leaf.structured_ir);
+      if (fuseSum) {
+        if (leaf.bufferized_ir == leaf.structured_ir)
+          reject("mapped sum has no fused structured stage");
+        stages.emplace_back(stem + ".fused.mlir", leaf.bufferized_ir);
+      }
       stages.emplace_back(stem + ".scheduled.mlir", leaf.scheduled_ir);
       return;
     }
@@ -821,17 +859,21 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   else if (pair) add("realization", "strict-fused-pair-row-panel-4");
   else if (peel_n || (native && !scalar)) add("realization", peel_n ? "output-tiled-peel-n-mkn" : "output-tiled-mkn");
   add("optimization", codegen::closedHostOptimizationName(optimization));
+  if (retire) add("retired_tensor_handles", mlir_native_->retiredHandles());
   if (tensorOpt) {
-    const bool project = optimization == codegen::ClosedHostOptimization::ProjectBroadcast;
-    const auto eligible = project ? codegen::mayProjectBroadcast : codegen::mayConsumeLhs;
-    std::string frontiers;
-    for (std::size_t i = 0; i < body.size(); ++i)
-      if (eligible(source, facts.regions.front(), i + 1))
-        frontiers += (frontiers.empty() ? "" : ",") + std::to_string(i + 1);
-    if (frontiers.empty())
-      reject(project ? "project-broadcast has no source-bound producer sites" :
-                       "reuse-last-use has no source-bound consumption sites");
-    add(project ? "projected_broadcast_frontiers" : "reuse_lhs_frontiers", frontiers);
+    codegen::TensorFrontiers sites;
+    std::string siteError;
+    if (!codegen::deriveTensorFrontiers(source, facts.regions.front(), optimization, sites, siteError))
+      reject(siteError);
+    const auto bindSites = [&](const char *key, const auto &selected) {
+      std::string frontiers;
+      for (const auto f : selected)
+        frontiers += (frontiers.empty() ? "" : ",") + std::to_string(f);
+      if (!frontiers.empty()) add(key, frontiers);
+    };
+    bindSites("projected_broadcast_frontiers", sites.projected);
+    bindSites("reuse_lhs_frontiers", sites.consumed);
+    bindSites("fused_map_frontiers", sites.mapped);
   }
   add("pattern_parameters", math ? "none;baseline-only" : avx2 ? "none;row-contiguous-mkn" : pair ? "none;serial-row-panel-4" : scalar ? "none;scalar-mnk" :
       "M:" + std::to_string(tiles.m) + ",N:" + std::to_string(tiles.n) + ",K:untiled");
@@ -904,7 +946,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   for (const auto &accelerator : installation.accelerators) process.argv.push_back(accelerator.path.string());
   runCompiler(process, "private candidate link");
   candidates_ = Artifact::capture(dso_path);
-  verifyCandidate(candidates_, installation, soname_, tiles.realization);
+  runtime_soname_ = verifyCandidate(candidates_, installation, soname_, tiles.realization);
   if (hooks.after_dso) hooks.after_dso(bundle.path());
   unchanged();
   add("dso_sha256", candidates_.sha);
@@ -937,6 +979,7 @@ codegen::ExperimentalCompilerInputs SourcePatternInstance::compilerInputs(const 
       artifact.bytes = llvm::MemoryBufferRef(candidates_.bytes, "source-issued isolated private candidates");
   inputs.source_pattern_binding = compilation_binding_;
   if (mlir_native_) inputs.pipeline = codegen::ExperimentalCompilerPipeline::MlirNative;
+  inputs.retire_temporaries = mlir_native_ && !mlir_native_->retiredHandles().empty();
   std::string error;
   if (!compilation_binding_ || !compilation_binding_->matches(evidence, inputs,
           compilation_binding_->policy_,
@@ -991,15 +1034,15 @@ void SourcePatternInstance::publishLibrary(const Staging &stage,
     reject("shared region output must be a distinct libNAME.so basename");
   const auto &entry = compilation_binding_->evidence_.entryBinding()->mangled_name;
   auto symbols = librarySymbols(candidates_,entry);
-  const auto ir = stage.path/"host.ll", script = stage.path/"exports", binary = stage.path/"result";
+  const auto script = stage.path/"exports", binary = stage.path/"result";
   std::string exports = "{ global:\n";
   for (const auto &[symbol, info] : symbols) exports += symbol+";\n";
   exports += "local: *; };\n";
   newPrivateOutput(script);
   write(script,exports);
-  write(ir,compilation.llvm_ir);
+  write(stage.path/"host.ll",compilation.llvm_ir);
   auto frozenScript = Artifact::capture(script,digest(exports).c_str());
-  auto frozenIR = Artifact::capture(ir,digest(compilation.llvm_ir).c_str());
+  const auto frozenIR = stage.captureHostIR(compilation.llvm_ir);
   auto unchanged = [&] {
     verifyCompilation(compilation);
     frozenScript.unchanged(); frozenIR.unchanged();
@@ -1008,24 +1051,18 @@ void SourcePatternInstance::publishLibrary(const Staging &stage,
   // Reuse the issuer's checked object and archive, not a caller-supplied
   // object or a second lookup of libmdslc-pattern. The producer is a single
   // sealed entry; compiler shell internals were isolated before LLVM linking.
-  const auto directory = [](const fs::path &path) {
-    auto dir = path.parent_path().string();
-    if (!path.is_absolute() || dir.find_first_of(":;$")!=std::string::npos)
-      reject("unsupported shared region runtime search directory");
-    return dir;
-  };
-  auto runpath = directory(installation_->runtime.path);
+  const auto runpath = runtimeSearchPath(*installation_, {});
   auto process = compilerProcess(stage.path);
   process.argv = {REGION_CLANG, "--no-default-config", "-resource-dir=" REGION_RESOURCE_DIR,
-      "--ld-path=" REGION_LINKER, "-x", "ir", ir.string(), "-O2", "-fPIC", "-ffp-contract=off",
+      "--ld-path=" REGION_LINKER, "-x", "ir", frozenIR.path.string(), "-O2", "-fPIC", "-ffp-contract=off",
       "-shared", "-o", binary.string(), "-x", "none", "-Xlinker", "--whole-archive",
       kit_.path.string(), "-Xlinker", "--no-whole-archive", object_.string(), "-Xlinker", "-Bsymbolic",
       "-Xlinker", "--version-script="+script.string(), "-Xlinker", "-soname", "-Xlinker", name,
       "-Xlinker", "--push-state", "-Xlinker", "--no-as-needed", installation_->runtime.path.string(),
+      "-Xlinker", "--enable-new-dtags",
       "-Xlinker", "-rpath", "-Xlinker", installation_->runtime.path.parent_path().string()};
   if (installation_->provider) {
     const auto &path = installation_->provider->path;
-    if (auto dir=directory(path); dir!=runpath) runpath += ":"+dir;
     process.argv.insert(process.argv.end(), {path.string(),"-Xlinker","-rpath","-Xlinker",path.parent_path().string()});
   }
   process.argv.insert(process.argv.end(), {"-Xlinker", "--pop-state", "-lm", "-pthread"});
@@ -1071,27 +1108,14 @@ void SourcePatternInstance::verifyExecutable(const Artifact &artifact) const {
   const auto *elf = llvm::dyn_cast<ElfObject>(parsed->get());
   if (!elf || elf->getELFFile().getHeader().e_machine != machine)
     reject("source-pattern executable target does not match its private candidate");
-  // Executables intentionally have pinned RUNPATHs, unlike their private DSO.
-  auto entries = elf->getELFFile().dynamicEntries();
-  if (!entries) reject("invalid executable dynamic table: " + llvm::toString(entries.takeError()));
-  llvm::StringRef strings;
-  for (const auto &section : elf->sections()) {
-    auto name = section.getName();
-    if (!name) reject("invalid executable section: " + llvm::toString(name.takeError()));
-    if (*name == ".dynstr") {
-      auto contents = section.getContents();
-      if (!contents) reject("invalid executable dynamic strings: " + llvm::toString(contents.takeError()));
-      strings = *contents;
-    }
-  }
+  const auto dynamic = dynamicInfo(*elf);
+  if (executable_runpath_.empty() || dynamic.legacy_rpath || dynamic.runpath != executable_runpath_)
+    reject("source-pattern executable RUNPATH differs from its pinned runtime search directories");
+  // The executable's RUNPATH is not inherited by the private candidate.
+  if (!dynamic.needed.contains(runtime_soname_))
+    reject("source-pattern executable lacks its direct Runtime dependency");
   unsigned selected = 0;
-  for (const auto &entry : *entries) {
-    if (entry.d_tag != llvm::ELF::DT_NEEDED) continue;
-    if (entry.d_un.d_val >= strings.size()) reject("invalid executable dependency index");
-    const auto text = strings.drop_front(entry.d_un.d_val);
-    const auto end = text.find('\0');
-    if (end == llvm::StringRef::npos) reject("unterminated executable dependency");
-    const auto needed = text.take_front(end);
+  for (const auto &needed : dynamic.needed) {
     selected += needed == soname_;
     if (needed == installation_->installed.candidates.filename().string() ||
         (needed.starts_with("libmdslc-pattern-") && needed != soname_))

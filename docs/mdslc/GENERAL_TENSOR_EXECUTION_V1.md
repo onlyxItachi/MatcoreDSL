@@ -60,10 +60,11 @@ share code, never values. Each checked invocation binds site and signature.
 
 The session checks shapes, result footprint (including disappearing zero axes),
 FP state and private destination before invocation. No noalias from descriptor
-identity. This path starts directly at memory-DPS Linalg generic with affine
+identity. Most dense recipes start directly at memory-DPS Linalg generic with affine
 maps and explicit reduction iterators; upstream loop, SCF, Arith/Math, MemRef
-and LLVM conversions lower the actual transported bodies. It does not run
-One-Shot Bufferize or a Transform script. Contiguous descriptors are expanded
+and LLVM conversions lower the actual transported bodies. Only the mapped
+sums below run One-Shot Bufferize. None require a Transform script here.
+Contiguous descriptors are expanded
 at the private boundary. Scalar bodies return f32 directly. There is no
 imported execution, dynamic callback or fallback. The private v2 slot adds
 eager arm pointers only for selection; old kits are not interchangeable.
@@ -114,6 +115,85 @@ avoided is `4*S*B*T*(D+2)` bytes of dense elements for this expression.
 That is not a measurement of allocator overhead or memory traffic.
 See the [controlled latency comparison](../performance/cpu/packed-attnres-projection-20261212.md).
 
+## Project first, then reuse elsewhere
+
+`--optimization project-then-reuse` is one explicit opt-in on the same
+scalar route. It requires **both** an eligible adjacent projection and
+at least one remaining eligible take. Repeating the option is an error.
+Neither single policy changes, and no policy is selected automatically.
+
+Project each eligible producer at p, keep its guard, and use fresh storage
+for its map at p+1. This extends the small tensor's lifetime through p+1.
+Earlier takes were already excluded by its use at p; there is no intervening
+site. Only the other maps can consume their last-use private lhs. This
+reasoning does not extend to nonadjacent projections or host control flow.
+The source binding records both ordered site lists. Execution retains the
+same checks, effect order and sticky failure rules, not identical physical
+allocation counts or failure on the same allocator call.
+
+For packed aggregation the guard sites are 9, 15 and 19 and the takes are
+6, 7, 12 and 22. Sites 16 and 20 **cannot** also take a destination.
+See the [filter bank](../../compiler/examples/filter_bank/README.md) for
+the analogous decision when an earlier publication aliases a later read.
+
+## Strict mapped sums
+
+Request `--optimization fuse-map-sum` with MLIR-native generated-strict,
+baseline shims and no tiles on a CPU-only scalar installation. The driver
+requires at least one adjacent pair like this (x and y are rank-two values):
+
+```cpp
+auto products = m::mul(x, y, m::Numerics::strict_f32);
+auto per_row = m::sum_axis<1>(products, m::Numerics::strict_f32);
+```
+
+The first operation must be an equal-shape tensor/tensor add, sub, mul or
+div. The only use of its result must be the next full sum or single-axis
+sum. A later use, including as a shape or selection operand, disqualifies
+that pair. No scalar RHS, max, intervening observation or combination with
+other policies. The original Program and witness are unchanged.
+
+The producer still checks both operands at its own frontier. The consumer
+checks its result footprint separately, including when removing a zero
+axis, and uses the two original immutable inputs. The private mapped value
+needs neither a handle nor an allocation. Its allocation failure therefore
+does not have to occur; failures of **remaining** operations still stop the
+region in order without rolling back earlier publications or observations.
+
+The issuer transports two tensor-SSA Linalg operations per distinct pair
+recipe. Upstream Linalg fuses the checked SSA edge; One-Shot Bufferize must
+yield the supplied fresh destination without extra allocation or copying.
+The lowered fold keeps the original axis order, positive-zero seed and
+separately rounded map and add. The source binding covers the map frontiers
+and both the original structured and fused stages. No arbitrary imported
+MLIR executes. For some low ranks this explicit request changes the whole
+graph from a fixed kit to the general kit; a timing difference would not
+isolate fusion alone. See the [end-to-end test](../../compiler/tests/typed_math/map_sum.py).
+
+## Early release of dead private handles
+
+`--retire-temporaries` is a separate opt-in for MLIR-native
+`generated-strict` general math with baseline shims. Keep
+`--optimization none` or select one eligible general tensor policy. Not for a fixed
+low-rank kit, output tiling or a provider. A request with no eligible
+handle is an error.
+
+Lifetimes come from the **realized** checked control graph, not source
+variable spelling. Shape getters, both arms of eager selection and
+operands redirected by projection or fusion are uses. A take moves a
+handle; it is not also a retirement. Scalar SSA, unmaterialized results
+and handles needed at the final operation have no extra reset.
+
+On success, after any scalar result load, reset the dead owning handle.
+Check the ordered schedule against SSA uses and MLIR liveness. The
+manifest binds `retired_tensor_handles` as `after:producer` pairs (one-based
+frontiers). On failure, leave through the usual sticky exit. No arithmetic,
+check, read, publication or observation is removed. Resetting a reference
+does not release a still-owned payload. This can change private allocation
+pressure and does not guarantee a reduction in RSS or latency.
+
+[Counterexamples and memory oracle](agent-reports/retirement-controls-v1.md).
+
 ## Runnable compositions
 
 For an independent host application see the [filter bank](../../compiler/examples/filter_bank/README.md):
@@ -140,7 +220,7 @@ Replace the source path in the command above with any of:
 
 [Admission review](agent-reports/general-tensor-admission-v1.md) ·
 [Runtime review](agent-reports/general-tensor-runtime-v1.md).
-CTest: `general_(unavailable|strong_slot)|native_general_proposal|typed_math_(axis|closure|general|reuse|shared)`.
+CTest: `general_(unavailable|strong_slot)|native_(general|map_sum|retirement)_proposal|typed_math_(axis|closure|general|reuse|shared|map_sum|retirement)`.
 Independent programs exercise ranks 4, 5, 6 and 8, not all signatures. Tests
 check source and installed paths, sealed recipe substitutions, executable
 edges, numerical oracles, aliases and failure prefixes. No new accelerator,

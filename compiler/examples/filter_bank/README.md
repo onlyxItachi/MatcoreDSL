@@ -20,7 +20,7 @@ for caller in check rounding; do
   /usr/bin/clang++-21 --no-default-config -std=c++20 -O2 -I"$sdk/include" \
     -c "$caller.cpp" -o "$out/$caller.o"
 done
-for policy in none reuse-last-use project-broadcast; do
+for policy in none reuse-last-use project-broadcast project-then-reuse; do
   dir="$out/$policy"
   mkdir "$dir"
   "$sdk/bin/mdslc-region" score.mdsl --region score --pipeline mlir-native \
@@ -34,7 +34,7 @@ done
 ```
 
 Expect two PASS lines per policy. Use separate processes and library
-directories: all three libraries intentionally implement the same entry.
+directories: all four libraries intentionally implement the same entry.
 Keep the SDK in place. The adjacent private directories are issuance
 evidence, not interchangeable inputs.
 
@@ -49,5 +49,60 @@ evidence, not interchangeable inputs.
 
 The [installed regression](../../tests/typed_math/shared.py) also verifies
 that the loader uses the intended library and checks the realized plan:
-fresh destinations, reuse at sites 8/9, **or** projection at site 7.
-These are alternatives, not a combined schedule or a timing claim.
+fresh destinations, reuse at sites 8/9, projection at site 7, or
+`project-then-reuse` (project 7, keep 8 fresh, reuse the self-map at 9).
+The combined policy avoids the same number of dense destinations here as
+reuse alone. That is not a timing claim.
+
+## Compare with two ordinary C++ implementations
+
+Use a matching uninstrumented SDK (standard `lib/` layout) with both
+`project-then-reuse` and `fuse-map-sum` in `mdslc-region --help`.
+The 21.1.8 toolchain alone does not guarantee those options. From the same
+copy, with its `clang++-21` and `x86_64-linux-gnu-ld.bfd` on PATH:
+
+```sh
+work=$(mktemp -d)
+bash controls/check.sh "$sdk" "$work/filter controls"
+```
+
+The second argument must **not exist**. The script leaves sources, objects,
+libraries, receipts and the runnable `app` there, including partial work on
+failure. Keep both paths fixed. Unlike the walkthrough above, it renames
+only the entry and include in each producer/header pair. One C++ caller
+links all four distinct entries at once:
+
+| Arm | Implementation | Expected action in `score.mdsl` |
+| --- | --- | --- |
+| H | `none` | Fresh destinations |
+| R | `reuse-last-use` | Reuse at 8 and 9 |
+| C | `project-then-reuse` | Project 7 into fresh 8; reuse at 9 |
+| F | `fuse-map-sum` | Check 9; fold the square into ordered reduction 10 |
+| D | C++ `checked` | Copy on read, compute privately, validate and publish |
+| N | C++ `direct` | Write directly; valid disjoint inputs only |
+
+The script inspects policy and site fields, tool hashes and loader paths.
+Both C++ controls use strict loops, one FP scope and two owning snapshots.
+D checks the tested failure prefixes but doesn't implement SDK source
+diagnostics or duplicate all allocation and FP checks. N has fixed success
+metadata and omits general validation and recovery. Use live, initialized
+storage and a trusted single-threaded environment without interposition.
+
+For each shape (2/5/3/4/3/2 and 2/8/24/32/8/6 in scene/band/row/col/bank/channel
+order), H/R/C/F/D run disjoint, late-target overlap and crossed-buffer
+successes, plus six failures at frontiers 1, 3, 4, 6, 7 and 13. Crossed
+aliases weights, predictions, target and loss; the final write must replace
+only the prediction prefix. Each negative also supplies short loss capacity.
+N runs just the disjoint success. The caller checks bitwise outputs against
+an independent scatter/axis-fold oracle, effect prefixes, snapshots after
+overwrite, and FP restoration with upward rounding, sticky divide-by-zero,
+FTZ and DAZ (both required). Expect the final lines:
+
+```text
+ORACLE,small,62ec0a92a38d086f
+ORACLE,large,c370b0617575c1c3
+PASS: 92 filter-bank checks (H R C F N D)
+```
+
+This is a correctness example for two fixed finite workloads. It does not
+time calls, select a policy or establish general equivalence.

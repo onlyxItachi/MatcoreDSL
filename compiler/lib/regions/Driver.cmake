@@ -41,6 +41,7 @@ target_link_libraries(matcore_experimental_region_compiler PUBLIC
   matcore_frozen_host_codegen matcore_closed_host_emitter matcore_authenticated_host_thunk
   matcore_artifact_symbol_ownership
   PRIVATE LLVM matcore_cpu_gemm_candidate MLIRControlFlowDialect MLIRMathToLLVM MLIRMathDialect MLIRLinalgTransforms
+    matcore_mlir_bufferized_handoff MLIRBufferizationTransforms
     MLIRControlFlowToLLVM MLIRArithToLLVM MLIRFuncToLLVM
     MLIRLLVMToLLVMIRTranslation)
 if(TARGET matcore_cpu_fused_gemm_candidate)

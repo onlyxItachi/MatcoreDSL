@@ -346,7 +346,8 @@ int main(int argc, char **argv) {
       const auto stage = [&](const char *name) { return bound.outputs->path() / name; };
       for (const auto *name : {"positive", "wrong-source-factory", "other-source-direct-consumer",
                               "candidate-policy-change", "optimization-change", "sanitizer-profile-change",
-                              "valid-candidate-bytes-change", "worker-contract-change"})
+                              "valid-candidate-bytes-change", "worker-contract-change",
+                              "lifetime-control-change"})
         fs::create_directory(stage(name));
       auto a = bound.admit(installation), b = other.admit(installation);
       if (!a || !b) throw std::runtime_error(a.error + b.error);
@@ -377,6 +378,10 @@ int main(int argc, char **argv) {
           cg::ClosedHostOptimization::None, "candidate-policy-change");
       reject_consumer(*a.evidence, inputs, cg::ClosedCpuPolicy::GeneratedStrict,
           cg::ClosedHostOptimization::PublicationReadForwarding, "optimization-change");
+      auto lifetime = inputs;
+      lifetime.retire_temporaries = true;
+      reject_consumer(*a.evidence, lifetime, cg::ClosedCpuPolicy::GeneratedStrict,
+          cg::ClosedHostOptimization::None, "lifetime-control-change");
       auto profile = inputs;
       profile.address_undefined_sanitizers = !profile.address_undefined_sanitizers;
       reject_consumer(*a.evidence, profile, cg::ClosedCpuPolicy::GeneratedStrict,
@@ -504,9 +509,41 @@ int main(int argc, char **argv) {
       check(output_refused && output_error.find("output differs from its owned private bundle association") != std::string::npos &&
                 !fs::exists(wrong_output) && read(a_stage.path / "host.ll").empty() && read(a_stage.path / "result").empty(),
             "typed publisher refuses a different output/bundle association before linkage");
+      // Keep the sealed compilation intact but substitute the staged file
+      // before the first snapshot. An unchanged() recheck alone cannot tell.
+      const auto host_ir = a_stage.path / "host.ll";
+      dr::write(host_ir, altered.llvm_ir);
+      std::string staged_error;
+      try { (void)a_stage.captureHostIR(compiled.compilation->llvm_ir); }
+      catch (const std::exception &failure) { staged_error = failure.what(); }
+      check(staged_error == "compiler artifact changed or differs from its compiled identity: " + host_ir.string() &&
+                !fs::exists(a_fixture.output) && read(a_stage.path / "result").empty(),
+            "first staged LLVM snapshot refuses different well-formed bytes");
       dr::compileSourcePatternAndPublish(installation, a_stage, a_fixture.output,
                                         *compiled.compilation, a_instance);
       check(fs::is_regular_file(a_fixture.output), "exact typed compilation/instance publishes its executable");
+      // Change only the private directory in a copy of the executable.
+      // DT_NEEDED still names the correct instance.
+      auto redirected = dr::Artifact::capture(a_fixture.output);
+      a_instance.verifyExecutable(redirected);
+      const auto directory = a_bundle.path().string();
+      const auto offset = redirected.bytes.find(directory);
+      if (offset == std::string::npos) throw std::runtime_error("missing private directory in executable");
+      redirected.bytes[offset + directory.size() - 1] = 'x';
+      std::string runpath_error;
+      try { a_instance.verifyExecutable(redirected); }
+      catch (const std::exception &failure) { runpath_error = failure.what(); }
+      check(runpath_error.starts_with("source-pattern executable RUNPATH differs"),
+            "correct candidate SONAME cannot substitute for the pinned private directory");
+      auto missing = dr::Artifact::capture(a_fixture.output);
+      const auto needed = missing.bytes.find("libmatcore_runtime.so.0");
+      if (needed == std::string::npos) throw std::runtime_error("missing Runtime SONAME in executable");
+      missing.bytes[needed] = 'x';
+      std::string runtime_error;
+      try { a_instance.verifyExecutable(missing); }
+      catch (const std::exception &failure) { runtime_error = failure.what(); }
+      check(runtime_error == "source-pattern executable lacks its direct Runtime dependency",
+            "candidate dependency cannot substitute for executable's direct Runtime dependency");
       support::ProcessRequestV1 request;
       request.argv = {a_fixture.output.string()};
       request.working_directory = a_fixture.outputs->path();

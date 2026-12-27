@@ -14,6 +14,8 @@ Start with the compact [current checkpoint](docs/mdslc/CURRENT_STATE.md),
 Choose a path:
 
 - **General mathematical regions** (opt-in Linux x86-64): see the
+  [C++ authoring guide](docs/mdslc/WRITING_REGIONS.md),
+  [agent workflow](.agents/skills/write-mdslc-region/SKILL.md),
   [operation and shape rules](docs/mdslc/GENERAL_TENSOR_EXECUTION_V1.md),
   [filter-bank example](compiler/examples/filter_bank/README.md) and
   [packed attention aggregation](compiler/examples/experimental/attention_residuals.mdsl).

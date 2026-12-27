@@ -31,6 +31,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   const auto &e = *input.evidence;
   std::string error;
   const auto opt = mode=="--reuse" ? cg::ClosedHostOptimization::ReuseLastUse :
+                   (mode=="--map-sum" || mode=="--retire") ? cg::ClosedHostOptimization::FuseMapSum :
                    mode=="--project" ? cg::ClosedHostOptimization::ProjectBroadcast :
                                        cg::ClosedHostOptimization::None;
   auto native = cg::MlirNativeRegion::issue(e,opt,false,error);
@@ -44,6 +45,119 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   if (mode=="--reindex") context.getOrLoadDialect<mlir::memref::MemRefDialect>();
   auto graph = mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(),&context);
   require(bool(graph),"could not parse actual scalar region");
+  if (mode=="--retire") {
+    auto retired=cg::MlirNativeRegion::issue(e,opt,false,error,cpu::StrictGemmScheduleV1::ScalarMNK,
+        {},cg::ClosedCpuPolicy::GeneratedStrict,true);
+    require(bool(retired),error);
+    require(native->retiredHandles().empty() && retired->retiredHandles()=="6:5,10:9,13:12,18:1,18:2" &&
+            native->mathLLVM()==retired->mathLLVM(),"retirement changed the leaf or its operand lifetimes");
+    require(cg::verifyMlirNativeRegionProposal(e,opt,retired->structuredRegion(),error,true),error);
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,retired->structuredRegion(),error) &&
+            !cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error,true),
+            "retirement and scope-cleanup proposals are not interchangeable");
+    // A real issuer with lifetime shortening cannot be re-presented to
+    // compileRegion as an ordinary lexical-scope instance.
+    if (sdk.accelerators.empty()) {
+      dr::Staging fixture(std::filesystem::temp_directory_path());
+      dr::SourcePatternBundle bundle(fixture.path/"program");
+      const auto stage=fixture.path/"helper";
+      std::filesystem::create_directory(stage);
+      const auto policy=cg::ClosedCpuPolicy::GeneratedStrict;
+      auto instance=dr::SourcePatternInstance::issue(sdk,bundle,e,"pipeline",policy,opt,
+          {0,0,dr::SourcePatternRealizationV1::ScalarMNK,cg::ExperimentalCompilerPipeline::MlirNative},true);
+      auto inputs=instance.compilerInputs(stage,e);
+      require(inputs.retire_temporaries,"issuer lost the lifetime request");
+      inputs.retire_temporaries=false;
+      auto rejected=cg::compileExperimentalRegionToLLVM(e,inputs,policy,opt);
+      require(!rejected && rejected.error=="source-pattern private tensor lifetimes differ from the requested controls" &&
+              !std::filesystem::exists(stage/"region-helper.cpp"),
+              "missing pre-emission lifetime refusal: "+rejected.error);
+    }
+    for (unsigned trial=0;trial<6;++trial) {
+      auto copy=mlir::parseSourceString<mlir::ModuleOp>(retired->structuredRegion(),&context);
+      require(bool(copy),"cannot parse retired graph");
+      llvm::SmallVector<mlir::func::CallOp> resets;
+      copy->walk([&](mlir::func::CallOp call) {
+        if (call.getCallee()=="__mdsl_native_retire_v1") resets.push_back(call);
+      });
+      require(resets.size()==5,"missing retirement edges");
+      auto first=resets.front();
+      auto x=resets[3];
+      switch (trial) {
+      case 0: first.erase(); break;
+      case 1: {
+        mlir::OpBuilder b(first.getOperation());
+        b.clone(*first.getOperation());
+        break;
+      }
+      case 2: first->setOperand(0, x.getOperand(0)); break; // history still live
+      case 3: x->setOperand(0, resets.back().getOperand(0)); break;
+      case 4: x->moveBefore(first.getOperation()); break; // before final use
+      case 5: {
+        auto *load=x->getPrevNode();
+        require(load && mlir::isa<mlir::LLVM::LoadOp>(load),"missing scalar success load");
+        x->moveBefore(load);
+        break;
+      }
+      }
+      require(mlir::succeeded(mlir::verify(*copy)),"malformed retirement probe");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error,true) &&
+              error.find("source frontier")!=std::string::npos,
+              "a valid but unsafe lifetime graph passed source verification: "+error);
+    }
+    return;
+  }
+  if (mode=="--map-sum") {
+    auto fresh=cg::MlirNativeRegion::issue(e,cg::ClosedHostOptimization::None,false,error);
+    require(bool(fresh),error);
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,fresh->structuredRegion(),error),
+            "mapped-sum plan accepted an unfused payload");
+    require(!cg::verifyMlirNativeRegionProposal(e,cg::ClosedHostOptimization::None,
+                                                native->structuredRegion(),error),
+            "fresh plan accepted a mapped sum");
+    for (unsigned trial=0;trial<6;++trial) {
+      mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone();
+      llvm::SmallVector<mlir::func::CallOp> guards, sums;
+      copy->walk([&](mlir::func::CallOp call) {
+        if (call.getCallee()=="__mdsl_native_check_map_v1") guards.push_back(call);
+        if (call.getCallee().starts_with("__mdsl_native_checked_tensor_")) sums.push_back(call);
+      });
+      require(guards.size()==5 && sums.size()==5 && guards[0].getOperand(3)!=guards[0].getOperand(4),
+              "wrong map/sum structure");
+      // The sub is not commutative. A consistent substitution even on
+      // both sides of a success edge must disagree with the source.
+      for (auto call : {guards[0],sums[0]}) {
+        if (trial==2 || (trial==0 && call==guards[0]) || (trial==1 && call==sums[0])) {
+          auto lhs=call.getOperand(3);
+          call->setOperand(3,call.getOperand(4));
+          call->setOperand(4,lhs);
+        }
+      }
+      if (trial==3) guards[0]->setOperand(2,guards[0].getOperand(1));
+      if (trial==4) {
+        auto guard=guards[0];
+        mlir::OpBuilder b(guard.getOperation());
+        auto truth=mlir::arith::ConstantOp::create(b,guard.getLoc(),b.getI32IntegerAttr(1));
+        guard.getResult(0).replaceAllUsesWith(truth.getResult());
+        guard.erase();
+      }
+      if (trial==5) {
+        unsigned changed=0;
+        copy->walk([&](mlir::arith::SubFOp sub) {
+          auto lhs=sub.getOperand(0);
+          sub->setOperand(0,sub.getOperand(1));
+          sub->setOperand(1,lhs);
+          ++changed;
+        });
+        require(changed==1,"missing single subtraction in transported map");
+      }
+      require(mlir::succeeded(mlir::verify(*copy)),"map-sum probe must remain valid MLIR");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:")==(trial!=5),
+              "substituted mapped sum accepted or refused at wrong gate: "+error);
+    }
+    return;
+  }
   if (mode=="--project") {
     const auto fresh=cg::ClosedHostOptimization::None;
     auto baseline=cg::MlirNativeRegion::issue(e,fresh,false,error);
@@ -202,6 +316,37 @@ void run(const std::filesystem::path &source, const std::string &mode) {
     return;
   }
   if (mode=="--general") {
+    // Projection-only and composed proposals use the same guard and axes.
+    // The composed graph takes the difference at the subsequent self-map;
+    // neither graph can serve as the other's storage authorization.
+    const auto proj=cg::ClosedHostOptimization::ProjectBroadcast;
+    const auto both=cg::ClosedHostOptimization::ProjectThenReuse;
+    auto projected=cg::MlirNativeRegion::issue(e,proj,false,error);
+    require(bool(projected),error);
+    auto combined=cg::MlirNativeRegion::issue(e,both,false,error);
+    require(bool(combined),error);
+    require(cg::verifyMlirNativeRegionProposal(e,both,combined->structuredRegion(),error),error);
+    require(cg::verifyMlirNativeRegionProposal(e,proj,projected->structuredRegion(),error),error);
+    require(!cg::verifyMlirNativeRegionProposal(e,proj,combined->structuredRegion(),error) &&
+            error.starts_with("MLIR-native source frontier verification failed:"),
+            "projection accepted an unrequested private take");
+    require(!cg::verifyMlirNativeRegionProposal(e,both,projected->structuredRegion(),error) &&
+            error.starts_with("MLIR-native source frontier verification failed:"),
+            "composition accepted a missing private take");
+    // A well-typed, dominating pointer need not denote a still-live value.
+    // Retarget the reduction to the difference already taken by the square.
+    auto stale = mlir::parseSourceString<mlir::ModuleOp>(combined->structuredRegion(), &context);
+    require(bool(stale), "invalid combined control");
+    llvm::SmallVector<mlir::func::CallOp> maps;
+    stale->walk([&](mlir::func::CallOp op) {
+      if (op.getCallee().starts_with("__mdsl_native_checked_tensor_")) maps.push_back(op);
+    });
+    require(maps.size()==5 && maps[2].getCallee().ends_with("_self"), "missing composed take");
+    maps[3]->setOperand(3, maps[2].getOperand(3));
+    require(mlir::succeeded(mlir::verify(*stale)), "composed stale use must be valid MLIR");
+    require(!cg::verifyMlirNativeRegionProposal(e,both,cr::printModule(*stale),error) &&
+            error.find("tensor still live after consuming map")!=std::string::npos,
+            "wrong composed take verification: "+error);
     for (unsigned trial=0; trial<3; ++trial) {
       mlir::OwningOpRef<mlir::ModuleOp> clone = graph->clone();
       llvm::SmallVector<mlir::func::CallOp> sites;
@@ -466,7 +611,8 @@ int main(int argc, char **argv) {
                                  std::string(argv[2])=="--matrix" || std::string(argv[2])=="--dense" ||
                                  std::string(argv[2])=="--snapshot" || std::string(argv[2])=="--view2" ||
                                  std::string(argv[2])=="--reuse" || std::string(argv[2])=="--project" ||
-                                 std::string(argv[2])=="--general"))) return 2;
+                                 std::string(argv[2])=="--retire" ||
+                                 std::string(argv[2])=="--map-sum" || std::string(argv[2])=="--general"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
     if (argc==3 && std::string(argv[2])=="--general")

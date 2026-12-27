@@ -263,6 +263,15 @@ static bool verifyBody(const std::vector<Operation> &body,
         !std::all_of(op.helper_calls.begin(), op.helper_calls.end(),
                      [&](const SourceSite &site) { return siteValid(site, files); }))
       return fail(error, "invalid source or helper-call site");
+    // Shape inference helpers also serve callers without source locations.
+    // Attach the verified physical site here, once at the failing operation,
+    // never at an enclosing shape branch or a presumed #line location.
+    const auto atSite = [&](bool ok) {
+      if (!ok)
+        error = files[op.site.file_id - 1].path + ":" + std::to_string(op.site.line) + ":" +
+                std::to_string(op.site.column) + ": " + error;
+      return ok;
+    };
     if (!profileValid(op) || !comparisonValid(op.comparison))
       return fail(error, "unsupported numerical profile for operation or unknown comparison");
     const bool select = op.kind == Operation::Kind::SelectCmp;
@@ -287,7 +296,7 @@ static bool verifyBody(const std::vector<Operation> &body,
       if (!op.result || op.result > maximum || !allValues.emplace(op.result, type).second)
         return fail(error, "value identity is zero, duplicate or unrepresentable");
       values.emplace(op.result, type);
-      return extentProduct(type.shape, error);
+      return atSite(extentProduct(type.shape, error));
     };
     auto knownValue = [&](Id id) { return values.find(id) != values.end(); };
     switch (op.kind) {
@@ -306,7 +315,7 @@ static bool verifyBody(const std::vector<Operation> &body,
       if (type.shape.extents.empty() || op.read_extents.size() != type.shape.extents.size())
         return fail(error, "read extent count differs from resource rank");
       for (std::size_t i = 0; i < op.read_extents.size(); ++i)
-        if (!dimension(op.read_extents[i], parameters, values, type.shape.extents[i], error))
+        if (!atSite(dimension(op.read_extents[i], parameters, values, type.shape.extents[i], error)))
           return false;
       if (!newValue(type)) return false;
       break;
@@ -318,7 +327,7 @@ static bool verifyBody(const std::vector<Operation> &body,
           hasShape || hasControl || (vector && op.numerical_profile != NumericalProfile::StrictF32))
         return fail(error, "contraction needs two dominating immutable values and supported numerics");
       ValueType result{};
-      if (!productType(vector, op.orientation, values.at(op.lhs), values.at(op.rhs), result, error) ||
+      if (!atSite(productType(vector, op.orientation, values.at(op.lhs), values.at(op.rhs), result, error)) ||
           !newValue(result))
         return false;
       break;
@@ -352,12 +361,7 @@ static bool verifyBody(const std::vector<Operation> &body,
           selectResultType(values.at(op.lhs), values.at(op.rhs), values.at(op.on_true),
                            values.at(op.on_false), result, error) :
           arithmeticResultType(op, values.at(op.lhs), unary ? nullptr : &values.at(op.rhs), result, error);
-      if (!valid) {
-        if (select || op.kind == Operation::Kind::SwapAxes || op.kind == Operation::Kind::ReshapeLike)
-          error = files[op.site.file_id - 1].path + ":" + std::to_string(op.site.line) + ":" +
-                  std::to_string(op.site.column) + ": " + error;
-        return false;
-      }
+      if (!atSite(valid)) return false;
       if (!newValue(result)) return false;
       break;
     }
@@ -383,8 +387,8 @@ static bool verifyBody(const std::vector<Operation> &body,
       if (op.result || op.resource || op.lhs || op.rhs || hasShape ||
           op.numerical_profile != NumericalProfile::StrictF32)
         return fail(error, "shape-if cannot export branch-local values or resources");
-      if (!dimension(op.condition_lhs, parameters, values, ignored, error) ||
-          !dimension(op.condition_rhs, parameters, values, ignored, error) ||
+      if (!atSite(dimension(op.condition_lhs, parameters, values, ignored, error)) ||
+          !atSite(dimension(op.condition_rhs, parameters, values, ignored, error)) ||
           !verifyBody(op.then_body, resources, parameters, values, allValues, files,
                       depth + 1, error) ||
           !verifyBody(op.else_body, resources, parameters, values, allValues, files,
