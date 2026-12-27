@@ -656,7 +656,11 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (!closed_region::verifyProgram(evidence.program(),typeError,&facts)) reject(typeError);
   // Independently derive the smallest qualified kit from semantic signatures.
   // A rank-three capture alone still selects the original rank-three closure.
-  const bool general=codegen::tensor::required(source,facts.regions.front());
+  // The mapped sum itself is a general recipe. Its source map and sum
+  // considered in isolation may each fit an older kit. No implicit upgrade
+  // for those sources without a requested and legally derived pair.
+  const bool fuseSum = optimization == codegen::ClosedHostOptimization::FuseMapSum;
+  const bool general=fuseSum || codegen::tensor::required(source,facts.regions.front());
   const bool tensorOpt = codegen::isGeneralTensorOptimization(optimization);
   if (tensorOpt && (!general || !installation.accelerators.empty()))
     reject(std::string(codegen::closedHostOptimizationName(optimization)) +
@@ -739,9 +743,15 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
       reject("source-issued math leaf lacks its real structured, bufferized or owning LLVM stages");
     stages.emplace_back(stem, leaf.llvm_ir); stages.emplace_back(stem + ".manifest", leaf.manifest);
     if (stem=="tensor.ll") {
-      // Scalar SSA or memory-DPS. No bufferization or Transform stage ran.
+      // Only mapped sums cross Linalg fusion and One-Shot Bufferize.
+      // Other recipes start as scalar SSA or operate directly on memrefs.
       stages.emplace_back(stem + ".sites.txt", leaf.semantic_ir);
       stages.emplace_back(stem + ".structured.mlir", leaf.structured_ir);
+      if (fuseSum) {
+        if (leaf.bufferized_ir == leaf.structured_ir)
+          reject("mapped sum has no fused structured stage");
+        stages.emplace_back(stem + ".fused.mlir", leaf.bufferized_ir);
+      }
       stages.emplace_back(stem + ".scheduled.mlir", leaf.scheduled_ir);
       return;
     }
@@ -857,6 +867,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     };
     bindSites("projected_broadcast_frontiers", sites.projected);
     bindSites("reuse_lhs_frontiers", sites.consumed);
+    bindSites("fused_map_frontiers", sites.mapped);
   }
   add("pattern_parameters", math ? "none;baseline-only" : avx2 ? "none;row-contiguous-mkn" : pair ? "none;serial-row-panel-4" : scalar ? "none;scalar-mnk" :
       "M:" + std::to_string(tiles.m) + ",N:" + std::to_string(tiles.n) + ",K:untiled");

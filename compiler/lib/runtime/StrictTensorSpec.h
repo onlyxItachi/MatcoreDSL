@@ -11,13 +11,15 @@ enum class TensorOp : std::uint8_t {
   Add = 1, Mul = 2, Sub = 3, Div = 4, Sum = 5, SumAxis = 6, Sqrt = 7,
   Max = 8, MaxAxis = 9, Contract = 10, Broadcast = 11, Exp = 12,
   SwapAxes = 13, ReshapeLike = 14, SelectCmp = 15,
-  ScalarSub = 16, ScalarDiv = 17, ScalarSqrt = 18, ScalarExp = 19
+  ScalarSub = 16, ScalarDiv = 17, ScalarSqrt = 18, ScalarExp = 19,
+  MappedSum = 20, MappedSumAxis = 21
 };
 inline constexpr std::uint64_t maxTensorRank = 8;
 
 // Fields occupy successive bytes, low to high. Keep unused axes and the high
 // 24 bits zero. SelectCmp uses the axis byte for lt/le/eq/ne/gt/ge (0..5).
 // Only projected binary maps set axis2 to 128, with axis the RHS offset.
+// Mapped sums use axis2 for the original dense binary map opcode.
 // A zero RHS rank denotes no tensor RHS, never rank-zero storage.
 constexpr std::uint64_t tensorSpec(TensorOp op, std::uint64_t rank,
                                    std::uint64_t rhs_rank = 0,
@@ -45,13 +47,28 @@ struct TensorSignature {
             op == TensorOp::ScalarSqrt || op == TensorOp::ScalarExp);
   }
 
+  static constexpr bool mapCode(std::uint64_t code) noexcept {
+    return code == static_cast<std::uint64_t>(TensorOp::Add) ||
+           code == static_cast<std::uint64_t>(TensorOp::Mul) ||
+           code == static_cast<std::uint64_t>(TensorOp::Sub) ||
+           code == static_cast<std::uint64_t>(TensorOp::Div);
+  }
+  constexpr bool binaryMap() const noexcept {
+    return mapCode(static_cast<std::uint64_t>(op));
+  }
+
   // Distinct private realization, never an implicit expansion of a normal
   // binary map. Its second input is the unexpanded smaller tensor.
   constexpr bool projected() const noexcept {
     return axis2 == 128 && rhs_rank && rhs_rank < rank && rank <= maxTensorRank &&
-           axis + rhs_rank <= rank &&
-           (op == TensorOp::Add || op == TensorOp::Mul ||
-            op == TensorOp::Sub || op == TensorOp::Div);
+           axis + rhs_rank <= rank && binaryMap();
+  }
+
+  constexpr bool mappedSum() const noexcept {
+    // Compare before narrowing: axis2 includes all reserved high bits.
+    return rank && rank <= maxTensorRank && rhs_rank == rank && mapCode(axis2) &&
+           ((op == TensorOp::MappedSum && !axis) ||
+            (op == TensorOp::MappedSumAxis && rank >= 2 && axis < rank));
   }
 
   constexpr bool valid() const noexcept {
@@ -63,6 +80,9 @@ struct TensorSignature {
     case TensorOp::Sub:
     case TensorOp::Div:
       return ((!rhs_rank || rhs_rank == rank) && !axis && !axis2) || projected();
+    case TensorOp::MappedSum:
+    case TensorOp::MappedSumAxis:
+      return mappedSum();
     case TensorOp::Sum:
     case TensorOp::Max:
     case TensorOp::Sqrt:
