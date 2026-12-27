@@ -170,30 +170,37 @@ MLIR executes. For some low ranks this explicit request changes the whole
 graph from a fixed kit to the general kit; a timing difference would not
 isolate fusion alone. See the [end-to-end test](../../compiler/tests/typed_math/map_sum.py).
 
-## Strict map pairs
+## Strict adjacent map chains
 
-For a pointwise chain, try `--optimization fuse-map-pair` on the same
-scalar CPU installation instead. For example:
+On the same CPU route, `--optimization fuse-map-chain` asks for at least
+one run of **two to eight arithmetic operations**. For example:
 
 ```cpp
-auto delta = m::sub(x, y, m::Numerics::strict_f32);
+auto grid = m::broadcast<1>(bias, x, m::Numerics::strict_f32);
+auto delta = m::sub(x, grid, m::Numerics::strict_f32);
 auto square = m::mul(delta, delta, m::Numerics::strict_f32);
+auto sums = m::sum_axis<1>(square, m::Numerics::strict_f32);
 ```
 
-Both operations are dense tensor/tensor add, sub, mul or div. The first
-result must supply **both** operands of the next operation and have no other
-uses. The compiler selects non-overlapping pairs in source order, earliest
-first, and refuses an empty selection. No scalar RHS or implicit broadcast.
+- Start with a dense f32 tensor/tensor add, sub, mul or div (`X op Y`).
+  A following binary map uses the previous rounded value twice, combines
+  it with X or Y in either order, or uses a scalar f32 SSA value on the
+  right. A final full or single-axis sum counts toward the limit.
+- Each intermediate may feed only the very next operation. A later use,
+  even for shape, ends the run. Scan left to right, taking maximal legal
+  runs. A longer run or two distinct scalar operands within one run
+  rejects the request. Equal addresses do not imply the same SSA value.
+- If Y is the immediately preceding broadcast of a smaller tensor like X
+  and has no other use, index that smaller tensor directly. The broadcast
+  is not an arithmetic operation. Otherwise keep Y materialized.
+- Each source check remains ordered. Only the terminal computes the
+  chain, into a fresh result. The mapped-sum allocation qualification
+  applies. No distinct allocation is promised for a virtual value.
 
-The first check stays at its source frontier. The second reads the original
-inputs and writes a fresh private result. Linalg fusion passes the first
-rounded f32 to the second operation twice; the intermediate needs no buffer.
-The same allocation-failure qualification as mapped sums applies. The
-manifest records `fused_map_frontiers`; the selected policy distinguishes
-which edge is fused. A subsequent sum still runs separately. Conversely,
-`fuse-map-sum` can remove the square buffer but keeps the delta. Neither
-implies reassociation, FMA or a latency advantage.
-See [source, artifact and alias checks](../../compiler/tests/typed_math/map_pair.py).
+Look for `fused_map_frontiers` and, if projected, `projected_broadcast_frontiers`
+in the binding. Check the actual structured, fused and scheduled tensor IR
+beside the issued object. This is not reassociation, FMA, or a speed claim.
+See [mixed operands and effects](../../compiler/tests/typed_math/mixed_run.mdsl).
 
 ## Early release of dead private handles
 
@@ -245,7 +252,7 @@ Replace the source path in the command above with any of:
 
 [Admission review](agent-reports/general-tensor-admission-v1.md) ·
 [Runtime review](agent-reports/general-tensor-runtime-v1.md).
-CTest: `general_(unavailable|strong_slot)|native_(general|map_sum|retirement)_proposal|typed_math_(axis|closure|general|reuse|shared|map_sum|retirement)`.
+CTest: `general_(unavailable|strong_slot)|native_(general|map_sum|map_pair|map_chain|root_maps|scalar_chain|project_chain|retirement)_proposal|typed_math_(axis|closure|general|reuse|shared|map_sum|map_pair|map_chain|root_maps|scalar_chain|project_chain|retirement)`.
 Independent programs exercise ranks 4, 5, 6 and 8, not all signatures. Tests
 check source and installed paths, sealed recipe substitutions, executable
 edges, numerical oracles, aliases and failure prefixes. No new accelerator,

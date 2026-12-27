@@ -191,9 +191,11 @@ oracle before measuring performance.
   a tensor/tensor binary map feeds only the immediately following sum.
   In the example `square` feeds the row sum; `delta` can still be
   read twice. The check on the map remains. No faster math is implied.
-- [`fuse-map-pair`](GENERAL_TENSOR_EXECUTION_V1.md#strict-map-pairs):
-  a tensor/tensor binary map feeds only the next map, as both operands.
-  In the same example this removes `delta` rather than `square`.
+- [`fuse-map-chain`](GENERAL_TENSOR_EXECUTION_V1.md#strict-adjacent-map-chains):
+  combine 2–8 adjacent strict operations starting with a tensor/tensor
+  map. In the example the generated loop indexes the bias directly and
+  computes `delta` and `square` on the way to the ordered sum. Publishing
+  a temporary or using its shape later changes which runs are legal.
 
 Optionally request [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)
 to drop eligible dead handles before completion in general tensor code.

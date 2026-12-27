@@ -62,6 +62,9 @@ not imply execution support.
    investigate `reuse-last-use`. `project-then-reuse` needs both
    opportunities at distinct maps. For a sole-use tensor/tensor binary
    map followed immediately by a strict sum, try `fuse-map-sum`.
+   For 2–8 adjacent strict operations starting with a tensor/tensor map,
+   check `fuse-map-chain` in the guide. A projected input and a terminal
+   sum can share a loop; a later use may force a temporary to survive.
    Select at most one policy. Check flags on the actual build. Don't
    change noncommuting operands, suppress effects, or invent new policies.
    Confirm the selected mechanism in the issued artifacts, rerun the oracle,
