@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#167](https://github.com/onlyxItachi/MatcoreDSL/pull/167),
-normal merge `0f38ab1a64b2c6a08d892a45e6af67fccb8044ae`.
+Latest canonical engineering checkpoint: [#169](https://github.com/onlyxItachi/MatcoreDSL/pull/169),
+normal merge `cf1bd3a64b2ff4aa71c9e88304d3cb402f68a133`.
 
 ## Architecture
 
@@ -23,7 +23,9 @@ normal merge `0f38ab1a64b2c6a08d892a45e6af67fccb8044ae`.
 
 ## Material change
 
-An [independent filter bank](../../compiler/examples/filter_bank/README.md) now runs through three separately issued libraries with ordinary C++ callers. [Replay and evidence](agent-reports/general-math-candidate-replay.md).
+The source driver now checks its first host-IR capture and the final ELF’s
+[loader path and direct dependencies](agent-reports/source-link-publication-v1.md).
+This covers compiler publication, not a later change to the loader environment.
 
 ## Unsupported or unproven
 
@@ -34,4 +36,5 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Qualify projection plus last-use reuse together on packed aggregation. Projection extends an operand lifetime and displaces some storage takes; verify the combined plan and compare it with each separate policy.
+Qualify projection and last-use reuse together on packed aggregation. Extending
+a broadcast operand’s lifetime can invalidate a storage take.
