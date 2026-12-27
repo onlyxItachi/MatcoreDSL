@@ -8,10 +8,13 @@ Consumer outputs live outside the tree. Checked loader paths for each
 issued library and runtime with `ldd`; no producer build path or missing
 dependency. Rehashed all 893 recorded files across the five receipts.
 
-To repeat: build/install that revision using the [candidate procedure](general-math-candidate-replay.md),
-move the **whole** prefix, export `sdk`, and use the shell blocks in the
-linked examples from clean external directories. These are outcomes, not
-a requirement that temporary paths or artifacts have identical bytes.
+Use the compiler, examples and shell commands at `7b5a6dca`, including its
+[three-policy loop](https://github.com/onlyxItachi/MatcoreDSL/blob/7b5a6dca2ba9696c2519a489cece89823ea695b4/compiler/examples/row_distance/README.md).
+Use the production Build steps in the [candidate procedure](general-math-candidate-replay.md),
+not its revision pin. Move the **whole** prefix, export `sdk`, and run from
+clean external directories. For ATen apply the procedure's installed-header
+and absolute-driver substitutions. Links below track current examples, which
+have since gained checks and policies unavailable in the measured compiler.
 
 - [Guide](../WRITING_REGIONS.md) demo printed `score = -11.5`.
 - [Row distance](../../../compiler/examples/row_distance/README.md): all

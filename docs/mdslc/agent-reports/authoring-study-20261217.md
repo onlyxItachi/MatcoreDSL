@@ -7,8 +7,8 @@ mathematical programs work.
 
 ## Design and cases
 
-The operator gave three fresh-context agents (same requested GPT-6.3 Astra
-Ultra, one per condition) the same caller header, installed headers,
+The operator gave three fresh-context agents (same requested model and
+effort, one per condition) the same caller header, installed headers,
 version, CLI help, diagnostic, tasks and constraints. H: this common
 material. D: add the writing guide. S: add the same guide **and** the
 repository skill text. No example checkout, compiler edits or private
@@ -50,7 +50,7 @@ Linux x86-64, Clang/LLVM/MLIR 21.1.8, scalar Release production SDK
 separate shared regions, SDK headers and matching Runtime.
 Compiler revision `7b5a6dca2ba9696c2519a489cece89823ea695b4`. Independent review
 checked 15 packet hashes, 546 final file digests and 459 stage bindings.
-ELF dependencies were inspected; this was not a trace of the timed loader.
+ELF dependencies were inspected; this was not a live loader trace.
 
 Local evidence (ignored): `benchmark_reports/alpha-advancement-20261217/authoring/`
 has the prospective CONTRACT.md, api.h, consumer.cpp, packets.py, evaluate.py,

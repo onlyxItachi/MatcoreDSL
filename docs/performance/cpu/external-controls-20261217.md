@@ -13,11 +13,13 @@ Compiler `7b5a6dca2ba9696c2519a489cece89823ea695b4`. Two ordered GEMMs
 with an unobserved intermediate. A/C use checked MNK. B/D use the
 checked four-row MKN panel. E/F share optimized Clang MKN math, separate
 multiply/add, -O3 -ffp-contract=off, no LTO or fast math. A–D use SDK
-production leaves at -O2. No host or code-layout equality assumption.
+production leaves at -O2. Their frozen caller IR goes through Clang
+-O2; E/F's caller is compiled at -O0. No host or code-layout equality
+assumption.
 
 E validates shapes, spans and access, snapshots inputs, scopes FP per
 operation, materializes both private results and preserves the tested
-publication/observation and failure prefix. No dynamic dispatch, SDK ABI
+publication/observation and failure prefix. No dynamic dispatch, SDK Result ABI
 or general fault equivalence. F assumes valid disjoint inputs, available
 allocations and default FP, stores directly to the final destination and
 still owns both observations. Compare implementations, not just checks.
@@ -41,7 +43,8 @@ destruction of the moved-from temporary, excluding destruction of retained
 payloads. Independent review verified 91 pins, 144 launches, all 720
 measured batches, output checksums and 312 within-row ratios. All batches
 ≥1 ms. Any arm above 1.20 invalidates direction for the whole cell:
-B,C small; B,E large. **All 26 contrasts inconclusive**, not equivalence.
+B,C small; B,E large. Otherwise a direction would require all twelve
+ratios ≤0.95 or all ≥1/0.95. **All 26 contrasts inconclusive**, not equivalence.
 No pooling with the December 6 pair trial. Host sibling activity observed.
 
 From `pair-external` (README.md), replay only on that unchanged workstation:
@@ -104,7 +107,8 @@ Ranges are not confidence intervals.
   the spread gate. All six other comparisons inconclusive.
 - A separate untimed allocation probe found H/R/P/C counts of 55/37/46/37;
   large peak requested bytes 4,745,136/3,159,520/3,565,248/3,159,520.
-  All retained 786,656 bytes. Not RSS or a timing attribution. Reducing
+  Each large Result retained 786,656 bytes (small 3,488). Not RSS or a
+  timing attribution. Reducing
   materialization is useful here but insufficient to match D.
 
 See `external-contract/{precommit.txt,envelope.md,build.sh}`, `run1/`

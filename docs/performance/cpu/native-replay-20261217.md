@@ -19,8 +19,9 @@ OpenBLAS. None of these measurements is a planner or parity result.
 
 The minimum-median native variant changed from the [archive](cpu-performance-deep-audit-v1.md)
 on 1024³ (2→5), 4096×64×4096 (5→2) and 4096×4096×8 (2→5).
-The old source rebuilt today shows the same three changes. Do not
-attribute them to the new kernels. Since M6, e778c64 added the AVX2
+The rebuild of A shares those three changes and also switches V→5
+on 8×4096×4096, where B returns to V. These are ungraded rankings;
+do not attribute them to the new kernels. Since M6, e778c64 added the AVX2
 full-tile path, 89023a3 widened AVX-512, and e.g. 847eff8 changed
 storage validation. The forced comparison does not isolate any one
 change, cover parallel behavior, or measure strict generated f32 math.

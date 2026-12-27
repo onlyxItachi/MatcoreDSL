@@ -68,6 +68,12 @@ totals and peaks with the retained SDK; this did not rerun the timing.
 
 ## Local provenance
 
+The original untimed receipt in `alpha-advancement-20261217/` is
+`storage-probe/untimed-PACKED-f23fgik_/result.json` (SHA-256
+`4efc86a9b81c744ec04326e4e129114e62a223bf2ca8c4c83b303a4a81ac7ff4`).
+The [new diagnostic](../../mdslc/agent-reports/installed-controls-v1.md)
+is a separate capture outside the timing directory.
+
 Operator archive `alpha-advancement-20261217/retirement/`, launch
 02:29:24 UTC. SHA-256, not a promise these machine-local captures are in Git:
 
@@ -77,7 +83,7 @@ acd68604c14c8969e306e8c03d9b81f27ba5910735e76fde46e0912e427d7131  PLAN.md
 125135bb77682cad0e837336c8b4ac23660fc570107027008e4283de5a567598  launch.json
 e46c92aa99ba0c5e775c5650bd4a119f66c1b32a4ea068340d9fc2bce9c1db43  raw.json
 2c6a4b49ee611fb0c88045e7da1ef12767a855b04ae0b8a7e843dcd25127fc38  summary.json
-ea81117c7de5e988f176b8f1e34fd646708c45977dc4b326ff1b25495f7dbb16  packed-check-D28-c/requests.json (fresh diagnostic)
+ea81117c7de5e988f176b8f1e34fd646708c45977dc4b326ff1b25495f7dbb16  requests.json (27 Dec installed diagnostic, separate)
 ```
 
 An independent recheck on 27 December reproduced the 72 checksum records,
