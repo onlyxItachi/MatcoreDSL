@@ -14,6 +14,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/AffineMap.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -27,6 +28,7 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/SHA256.h"
@@ -149,7 +151,9 @@ std::uint64_t fusedMapSignature(const cr::Operation &map, const cr::Operation &c
 
 static bool scalarBinary(Sig s) { return s.op==T::ScalarSub || s.op==T::ScalarDiv; }
 static bool hostExp(Sig s) { return s.op==T::Exp || s.op==T::ScalarExp; }
-static bool full(Sig s) { return s.op==T::Sum || s.op==T::Max || s.op==T::MappedSum; }
+static bool full(Sig s) {
+  return s.op==T::Sum || s.op==T::Max || s.op==T::MappedSum || s.op==T::ProjectedMappedSum;
+}
 static bool maximum(Sig s) { return s.op==T::MaxAxis || s.op==T::Max; }
 static bool reduction(Sig s) {
   return s.op==T::Contract || maximum(s) || s.op==T::Sum || s.op==T::SumAxis || s.mappedSum();
@@ -159,9 +163,11 @@ static unsigned outputRank(Sig s) {
   case T::Contract: return s.rank + s.rhs_rank - 2;
   case T::Max:
   case T::MappedSum:
+  case T::ProjectedMappedSum:
   case T::Sum: return 0;
   case T::MaxAxis:
   case T::MappedSumAxis:
+  case T::ProjectedMappedSumAxis:
   case T::SumAxis: return s.rank-1;
   case T::ReshapeLike:
   case T::Broadcast: return s.rhs_rank;
@@ -218,13 +224,20 @@ static auto fusedArithmetic(const Recipe &recipe) {
   return codes;
 }
 
+// The RHS names consecutive axes of x, not necessarily consecutive loops:
+// a single-axis fold moves its reduction loop to the innermost position.
+static mlir::AffineMap fusedRhsMap(Sig s, mlir::AffineMap x) {
+  return s.projectedFusion() ? x.getSliceMap(s.projection_axis,s.rhs_rank) : x;
+}
+
 // Keep exactly one tensor use of each intermediate. Every producer uses
 // the original x for its DPS shape, never the preceding virtual tensor.
 // Its init is not read and grants no writable or disjoint input.
-static mlir::Value mapProducer(mlir::OpBuilder &b, mlir::Location loc, unsigned rank,
+static mlir::Value mapProducer(mlir::OpBuilder &b, mlir::Location loc, Sig s,
                                T op, mlir::Value x, mlir::ValueRange inputs) {
-  llvm::SmallVector<mlir::AffineMap> maps(inputs.size()+1,b.getMultiDimIdentityMap(rank));
-  llvm::SmallVector<mlir::utils::IteratorType> parallel(rank,mlir::utils::IteratorType::parallel);
+  llvm::SmallVector<mlir::AffineMap> maps(inputs.size()+1,b.getMultiDimIdentityMap(s.rank));
+  if (inputs.size()==2) maps[1]=fusedRhsMap(s,maps[0]);
+  llvm::SmallVector<mlir::utils::IteratorType> parallel(s.rank,mlir::utils::IteratorType::parallel);
   auto map=mlir::linalg::GenericOp::create(b,loc,mlir::TypeRange{x.getType()},
       inputs,mlir::ValueRange{x},maps,parallel,"","",
       [&](mlir::OpBuilder &at, mlir::Location l, mlir::ValueRange args) {
@@ -331,7 +344,7 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
     if (pair) {
       auto producers=fusedArithmetic(spec);
       producers.pop_back(); // The sink below owns the final map or reduction.
-      for (auto op:producers) inputs={mapProducer(b,loc,s.rank,op,args.front(),inputs)};
+      for (auto op:producers) inputs={mapProducer(b,loc,s,op,args.front(),inputs)};
     }
     if (reduction(s)) {
       auto identity=mlir::arith::ConstantOp::create(
@@ -387,6 +400,7 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
           case T::Div:
           case T::Mul: z=mapElement(s.op,at,l,z,rhs()); break;
           case T::MapPair:
+          case T::ProjectedMapPair:
             // One tensor use, two scalar uses of the same rounded value.
             z=mapElement(static_cast<T>(s.axis),at,l,z,z);
             break;
@@ -401,6 +415,8 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
           case T::SumAxis:
           case T::MappedSum:
           case T::MappedSumAxis:
+          case T::ProjectedMappedSum:
+          case T::ProjectedMappedSumAxis:
           case T::SwapAxes:
           case T::ReshapeLike:
           case T::Broadcast: break;
@@ -446,6 +462,7 @@ bool orderedArithmetic(const Recipe &recipe, llvm::ArrayRef<mlir::Operation *> o
 // Fuse sink-first; no intermediate result may survive as a second output.
 bool fuseAdjacentMap(mlir::ModuleOp module, const Recipe &recipe) {
   using Generic=mlir::linalg::GenericOp;
+  Sig s(recipe.spec);
   auto fn=module.lookupSymbol<mlir::func::FuncOp>(name(recipe));
   if (!fn || !llvm::hasSingleElement(fn.getBody())) return false;
   auto ops=llvm::to_vector(fn.front().getOps<Generic>());
@@ -454,7 +471,7 @@ bool fuseAdjacentMap(mlir::ModuleOp module, const Recipe &recipe) {
   auto maps=consumer.getIndexingMapsArray();
   auto iters=consumer.getIteratorTypesArray();
   if (maps.size()!=2) return false;
-  const llvm::SmallVector<mlir::AffineMap> projected{maps[0],maps[0],maps[1]};
+  const llvm::SmallVector<mlir::AffineMap> projected{maps[0],fusedRhsMap(s,maps[0]),maps[1]};
   mlir::IRRewriter rewriter(fn.getContext());
   while (!ops.empty()) {
     auto producer=ops.pop_back_val();
@@ -495,10 +512,10 @@ bool fuseAdjacentMap(mlir::ModuleOp module, const Recipe &recipe) {
       mlir::failed(mlir::verify(*island)) || !llvm::hasSingleElement(*island->getBody())) return false;
   fn=island->lookupSymbol<mlir::func::FuncOp>(name(recipe));
   if (!fn || !llvm::hasSingleElement(fn.getBody()) || fn.getNumArguments()!=3) return false;
-  Sig s(recipe.spec);
   mlir::OpBuilder b(fn.getContext());
   for (unsigned i=0;i<3;++i) {
-    llvm::SmallVector<int64_t> shape(i<2 ? s.rank : outputRank(s),mlir::ShapedType::kDynamic);
+    const auto rank=i==0 ? s.rank : i==1 ? s.rhs_rank : outputRank(s);
+    llvm::SmallVector<int64_t> shape(rank,mlir::ShapedType::kDynamic);
     auto attrs=fn.getArgAttrDict(i);
     if (fn.getArgument(i).getType()!=mlir::MemRefType::get(shape,b.getF32Type()) ||
         (attrs && !attrs.empty())) return false;
@@ -548,6 +565,7 @@ bool detail::orderedMappedLoops(mlir::func::FuncOp fn, const Recipe &recipe) {
   namespace mem=mlir::memref;
   namespace ar=mlir::arith;
   Sig s(recipe.spec);
+  if (!s.fusedMap()) return false;
   llvm::SmallVector<mem::LoadOp> loads;
   llvm::SmallVector<mem::StoreOp> stores;
   llvm::SmallVector<mlir::Operation *> body;
@@ -565,13 +583,15 @@ bool detail::orderedMappedLoops(mlir::func::FuncOp fn, const Recipe &recipe) {
   auto write=stores.back();
   auto dst=fn.getArgument(2);
   auto x=loads[0], y=loads[1];
+  const unsigned offset=s.projectedFusion() ? s.projection_axis : 0;
   if (write.getMemRef()!=dst || x.getMemRef()!=fn.getArgument(0) ||
-      y.getMemRef()!=fn.getArgument(1) || x.getIndices()!=y.getIndices() ||
+      y.getMemRef()!=fn.getArgument(1) || x.getIndices().size()!=s.rank ||
+      y.getIndices()!=x.getIndices().slice(offset,s.rhs_rank) ||
       !orderedArithmetic(recipe,body,x.getResult(),y.getResult(),
                          s.mappedSum() ? loads.back().getResult() : mlir::Value{},
                          write.getValue())) return false;
   const unsigned rank=outputRank(s);
-  if (write.getIndices().size()!=rank || x.getIndices().size()!=s.rank) return false;
+  if (write.getIndices().size()!=rank) return false;
   mlir::Operation *fillRoot=nullptr;
   if (s.mappedSum()) {
     auto init=stores.front();
@@ -611,10 +631,15 @@ bool detail::orderedMappedLoops(mlir::func::FuncOp fn, const Recipe &recipe) {
     auto start=loop.getLowerBound().getDefiningOp<ar::ConstantIndexOp>();
     auto step=loop.getStep().getDefiningOp<ar::ConstantIndexOp>();
     auto end=loop.getUpperBound().getDefiningOp<mem::DimOp>();
-    if (!start || start.value()!=0 || !step || step.value()!=1 || !end ||
-        (end.getSource()==dst ? i>=rank || end.getConstantIndex()!=int64_t(i) :
-          (end.getSource()!=x.getMemRef() && end.getSource()!=y.getMemRef()) ||
-            end.getConstantIndex()!=int64_t(axis))) return false;
+    if (!start || start.value()!=0 || !step || step.value()!=1 || !end) return false;
+    // Linalg can pick any operand that carries this loop dimension. The
+    // smaller descriptor only supplies axes inside the checked projection.
+    auto bound=[&](mlir::Value source,unsigned dim) {
+      return end.getSource()==source && end.getConstantIndex()==int64_t(dim);
+    };
+    if (!bound(x.getMemRef(),axis) && !(i<rank && bound(dst,i)) &&
+        !(axis>=offset && axis-offset<s.rhs_rank && bound(y.getMemRef(),axis-offset)))
+      return false;
     parent=loop;
   }
   return x->getParentOp()==parent && y->getParentOp()==parent && write->getParentOp()==parent &&
@@ -674,6 +699,7 @@ bool orderMaximum(llvm::Function &kernel, unsigned depth) {
 bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
   using I=llvm::Instruction;
   Sig s(recipe.spec);
+  if (!s.fusedMap()) return false;
   auto opcode=[](T op) -> unsigned {
     switch (op) {
     case T::Add: return I::FAdd;
@@ -718,19 +744,51 @@ bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
   // Recover each aligned descriptor base. SCF checks the exact indexing
   // relation. Reject manifestly invariant dense input offsets. This
   // cannot prove the contents of an arbitrary loop-local expression.
-  const unsigned width=3+2*s.rank;
-  if (kernel.arg_size()!=2*width+3+2*outputRank(s)) return false;
+  const unsigned xWidth=3+2*s.rank, yWidth=3+2*s.rhs_rank;
+  if (kernel.arg_size()!=xWidth+yWidth+3+2*outputRank(s)) return false;
+  const unsigned aligned[]={1,xWidth+1,xWidth+yWidth+1};
+  // The projected RHS may legitimately omit the innermost IV. Check its
+  // own pre-optimization identity-memref offset instead: each selected IV
+  // times its RHS stride, with a direct unit-stride IV in the last term.
+  auto projectedIndex=[&](llvm::Value *index) {
+    using namespace llvm::PatternMatch;
+    for (unsigned n=s.rhs_rank;n;--n) {
+      const unsigned i=n-1, axis=s.projection_axis+i;
+      unsigned depth=axis+1; // LoopInfo depths are one-based.
+      if (s.op==T::ProjectedMappedSumAxis && axis>=s.axis)
+        depth=axis==s.axis ? s.rank : axis;
+      auto *loop=loops.getLoopFor(inner);
+      while (loop->getLoopDepth()>depth) loop=loop->getParentLoop();
+      auto *iv=loop->getCanonicalInductionVariable();
+      llvm::Value *term=index;
+      if (!iv || (i && !match(index,m_Add(m_Value(index),m_Value(term))))) return false;
+      if (n==s.rhs_rank) {
+        if (term!=iv) return false;
+        continue;
+      }
+      llvm::Value *stride;
+      if (!match(term,m_Mul(m_Specific(iv),m_Value(stride)))) return false;
+      auto *field=llvm::dyn_cast<llvm::ExtractValueInst>(stride);
+      if (!field || field->getNumIndices()!=2 || field->getIndices()[0]!=4 ||
+          field->getIndices()[1]!=i ||
+          llvm::FindInsertedValue(field->getAggregateOperand(),field->getIndices())!=
+              kernel.getArg(xWidth+3+s.rhs_rank+i)) return false;
+    }
+    return true;
+  };
   auto from=[&](llvm::Value *ptr,unsigned arg) {
     if (arg<2 || outputRank(s)) {
       auto *gep=llvm::dyn_cast<llvm::GetElementPtrInst>(ptr);
       if (!gep || !gep->getSourceElementType()->isFloatTy() || gep->getNumIndices()!=1) return false;
-      if (arg<2 && loops.getLoopFor(inner)->isLoopInvariant(gep->getOperand(1))) return false;
+      if (arg==1 && s.projectedFusion()) {
+        if (!projectedIndex(gep->getOperand(1))) return false;
+      } else if (arg<2 && loops.getLoopFor(inner)->isLoopInvariant(gep->getOperand(1))) return false;
       ptr=gep->getPointerOperand();
     }
     auto *base=llvm::dyn_cast<llvm::ExtractValueInst>(ptr);
     return base && base->getNumIndices()==1 && base->getIndices()[0]==1 &&
            llvm::FindInsertedValue(base->getAggregateOperand(),base->getIndices())==
-               kernel.getArg(arg*width+1);
+               kernel.getArg(aligned[arg]);
   };
   for (auto [i,load]:llvm::enumerate(loads))
     if (load->getParent()!=inner || !from(load->getPointerOperand(),i)) return false;
