@@ -41,6 +41,7 @@ issue() {
   expect "$receipt" reuse_lhs_frontiers "$3"
   expect "$receipt" projected_broadcast_frontiers "$4"
   expect "$receipt" fused_map_frontiers "$5"
+  expect "$receipt" retired_tensor_handles ''
   expect "$receipt" clang_sha256 "$clang_sha"
   expect "$receipt" linker_sha256 "$linker_sha"
   libraries+=("$lib")

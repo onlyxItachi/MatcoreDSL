@@ -10,22 +10,34 @@ Copy this directory anywhere. From the copy, set `sdk` to the absolute
 prefix of a matching [experimental region SDK](../../../docs/mdslc/REGION_SHARED_SDK_V1.md):
 Linux x86-64, scalar CPU-only Release, Clang/LLVM/MLIR 21.1.8, libstdc++.
 Use the same [declaration](api.h) and installed headers on both sides.
+Use a trusted install with map/sum fusion and temporary retirement (see
+`--help`). The commands use a clean environment and check both library
+paths so a stale search path cannot silently substitute a different policy.
 
 ```sh
 set -eu
-out=$(mktemp -d)
-/usr/bin/clang++-21 --no-default-config -std=c++20 -O2 -ffp-model=strict \
+sdk=$(realpath -e -- "$sdk")
+out=$(realpath -e -- "$(mktemp -d)")
+clean() { /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$out" "$@"; }
+clean "$sdk/bin/mdslc-region" --help > "$out/options"
+grep -qF -- 'fuse-map-sum' "$out/options"
+grep -qF -- '--retire-temporaries' "$out/options"
+clean /usr/bin/clang++-21 --no-default-config -std=c++20 -O2 -ffp-model=strict \
   -ffp-contract=off -I"$sdk/include" -c client.cpp -o "$out/client.o"
 run_case() {
   dir="$out/$1"
   shift
   mkdir "$dir"
-  "$sdk/bin/mdslc-region" region.mdsl --region row_distance \
+  clean "$sdk/bin/mdslc-region" region.mdsl --region row_distance \
     --pipeline mlir-native --candidate generated-strict --optimization "$@" \
     --shared-region -o "$dir/librow_distance.so"
-  /usr/bin/clang++-21 --no-default-config "$out/client.o" "$dir/librow_distance.so" \
+  clean /usr/bin/clang++-21 --no-default-config "$out/client.o" "$dir/librow_distance.so" \
     -Xlinker -rpath -Xlinker "$dir" -o "$dir/client"
-  "$dir/client"
+  clean /usr/bin/ldd "$dir/client" > "$dir/loaded"
+  for lib in "$dir/librow_distance.so" "$sdk/lib/libmatcore_runtime.so.0"; do
+    grep -qF -- "${lib##*/} => $lib (" "$dir/loaded"
+  done
+  clean "$dir/client"
   grep -E '^(optimization|reuse_lhs_frontiers|projected_broadcast_frontiers|fused_map_frontiers|retired_tensor_handles)=' \
     "$dir/librow_distance.so.mdslc-private/source-pattern.manifest"
 }
