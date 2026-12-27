@@ -2,6 +2,7 @@
 #include "DriverSupport.h"
 #include "SourcePattern.h"
 #include "../../lib/codegen/MlirNativeRegion.h"
+#include "../../lib/codegen/GeneralTensor.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -12,6 +13,11 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "llvm/AsmParser/Parser.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Verifier.h"
+#include "llvm/Support/SourceMgr.h"
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -23,6 +29,50 @@ namespace fe = matcore::mdslc::frontend;
 namespace cpu = matcore::mdslc::cpu_candidate;
 namespace {
 void require(bool ok, const std::string &why) { if (!ok) throw std::runtime_error(why); }
+// These are mutations of *issued* stages, never inputs to execution.
+// They are well-formed under the corresponding upstream verifier.
+void checkChainStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &context) {
+  namespace ten = cg::tensor;
+  using Op = ten::abi::TensorOp;
+  const ten::Recipe recipe{ten::abi::tensorSpec(Op::MapPair,8,8,1,2),ten::Destination::Fresh,{Op::Sub}};
+  context.getOrLoadDialect<mlir::memref::MemRefDialect>();
+  context.getOrLoadDialect<mlir::scf::SCFDialect>();
+  auto loops=mlir::parseSourceString<mlir::ModuleOp>(leaf.scheduled_ir,&context);
+  require(bool(loops),"missing scheduled module");
+  auto chain=loops->lookupSymbol<mlir::func::FuncOp>(ten::name(recipe));
+  require(chain && ten::detail::orderedMappedLoops(chain,recipe),"expected scheduled pointwise chain");
+  mlir::OpBuilder at(chain.getBody().front().getTerminator());
+  mlir::memref::DeallocOp::create(at,chain.getLoc(),chain.getArgument(0));
+  require(mlir::succeeded(mlir::verify(*loops)) && !ten::detail::orderedMappedLoops(chain,recipe),
+          "unexpected input deallocation must be valid MLIR but fail the scheduled check");
+
+  for (unsigned trial=0;trial<3;++trial) {
+    llvm::LLVMContext lc;
+    llvm::SMDiagnostic diag;
+    auto module=llvm::parseAssemblyString(leaf.llvm_ir,diag,lc);
+    require(bool(module),"missing tensor LLVM module");
+    auto *fn=module->getFunction(ten::name(recipe));
+    require(fn && ten::detail::mappedArithmetic(*fn,recipe),"expected translated pointwise chain");
+    llvm::SmallVector<llvm::LoadInst *> reads;
+    for (auto &bb : *fn) for (auto &op : bb) {
+      if (auto *load=llvm::dyn_cast<llvm::LoadInst>(&op);load && load->getType()->isFloatTy())
+        reads.push_back(load);
+    }
+    require(reads.size()==2,"expected two dense operands");
+    llvm::IRBuilder<> b(reads.front());
+    auto *x=reads.front()->getPointerOperand();
+    if (!trial) b.CreateStore(b.getInt32(0),x);
+    if (trial==1) b.CreateAtomicRMW(llvm::AtomicRMWInst::FAdd,x,
+        llvm::ConstantFP::get(b.getFloatTy(),1.0),llvm::Align(4),llvm::AtomicOrdering::Monotonic);
+    if (trial==2) {
+      auto *y=llvm::dyn_cast<llvm::GetElementPtrInst>(reads.back()->getPointerOperand());
+      require(y && y->getNumIndices()==1,"expected indexed RHS");
+      y->setOperand(1,b.getInt64(0));
+    }
+    require(!llvm::verifyModule(*module,&llvm::errs()) && !ten::detail::mappedArithmetic(*fn,recipe),
+            "unexpected memory effect or constant input index must fail after LLVM verification");
+  }
+}
 void run(const std::filesystem::path &source, const std::string &mode) {
   const auto sdk = dr::Installation::pinnedBuildTreeForTesting();
   auto input = fe::admitExperimentalRegionHost(sdk.options(source, {}), source.parent_path().string(),
@@ -110,6 +160,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
     return;
   }
   if (mode=="--map-chain") {
+    checkChainStages(native->generalLeaf(),context);
     for (unsigned trial=0;trial<6;++trial) {
       mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone();
       llvm::SmallVector<mlir::func::CallOp> guards, terminals;

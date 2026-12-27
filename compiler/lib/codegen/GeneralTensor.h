@@ -5,6 +5,9 @@
 #include <map>
 #include <vector>
 
+namespace llvm { class Function; }
+namespace mlir::func { class FuncOp; }
+
 namespace matcore::mdslc::codegen::tensor {
 namespace cr = closed_region;
 namespace abi = runtime::closed_host_v1;
@@ -46,6 +49,11 @@ std::uint64_t projectedSignature(const cr::Operation &broadcast, const cr::Opera
 std::uint64_t fusedMapSignature(const cr::Operation &map, const cr::Operation &consumer,
                                 const cr::RegionValueTypes &);
 bool seed(mlir::ModuleOp, const Recipes &, std::string &);
+// Internal postconditions on two compiler-issued stages, not import validators.
+namespace detail {
+bool orderedMappedLoops(mlir::func::FuncOp, const Recipe &);
+bool mappedArithmetic(llvm::Function &, const Recipe &);
+}
 std::string shim(const Recipe &recipe);
 cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp, const Recipes &, bool sanitized);
 } // namespace matcore::mdslc::codegen::tensor

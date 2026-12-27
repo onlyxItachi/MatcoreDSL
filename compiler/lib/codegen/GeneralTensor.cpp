@@ -16,6 +16,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Verifier.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
@@ -537,22 +538,28 @@ bool fuseAdjacentMap(mlir::ModuleOp module, const Recipe &recipe) {
   return true;
 }
 
+} // namespace
+
 // Recover the fused computation from the actual memory accesses after
 // Linalg lowering. A pointwise chain must not read its fresh destination.
 // A fold must initialize and visit it in the original per-output order.
-bool orderedMappedLoops(mlir::func::FuncOp fn, const Recipe &recipe) {
+bool detail::orderedMappedLoops(mlir::func::FuncOp fn, const Recipe &recipe) {
   namespace mem=mlir::memref;
   namespace ar=mlir::arith;
   Sig s(recipe.spec);
   llvm::SmallVector<mem::LoadOp> loads;
   llvm::SmallVector<mem::StoreOp> stores;
   llvm::SmallVector<mlir::Operation *> body;
-  fn.walk([&](mlir::Operation *op){
+  auto walked=fn.walk([&](mlir::Operation *op){
     if (auto load=mlir::dyn_cast<mem::LoadOp>(op)) loads.push_back(load);
     else if (auto store=mlir::dyn_cast<mem::StoreOp>(op)) stores.push_back(store);
     else if (mlir::isa<ar::AddFOp,ar::SubFOp,ar::MulFOp,ar::DivFOp>(op)) body.push_back(op);
+    // The walk checks nested effects individually, not via their containers.
+    else if (!mlir::isa<mlir::func::FuncOp,mlir::scf::ForOp>(op) && !mlir::isMemoryEffectFree(op))
+      return mlir::WalkResult::interrupt();
+    return mlir::WalkResult::advance();
   });
-  if (fn.getNumArguments()!=3 || stores.size()!=(s.mapPair() ? 1u : 2u) ||
+  if (walked.wasInterrupted() || fn.getNumArguments()!=3 || stores.size()!=(s.mapPair() ? 1u : 2u) ||
       loads.size()!=(s.mapPair() ? 2u : 3u)) return false;
   auto write=stores.back();
   auto dst=fn.getArgument(2);
@@ -613,6 +620,7 @@ bool orderedMappedLoops(mlir::func::FuncOp fn, const Recipe &recipe) {
          llvm::all_of(body,[&](auto *op){return op->getParentOp()==parent;});
 }
 
+namespace {
 using List=llvm::SmallVector<llvm::Value *>;
 // The checked session passes contiguous, nonempty storage. Materialize
 // upstream's expanded identity-memref ABI. No LLVM noalias or alignment
@@ -658,9 +666,11 @@ bool orderMaximum(llvm::Function &kernel, unsigned depth) {
   return folds==1;
 }
 
+} // namespace
+
 // Inspect the actual LLVM dataflow, not just the expected MLIR stages.
 // The common module check below also rejects every fast-math permission.
-bool mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
+bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
   using I=llvm::Instruction;
   Sig s(recipe.spec);
   auto opcode=[](T op) -> unsigned {
@@ -675,26 +685,44 @@ bool mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
   llvm::SmallVector<llvm::LoadInst *> loads;
   llvm::SmallVector<llvm::StoreInst *> stores;
   llvm::SmallVector<I *> body;
+  // Dynamic memref.dim lowering spills the i64 extent arrays. Do not
+  // mistake an integer access through a tensor pointer for such a spill.
+  auto local=[](llvm::Value *address) {
+    auto *slot=llvm::dyn_cast<llvm::AllocaInst>(llvm::getUnderlyingObject(address));
+    auto *type=slot ? llvm::dyn_cast<llvm::ArrayType>(slot->getAllocatedType()) : nullptr;
+    return type && type->getElementType()->isIntegerTy(64);
+  };
   for (auto &block : kernel) for (auto &inst : block) {
-    if (llvm::isa<llvm::CallBase>(inst)) return false;
     if (auto *load=llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      if (!load->isSimple()) return false;
       if (load->getType()->isFloatTy()) loads.push_back(load);
+      else if (!load->getType()->isIntegerTy(64) || !local(load->getPointerOperand())) return false;
     } else if (auto *store=llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (!store->isSimple()) return false;
       if (store->getValueOperand()->getType()->isFloatTy()) stores.push_back(store);
-    } else if (llvm::isa<llvm::FPMathOperator>(inst)) body.push_back(&inst);
+      else if (!store->getValueOperand()->getType()->isArrayTy() || !local(store->getPointerOperand()))
+        return false;
+    } else if (inst.mayReadOrWriteMemory() || llvm::isa<llvm::CallBase>(inst)) return false;
+    else if (llvm::isa<llvm::FPMathOperator>(inst)) body.push_back(&inst);
   }
   auto codes=fusedArithmetic(recipe);
   if (body.size()!=codes.size() || loads.size()!=(s.mapPair() ? 2u : 3u) ||
       stores.size()!=(s.mapPair() ? 1u : 2u)) return false;
 
-  // Recover the aligned pointer (field 1) of each expanded descriptor.
-  // Dynamic dimension bookkeeping may also access integer stack slots.
+  llvm::DominatorTree dom(kernel);
+  llvm::LoopInfo loops(dom);
+  auto *inner=stores.back()->getParent();
+  if (loops.getLoopDepth(inner)!=s.rank) return false;
+  // Recover each aligned descriptor base. SCF checks the exact indexing
+  // relation. Both dense inputs must still vary in the innermost loop;
+  // this is not an independent proof of every lowered GEP expression.
   const unsigned width=3+2*s.rank;
   if (kernel.arg_size()!=2*width+3+2*outputRank(s)) return false;
   auto from=[&](llvm::Value *ptr,unsigned arg) {
     if (arg<2 || outputRank(s)) {
       auto *gep=llvm::dyn_cast<llvm::GetElementPtrInst>(ptr);
       if (!gep || !gep->getSourceElementType()->isFloatTy() || gep->getNumIndices()!=1) return false;
+      if (arg<2 && loops.getLoopFor(inner)->isLoopInvariant(gep->getOperand(1))) return false;
       ptr=gep->getPointerOperand();
     }
     auto *base=llvm::dyn_cast<llvm::ExtractValueInst>(ptr);
@@ -702,14 +730,10 @@ bool mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
            llvm::FindInsertedValue(base->getAggregateOperand(),base->getIndices())==
                kernel.getArg(arg*width+1);
   };
-  llvm::DominatorTree dom(kernel);
-  llvm::LoopInfo loops(dom);
-  auto *inner=stores.back()->getParent();
-  if (loops.getLoopDepth(inner)!=s.rank) return false;
   for (auto [i,load]:llvm::enumerate(loads))
-    if (!load->isSimple() || load->getParent()!=inner || !from(load->getPointerOperand(),i)) return false;
+    if (load->getParent()!=inner || !from(load->getPointerOperand(),i)) return false;
   for (auto *store:stores)
-    if (!store->isSimple() || !from(store->getPointerOperand(),2)) return false;
+    if (!from(store->getPointerOperand(),2)) return false;
   if (s.mappedSum()) {
     auto *zero=llvm::dyn_cast<llvm::ConstantFP>(stores.front()->getValueOperand());
     if (!zero || !zero->getValueAPF().isPosZero() ||
@@ -725,6 +749,7 @@ bool mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
   return stores.back()->getValueOperand()==x;
 }
 
+namespace {
 bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
   auto &ctx=m.getContext();
   llvm::IRBuilder<> b(ctx);
@@ -745,7 +770,7 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
         !(s.scalarValid() ? kernel->getReturnType()->isFloatTy() : kernel->getReturnType()->isVoidTy()))
       return false;
     kernel->setLinkage(llvm::GlobalValue::InternalLinkage);
-    if (s.fusedMap() && !mappedArithmetic(*kernel,spec)) return false;
+    if (s.fusedMap() && !detail::mappedArithmetic(*kernel,spec)) return false;
     if (maximum(s)) {
       if (!orderMaximum(*kernel,full(s)?s.rank:1)) return false;
       kernel->addFnAttr(llvm::Attribute::NoInline);
@@ -878,7 +903,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     Sig s(r.first.spec);
     if (!s.fusedMap()) continue;
     auto fn=actual.lookupSymbol<mlir::func::FuncOp>(name(r.first));
-    if (!fn || !orderedMappedLoops(fn,r.first)) return fail("strict fused map loop order or indexing changed");
+    if (!fn || !detail::orderedMappedLoops(fn,r.first)) return fail("strict fused map loop order or indexing changed");
   }
   a.scheduled_ir=cr::printModule(actual);
   mlir::PassManager pm(ctx);
