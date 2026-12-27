@@ -32,7 +32,7 @@ bool required(const cr::Region &, const cr::RegionValueTypes &);
 std::uint64_t signature(const cr::Operation &, const cr::RegionValueTypes &);
 std::uint64_t projectedSignature(const cr::Operation &broadcast, const cr::Operation &map,
                                  const cr::RegionValueTypes &);
-std::uint64_t mappedSumSignature(const cr::Operation &map, const cr::Operation &sum,
+std::uint64_t fusedMapSignature(const cr::Operation &map, const cr::Operation &consumer,
                                 const cr::RegionValueTypes &);
 bool seed(mlir::ModuleOp, const Recipes &, std::string &);
 std::string shim(Recipe recipe);

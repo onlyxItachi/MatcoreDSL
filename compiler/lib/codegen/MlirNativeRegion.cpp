@@ -295,8 +295,8 @@ tensor::Recipe siteRecipe(const cr::Region &region, const cr::RegionValueTypes &
   auto dst=tensor::Destination::Fresh;
   if (tensorSites.projects(frontier-1))
     return {tensor::projectedSignature(region.body.at(frontier-2),op,types),dst};
-  if (tensorSites.mapsToSum(frontier-1))
-    return {tensor::mappedSumSignature(region.body.at(frontier-2),op,types),dst};
+  if (tensorSites.fusesMap(frontier-1))
+    return {tensor::fusedMapSignature(region.body.at(frontier-2),op,types),dst};
   if (tensorSites.consumes(frontier))
     dst = op.lhs==op.rhs ? tensor::Destination::LastSelf : tensor::Destination::LastLhs;
   return {tensor::signature(op,types),dst};
@@ -319,7 +319,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   cr::VerifiedProgramTypes facts;
   if (!cr::verifyProgram(e.program(),error,&facts)) return false;
   out.types = std::move(facts.regions.front());
-  // A mapped sum needs a derived two-input recipe even when all its source
+  // A fused map needs a derived two-input recipe even when all its source
   // operations would separately have belonged to an older fixed-rank kit.
   const bool general = !tensorSites.mapped.empty() || tensor::required(region,out.types);
   if (generalPlan && !general) {
@@ -595,7 +595,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
         const auto spec=siteRecipe(region,out.types,frontier,tensorSites);
         auto fn=out.module->lookupSymbol<mlir::func::FuncOp>(tensor::name(spec));
         auto body=mlir::func::ConstantOp::create(b,loc,fn.getFunctionType(),fn.getName());
-        const auto &inputs = tensorSites.mapsToSum(frontier-1) ? region.body.at(frontier-2) : op;
+        const auto &inputs = tensorSites.fusesMap(frontier-1) ? region.body.at(frontier-2) : op;
         llvm::SmallVector<Value> operands{body,session,at,values.at(inputs.lhs)};
         if (inputs.rhs)
           operands.push_back(values.at(tensorSites.projects(frontier-1)
@@ -919,11 +919,12 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
         if (producer.rhs!=op.lhs || producer.result!=op.rhs || issued.contains(op.rhs))
           return reject("projected map lacks exclusive broadcast source");
         rhs=producer.lhs;
-      } else if (tensorSites.mapsToSum(frontier-1)) {
+      } else if (tensorSites.fusesMap(frontier-1)) {
         const auto &producer=region.body.at(frontier-2);
-        if (producer.result!=op.lhs || op.rhs || issued.contains(op.lhs) ||
-            (op.kind!=Kind::Sum && op.kind!=Kind::ReduceAxis))
-          return reject("sum lacks its sole unmaterialized map operand");
+        const bool sum = (op.kind==Kind::Sum || op.kind==Kind::ReduceAxis) && !op.rhs;
+        const bool pair = op.kind==Kind::ElementwiseBinary && op.rhs==producer.result;
+        if (producer.result!=op.lhs || issued.contains(op.lhs) || (!sum && !pair))
+          return reject("consumer lacks its exclusive unmaterialized map operand");
         lhs=producer.lhs;
         rhs=producer.rhs;
       }

@@ -656,11 +656,11 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (!closed_region::verifyProgram(evidence.program(),typeError,&facts)) reject(typeError);
   // Independently derive the smallest qualified kit from semantic signatures.
   // A rank-three capture alone still selects the original rank-three closure.
-  // The mapped sum itself is a general recipe. Its source map and sum
+  // A fused map recipe needs the general kit. Its source operations
   // considered in isolation may each fit an older kit. No implicit upgrade
   // for those sources without a requested and legally derived pair.
-  const bool fuseSum = optimization == codegen::ClosedHostOptimization::FuseMapSum;
-  const bool general=fuseSum || codegen::tensor::required(source,facts.regions.front());
+  const bool fuseMap = codegen::fusesTensorMap(optimization);
+  const bool general=fuseMap || codegen::tensor::required(source,facts.regions.front());
   const bool tensorOpt = codegen::isGeneralTensorOptimization(optimization);
   if (retire && (!general || !installation.accelerators.empty() ||
       tiles.pipeline != codegen::ExperimentalCompilerPipeline::MlirNative))
@@ -752,9 +752,9 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
       // Other recipes start as scalar SSA or operate directly on memrefs.
       stages.emplace_back(stem + ".sites.txt", leaf.semantic_ir);
       stages.emplace_back(stem + ".structured.mlir", leaf.structured_ir);
-      if (fuseSum) {
+      if (fuseMap) {
         if (leaf.bufferized_ir == leaf.structured_ir)
-          reject("mapped sum has no fused structured stage");
+          reject("mapped operation has no fused structured stage");
         stages.emplace_back(stem + ".fused.mlir", leaf.bufferized_ir);
       }
       stages.emplace_back(stem + ".scheduled.mlir", leaf.scheduled_ir);

@@ -195,7 +195,7 @@ public:
                         const Value &like) noexcept;
   // Guard-only dense tensor/tensor map. The compiler binds the original
   // opcode and the same two live inputs (possibly x twice) to the adjacent
-  // sole sum consumer. As for checkBroadcast, no value or pending state.
+  // sole consumer (sum or self-map). No value or pending state.
   Status checkMap(Frontier, std::uint64_t spec, const Value &x,
                   const Value &y) noexcept;
   // Source-issued strict f32 tensor operations and the separately authorized
@@ -205,7 +205,8 @@ public:
   // A projected map rechecks the small y against x and writes fresh storage
   // through an output handle distinct from both inputs. It cannot consume x.
   // A mapped sum rechecks the full shapes of x and y before removing any
-  // axis. Its tensor destination must likewise be distinct from both.
+  // axis. A map pair rechecks x and y and retains the input shape. Both
+  // require any tensor destination to be distinct from both inputs.
   // Exactly one out-slot is required (scalar only for a full reduction).
   Status strictTensor(Frontier, std::uint64_t spec, const Value &x,
                       const Value *y, float scalar_rhs, Value *out,

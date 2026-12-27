@@ -12,7 +12,7 @@ namespace matcore::mdslc::codegen {
 // retains the original read-at-frontier snapshot realization.
 enum class ClosedHostOptimization {
   None, PublicationReadForwarding, StrictFusedPair, ReuseLastUse, ProjectBroadcast,
-  ProjectThenReuse, FuseMapSum
+  ProjectThenReuse, FuseMapSum, FuseMapPair
 };
 const char *closedHostOptimizationName(ClosedHostOptimization) noexcept;
 constexpr bool projectsBroadcast(ClosedHostOptimization opt) noexcept {
@@ -21,9 +21,12 @@ constexpr bool projectsBroadcast(ClosedHostOptimization opt) noexcept {
 constexpr bool reusesLastUse(ClosedHostOptimization opt) noexcept {
   return opt == ClosedHostOptimization::ReuseLastUse || opt == ClosedHostOptimization::ProjectThenReuse;
 }
+constexpr bool fusesTensorMap(ClosedHostOptimization opt) noexcept {
+  return opt == ClosedHostOptimization::FuseMapSum || opt == ClosedHostOptimization::FuseMapPair;
+}
 constexpr bool isGeneralTensorOptimization(ClosedHostOptimization optimization) noexcept {
   return reusesLastUse(optimization) || projectsBroadcast(optimization) ||
-         optimization == ClosedHostOptimization::FuseMapSum;
+         fusesTensorMap(optimization);
 }
 
 // Ordered one-based sites of an already verified straight-line Program.
@@ -31,9 +34,9 @@ constexpr bool isGeneralTensorOptimization(ClosedHostOptimization optimization) 
 struct TensorFrontiers {
   std::vector<std::uint64_t> projected, consumed, mapped;
   bool projects(std::uint64_t frontier) const;
-  bool mapsToSum(std::uint64_t frontier) const;
+  bool fusesMap(std::uint64_t frontier) const;
   bool guardOnly(std::uint64_t frontier) const {
-    return projects(frontier) || mapsToSum(frontier);
+    return projects(frontier) || fusesMap(frontier);
   }
   bool consumes(std::uint64_t frontier) const;
   bool operator==(const TensorFrontiers &) const = default;
