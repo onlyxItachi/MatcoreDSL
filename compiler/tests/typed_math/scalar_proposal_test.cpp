@@ -126,7 +126,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   require(bool(input), input.error);
   const auto &e = *input.evidence;
   std::string error;
-  const auto opt = (mode=="--map-chain" || mode=="--root-maps") ? cg::ClosedHostOptimization::FuseMapChain :
+  const auto opt = (mode=="--map-chain" || mode=="--root-maps" || mode=="--scalar-chain") ? cg::ClosedHostOptimization::FuseMapChain :
                    mode=="--map-pair" ? cg::ClosedHostOptimization::FuseMapPair :
                    mode=="--reuse" ? cg::ClosedHostOptimization::ReuseLastUse :
                    (mode=="--map-sum" || mode=="--retire") ? cg::ClosedHostOptimization::FuseMapSum :
@@ -202,6 +202,31 @@ void run(const std::filesystem::path &source, const std::string &mode) {
       require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error,true) &&
               error.find("source frontier")!=std::string::npos,
               "a valid but unsafe lifetime graph passed source verification: "+error);
+    }
+    return;
+  }
+  if (mode=="--scalar-chain") {
+    // Earlier gain is still live and dominates the read. Substituting it
+    // for the late snapshot is type-correct on the guard and the body.
+    for (unsigned trial=1; trial<=3; ++trial) {
+      mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone();
+      llvm::SmallVector<mlir::func::CallOp> guards, terminals;
+      copy->walk([&](mlir::func::CallOp call) {
+        if (call.getCallee()=="__mdsl_native_check_scalar_rhs_map_v1") guards.push_back(call);
+        if (call.getCallee().starts_with("__mdsl_native_checked_tensor_")) terminals.push_back(call);
+      });
+      require(guards.size()==4 && terminals.size()==3,"unexpected scalar graph");
+      auto gain=guards[0].getOperand(4);
+      auto late=guards[1].getOperand(4);
+      require(gain!=late && late.getDefiningOp<mlir::LLVM::LoadOp>() &&
+              terminals[0].getOperand(5)==gain && terminals[1].getOperand(5)==late &&
+              terminals[2].getOperand(5)==late,"snapshot identity or dominance");
+      if (trial&1) guards[1]->setOperand(4,gain);
+      if (trial&2) terminals[1]->setOperand(5,gain);
+      require(mlir::succeeded(mlir::verify(*copy)) &&
+              !cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:"),
+              "valid scalar substitution must fail at its source frontier: "+error);
     }
     return;
   }
@@ -796,7 +821,7 @@ int main(int argc, char **argv) {
                                  std::string(argv[2])=="--reuse" || std::string(argv[2])=="--project" ||
                                  std::string(argv[2])=="--retire" ||
                                  std::string(argv[2])=="--map-sum" || std::string(argv[2])=="--map-pair" ||
-                                 std::string(argv[2])=="--root-maps" || std::string(argv[2])=="--map-chain" || std::string(argv[2])=="--general"))) return 2;
+                                 std::string(argv[2])=="--scalar-chain" || std::string(argv[2])=="--root-maps" || std::string(argv[2])=="--map-chain" || std::string(argv[2])=="--general"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
     if (argc==3 && std::string(argv[2])=="--general")

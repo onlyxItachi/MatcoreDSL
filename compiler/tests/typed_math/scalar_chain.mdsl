@@ -1,0 +1,41 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using m::Shape;
+using T = m::tensor_view<float, 3>;
+using M = m::tensor_view<float, 2>;
+using S = m::tensor_view<float, 0>;
+m::Result pipeline(T, T, float, T, S, T, M, Shape, Shape, Shape, Shape) noexcept;
+
+MATCORE_REGION m::Result pipeline(T X, T Y, float gain, T Estimate, S Nominal,
+                                  T Relative, M Energy, Shape rows, Shape cols,
+                                  Shape n, Shape k) noexcept {
+  auto x = m::read(X, 2, rows, cols);
+  auto y = m::read(Y, 2, n, k);
+  m::publish(x, Estimate);
+  m::observe(Estimate);
+
+  // Update the estimate by a fraction of the measured change.
+  auto change = m::sub(y, x, m::Numerics::strict_f32);
+  auto step = m::mul(change, gain, m::Numerics::strict_f32);
+  auto estimate = m::add(x, step, m::Numerics::strict_f32);
+  m::publish(estimate, Estimate);
+  m::observe(Estimate);
+
+  // Relative deviation from a nominal change sampled after the update.
+  auto nominal = m::read(Nominal);
+  auto delta = m::sub(y, x, m::Numerics::strict_f32);
+  auto error = m::sub(delta, nominal, m::Numerics::strict_f32);
+  auto relative = m::div(error, nominal, m::Numerics::strict_f32);
+  m::publish(relative, Relative);
+  m::observe(Relative);
+
+  // Recompute from the snapshots even if Relative overwrote Nominal.
+  auto gap = m::sub(y, x, m::Numerics::strict_f32);
+  auto centered = m::sub(gap, nominal, m::Numerics::strict_f32);
+  auto normalized = m::div(centered, nominal, m::Numerics::strict_f32);
+  auto square = m::mul(normalized, normalized, m::Numerics::strict_f32);
+  auto energy = m::sum_axis<1>(square, m::Numerics::strict_f32);
+  m::publish(energy, Energy);
+  m::observe(Energy);
+  return m::complete();
+}
