@@ -22,6 +22,7 @@
 #include "mlir/Target/LLVMIR/Export.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Verifier.h"
@@ -29,6 +30,7 @@
 #include "llvm/Support/SHA256.h"
 #include <iterator>
 #include <limits>
+#include <set>
 
 namespace matcore::mdslc::codegen::tensor {
 using K = cr::Operation::Kind;
@@ -167,7 +169,7 @@ static unsigned outputRank(Sig s) {
 
 // The shim knows only its private calling convention. No data pointer,
 // indirect callee, mutable shape or operation program crosses from the host.
-std::string shim(Recipe recipe) {
+std::string shim(const Recipe &recipe) {
   const auto spec=recipe.spec;
   const bool take=recipe.dst!=Destination::Fresh;
   Sig s(spec);
@@ -204,22 +206,33 @@ static mlir::Value mapElement(T op, mlir::OpBuilder &b, mlir::Location l,
   }
 }
 
-// Seed the actual tensor SSA edge for upstream fusion. The producer's init
-// supplies its shape only; it does not grant a writable or disjoint input.
-static mlir::Value mapProducer(mlir::OpBuilder &b, mlir::Location loc, Sig s,
-                               mlir::Value x, mlir::Value y) {
-  auto id=b.getMultiDimIdentityMap(s.rank);
-  llvm::SmallVector<mlir::utils::IteratorType> parallel(s.rank,mlir::utils::IteratorType::parallel);
+// Only for checked fused recipes. The terminal add of a fold takes the
+// accumulator on the left; all other maps after the first repeat a scalar.
+static auto fusedArithmetic(const Recipe &recipe) {
+  Sig s(recipe.spec);
+  llvm::SmallVector<T,maxMapPrefix+2> codes(recipe.prefix.begin(),recipe.prefix.end());
+  codes.push_back(static_cast<T>(s.axis2));
+  codes.push_back(s.mapPair() ? static_cast<T>(s.axis) : T::Add);
+  return codes;
+}
+
+// Keep exactly one tensor use of each intermediate. Every producer uses
+// the original x for its DPS shape, never the preceding virtual tensor.
+// Its init is not read and grants no writable or disjoint input.
+static mlir::Value mapProducer(mlir::OpBuilder &b, mlir::Location loc, unsigned rank,
+                               T op, mlir::Value x, mlir::ValueRange inputs) {
+  llvm::SmallVector<mlir::AffineMap> maps(inputs.size()+1,b.getMultiDimIdentityMap(rank));
+  llvm::SmallVector<mlir::utils::IteratorType> parallel(rank,mlir::utils::IteratorType::parallel);
   auto map=mlir::linalg::GenericOp::create(b,loc,mlir::TypeRange{x.getType()},
-      mlir::ValueRange{x,y},mlir::ValueRange{x},{id,id,id},parallel,"","",
+      inputs,mlir::ValueRange{x},maps,parallel,"","",
       [&](mlir::OpBuilder &at, mlir::Location l, mlir::ValueRange args) {
-        auto z=mapElement(static_cast<T>(s.axis2),at,l,args[0],args[1]);
+        auto z=mapElement(op,at,l,args[0],inputs.size()==1 ? args[0] : args[1]);
         mlir::linalg::YieldOp::create(at,l,mlir::ValueRange{z});
       });
   return map->getResult(0);
 }
 
-// Single operations use memory DPS. A fused pair stays tensor-typed
+// Single operations use memory DPS. A fused chain stays tensor-typed
 // through fusion; only its final checked destination is materialized.
 bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
   auto *ctx=module.getContext();
@@ -229,8 +242,20 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
   mlir::OpBuilder b(ctx);
   auto loc=b.getUnknownLoc();
   using It=mlir::utils::IteratorType;
+  std::set<std::uint64_t> frontiers;
   for (const auto &[spec,sites] : recipes) {
     Sig s(spec.spec);
+    // The same ABI signature can now select several different bodies.
+    // Each one-based site must still identify exactly one dispatch case.
+    for (auto site:sites)
+      if (!site || !frontiers.insert(site).second) {
+        error="invalid or duplicate tensor frontier"; return false;
+      }
+    if (!spec.prefix.empty() &&
+        (!s.fusedMap() || spec.dst!=Destination::Fresh || spec.prefix.size()>maxMapPrefix ||
+         !llvm::all_of(spec.prefix,[](T op){return Sig::mapCode(static_cast<unsigned>(op));}))) {
+      error="invalid strict map chain prefix"; return false;
+    }
     if (s.scalarValid() && !sites.empty() && spec.dst==Destination::Fresh) {
       llvm::SmallVector<mlir::Type> params(scalarBinary(s) ? 2 : 1,b.getF32Type());
       auto fn=mlir::func::FuncOp::create(loc,name(spec),b.getFunctionType(params,{b.getF32Type()}));
@@ -301,7 +326,11 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
     }
     const auto args=block->getArguments().drop_back();
     llvm::SmallVector<mlir::Value> inputs(args.begin(),args.end());
-    if (pair) inputs={mapProducer(b,loc,s,inputs[0],inputs[1])};
+    if (pair) {
+      auto producers=fusedArithmetic(spec);
+      producers.pop_back(); // The sink below owns the final map or reduction.
+      for (auto op:producers) inputs={mapProducer(b,loc,s.rank,op,args.front(),inputs)};
+    }
     if (reduction(s)) {
       auto identity=mlir::arith::ConstantOp::create(
           b,loc,b.getF32FloatAttr(maximum(s) ? -std::numeric_limits<float>::infinity() : 0.0F));
@@ -383,31 +412,69 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
 }
 
 namespace {
-// Keep the two source-bound generics in the checked region until outline
-// transport and exact replay. Fuse the actual SSA edge, not all generics in
-// the module. A producer result retained by fusion would need extra storage.
-bool fuseAdjacentMap(mlir::ModuleOp module, Recipe recipe) {
+// Check the exact f32 dataflow both in the bufferized Linalg payload and
+// again against actual loads/stores in SCF. Counting operations alone would
+// miss skipped rounded values, reordered x/y or a wrong fold recurrence.
+bool orderedArithmetic(const Recipe &recipe, llvm::ArrayRef<mlir::Operation *> ops,
+                       mlir::Value x, mlir::Value y, mlir::Value acc, mlir::Value result) {
+  namespace ar=mlir::arith;
+  auto matches=[](mlir::Operation *op,T code) {
+    if (auto add=mlir::dyn_cast<ar::AddFOp>(op))
+      return code==T::Add && add.getFastmath()==ar::FastMathFlags::none;
+    if (auto sub=mlir::dyn_cast<ar::SubFOp>(op))
+      return code==T::Sub && sub.getFastmath()==ar::FastMathFlags::none;
+    if (auto mul=mlir::dyn_cast<ar::MulFOp>(op))
+      return code==T::Mul && mul.getFastmath()==ar::FastMathFlags::none;
+    if (auto div=mlir::dyn_cast<ar::DivFOp>(op))
+      return code==T::Div && div.getFastmath()==ar::FastMathFlags::none;
+    return false;
+  };
+  auto codes=fusedArithmetic(recipe);
+  if (ops.size()!=codes.size()) return false;
+  for (auto [i,op]:llvm::enumerate(ops)) {
+    if (acc && i+1==codes.size()) x=acc;
+    if (!matches(op,codes[i]) || !op->getResult(0).getType().isF32() ||
+        op->getOperand(0)!=x || op->getOperand(1)!=y) return false;
+    x=y=op->getResult(0);
+  }
+  return x==result;
+}
+
+// Keep all source-bound generics until outline transport and exact replay.
+// Fuse sink-first; no intermediate result may survive as a second output.
+bool fuseAdjacentMap(mlir::ModuleOp module, const Recipe &recipe) {
   using Generic=mlir::linalg::GenericOp;
   auto fn=module.lookupSymbol<mlir::func::FuncOp>(name(recipe));
   if (!fn || !llvm::hasSingleElement(fn.getBody())) return false;
   auto ops=llvm::to_vector(fn.front().getOps<Generic>());
-  if (ops.size()!=2) return false;
-  auto producer=ops[0], consumer=ops[1];
-  auto *edge=consumer.getDpsInputOperand(0);
-  if (edge->get().getDefiningOp()!=producer || !edge->get().hasOneUse() ||
-      !mlir::linalg::areElementwiseOpsFusable(edge)) return false;
+  if (ops.size()!=recipe.prefix.size()+2) return false;
+  auto consumer=ops.pop_back_val();
   auto maps=consumer.getIndexingMapsArray();
   auto iters=consumer.getIteratorTypesArray();
-  auto mapOp=producer.getRegion().front().front().getName();
-  auto consumerOp=consumer.getRegion().front().front().getName();
+  if (maps.size()!=2) return false;
+  const llvm::SmallVector<mlir::AffineMap> projected{maps[0],maps[0],maps[1]};
   mlir::IRRewriter rewriter(fn.getContext());
-  rewriter.setInsertionPoint(consumer);
-  auto result=mlir::linalg::fuseElementwiseOps(rewriter,edge);
-  if (mlir::failed(result) || result->replacements.size()!=1 ||
-      result->fusedOp->getNumResults()!=1 ||
-      result->replacements.lookup(consumer->getResult(0))!=result->fusedOp->getResult(0)) return false;
-  rewriter.replaceOp(consumer,result->fusedOp->getResults());
-  rewriter.eraseOp(producer);
+  while (!ops.empty()) {
+    auto producer=ops.pop_back_val();
+    if (consumer.getInputs().size()!=1 || consumer->getNumResults()!=1) return false;
+    auto *edge=consumer.getDpsInputOperand(0);
+    if (edge->get().getDefiningOp()!=producer || !edge->get().hasOneUse() ||
+        !mlir::linalg::areElementwiseOpsFusable(edge)) return false;
+    rewriter.setInsertionPoint(consumer);
+    auto result=mlir::linalg::fuseElementwiseOps(rewriter,edge);
+    if (mlir::failed(result) || !result->fusedOp || result->replacements.size()!=1) return false;
+    auto next=mlir::dyn_cast<Generic>(result->fusedOp);
+    if (!next || next->getNumResults()!=1 ||
+        result->replacements.lookup(consumer->getResult(0))!=next->getResult(0) ||
+        !llvm::equal(next.getInputs(),producer.getInputs()) ||
+        !llvm::equal(next.getOutputs(),consumer.getOutputs()) ||
+        next.getIteratorTypesArray()!=iters ||
+        next.getIndexingMapsArray()!=(ops.empty() ? projected : maps)) return false;
+    rewriter.replaceOp(consumer,next->getResults());
+    if (!producer->use_empty()) return false;
+    rewriter.eraseOp(producer);
+    consumer=next;
+  }
 
   // One-Shot sees only this isolated tensor function. No alias promises
   // between read arguments (x*x is valid); only the last argument is written.
@@ -434,8 +501,8 @@ bool fuseAdjacentMap(mlir::ModuleOp module, Recipe recipe) {
     if (fn.getArgument(i).getType()!=mlir::MemRefType::get(shape,b.getF32Type()) ||
         (attrs && !attrs.empty())) return false;
   }
-  // Projection of the consumer's input map onto both producer operands
-  // is common to both pairs. Only a reduction may initialize and read dst.
+  // Project the sink's input map onto both original source operands.
+  // Only a reduction may initialize and read dst.
   auto &entry=fn.front();
   auto dst=fn.getArgument(2);
   if (std::distance(entry.begin(),entry.end())!=(s.mappedSum() ? 4 : 2)) return false;
@@ -453,18 +520,16 @@ bool fuseAdjacentMap(mlir::ModuleOp module, Recipe recipe) {
   if (!fused || fused.getInputs().size()!=2 || fused.getOutputs().size()!=1 ||
       fused->getOperand(0)!=fn.getArgument(0) || fused->getOperand(1)!=fn.getArgument(1) ||
       fused->getOperand(2)!=dst || fused.getIteratorTypesArray()!=iters ||
-      fused.getIndexingMapsArray()!=llvm::SmallVector<mlir::AffineMap>{maps[0],maps[0],maps[1]} ||
+      fused.getIndexingMapsArray()!=projected ||
       !mlir::isa<mlir::func::ReturnOp>(ret) || ret->getNumOperands()!=1 || ret->getOperand(0)!=dst)
     return false;
   auto &bb=fused.getRegion().front();
-  if (std::distance(bb.begin(),bb.end())!=3) return false;
-  auto &element=bb.front();
-  auto &consumerBody=*std::next(bb.begin());
-  if (element.getName()!=mapOp || element.getOperand(0)!=bb.getArgument(0) ||
-      element.getOperand(1)!=bb.getArgument(1) || consumerBody.getName()!=consumerOp ||
-      consumerBody.getOperand(0)!=(s.mapPair() ? mlir::Value(element.getResult(0)) : bb.getArgument(2)) ||
-      consumerBody.getOperand(1)!=element.getResult(0) ||
-      bb.getTerminator()->getOperand(0)!=consumerBody.getResult(0))
+  llvm::SmallVector<mlir::Operation *> body;
+  for (auto &op:bb.without_terminator()) body.push_back(&op);
+  if (bb.getNumArguments()!=3 || bb.getTerminator()->getNumOperands()!=1 ||
+      !orderedArithmetic(recipe,body,bb.getArgument(0),bb.getArgument(1),
+                         s.mappedSum() ? bb.getArgument(2) : mlir::Value{},
+                         bb.getTerminator()->getOperand(0)))
     return false;
   ret->setOperands({});
   fn.setType(b.getFunctionType(fn.getArgumentTypes(),{}));
@@ -473,40 +538,38 @@ bool fuseAdjacentMap(mlir::ModuleOp module, Recipe recipe) {
 }
 
 // Recover the fused computation from the actual memory accesses after
-// Linalg lowering. A pointwise pair must not read its fresh destination.
+// Linalg lowering. A pointwise chain must not read its fresh destination.
 // A fold must initialize and visit it in the original per-output order.
-bool orderedMappedLoops(mlir::func::FuncOp fn, Sig s) {
+bool orderedMappedLoops(mlir::func::FuncOp fn, const Recipe &recipe) {
   namespace mem=mlir::memref;
   namespace ar=mlir::arith;
+  Sig s(recipe.spec);
+  llvm::SmallVector<mem::LoadOp> loads;
   llvm::SmallVector<mem::StoreOp> stores;
-  fn.walk([&](mem::StoreOp op){stores.push_back(op);});
-  if (stores.size()!=(s.mapPair() ? 1u : 2u)) return false;
+  llvm::SmallVector<mlir::Operation *> body;
+  fn.walk([&](mlir::Operation *op){
+    if (auto load=mlir::dyn_cast<mem::LoadOp>(op)) loads.push_back(load);
+    else if (auto store=mlir::dyn_cast<mem::StoreOp>(op)) stores.push_back(store);
+    else if (mlir::isa<ar::AddFOp,ar::SubFOp,ar::MulFOp,ar::DivFOp>(op)) body.push_back(op);
+  });
+  if (fn.getNumArguments()!=3 || stores.size()!=(s.mapPair() ? 1u : 2u) ||
+      loads.size()!=(s.mapPair() ? 2u : 3u)) return false;
   auto write=stores.back();
   auto dst=fn.getArgument(2);
-  auto *consumer=write.getValue().getDefiningOp();
-  if (!consumer || write.getMemRef()!=dst ||
-      !mlir::isa<ar::AddFOp,ar::SubFOp,ar::MulFOp,ar::DivFOp>(consumer)) return false;
-  auto *element=consumer->getOperand(1).getDefiningOp();
-  if (!element || !mlir::isa<ar::AddFOp,ar::SubFOp,ar::MulFOp,ar::DivFOp>(element))
-    return false;
-  auto x=element->getOperand(0).getDefiningOp<mem::LoadOp>();
-  auto y=element->getOperand(1).getDefiningOp<mem::LoadOp>();
-  if (!x || !y || x.getMemRef()!=fn.getArgument(0) || y.getMemRef()!=fn.getArgument(1) ||
-      x.getIndices()!=y.getIndices()) return false;
+  auto x=loads[0], y=loads[1];
+  if (write.getMemRef()!=dst || x.getMemRef()!=fn.getArgument(0) ||
+      y.getMemRef()!=fn.getArgument(1) || x.getIndices()!=y.getIndices() ||
+      !orderedArithmetic(recipe,body,x.getResult(),y.getResult(),
+                         s.mappedSum() ? loads.back().getResult() : mlir::Value{},
+                         write.getValue())) return false;
   const unsigned rank=outputRank(s);
   if (write.getIndices().size()!=rank || x.getIndices().size()!=s.rank) return false;
   mlir::Operation *fillRoot=nullptr;
-  if (s.mapPair()) {
-    unsigned loads=0;
-    fn.walk([&](mem::LoadOp){ ++loads; });
-    if (loads!=2 || consumer->getOperand(0)!=element->getResult(0)) return false;
-  } else {
+  if (s.mappedSum()) {
     auto init=stores.front();
-    auto add=mlir::dyn_cast<ar::AddFOp>(consumer);
-    if (!add || init.getMemRef()!=dst) return false;
-    auto acc=add.getLhs().getDefiningOp<mem::LoadOp>();
-    if (!acc || acc.getMemRef()!=dst || acc.getIndices()!=write.getIndices() ||
-        acc->getParentOp()!=consumer->getParentOp()) return false;
+    auto acc=loads.back();
+    if (init.getMemRef()!=dst || acc.getMemRef()!=dst || acc.getIndices()!=write.getIndices() ||
+        acc->getParentOp()!=write->getParentOp()) return false;
     // A second store is not sufficient: resetting the accumulator INSIDE
     // the reduction produces the last element, not the ordered sum. Require
     // the separate positive-zero fill of the entire checked destination.
@@ -546,8 +609,8 @@ bool orderedMappedLoops(mlir::func::FuncOp fn, Sig s) {
             end.getConstantIndex()!=int64_t(axis))) return false;
     parent=loop;
   }
-  return x->getParentOp()==parent && y->getParentOp()==parent &&
-         consumer->getParentOp()==parent && element->getParentOp()==parent && write->getParentOp()==parent;
+  return x->getParentOp()==parent && y->getParentOp()==parent && write->getParentOp()==parent &&
+         llvm::all_of(body,[&](auto *op){return op->getParentOp()==parent;});
 }
 
 using List=llvm::SmallVector<llvm::Value *>;
@@ -597,10 +660,11 @@ bool orderMaximum(llvm::Function &kernel, unsigned depth) {
 
 // Inspect the actual LLVM dataflow, not just the expected MLIR stages.
 // The common module check below also rejects every fast-math permission.
-bool mappedArithmetic(llvm::Function &kernel,Sig s) {
+bool mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
   using I=llvm::Instruction;
-  auto opcode=[](std::uint64_t op) -> unsigned {
-    switch (static_cast<T>(op)) {
+  Sig s(recipe.spec);
+  auto opcode=[](T op) -> unsigned {
+    switch (op) {
     case T::Add: return I::FAdd;
     case T::Sub: return I::FSub;
     case T::Mul: return I::FMul;
@@ -608,20 +672,57 @@ bool mappedArithmetic(llvm::Function &kernel,Sig s) {
     default: return 0;
     }
   };
-  I *element=nullptr, *consumer=nullptr;
+  llvm::SmallVector<llvm::LoadInst *> loads;
+  llvm::SmallVector<llvm::StoreInst *> stores;
+  llvm::SmallVector<I *> body;
   for (auto &block : kernel) for (auto &inst : block) {
     if (llvm::isa<llvm::CallBase>(inst)) return false;
-    if (!llvm::isa<llvm::FPMathOperator>(inst)) continue;
-    if (!inst.getType()->isFloatTy() || consumer) return false;
-    if (!element) element=&inst;
-    else consumer=&inst;
+    if (auto *load=llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      if (load->getType()->isFloatTy()) loads.push_back(load);
+    } else if (auto *store=llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      if (store->getValueOperand()->getType()->isFloatTy()) stores.push_back(store);
+    } else if (llvm::isa<llvm::FPMathOperator>(inst)) body.push_back(&inst);
   }
-  if (!consumer || element->getOpcode()!=opcode(s.axis2) ||
-      element->getParent()!=consumer->getParent()) return false;
-  if (s.mapPair())
-    return consumer->getOpcode()==opcode(s.axis) && consumer->getOperand(0)==element &&
-           consumer->getOperand(1)==element;
-  return consumer->getOpcode()==I::FAdd && consumer->getOperand(1)==element;
+  auto codes=fusedArithmetic(recipe);
+  if (body.size()!=codes.size() || loads.size()!=(s.mapPair() ? 2u : 3u) ||
+      stores.size()!=(s.mapPair() ? 1u : 2u)) return false;
+
+  // Recover the aligned pointer (field 1) of each expanded descriptor.
+  // Dynamic dimension bookkeeping may also access integer stack slots.
+  const unsigned width=3+2*s.rank;
+  if (kernel.arg_size()!=2*width+3+2*outputRank(s)) return false;
+  auto from=[&](llvm::Value *ptr,unsigned arg) {
+    if (arg<2 || outputRank(s)) {
+      auto *gep=llvm::dyn_cast<llvm::GetElementPtrInst>(ptr);
+      if (!gep || !gep->getSourceElementType()->isFloatTy() || gep->getNumIndices()!=1) return false;
+      ptr=gep->getPointerOperand();
+    }
+    auto *base=llvm::dyn_cast<llvm::ExtractValueInst>(ptr);
+    return base && base->getNumIndices()==1 && base->getIndices()[0]==1 &&
+           llvm::FindInsertedValue(base->getAggregateOperand(),base->getIndices())==
+               kernel.getArg(arg*width+1);
+  };
+  llvm::DominatorTree dom(kernel);
+  llvm::LoopInfo loops(dom);
+  auto *inner=stores.back()->getParent();
+  if (loops.getLoopDepth(inner)!=s.rank) return false;
+  for (auto [i,load]:llvm::enumerate(loads))
+    if (!load->isSimple() || load->getParent()!=inner || !from(load->getPointerOperand(),i)) return false;
+  for (auto *store:stores)
+    if (!store->isSimple() || !from(store->getPointerOperand(),2)) return false;
+  if (s.mappedSum()) {
+    auto *zero=llvm::dyn_cast<llvm::ConstantFP>(stores.front()->getValueOperand());
+    if (!zero || !zero->getValueAPF().isPosZero() ||
+        loops.getLoopDepth(stores.front()->getParent())!=outputRank(s)) return false;
+  }
+  llvm::Value *x=loads[0], *y=loads[1];
+  for (auto [i,op]:llvm::enumerate(body)) {
+    if (s.mappedSum() && i+1==codes.size()) x=loads.back();
+    if (!op->getType()->isFloatTy() || op->getParent()!=inner || op->getOpcode()!=opcode(codes[i]) ||
+        op->getOperand(0)!=x || op->getOperand(1)!=y) return false;
+    x=y=op;
+  }
+  return stores.back()->getValueOperand()==x;
 }
 
 bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
@@ -644,7 +745,7 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
         !(s.scalarValid() ? kernel->getReturnType()->isFloatTy() : kernel->getReturnType()->isVoidTy()))
       return false;
     kernel->setLinkage(llvm::GlobalValue::InternalLinkage);
-    if (s.fusedMap() && !mappedArithmetic(*kernel,s)) return false;
+    if (s.fusedMap() && !mappedArithmetic(*kernel,spec)) return false;
     if (maximum(s)) {
       if (!orderMaximum(*kernel,full(s)?s.rank:1)) return false;
       kernel->addFnAttr(llvm::Attribute::NoInline);
@@ -777,7 +878,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     Sig s(r.first.spec);
     if (!s.fusedMap()) continue;
     auto fn=actual.lookupSymbol<mlir::func::FuncOp>(name(r.first));
-    if (!fn || !orderedMappedLoops(fn,s)) return fail("strict fused map loop order or indexing changed");
+    if (!fn || !orderedMappedLoops(fn,r.first)) return fail("strict fused map loop order or indexing changed");
   }
   a.scheduled_ir=cr::printModule(actual);
   mlir::PassManager pm(ctx);
