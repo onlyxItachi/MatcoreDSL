@@ -28,7 +28,7 @@ def signature(rank, ops):
         base = map_sum.mapped(rank, int(ops[-2]), AXES.get(last))
     else:
         base = map_pair.signature(rank, int(ops[-2]), int(last))
-    return f"{base}_pre{ops[:-2]}"
+    return f"{base}_pre{ops[:-2]}" if len(ops) > 2 else str(base)
 
 
 def check_body(bundle, rank, spec, ops):
@@ -79,8 +79,7 @@ def inspect(output, rank, chains, count, args, *, library=False, retired="", fre
               for f, op in enumerate(ops[:-1], end-len(ops)+1)}
     policy = {"optimization": "fuse-map-chain", "fused_map_frontiers": ",".join(map(str, sorted(guards)))}
     if projected:
-        policy.update(optimization="project-broadcast+fuse-map-chain",
-                      projected_broadcast_frontiers=",".join(map(str, sorted(projected))))
+        policy["projected_broadcast_frontiers"] = ",".join(map(str, sorted(projected)))
     check(all(record[k] == v and f"{k}={v}" in prefix.splitlines() for k, v in policy.items()) and
           "reuse_lhs_frontiers" not in record and
           ("projected_broadcast_frontiers" in record) == bool(projected),
@@ -148,8 +147,8 @@ def inspect(output, rank, chains, count, args, *, library=False, retired="", fre
 
 
 def rank_one(driver, root):
-    # The same recipe twice, including repeated initial operands. The next
-    # two maps are too short and must still issue as two fresh singletons.
+    # The same recipe twice, including repeated initial operands. Each
+    # new input starts a new run, including the final two-map run.
     text = scalar.PRE + """
 MATCORE_REGION m::Result pipeline(V X,V Y,V Out) noexcept {
   auto x=m::read(X,2);
@@ -175,11 +174,10 @@ int main() {
     source.write_text(text)
     b1.cmd([driver, source, *FLAGS, "-o", exe])
     b1.cmd([exe])
-    inspect(exe, 1, {5: "121", 8: "121"}, 11, {5: (0, 0), 8: (2, 1)},
-            fresh={9: map_pair.signature(1, 2), 10: map_pair.signature(1, 1)})
+    inspect(exe, 1, {5: "121", 8: "121", 10: "21"}, 11, {5: (0, 0), 8: (2, 1), 10: (3, 0)})
 
 
-def refusals(driver, root, main):
+def boundaries(driver, root, main):
     # An already eligible set of runs must not hide an overlong fourth.
     ninth = main.replace("auto total = m::sum(g,", "auto h = m::add(g,g,m::Numerics::strict_f32);\n"
                                                    "  auto total = m::sum(h,")
@@ -200,17 +198,42 @@ int main() { return 0; }
     steps = ["  auto b=m::mul(a,x,m::Numerics::strict_f32);"]
     for prev, new in zip("bcdefg", "cdefgh"):
         steps.append(f"  auto {new}=m::mul({prev},{prev},m::Numerics::strict_f32);")
-    mixed = short.replace("  auto b=m::mul(a,a,m::Numerics::strict_f32);",
-                          "\n".join([*steps, "  auto i=m::sub(h,h,m::Numerics::strict_f32);"]))
+    second = "  auto b=m::mul(a,a,m::Numerics::strict_f32);"
+    mixed = short.replace(second, "\n".join([*steps, "  auto i=m::sub(h,h,m::Numerics::strict_f32);"]))
     mixed = mixed.replace("publish(b,Out)", "publish(i,Out)")
+    # A cut can leave a legal prefix or suffix. Check every site and the
+    # physical inputs, including a fresh snapshot of the same descriptor.
+    snapshot = "  auto z=m::read(X,2);\n  auto a="
+    observe = "  m::observe(X);\n  auto b="
+    extent = "  auto n=m::extent(a,0);\n  auto z=m::read(Y,n);\n  return m::"
+    add = map_pair.signature(1, 1)
+    for label, text, end, ops, count, args, fresh, reads, expected in (
+        ("short", short, 4, "12", 5, (0, 1), {}, 2, (25, 9)),
+        ("wrong-input", three.replace("  auto a=", snapshot).replace("add(b,b", "add(b,z"),
+         5, "12", 7, (0, 1), {6: add}, 3, (27, 10)),
+        ("effect", three.replace("  auto b=", observe), 6, "21", 7, (2, 2), {3: add}, 2, (50, 18)),
+        ("escape", three.replace("  return m::", "  m::publish(b,Out);\n  return m::"),
+         4, "12", 7, (0, 1), {5: add}, 2, (25, 9)),
+        ("extent", three.replace("  return m::", extent), 5, "21", 7, (2, 2), {3: add}, 3, (50, 18)),
+    ):
+        source, out = root / (label + ".mdsl"), root / label
+        source.write_text(text.replace("int main() { return 0; }", """int main() {
+  float x[]={2,1}, y[]={3,2};
+  auto r=pipeline({x,{2},2},{y,{2},2},{x,{2},2,m::Access::read_write});
+  return !r || r.completed_frontier()!=%d || x[0]!=%d || x[1]!=%d;
+}""" % (count+1, *expected)))
+        b1.cmd([driver, source, *FLAGS, "-o", out])
+        b1.cmd([out])
+        inspect(out, 1, {end: ops}, count, {end: args}, fresh=fresh, reads=reads)
+
+    # With only two maps the same cuts must leave no eligible run.
     for label, text in (
-        ("nine", ninth), ("nine-mixed", mixed), ("short", short),
-        # Same descriptor, fresh snapshot: a third logical input, not X.
-        ("wrong-input", three.replace("  auto a=", "  auto z=m::read(X,2);\n  auto a=")
-                             .replace("add(b,b", "add(b,z")),
-        ("effect", three.replace("  auto b=", "  m::observe(X);\n  auto b=")),
-        ("escape", three.replace("  return m::", "  m::publish(b,Out);\n  return m::")),
-        ("extent", three.replace("  return m::", "  auto n=m::extent(a,0);\n  auto z=m::read(Y,n);\n  return m::")),
+        ("nine", ninth), ("nine-mixed", mixed),
+        ("single", short.replace(second, "").replace("publish(b", "publish(a")),
+        ("third", short.replace("  auto a=", snapshot).replace("mul(a,a", "mul(a,z")),
+        ("barrier", short.replace("  auto b=", observe)),
+        ("publish", short.replace("  return m::", "  m::publish(a,Out);\n  return m::")),
+        ("dimension", short.replace("  return m::", extent)),
     ):
         source, out = root / (label + ".mdsl"), root / label
         source.write_text(text)
@@ -275,7 +298,7 @@ def main():
         check("fused_map_frontiers" not in fresh and fresh["binding_sha256"] != fused["binding_sha256"] and
               fresh["source_context_sha256"] == fused["source_context_sha256"], "source or policy drift")
         rank_one(driver, root)
-        refusals(driver, root, source.read_text())
+        boundaries(driver, root, source.read_text())
     print("Strict map chain tests passed")
 
 

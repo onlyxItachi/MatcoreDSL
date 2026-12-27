@@ -152,7 +152,34 @@ def inspect(output, policy, library):
     return record
 
 
-def refusals(driver, root):
+def inspect_split(output, last):
+    # q must be materialized for a barrier or a later use. The scalar
+    # remains a terminal operand, not a guard or a second dense root.
+    bundle = Path(str(output) + ".mdslc-private")
+    record = reuse.checked_binding(output)
+    check(record["optimization"] == "fuse-map-chain" and record["fused_map_frontiers"] == "3" and
+          not {"reuse_lhs_frontiers", "projected_broadcast_frontiers"} & record.keys(),
+          "wrong scalar prefix")
+    pair = f"{map_pair.signature(1, 3, 2)}_args5"
+    div = 4 | 1 << 8  # rank-one tensor divided by scalar SSA
+    sites = (bundle / "tensor.ll.sites.txt").read_text().splitlines()
+    check(sorted(sites) == [f"frontier=4 signature={pair}", f"frontier={last} signature={div}"],
+          f"wrong split scalar sites: {sites}")
+    control = (bundle / "region.control.ll").read_text()
+    calls = re.findall(r"call (?:ptr|i32) @__mdsl_native_"
+                       r"(check_(?:scalar_rhs_)?map_v1|tensor_\w+)\(ptr [^,]+, i64 (\d+), ([^)]*)\)", control)
+    check([(name, int(f)) for name, f, _ in calls] ==
+          [("check_map_v1", 3), ("tensor_" + pair, 4), (f"tensor_{div}", last)],
+          "wrong scalar split guard or terminal")
+    gain = re.findall(r"\bfloat (%[\w.$-]+)", calls[1][2])
+    check(len(gain) == 1 and re.findall(r"\bfloat (%[\w.$-]+)", calls[2][2]) == gain,
+          "split terminals must use the same scalar SSA")
+    retirement.control_edges(output, record, 7, "")
+    map_pair.check_link(output, record, bundle, True, False)
+    check_scalar_guard(output, record, bundle, False, False)
+
+
+def boundaries(driver, root):
     text = scalar.PRE + """
 MATCORE_REGION m::Result pipeline(V X,V Y,V Out,float gain,float bias) noexcept {
   auto x=m::read(X,3);
@@ -169,9 +196,9 @@ int main() { return 0; }
         ("distinct", "div(q,gain", "div(q,bias"),
         ("snapshots", "div(q,gain", "div(q,bias"),
         ("root", "sub(x,y", "sub(x,gain"),
-        ("observe", "  auto r=", "  m::observe(Y);\n  auto r="),
-        ("escape", "  return m::", "  m::publish(q,Out);\n  return m::"),
-        ("extent", "  return m::", "  auto n=m::extent(q,0);\n  auto late=m::read(X,n);\n  return m::"),
+        ("barrier", "  auto q=", "  m::observe(Y);\n  auto q="),
+        ("publish", "  return m::", "  m::publish(p,Out);\n  return m::"),
+        ("dimension", "  return m::", "  auto n=m::extent(p,0);\n  auto late=m::read(X,n);\n  return m::"),
     ):
         source, output = root / (label + ".mdsl"), root / label
         check(text.count(old) == 1, "ambiguous source mutation")
@@ -187,6 +214,23 @@ int main() { return 0; }
                refuse="fuse-map-chain " + reason)
         check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),
               "published refused source: " + label)
+
+    for label, old, new, last in (
+        ("observe", "  auto r=", "  m::observe(Y);\n  auto r=", 6),
+        ("escape", "  return m::", "  m::publish(q,Out);\n  return m::", 5),
+        ("extent", "  return m::", "  auto n=m::extent(q,0);\n  auto late=m::read(X,n);\n  return m::", 5),
+    ):
+        source, output = root / (label + ".mdsl"), root / label
+        check(text.count(old) == 1, "ambiguous source mutation")
+        case = text.replace(old, new)
+        source.write_text(case.replace("int main() { return 0; }", """int main() {
+  float x[]={3,2,0}, y[]={1,3,0};
+  auto r=pipeline({x,{3},3},{y,{3},3},{x,{3},3,m::Access::read_write},2.F,4.F);
+  return !r || r.completed_frontier()!=8 || x[0]!=%d || x[1]!=%d || x[2]!=0;
+}""" % ((4, -2) if label == "escape" else (2, -1))))
+        b1.cmd([driver, source, *scalar.FLAGS, "--optimization", "fuse-map-chain", "-o", output])
+        b1.cmd([output])
+        inspect_split(output, last)
 
 
 def shared_scalar(driver, root):
@@ -278,7 +322,7 @@ def main():
           fresh["binding_sha256"] != fused["binding_sha256"], "source drift or policy collision")
     if not sdk:
         shared_scalar(driver, root)
-        refusals(driver, root)
+        boundaries(driver, root)
     print("Strict scalar chain tests passed")
 
 
