@@ -739,6 +739,9 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     for (auto site:sites) a.semantic_ir += "frontier="+std::to_string(site)+" signature="+spec.suffix()+"\n";
   a.structured_ir=cr::printModule(actual);
   const bool paired=llvm::any_of(recipes,[](const auto &r){return Sig(r.first.spec).mappedSum();});
+  if (carry && (paired || llvm::any_of(recipes,[](const auto &r) {
+        return r.first.dst!=Destination::Fresh || Sig(r.first.spec).projected() || r.second.empty();
+      }))) return fail("carry-reductions requires fresh standalone recipes with source sites");
   if (paired) {
     mlir_bridge::registerBufferizedGemmHandoffDialectsV1(*ctx);
     for (const auto &r : recipes)
@@ -755,17 +758,20 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     loops.addPass(mlir::memref::createExpandStridedMetadataPass());
   loops.addPass(mlir::createLowerAffinePass());
   if(mlir::failed(loops.run(actual))) return fail("upstream tensor iteration lowering failed");
+  bool carried=false;
   for (const auto &r : recipes) {
     Sig s(r.first.spec);
     if (carry && carryEligible(r.first)) {
       auto body=actual.lookupSymbol<mlir::func::FuncOp>(name(r.first));
       if (!body) return fail("carried reduction body not found");
       if (!carryFold(body,s,a.error)) return a;
+      carried=true;
     }
     if (!s.mappedSum()) continue;
     auto fn=actual.lookupSymbol<mlir::func::FuncOp>(name(r.first));
     if (!fn || !orderedMappedLoops(fn,s)) return fail("strict mapped sum loop order or indexing changed");
   }
+  if (carry && !carried) return fail("carry-reductions requires a transformed tensor body");
   if (carry && mlir::failed(mlir::verify(actual))) return fail("invalid carried tensor outline");
   a.scheduled_ir=cr::printModule(actual);
   mlir::PassManager pm(ctx);

@@ -22,12 +22,12 @@ SITES = {3: 0x010102030A, 6: 0x01000306, 7: 0x01000206, 8: 0x0105,
 CARRIED = (3, 6, 7, 8, 12, 13)
 
 
-def binding(output, frontiers, shared, sanitized):
+def binding(output, frontiers, shared, sanitized, *, vector_kit=False):
     bundle = Path(str(output) + ".mdslc-private")
     path = bundle / "source-pattern.manifest"
     record = b1.fields(path)
     prefix = path.read_text().partition("\nbinding_sha256=")[0] + "\n"
-    family = "general-tensor" if shared else "ranked-math"
+    family = "general-tensor" if shared else "vector-math" if vector_kit else "ranked-math"
     domain = "matcore-source-mlir-native-" + family
     parts = ((domain + "-binding-v1").encode(), prefix.encode())
     identity = hashlib.sha256(b"".join(str(len(p)).encode() + b":" + p for p in parts)).hexdigest()
@@ -87,7 +87,7 @@ def arithmetic(bundle, stem, name, carried, product):
     return scheduled
 
 
-def matched(before, after, selected):
+def matched(before, after, selected, *, chain=False):
     old, a, left = before
     new, b, right = after
     for key in ("source_context_sha256", "relink_kit_sha256", "region_structured_sha256",
@@ -113,7 +113,12 @@ def matched(before, after, selected):
     check(left.keys() == right.keys() and delta == changed, f"unexpected changed stages: {delta ^ changed}")
     graph = (new / "region.executable.mlir").read_text()
     control = (new / "region.control.ll").read_text()
-    if GENERAL in selected:
+    if chain:
+        arithmetic(new, N, GEMV[N], True, True)
+        if GENERAL in selected:
+            arithmetic(new, GENERAL, "__mdsl_tensor_body_" + str(SITES[8]), True, False)
+        guards = 13
+    elif GENERAL in selected:
         rows = (new / "tensor.ll.sites.txt").read_text().splitlines()
         check(sorted(rows) == sorted(f"frontier={i} signature={spec}" for i, spec in SITES.items()),
               "wrong tensor applications")
@@ -248,13 +253,38 @@ int main(){float f=1;return !pipeline({&f,{1,1,1,1},1});}""",
         deny([src, *scalar.FLAGS])
 
 
+def mixed_kits(driver, root, sources, sanitized):
+    # Changing add(y,b) to sub(y,-b) on these exact finite inputs selects
+    # general math independently of the optimization. Do not widen a legacy
+    # kit just to transform its Sum at frontier 10.
+    original = vector.fixture(sources, "chain")
+    text = original.read_text()
+    check(text.count("m::add(y,bias,") == text.count("vec(x.data(),2,2),bias,") == 1, "chain drift")
+    general = sources / "chain_general.mdsl"
+    general.write_text(text.replace("m::add(y,bias,", "m::sub(y,bias,").replace(
+        "vec(x.data(),2,2),bias,", "vec(x.data(),2,2),-bias,"))
+    for src, eligible, selected in ((original, (5,), [N]), (general, (5, 10), [N, GENERAL])):
+        pair = []
+        for label, flags in (("original", []), ("carry", OPT)):
+            exe = root / f"{src.stem}-{label}"
+            b1.cmd([driver, src, *scalar.FLAGS, *flags, "-o", exe])
+            check(b1.cmd([exe]) == "vector oracle passed\n", "mixed-kit result")
+            pair.append(binding(exe, eligible if flags else (), src == general, sanitized,
+                                vector_kit=src == original))
+        matched(*pair, selected, chain=True)
+
+
 def main():
     driver, root, sdk = scalar.producer("carry-reductions")
     sanitized = b1.producer_sanitized(b1.cmd([driver, "--version"]))
+    # Bundle creation changes the output directory mtime. Keep all mutable
+    # outputs out of the compiler's authenticated source search closure.
+    sources = root / "sources"
+    sources.mkdir()
     for mode, selected, frontiers in ((0, [N], (3,)), (1, [T], (3,)), (2, [N, T], (5, 9)),
                                       (3, [GENERAL], CARRIED)):
         shared = mode == 3
-        source = SOURCE if shared else gemv.fixture(mode, root)
+        source = SOURCE if shared else gemv.fixture(mode, sources)
         expected = "carry oracle passed\n" if shared else f"GEMV mode={mode} cases={4 if mode==2 else 8} passed\n"
         cases = []
         for label, extra in (("default", []), ("active", OPT)):
@@ -270,6 +300,7 @@ def main():
         matched(*cases, selected)
         print(source.name, "matched", flush=True)
     if not sdk:
+        mixed_kits(driver, root, sources, sanitized)
         refusals(driver, root)
 
 
