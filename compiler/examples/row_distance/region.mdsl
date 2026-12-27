@@ -1,0 +1,15 @@
+#include "api.h"
+
+MATCORE_REGION
+m::Result row_distance(Matrix points, Vector reference, Vector distances,
+                       Shape rows, Shape columns, Shape length) noexcept {
+  auto x = m::read(points, rows, columns);
+  auto v = m::read(reference, length);
+  auto grid = m::broadcast<1>(v, x, m::Numerics::strict_f32);
+  auto delta = m::sub(x, grid, m::Numerics::strict_f32);
+  auto square = m::mul(delta, delta, m::Numerics::strict_f32);
+  auto sums = m::sum_axis<1>(square, m::Numerics::strict_f32);
+  m::publish(sums, distances);
+  m::observe(distances);
+  return m::complete();
+}

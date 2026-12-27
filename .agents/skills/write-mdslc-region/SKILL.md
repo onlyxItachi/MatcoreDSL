@@ -1,0 +1,66 @@
+---
+name: write-mdslc-region
+description: "Use for authoring, compiling, linking, testing, diagnosing or optimizing C++ mathematical regions with the experimental mdslc-region compiler and installed SDK. Not the mutating mdslc++ GEMM API, Python/JIT, or changing the compiler itself."
+---
+
+# Write and verify an MDSLC region
+
+Work as an SDK consumer. Do not modify the compiler, feed it IR, replace an
+unsupported operation with a host kernel, or relax arithmetic to pass a test.
+Consult [Writing regions](../../../docs/mdslc/WRITING_REGIONS.md) for actual
+spellings, numerical rules, examples and error meanings. Use the installed
+`<matcore/region.h>` to confirm overloads. Header availability alone does
+not imply execution support.
+
+1. **Choose the interface.** Check the selected `mdslc-region --version`
+   and `--help`. For general math use the scalar CPU-only Linux x86-64
+   Clang/MLIR 21.1.8 SDK and explicitly select
+   `--pipeline mlir-native --candidate generated-strict`. Hybrid is a
+   different, narrower default. For ordinary C++ callers use one external
+   region per shared producer, a common declaration header, and separate
+   C++20 host translation units. Match compiler, SDK and sanitizer profile.
+2. **Write down the shapes and effects.** Give each input, intermediate
+   and output a rank and ordered axes. Distinguish a float parameter
+   from a rank-zero view read at a specific point. Check every read against
+   its own dimensions. Decide what must be published, what must be
+   observed and what should remain private, including after failure.
+   Overlapping descriptors are possible. Do not hoist a late read.
+3. **Translate to straight-line C++** using one `MATCORE_REGION` free
+   function returning `matcore::mdsl::Result`, named by-value parameters
+   and `noexcept`. Use one direct intrinsic per initialized local, no
+   operator sugar, nested calls or arbitrary C++ control flow. Write
+   explicit `Numerics::strict_f32` on math (only exp requires the separate
+   `host_libm_f32` permission). Use `broadcast<I>(small,like,...)` only
+   for an exact contiguous axis match; a scalar RHS needs no broadcast.
+   `contract<I,J>` concatenates surviving lhs then rhs axes;
+   `sum_axis<I>` drops one axis; full `sum` yields a scalar. Publish to
+   writable storage, observe storage only if needed, end in
+   `return m::complete();` with `namespace m = matcore::mdsl;`.
+4. **Issue and run.** From a source directory, with an absolute SDK path
+   and a new output directory away from source, a typical invocation is:
+
+   ```sh
+   "$sdk/bin/mdslc-region" producer.mdsl --region my_region \
+     --pipeline mlir-native --candidate generated-strict \
+     --shared-region -o "$out/libmath_example.so"
+   ```
+
+   Link this library, not its private adapter, with the host. Keep the SDK
+   and loader paths stable. See the [working consumer](../../../compiler/examples/row_distance/README.md).
+   For a single TU with main omit `--shared-region`, request a fresh
+   executable and keep its private directory. A rejected command is not a
+   fallback. Inspect the first diagnostic and fix that cause first.
+5. **Prove the observable result.** Execute the linked consumer, check
+   `Result::ok()`, publication/observation counts and bytes against an
+   independent ordered f32 loop (disable contraction and fast math).
+   Include nonsquare, empty, cancellation, overlap, and invalid-late-output
+   cases. Check failure code, source location, completed prefix and untouched
+   outputs. Keep observation owners alive when borrowing data.
+6. **Optimize after the control passes.** Start with none. For an adjacent
+   sole-use RHS broadcast whose like input is the map lhs, investigate
+   `project-broadcast`; for a dead private lhs at an eligible binary map,
+   investigate `reuse-last-use`. Check flags on the actual build. Don't
+   change noncommuting operands, suppress effects, or invent new policies.
+   Confirm the selected mechanism in the issued artifacts, rerun the oracle,
+   and measure matched complete calls before claiming a speedup. Record
+   revision, flags, test scope, unresolved limitations and adverse results.
