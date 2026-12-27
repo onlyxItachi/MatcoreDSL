@@ -281,6 +281,7 @@ struct RegionGraph {
 };
 
 constexpr char projectionCheck[] = "__mdsl_native_check_broadcast_v1";
+constexpr char mapCheck[] = "__mdsl_native_check_map_v1";
 
 tensor::Recipe siteRecipe(const cr::Region &region, const cr::RegionValueTypes &types,
                           std::uint64_t frontier, const TensorFrontiers &tensorSites) {
@@ -288,6 +289,8 @@ tensor::Recipe siteRecipe(const cr::Region &region, const cr::RegionValueTypes &
   auto dst=tensor::Destination::Fresh;
   if (tensorSites.projects(frontier-1))
     return {tensor::projectedSignature(region.body.at(frontier-2),op,types),dst};
+  if (tensorSites.mapsToSum(frontier-1))
+    return {tensor::mappedSumSignature(region.body.at(frontier-2),op,types),dst};
   if (tensorSites.consumes(frontier))
     dst = op.lhs==op.rhs ? tensor::Destination::LastSelf : tensor::Destination::LastLhs;
   return {tensor::signature(op,types),dst};
@@ -310,7 +313,9 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   cr::VerifiedProgramTypes facts;
   if (!cr::verifyProgram(e.program(),error,&facts)) return false;
   out.types = std::move(facts.regions.front());
-  const bool general = tensor::required(region,out.types);
+  // A mapped sum needs a derived two-input recipe even when all its source
+  // operations would separately have belonged to an older fixed-rank kit.
+  const bool general = !tensorSites.mapped.empty() || tensor::required(region,out.types);
   if (generalPlan && !general) {
     error = "selected optimization requires general tensor math"; return false;
   }
@@ -334,7 +339,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     // Neutral semantic validity does not grant a pipeline implementation.
     // A future operation/rank admitted elsewhere must not select an old leaf.
     if (general && tensor::operation(op.kind)) {
-      if (!tensorSites.projects(site))
+      if (!tensorSites.guardOnly(site))
         out.recipes[siteRecipe(region,out.types,site,tensorSites)].push_back(site);
     } else if (vectorOperation(op.kind)) {
       const auto recipe = vectorPrimitive(op,out.types);
@@ -414,6 +419,10 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     proto << "int " << projectionCheck
           << "(mch::Session *s,std::uint64_t f,std::uint64_t spec,const mch::Value *x,"
              "const mch::Value *like) noexcept {return s->checkBroadcast(f,spec,*x,*like)?1:0;}\n";
+  if (!tensorSites.mapped.empty())
+    proto << "int " << mapCheck
+          << "(mch::Session *s,std::uint64_t f,std::uint64_t spec,const mch::Value *x,"
+             "const mch::Value *y) noexcept {return s->checkMap(f,spec,*x,*y)?1:0;}\n";
   for (const auto &item : out.recipes) proto << tensor::shim(item.first);
   for (unsigned rank=3;rank<=cr::maxDenseRank;++rank) {
     if (!llvm::any_of(region.resources,[&](const auto &r) {return r.type.shape.extents.size()==rank;})) continue;
@@ -472,7 +481,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   std::map<cr::Id, unsigned> slotIndices;
   for (std::size_t i=0;i<region.body.size();++i) {
     const auto &op=region.body[i];
-    if (!valueOperation(op.kind) || tensorSites.projects(i+1)) continue;
+    if (!valueOperation(op.kind) || tensorSites.guardOnly(i+1)) continue;
     slotIndices.emplace(op.result, argTypes.size());
     argTypes.push_back(ptr);
     // The initial checked graph still has C; the derived pair removes its
@@ -569,22 +578,22 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     case Kind::Sqrt:
     case Kind::Sum: {
       if (general) {
-        // No dense Value is fabricated for the projection. Its checked
-        // success edge dominates the map using the original small operand.
-        if (tensorSites.projects(frontier)) {
-          result=call(projectionCheck,{session,at,constant(tensor::signature(op,out.types)),
+        // The success edge for the original checks must dominate the
+        // consumer. The internal producer has no physical result or slot.
+        if (tensorSites.guardOnly(frontier)) {
+          const auto *guard=tensorSites.projects(frontier) ? projectionCheck : mapCheck;
+          result=call(guard,{session,at,constant(tensor::signature(op,out.types)),
                       values.at(op.lhs),values.at(op.rhs)},{i32}).getResult(0);
           break;
         }
         const auto spec=siteRecipe(region,out.types,frontier,tensorSites);
         auto fn=out.module->lookupSymbol<mlir::func::FuncOp>(tensor::name(spec));
         auto body=mlir::func::ConstantOp::create(b,loc,fn.getFunctionType(),fn.getName());
-        llvm::SmallVector<Value> operands{body,session,at,values.at(op.lhs)};
-        if(op.rhs) {
-          auto rhs=tensorSites.projects(frontier-1)
-                     ? region.body.at(frontier-2).lhs : op.rhs;
-          operands.push_back(values.at(rhs));
-        }
+        const auto &inputs = tensorSites.mapsToSum(frontier-1) ? region.body.at(frontier-2) : op;
+        llvm::SmallVector<Value> operands{body,session,at,values.at(inputs.lhs)};
+        if (inputs.rhs)
+          operands.push_back(values.at(tensorSites.projects(frontier-1)
+              ? region.body.at(frontier-2).lhs : inputs.rhs));
         if(op.kind==Kind::SelectCmp) {
           operands.push_back(values.at(op.on_true));
           operands.push_back(values.at(op.on_false));
@@ -662,7 +671,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
                      std::string &error, ReadBindings *collectForRewrite = nullptr,
                      const ClosedHostStrictFusedPair *pair = nullptr,
                      const TensorFrontiers &tensorSites = {}) {
-  const bool general=tensor::required(region,types);
+  const bool general=!tensorSites.mapped.empty() || tensor::required(region,types);
   auto reject = [&](llvm::StringRef reason) {
     error = "MLIR-native source frontier verification failed: " + reason.str();
     return false;
@@ -678,7 +687,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
   unsigned slot = 1 + region.resources.size() + region.shape_parameters.size() + region.scalar_parameters.size();
   std::size_t valueCount = 0;
   for (std::size_t i=0;i<region.body.size();++i)
-    if (valueOperation(region.body[i].kind) && !tensorSites.projects(i+1))
+    if (valueOperation(region.body[i].kind) && !tensorSites.guardOnly(i+1))
       ++valueCount;
   if (control.getNumArguments() != slot + valueCount - bool(pair) || control.getNumResults() != 0)
     return reject("shell parameter/output-slot ABI");
@@ -742,7 +751,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
       if (operation) return reject("extra checked call within one source frontier");
       operation = call;
     }
-    const bool guard = tensorSites.projects(frontier);
+    const bool guard = tensorSites.guardOnly(frontier);
     const bool returnsScalar = scalarResult(op,types);
     const bool returnsValue = valueOperation(op.kind) && !returnsScalar && !guard;
     const unsigned offset = mathematics(op.kind) && !guard ? 1 : 0;
@@ -823,23 +832,32 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
           args[1] != issued.at(op.rhs) || !literal(args[2], op.orientation == cr::MatrixOrientation::Normal ? 0 : 1))
         return reject("GEMV mathematical operands/orientation/outline");
     } else if (guard) {
-      if (operation.getCallee()!=projectionCheck || args.size()!=3 ||
+      if (operation.getCallee()!=(tensorSites.projects(frontier) ? projectionCheck : mapCheck) ||
+          args.size()!=3 ||
           !literal(args[0],tensor::signature(op,types)) ||
           args[1]!=issued.at(op.lhs) || args[2]!=issued.at(op.rhs))
-        return reject("broadcast guard signature, source or shape identity");
+        return reject(tensorSites.projects(frontier) ? "broadcast guard signature, source or shape identity"
+                                                     : "map guard signature or operand identity");
     } else if (general && tensor::operation(op.kind)) {
       const auto spec=siteRecipe(region,types,frontier,tensorSites);
-      auto rhs=op.rhs;
+      auto lhs=op.lhs, rhs=op.rhs;
       if (tensorSites.projects(frontier-1)) {
         const auto &producer=region.body.at(frontier-2);
         if (producer.rhs!=op.lhs || producer.result!=op.rhs || issued.contains(op.rhs))
           return reject("projected map lacks exclusive broadcast source");
         rhs=producer.lhs;
+      } else if (tensorSites.mapsToSum(frontier-1)) {
+        const auto &producer=region.body.at(frontier-2);
+        if (producer.result!=op.lhs || op.rhs || issued.contains(op.lhs) ||
+            (op.kind!=Kind::Sum && op.kind!=Kind::ReduceAxis))
+          return reject("sum lacks its sole unmaterialized map operand");
+        lhs=producer.lhs;
+        rhs=producer.rhs;
       }
       auto ref=operation.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
-      if (operation.getCallee()!=tensor::checked(spec) || args.size()!=(op.kind==Kind::SelectCmp ? 5u : op.rhs ? 3u : 2u) ||
+      if (operation.getCallee()!=tensor::checked(spec) || args.size()!=(op.kind==Kind::SelectCmp ? 5u : rhs ? 3u : 2u) ||
           !ref || !ref->hasOneUse() || ref.getValue()!=tensor::name(spec) ||
-          args[0]!=issued.at(op.lhs) || (rhs && args[1]!=issued.at(rhs)) ||
+          args[0]!=issued.at(lhs) || (rhs && args[1]!=issued.at(rhs)) ||
           (op.kind==Kind::SelectCmp &&
            (args[2]!=issued.at(op.on_true) || args[3]!=issued.at(op.on_false))))
         return reject("general tensor signature, axes or operand identity");

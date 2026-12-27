@@ -60,10 +60,11 @@ share code, never values. Each checked invocation binds site and signature.
 
 The session checks shapes, result footprint (including disappearing zero axes),
 FP state and private destination before invocation. No noalias from descriptor
-identity. This path starts directly at memory-DPS Linalg generic with affine
+identity. Most dense recipes start directly at memory-DPS Linalg generic with affine
 maps and explicit reduction iterators; upstream loop, SCF, Arith/Math, MemRef
-and LLVM conversions lower the actual transported bodies. It does not run
-One-Shot Bufferize or a Transform script. Contiguous descriptors are expanded
+and LLVM conversions lower the actual transported bodies. Only the mapped
+sums below run One-Shot Bufferize. None require a Transform script here.
+Contiguous descriptors are expanded
 at the private boundary. Scalar bodies return f32 directly. There is no
 imported execution, dynamic callback or fallback. The private v2 slot adds
 eager arm pointers only for selection; old kits are not interchangeable.
@@ -135,6 +136,40 @@ For packed aggregation the guard sites are 9, 15 and 19 and the takes are
 See the [filter bank](../../compiler/examples/filter_bank/README.md) for
 the analogous decision when an earlier publication aliases a later read.
 
+## Strict mapped sums
+
+Request `--optimization fuse-map-sum` with MLIR-native generated-strict,
+baseline shims and no tiles on a CPU-only scalar installation. The driver
+requires at least one adjacent pair like this (x and y are rank-two values):
+
+```cpp
+auto products = m::mul(x, y, m::Numerics::strict_f32);
+auto per_row = m::sum_axis<1>(products, m::Numerics::strict_f32);
+```
+
+The first operation must be an equal-shape tensor/tensor add, sub, mul or
+div. The only use of its result must be the next full sum or single-axis
+sum. A later use, including as a shape or selection operand, disqualifies
+that pair. No scalar RHS, max, intervening observation or combination with
+other policies. The original Program and witness are unchanged.
+
+The producer still checks both operands at its own frontier. The consumer
+checks its result footprint separately, including when removing a zero
+axis, and uses the two original immutable inputs. The private mapped value
+needs neither a handle nor an allocation. Its allocation failure therefore
+does not have to occur; failures of **remaining** operations still stop the
+region in order without rolling back earlier publications or observations.
+
+The issuer transports two tensor-SSA Linalg operations per distinct pair
+recipe. Upstream Linalg fuses the checked SSA edge; One-Shot Bufferize must
+yield the supplied fresh destination without extra allocation or copying.
+The lowered fold keeps the original axis order, positive-zero seed and
+separately rounded map and add. The source binding covers the map frontiers
+and both the original structured and fused stages. No arbitrary imported
+MLIR executes. For some low ranks this explicit request changes the whole
+graph from a fixed kit to the general kit; a timing difference would not
+isolate fusion alone. See the [end-to-end test](../../compiler/tests/typed_math/map_sum.py).
+
 ## Runnable compositions
 
 For an independent host application see the [filter bank](../../compiler/examples/filter_bank/README.md):
@@ -161,7 +196,7 @@ Replace the source path in the command above with any of:
 
 [Admission review](agent-reports/general-tensor-admission-v1.md) ·
 [Runtime review](agent-reports/general-tensor-runtime-v1.md).
-CTest: `general_(unavailable|strong_slot)|native_general_proposal|typed_math_(axis|closure|general|reuse|shared)`.
+CTest: `general_(unavailable|strong_slot)|native_(general|map_sum)_proposal|typed_math_(axis|closure|general|reuse|shared|map_sum)`.
 Independent programs exercise ranks 4, 5, 6 and 8, not all signatures. Tests
 check source and installed paths, sealed recipe substitutions, executable
 edges, numerical oracles, aliases and failure prefixes. No new accelerator,
