@@ -84,7 +84,9 @@ int main() {
             "--retire-temporaries", "-o", exe])
     b1.cmd([exe])
     rec = reuse.checked_binding(exe)
-    retirement.control_edges(exe, rec, 5, "4:1,5:4")
+    # The one source dies at 4; the terminal is still needed by the
+    # last publication, so scope exit owns its destruction.
+    retirement.control_edges(exe, rec, 5, "4:1")
     spec = f"{map_pair.signature(1, 3, 4)}_pre2_args33"
     sites = Path(str(exe) + ".mdslc-private") / "tensor.ll.sites.txt"
     check(sites.read_text().splitlines() == [f"frontier=4 signature={spec}"], "root tie break")
