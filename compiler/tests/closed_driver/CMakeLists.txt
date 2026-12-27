@@ -290,6 +290,12 @@ if(TARGET mdslc-region)
       add_test(NAME driver.typed_math_map_chain_installed_relocated
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/map_chain.py"
           --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
+      add_test(NAME driver.typed_math_root_maps
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/root_maps.py"
+          --driver "$<TARGET_FILE:mdslc-region>")
+      add_test(NAME driver.typed_math_root_maps_installed_relocated
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/root_maps.py"
+          --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
       add_test(NAME driver.typed_math_retirement
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/retirement.py"
           --driver "$<TARGET_FILE:mdslc-region>")
@@ -301,6 +307,7 @@ if(TARGET mdslc-region)
         driver.typed_math_map_sum driver.typed_math_map_sum_installed_relocated
         driver.typed_math_map_pair driver.typed_math_map_pair_installed_relocated
         driver.typed_math_map_chain driver.typed_math_map_chain_installed_relocated
+        driver.typed_math_root_maps driver.typed_math_root_maps_installed_relocated
         PROPERTIES RUN_SERIAL TRUE TIMEOUT 600
         ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1;MDSLC_TEST_CXX=${MDSLC_CLANGXX_EXECUTABLE}")
       add_test(NAME driver.typed_math_shared_installed_relocated
