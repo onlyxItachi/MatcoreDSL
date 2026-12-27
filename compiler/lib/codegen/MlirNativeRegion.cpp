@@ -287,6 +287,7 @@ struct RegionGraph {
 
 constexpr char projectionCheck[] = "__mdsl_native_check_broadcast_v1";
 constexpr char mapCheck[] = "__mdsl_native_check_map_v1";
+constexpr char scalarMapCheck[] = "__mdsl_native_check_scalar_rhs_map_v1";
 constexpr char retireName[] = "__mdsl_native_retire_v1";
 
 static_assert(maxMapChainOperations == tensor::maxMapPrefix + 2);
@@ -315,7 +316,7 @@ tensor::Recipe siteRecipe(const cr::Region &region, const cr::RegionValueTypes &
       if (f+1<frontier)
         recipe.prefix.push_back(tensor::abi::TensorSignature(tensor::signature(producer,types)).op);
       if (consumer.kind==cr::Operation::Kind::ElementwiseBinary) {
-        auto inputs=tensor::mapInputs(root,producer.result,consumer);
+        auto inputs=tensor::mapInputs(root,producer.result,consumer,types);
         if (!inputs) return {0};
         recipe.tail.push_back(*inputs);
       }
@@ -455,6 +456,10 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     proto << "int " << mapCheck
           << "(mch::Session *s,std::uint64_t f,std::uint64_t spec,const mch::Value *x,"
              "const mch::Value *y) noexcept {return s->checkMap(f,spec,*x,*y)?1:0;}\n";
+  if (llvm::any_of(out.recipes,[](const auto &item){return item.first.capturesScalar();}))
+    proto << "int " << scalarMapCheck
+          << "(mch::Session *s,std::uint64_t f,std::uint64_t spec,const mch::Value *x,"
+             "float) noexcept {return s->checkScalarRhsMap(f,spec,*x)?1:0;}\n";
   for (const auto &item : out.recipes) proto << tensor::shim(item.first);
   for (unsigned rank=3;rank<=cr::maxDenseRank;++rank) {
     if (!llvm::any_of(region.resources,[&](const auto &r) {return r.type.shape.extents.size()==rank;})) continue;
@@ -613,14 +618,15 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
         // The success edge for the original checks must dominate the
         // consumer. The internal producer has no physical result or slot.
         if (tensorSites.guardOnly(frontier)) {
-          const auto *guard=tensorSites.projects(frontier) ? projectionCheck : mapCheck;
+          bool scalar=tensor::scalarValue(out.types,op.rhs);
+          const auto *guard=scalar ? scalarMapCheck : tensorSites.projects(frontier) ? projectionCheck : mapCheck;
           // Subsequent maps use only the previous result and/or x and y.
           // The first successful guard established that all have x's shape.
           // Use x as the shape witness, never as the mathematical result.
           const auto root=mapRoot(tensorSites,frontier);
           const auto &input=region.body.at(root-1);
           result=call(guard,{session,at,constant(tensor::signature(op,out.types)),
-                      values.at(input.lhs),values.at(root==frontier ? input.rhs : input.lhs)},{i32}).getResult(0);
+                      values.at(input.lhs),values.at(scalar ? op.rhs : root==frontier ? input.rhs : input.lhs)},{i32}).getResult(0);
           break;
         }
         const auto spec=siteRecipe(region,out.types,frontier,tensorSites);
@@ -631,6 +637,19 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
         if (inputs.rhs)
           operands.push_back(values.at(tensorSites.projects(frontier-1)
               ? region.body.at(frontier-2).lhs : inputs.rhs));
+        if (spec.capturesScalar()) {
+          // Pass the original SSA value, not a late load from a resource.
+          // Its id is local to each site and never part of a shared kernel key.
+          cr::Id parameter=0;
+          for (auto f=mapRoot(tensorSites,frontier)+1; f<=frontier; ++f) {
+            auto id=region.body.at(f-1).rhs;
+            if (!tensor::scalarValue(out.types,id)) continue;
+            if (parameter && id!=parameter) { error="distinct scalar map parameters"; return false; }
+            parameter=id;
+          }
+          if (!parameter || !values.contains(parameter)) { error="missing map scalar"; return false; }
+          operands.push_back(values.at(parameter));
+        }
         if(op.kind==Kind::SelectCmp) {
           operands.push_back(values.at(op.on_true));
           operands.push_back(values.at(op.on_false));
@@ -865,7 +884,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
       const auto id=pendingMaps.back()->result;
       const bool sum=!guard && (op.kind==Kind::Sum || op.kind==Kind::ReduceAxis) &&
                      op.lhs==id && !op.rhs;
-      if ((!sum && !tensor::mapInputs(*pendingMaps.front(),id,op)) ||
+      if ((!sum && !tensor::mapInputs(*pendingMaps.front(),id,op,types)) ||
           issued.contains(id) || tensorSites.projects(frontier))
         return reject("map chain lost its virtual operand");
     }
@@ -953,10 +972,15 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
       if (tensorSites.fusesMap(frontier)) {
         if (op.kind!=Kind::ElementwiseBinary || pendingMaps.size()+1 >= maxMapChainOperations)
           return reject("unbounded or non-map guard");
-        if (!pendingMaps.empty()) lhs=rhs=pendingMaps.front()->lhs;
+        if (!pendingMaps.empty()) {
+          lhs=pendingMaps.front()->lhs;
+          if (!tensor::scalarValue(types,rhs)) rhs=lhs;
+        }
         pendingMaps.push_back(&op);
       }
-      if (operation.getCallee()!=(tensorSites.projects(frontier) ? projectionCheck : mapCheck) ||
+      auto *expected=tensor::scalarValue(types,rhs) ? scalarMapCheck :
+                     tensorSites.projects(frontier) ? projectionCheck : mapCheck;
+      if (operation.getCallee()!=expected ||
           args.size()!=3 ||
           !literal(args[0],tensor::signature(op,types)) ||
           args[1]!=issued.at(lhs) || args[2]!=issued.at(rhs))
@@ -965,6 +989,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
     } else if (general && tensor::operation(op.kind)) {
       const auto spec=siteRecipe(region,types,frontier,tensorSites);
       auto lhs=op.lhs, rhs=op.rhs;
+      cr::Id parameter=0;
       if (tensorSites.projects(frontier-1)) {
         const auto &producer=region.body.at(frontier-2);
         if (producer.rhs!=op.lhs || producer.result!=op.rhs || issued.contains(op.rhs))
@@ -996,6 +1021,11 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
           case tensor::MapInputs::PY: right=rhs; break;
           case tensor::MapInputs::XP: left=lhs; break;
           case tensor::MapInputs::YP: left=rhs; break;
+          case tensor::MapInputs::PS:
+            if (!tensor::scalarValue(types,use.rhs) || (parameter && use.rhs!=parameter))
+              return reject("inconsistent scalar map operand");
+            right=parameter=use.rhs;
+            break;
           default: return reject("invalid map operand role");
           }
           if (use.lhs!=left || use.rhs!=right) return reject("map operand identity or order");
@@ -1003,7 +1033,9 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
         pendingMaps.clear();
       }
       auto ref=operation.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
-      if (operation.getCallee()!=tensor::checked(spec) || args.size()!=(op.kind==Kind::SelectCmp ? 5u : rhs ? 3u : 2u) ||
+      if (operation.getCallee()!=tensor::checked(spec) || spec.capturesScalar()!=bool(parameter) ||
+          args.size()!=(op.kind==Kind::SelectCmp ? 5u : parameter ? 4u : rhs ? 3u : 2u) ||
+          (parameter && args[2]!=issued.at(parameter)) ||
           !ref || !ref->hasOneUse() || ref.getValue()!=tensor::name(spec) ||
           args[0]!=issued.at(lhs) || (rhs && args[1]!=issued.at(rhs)) ||
           (op.kind==Kind::SelectCmp &&

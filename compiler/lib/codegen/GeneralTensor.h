@@ -2,6 +2,7 @@
 #include "MapInputs.h"
 #include "../mlir/MatcoreCpuGemmCandidate.h"
 #include "../runtime/StrictTensorSpec.h"
+#include <algorithm>
 #include <map>
 #include <vector>
 
@@ -24,6 +25,9 @@ struct Recipe {
   // Operand order of each binary map AFTER the first. Encode the all-PP
   // case as empty to retain one canonical name for the existing bodies.
   std::vector<MapInputs> tail{};
+  bool capturesScalar() const {
+    return std::find(tail.begin(),tail.end(),MapInputs::PS)!=tail.end();
+  }
   MapInputs operands(unsigned i) const {
     return tail.empty() ? MapInputs::PP : tail.at(i);
   }

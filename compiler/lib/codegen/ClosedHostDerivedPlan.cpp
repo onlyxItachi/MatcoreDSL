@@ -67,7 +67,7 @@ bool mayFuseMap(const closed_region::Region &region, const closed_region::Region
     return false;
   if (optimization == ClosedHostOptimization::FuseMapPair) {
     if (!strictBinary(consumer)) return false;
-    auto order = tensor::mapInputs(chainRoot ? *chainRoot : map, map.result, consumer);
+    auto order = tensor::mapInputs(chainRoot ? *chainRoot : map, map.result, consumer, types);
     if (!order || (!chainRoot && *order != tensor::MapInputs::PP)) return false;
   } else if (optimization != ClosedHostOptimization::FuseMapSum || consumer.lhs != map.result ||
              consumer.rhs ||
@@ -82,9 +82,11 @@ bool mayFuseMap(const closed_region::Region &region, const closed_region::Region
   // static contradictions; the checked map still compares every extent.
   const auto rank = result->second.shape.extents.size();
   const auto lhs = types.find(map.lhs), rhs = types.find(map.rhs);
-  return map.lhs && map.rhs && lhs != types.end() && rhs != types.end() &&
-         lhs->second == result->second && rhs->second.kind == ValueKind::Tensor &&
-         rhs->second.element == ElementType::F32 && rhs->second.shape.extents.size() == rank &&
+  const bool scalar = chainRoot && chainRoot != &map && tensor::scalarValue(types, map.rhs);
+  const bool tensorRhs = rhs != types.end() && rhs->second.kind == ValueKind::Tensor &&
+                         rhs->second.element == ElementType::F32 && rhs->second.shape.extents.size() == rank;
+  return map.lhs && map.rhs && lhs != types.end() && lhs->second == result->second &&
+         (scalar || tensorRhs) &&
          rank && rank <= maxDenseRank &&
          (consumer.kind != Operation::Kind::ReduceAxis || (rank > 1 && consumer.axis < rank)) &&
          lastUseInStraightLine(region, map.result, frontier + 1);
@@ -149,9 +151,20 @@ bool deriveTensorFrontiers(const closed_region::Region &region, const closed_reg
     // dimension) cuts the chain. Reductions may only be terminals.
     for (std::size_t first = 1; first < region.body.size(); ) {
       auto last = first;
+      closed_region::Id scalar = 0;
       while (mayFuseMap(region, types, last, ClosedHostOptimization::FuseMapPair,
                         &region.body[first - 1]) ||
-             mayFuseMap(region, types, last, ClosedHostOptimization::FuseMapSum)) {
+             mayFuseMap(region, types, last, ClosedHostOptimization::FuseMapSum,
+                        &region.body[first - 1])) {
+        const auto &use = region.body[last];
+        if (use.kind == closed_region::Operation::Kind::ElementwiseBinary &&
+            tensor::scalarValue(types, use.rhs)) {
+          if (scalar && scalar != use.rhs) {
+            error = "fuse-map-chain supports at most one distinct scalar SSA operand per run";
+            return false;
+          }
+          scalar = use.rhs;
+        }
         ++last;
         if (last - first + 1 > maxMapChainOperations) {
           error = "fuse-map-chain exceeds the eight-operation issuance bound";
