@@ -2,6 +2,7 @@
 """A projected operand must survive through each checked fused terminal."""
 import map_chain
 import map_pair
+from mixed_run import mixed_run
 import scalar
 import reuse
 
@@ -80,6 +81,7 @@ def main():
               not {"projected_broadcast_frontiers", "fused_map_frontiers"} & fresh.keys(),
               "source drift or reused binding")
         boundaries(driver, root, text)
+    mixed_run(driver, root / "mixed", sdk)
     print("Projected chain tests passed")
 
 
