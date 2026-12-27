@@ -1092,25 +1092,30 @@ Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
     return Code::shape_mismatch;
   for (std::uint64_t i = 0; i < sig.rank; ++i) shape.lhs[i] = x.extent(i);
   for (std::uint64_t i = 0; i < sig.rhs_rank; ++i) shape.rhs[i] = y->extent(i);
-  const auto broadcast = [&](const auto &small, std::uint64_t small_rank,
-                             const auto &large, std::uint64_t large_rank) {
-    // Both the producer and projected consumer enforce the same exact
+  const auto matches = [](const auto &small, std::uint64_t small_rank,
+                          const auto &large, std::uint64_t offset) {
+    // The producer and all projected consumers enforce the same exact
     // contiguous axes. No trailing alignment or singleton expansion.
     for (std::uint64_t i = 0; i < small_rank; ++i)
-      if (small[i] != large[sig.axis + i]) return Code::shape_mismatch;
-    shape.output = large;
-    shape.rank = large_rank;
-    return Code::ok;
+      if (small[i] != large[offset + i]) return false;
+    return true;
   };
-  if (sig.projected()) return broadcast(shape.rhs, sig.rhs_rank, shape.lhs, sig.rank);
-  // A map requires equality even on the axis about to disappear. Its
-  // opcode in axis2 must never be interpreted as a dimension of the RHS.
-  if (sig.mappedSum() && shape.lhs != shape.rhs) return Code::shape_mismatch;
+  // Check the input domain before removing any axis. On a projected
+  // fusion, axis and axis2 still describe the sink and producer, not y.
+  const auto mapMatches = [&] {
+    if (sig.projectedFusion())
+      return matches(shape.rhs, sig.rhs_rank, shape.lhs, sig.projection_axis);
+    if (sig.projected()) return matches(shape.rhs, sig.rhs_rank, shape.lhs, sig.axis);
+    return !y || shape.lhs == shape.rhs;
+  };
+  if (sig.mappedSum() && !mapMatches()) return Code::shape_mismatch;
   switch (sig.op) {
+  case TensorOp::ProjectedMappedSum:
   case TensorOp::MappedSum:
   case TensorOp::Sum:
   case TensorOp::Max:
     break; // Scalar SSA, no rank-zero tensor allocation.
+  case TensorOp::ProjectedMappedSumAxis:
   case TensorOp::MappedSumAxis:
   case TensorOp::SumAxis:
   case TensorOp::MaxAxis:
@@ -1125,7 +1130,10 @@ Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
     }
     break;
   case TensorOp::Broadcast:
-    return broadcast(shape.lhs, sig.rank, shape.rhs, sig.rhs_rank);
+    if (!matches(shape.lhs, sig.rank, shape.rhs, sig.axis)) return Code::shape_mismatch;
+    shape.output = shape.rhs;
+    shape.rank = sig.rhs_rank;
+    break;
   case TensorOp::SwapAxes:
     shape.output = shape.lhs;
     shape.rank = sig.rank;
@@ -1150,6 +1158,7 @@ Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
     break;
   }
   case TensorOp::SelectCmp:
+  case TensorOp::ProjectedMapPair:
   case TensorOp::MapPair: // Both opcode bytes are arithmetic, never axis indices.
   case TensorOp::Add:
   case TensorOp::Mul:
@@ -1157,7 +1166,7 @@ Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
   case TensorOp::Div:
   case TensorOp::Sqrt:
   case TensorOp::Exp:
-    if (y && shape.lhs != shape.rhs) return Code::shape_mismatch;
+    if (!mapMatches()) return Code::shape_mismatch;
     shape.output = shape.lhs;
     shape.rank = sig.rank;
     break;
@@ -1290,7 +1299,7 @@ Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x
     return fail(code, f);
   };
   const bool scalar = sig.op == TensorOp::Sum || sig.op == TensorOp::Max ||
-                      sig.op == TensorOp::MappedSum;
+                      sig.op == TensorOp::MappedSum || sig.op == TensorOp::ProjectedMappedSum;
   const bool select = sig.op == TensorOp::SelectCmp;
   if (!sig.valid() || (y != nullptr) != (sig.rhs_rank != 0) ||
       ((sig.projected() || sig.fusedMap()) && (out == &x || out == y)) ||

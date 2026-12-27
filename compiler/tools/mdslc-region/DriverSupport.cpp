@@ -162,10 +162,12 @@ codegen::ClosedHostOptimization parseOptimization(const std::string &name) {
     return codegen::ClosedHostOptimization::FuseMapPair;
   if (name == "fuse-map-chain")
     return codegen::ClosedHostOptimization::FuseMapChain;
+  if (name == "project-broadcast+fuse-map-chain")
+    return codegen::ClosedHostOptimization::ProjectMapChain;
   reject("unknown region optimization: " + name);
 }
 const char *optimizationUsage() {
-  return "none|publication-read-forwarding|strict-fused-pair|reuse-last-use|project-broadcast|project-then-reuse|fuse-map-sum|fuse-map-pair|fuse-map-chain";
+  return "none|publication-read-forwarding|strict-fused-pair|reuse-last-use|project-broadcast|project-then-reuse|fuse-map-sum|fuse-map-pair|fuse-map-chain|project-broadcast+fuse-map-chain";
 }
 Installation::Installation() : Installation(layout()) {}
 Installation Installation::pinnedBuildTreeForTesting() {

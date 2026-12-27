@@ -15,7 +15,7 @@ b1 = scalar.b1
 check = b1.require
 FLAGS = [*scalar.FLAGS, "--optimization", "fuse-map-chain"]
 # Terminal frontier -> source operations (1..4: add, mul, sub, div; S: full sum).
-AXES = {"A": 7, "M": 4}
+AXES = {"A": 7, "M": 4, "B": 0}
 FOLDS = {*AXES, "S"}
 CHAINS = {7: "321", 12: "421", 18: "121A", 28: "3212121S", 34: "421M"}
 OPS = {"1": "addf", "2": "mulf", "3": "subf", "4": "divf", **dict.fromkeys(FOLDS, "addf")}
@@ -56,17 +56,34 @@ def check_body(bundle, rank, spec, ops):
         check(inputs and name == OPS[op], f"wrong strict step {i} in {spec}")
 
 
-def inspect(output, rank, chains, count, args, *, library=False, retired="", fresh=None):
+def inspect(output, rank, chains, count, args, *, library=False, retired="", fresh=None,
+            projections=None, reads=2):
+    # Optional per-terminal RHS rank and offset. In this case the initial
+    # check of the virtual map uses the shape witness in both slots.
+    projections = projections or {}
     bundle = Path(str(output) + ".mdslc-private")
     record = reuse.checked_binding(output)
     prefix = (bundle / "source-pattern.manifest").read_text().partition("\nbinding_sha256=")[0]
     sites = {f: signature(rank, ops) for f, ops in chains.items()}
+    projected = {}
+    for end, (small, offset) in projections.items():
+        ops = chains[end]
+        projected[end-len(ops)] = 11 | small << 8 | rank << 16 | offset << 24
+        code = 24 if ops[-1] == "S" else 25 if ops[-1] in AXES else 23
+        fields = 0 if code == 24 else AXES[ops[-1]] if code == 25 else int(ops[-1])
+        spec = (code | rank << 8 | small << 16 | fields << 24 |
+                int(ops[-2]) << 32 | offset << 40)
+        sites[end] = str(spec) + ("_pre" + ops[:-2] if len(ops) > 2 else "")
     sites.update(fresh or {})
     guards = {f: map_pair.signature(rank, int(op)) for end, ops in chains.items()
               for f, op in enumerate(ops[:-1], end-len(ops)+1)}
     policy = {"optimization": "fuse-map-chain", "fused_map_frontiers": ",".join(map(str, sorted(guards)))}
+    if projected:
+        policy.update(optimization="project-broadcast+fuse-map-chain",
+                      projected_broadcast_frontiers=",".join(map(str, sorted(projected))))
     check(all(record[k] == v and f"{k}={v}" in prefix.splitlines() for k, v in policy.items()) and
-          not {"reuse_lhs_frontiers", "projected_broadcast_frontiers"} & record.keys(),
+          "reuse_lhs_frontiers" not in record and
+          ("projected_broadcast_frontiers" in record) == bool(projected),
           "wrong or unbound chain policy")
     stages = {}
     for i in range(int(record["stage_count"])):
@@ -86,20 +103,24 @@ def inspect(output, rank, chains, count, args, *, library=False, retired="", fre
     check(sorted(actual) == sorted(f"frontier={f} signature={s}" for f, s in sites.items()),
           f"wrong issued sites: {actual}")
     graph = (bundle / "region.executable.mlir").read_text()
-    calls = re.findall(r"call @__mdsl_native_(check_map_v1|checked_tensor_\w+)\(", graph)
-    check(calls == ["check_map_v1" if f in guards else "checked_tensor_" + str(sites[f])
-                    for f in sorted(guards.keys() | sites.keys())], "out-of-order guard or consumer")
+    calls = re.findall(r"call @__mdsl_native_(check_map_v1|check_broadcast_v1|checked_tensor_\w+)\(", graph)
+    check(calls == ["check_broadcast_v1" if f in projected else
+                    "check_map_v1" if f in guards else "checked_tensor_" + str(sites[f])
+                    for f in sorted(guards.keys() | sites.keys() | projected.keys())], "out-of-order guard or consumer")
 
     # Recover issued handles independently from successful control-flow edges.
     control = (bundle / "region.control.ll").read_text()
     handles = re.findall(r"(%[\w.$-]+) = phi ptr ", control)
-    check(len(handles) == 2 + len(sites) - sum(ops.endswith("S") for ops in chains.values()),
+    check(len(handles) == reads + len(sites) - sum(ops.endswith("S") for ops in chains.values()),
           "guard fabricated a handle or tensor issue missing")
     for end, ops in chains.items():
         x, y = (handles[i] for i in args[end])
         first = end-len(ops)+1
+        if end in projections:
+            p = first-1
+            check(f", i64 {p}, i64 {projected[p]}, ptr {y}, ptr {x})" in control, f"wrong projection at {p}")
         for f in range(first, end):
-            rhs = y if f == first else x
+            rhs = y if f == first and end not in projections else x
             check(f", i64 {f}, i64 {guards[f]}, ptr {x}, ptr {rhs})" in control, f"wrong guard at {f}")
         check(re.search(r"call (ptr|i32) @__mdsl_native_tensor_" + sites[end] +
                         rf"\(ptr %[^,]+, i64 {end}, ptr {x}, ptr {y}, ptr ", control),
@@ -109,13 +130,13 @@ def inspect(output, rank, chains, count, args, *, library=False, retired="", fre
     after = (bundle / "tensor.ll.fused.mlir").read_text()
     ir = (bundle / "tensor.ll").read_text()
     linked = (bundle / "math.ll").read_text()
-    originals = sum(map(len, set(chains.values()))) + len(set((fresh or {}).values()))
+    recipes = {sites[end]: ops for end, ops in chains.items()}
+    originals = sum(map(len, recipes.values())) + len(set((fresh or {}).values()))
     check("tensor<" in before and before.count("linalg.generic") == originals and
           after.count("linalg.generic") == len(set(sites.values())) and
-          after.count("linalg.fill") == sum(ops[-1] in FOLDS for ops in set(chains.values())) and
+          after.count("linalg.fill") == sum(ops[-1] in FOLDS for ops in recipes.values()) and
           not any(k in after for k in ("tensor<", "memref.alloc", "memref.copy")), "wrong fusion or bufferization")
-    for ops in set(chains.values()):
-        spec = signature(rank, ops)
+    for spec, ops in recipes.items():
         check_body(bundle, rank, spec, ops)
         token = f"call void @__mdsl_tensor_body_{spec}("
         check(ir.count(token) == linked.count(token) == 1, "wrong body count: " + spec)
@@ -198,33 +219,21 @@ int main() { return 0; }
         check(not out.exists() and not Path(str(out) + ".mdslc-private").exists(), "published " + label)
 
 
-def main():
-    driver, root, sdk = scalar.producer("map-chain")
+def build(driver, root, sdk, text, flags, oracle_name, lines):
     source, exe = root / "chains.mdsl", root / "chains"
-    text = (scalar.HERE / "map_chain.mdsl").read_text()
-    # Keep the frontend substitution fixture at four terminals. Exercise
-    # the fifth in all three driver variants without another compilation.
-    text = text.replace("  // Driver-only middle chain.", """  auto p = m::div(x,y,m::Numerics::strict_f32);
-  auto q = m::mul(p,p,m::Numerics::strict_f32);
-  auto r = m::add(q,q,m::Numerics::strict_f32);
-  auto middle = m::sum_axis<4>(r,m::Numerics::strict_f32);
-  m::publish(middle,Middle);
-  m::observe(Middle);""")
     if sdk:
         declarations, region = text.split("MATCORE_REGION ")
         (root / "chains.h").write_text(declarations)
         text = '#include "chains.h"\nMATCORE_REGION ' + region
     oracle = ""
-    for key, token in (("readYLine", "auto y ="), ("mapLine", "auto delta ="),
-                       ("totalLine", "m::publish(total,"), ("middleLine", "m::sum_axis<4>("),
-                       ("publishLine", "m::publish(middle,")):
+    for key, token in lines:
         line = next(i for i, t in enumerate(text.splitlines(), 1) if token in t)
         oracle += f"constexpr unsigned {key} = {line};\n"
-    oracle += (scalar.HERE / "strict_oracle.h").read_text() + (scalar.HERE / "map_chain.cpp").read_text()
+    oracle += (scalar.HERE / "strict_oracle.h").read_text() + (scalar.HERE / oracle_name).read_text()
     source.write_text(text if sdk else text + oracle)
     if sdk:
         output = root / "libchains.so"
-        b1.cmd([driver, source, *FLAGS, "--retire-temporaries", "--shared-region", "-o", output])
+        b1.cmd([driver, source, *flags, "--retire-temporaries", "--shared-region", "-o", output])
         caller = root / "caller.cpp"
         caller.write_text('#include "chains.h"\n' + oracle)
         clang = [os.environ["MDSLC_TEST_CXX"], "--no-default-config", "-std=c++20",
@@ -235,7 +244,25 @@ def main():
         shared.check_owners(exe, sdk, [output])
     else:
         output = exe
-        b1.cmd([driver, source, *FLAGS, "-o", output])
+        b1.cmd([driver, source, *flags, "-o", output])
+    return source, exe, output
+
+
+def main():
+    driver, root, sdk = scalar.producer("map-chain")
+    text = (scalar.HERE / "map_chain.mdsl").read_text()
+    # Keep the frontend substitution fixture at four terminals. Exercise
+    # the fifth in all three driver variants without another compilation.
+    text = text.replace("  // Driver-only middle chain.", """  auto p = m::div(x,y,m::Numerics::strict_f32);
+  auto q = m::mul(p,p,m::Numerics::strict_f32);
+  auto r = m::add(q,q,m::Numerics::strict_f32);
+  auto middle = m::sum_axis<4>(r,m::Numerics::strict_f32);
+  m::publish(middle,Middle);
+  m::observe(Middle);""")
+    markers = (("readYLine", "auto y ="), ("mapLine", "auto delta ="),
+               ("totalLine", "m::publish(total,"), ("middleLine", "m::sum_axis<4>("),
+               ("publishLine", "m::publish(middle,"))
+    source, exe, output = build(driver, root, sdk, text, FLAGS, "map_chain.cpp", markers)
     check(b1.cmd([exe]) == "map chains passed\n", "map chain oracle")
     fused = inspect(output, 8, CHAINS, 36, {7: (0, 1), 12: (1, 0), 18: (0, 1), 28: (0, 1), 34: (0, 1)},
                     library=bool(sdk), retired=RETIRED if sdk else "")
@@ -248,7 +275,7 @@ def main():
         check("fused_map_frontiers" not in fresh and fresh["binding_sha256"] != fused["binding_sha256"] and
               fresh["source_context_sha256"] == fused["source_context_sha256"], "source or policy drift")
         rank_one(driver, root)
-        refusals(driver, root, text + oracle)
+        refusals(driver, root, source.read_text())
     print("Strict map chain tests passed")
 
 
