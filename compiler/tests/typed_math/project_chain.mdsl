@@ -1,0 +1,44 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Cube = m::tensor_view<float,3>;
+using Mat = m::tensor_view<float,2>;
+using Vec = m::tensor_view<float,1>;
+using Slot = m::tensor_view<float,0>;
+using m::Shape;
+m::Result pipeline(Cube, Mat, Vec, Cube, Mat, Mat, Cube, Slot,
+                   Shape, Shape, Shape, Shape, Shape, Shape) noexcept;
+
+MATCORE_REGION m::Result pipeline(Cube X, Mat V, Vec Gain, Cube Early, Mat Rows, Mat Cols,
+                                  Cube Ratio, Slot Total, Shape b, Shape n, Shape k,
+                                  Shape h, Shape w, Shape g) noexcept {
+  auto x=m::read(X,b,n,k);
+  auto v=m::read(V,h,w);
+  auto gain=m::read(Gain,g);
+  m::publish(x,Early);
+  m::observe(Early);
+  // Identical ranks and map/reduction sequence. Only the first projection
+  // depends on the reduction axis. Rank alone cannot select the recipe.
+  auto row=m::broadcast<0>(v,x,m::Numerics::strict_f32);
+  auto a=m::sub(x,row,m::Numerics::strict_f32);
+  auto aa=m::mul(a,a,m::Numerics::strict_f32);
+  auto rows=m::sum_axis<0>(aa,m::Numerics::strict_f32);
+  m::publish(rows,Rows);
+  m::observe(Rows);
+  auto col=m::broadcast<1>(v,x,m::Numerics::strict_f32);
+  auto c=m::sub(x,col,m::Numerics::strict_f32);
+  auto cc=m::mul(c,c,m::Numerics::strict_f32);
+  auto cols=m::sum_axis<0>(cc,m::Numerics::strict_f32);
+  m::publish(cols,Cols);
+  m::observe(Cols);
+  auto scale=m::broadcast<1>(gain,x,m::Numerics::strict_f32);
+  auto q=m::div(x,scale,m::Numerics::strict_f32);
+  auto qq=m::mul(q,q,m::Numerics::strict_f32);
+  m::publish(qq,Ratio);
+  m::observe(Ratio);
+  auto offset=m::broadcast<2>(gain,x,m::Numerics::strict_f32);
+  auto z=m::add(x,offset,m::Numerics::strict_f32);
+  auto total=m::sum(z,m::Numerics::strict_f32);
+  m::publish(total,Total);
+  m::observe(Total);
+  return m::complete();
+}

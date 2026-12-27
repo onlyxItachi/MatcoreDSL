@@ -89,7 +89,8 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   require(bool(input), input.error);
   const auto &e = *input.evidence;
   std::string error;
-  const auto opt = mode=="--map-chain" ? cg::ClosedHostOptimization::FuseMapChain :
+  const auto opt = mode=="--project-chain" ? cg::ClosedHostOptimization::ProjectMapChain :
+                   mode=="--map-chain" ? cg::ClosedHostOptimization::FuseMapChain :
                    mode=="--map-pair" ? cg::ClosedHostOptimization::FuseMapPair :
                    mode=="--reuse" ? cg::ClosedHostOptimization::ReuseLastUse :
                    (mode=="--map-sum" || mode=="--retire") ? cg::ClosedHostOptimization::FuseMapSum :
@@ -165,6 +166,44 @@ void run(const std::filesystem::path &source, const std::string &mode) {
       require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error,true) &&
               error.find("source frontier")!=std::string::npos,
               "a valid but unsafe lifetime graph passed source verification: "+error);
+    }
+    return;
+  }
+  if (mode=="--project-chain") {
+    const auto dense=cg::ClosedHostOptimization::FuseMapChain;
+    auto expanded=cg::MlirNativeRegion::issue(e,dense,false,error);
+    require(bool(expanded),error);
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,expanded->structuredRegion(),error) &&
+            !cg::verifyMlirNativeRegionProposal(e,dense,native->structuredRegion(),error),
+            "projected and materialized chains were interchangeable");
+    for (unsigned trial=0;trial<4;++trial) {
+      mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone();
+      llvm::SmallVector<mlir::func::CallOp> projections, guards, terminals;
+      copy->walk([&](mlir::func::CallOp call) {
+        if (call.getCallee()=="__mdsl_native_check_broadcast_v1") projections.push_back(call);
+        if (call.getCallee()=="__mdsl_native_check_map_v1") guards.push_back(call);
+        if (call.getCallee().starts_with("__mdsl_native_checked_tensor_")) terminals.push_back(call);
+      });
+      require(projections.size()==4 && guards.size()==6 && terminals.size()==4 &&
+              guards[0].getOperand(3)==guards[0].getOperand(4),"missing projected stages");
+      auto smaller=projections[0].getOperand(3);
+      if (!trial) guards[0]->setOperand(4,smaller);
+      if (trial==1) projections[1]->setOperand(3,projections[1].getOperand(4));
+      if (trial==2) terminals[2]->setOperand(4,smaller);
+      if (trial==3) {
+        // Same ranks and arithmetic. Even exchanging both the checked
+        // callee and the body is not allowed to change the projected axes.
+        auto a=terminals[0].getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+        auto b=terminals[1].getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+        require(a && b && a.getValue()!=b.getValue(),"aliased projection recipes");
+        auto ref=a.getValueAttr(),callee=terminals[0].getCalleeAttr();
+        a.setValueAttr(b.getValueAttr()); b.setValueAttr(ref);
+        terminals[0].setCalleeAttr(terminals[1].getCalleeAttr()); terminals[1].setCalleeAttr(callee);
+      }
+      require(mlir::succeeded(mlir::verify(*copy)),"projection probe must be valid MLIR");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:"),
+              "projected chain substitution accepted or wrong gate: "+error);
     }
     return;
   }

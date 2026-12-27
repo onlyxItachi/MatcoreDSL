@@ -96,6 +96,9 @@ if(TARGET mdslc-region)
     add_test(NAME frontend.mlir_native_map_chain_proposal
       COMMAND matcore_scalar_proposal_test "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/map_chain.mdsl" --map-chain)
     set_tests_properties(frontend.mlir_native_map_chain_proposal PROPERTIES TIMEOUT 180)
+    add_test(NAME frontend.mlir_native_project_chain_proposal
+      COMMAND matcore_scalar_proposal_test "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/project_chain.mdsl" --project-chain)
+    set_tests_properties(frontend.mlir_native_project_chain_proposal PROPERTIES TIMEOUT 180)
     add_test(NAME frontend.mlir_native_retirement_proposal
       COMMAND matcore_scalar_proposal_test "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/map_sum.mdsl" --retire)
     set_tests_properties(frontend.mlir_native_retirement_proposal PROPERTIES TIMEOUT 180)
@@ -287,8 +290,14 @@ if(TARGET mdslc-region)
       add_test(NAME driver.typed_math_map_chain
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/map_chain.py"
           --driver "$<TARGET_FILE:mdslc-region>")
+      add_test(NAME driver.typed_math_project_chain
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/project_chain.py"
+          --driver "$<TARGET_FILE:mdslc-region>")
       add_test(NAME driver.typed_math_map_chain_installed_relocated
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/map_chain.py"
+          --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
+      add_test(NAME driver.typed_math_project_chain_installed_relocated
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/project_chain.py"
           --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
       add_test(NAME driver.typed_math_retirement
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/retirement.py"
@@ -301,6 +310,7 @@ if(TARGET mdslc-region)
         driver.typed_math_map_sum driver.typed_math_map_sum_installed_relocated
         driver.typed_math_map_pair driver.typed_math_map_pair_installed_relocated
         driver.typed_math_map_chain driver.typed_math_map_chain_installed_relocated
+        driver.typed_math_project_chain driver.typed_math_project_chain_installed_relocated
         PROPERTIES RUN_SERIAL TRUE TIMEOUT 600
         ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1;MDSLC_TEST_CXX=${MDSLC_CLANGXX_EXECUTABLE}")
       add_test(NAME driver.typed_math_shared_installed_relocated
