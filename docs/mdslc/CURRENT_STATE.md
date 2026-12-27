@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#169](https://github.com/onlyxItachi/MatcoreDSL/pull/169),
-normal merge `cf1bd3a64b2ff4aa71c9e88304d3cb402f68a133`.
+Latest canonical engineering checkpoint: [#170](https://github.com/onlyxItachi/MatcoreDSL/pull/170),
+normal merge `9a90fb2311ff386bae700d4ff7030507c6dbdc59`.
 
 ## Architecture
 
@@ -23,9 +23,9 @@ normal merge `cf1bd3a64b2ff4aa71c9e88304d3cb402f68a133`.
 
 ## Material change
 
-The source driver now checks its first host-IR capture and the final ELF’s
-[loader path and direct dependencies](agent-reports/source-link-publication-v1.md).
-This covers compiler publication, not a later change to the loader environment.
+The [application guide](WRITING_REGIONS.md), repository skill and
+[row distance consumer](../../compiler/examples/row_distance/README.md)
+now show separate compilation. Diagnostics identify malformed shapes and flags.
 
 ## Unsupported or unproven
 
