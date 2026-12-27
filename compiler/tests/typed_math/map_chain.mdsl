@@ -1,0 +1,47 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using T = m::tensor_view<float,8>;
+using R = m::tensor_view<float,7>;
+using S = m::tensor_view<float,0>;
+using m::Shape;
+m::Result pipeline(T, T, T, T, R, S, Shape, Shape, Shape) noexcept;
+
+MATCORE_REGION m::Result pipeline(T X, T Y, T Early, T Ratio, R Rows, S Total,
+                                  Shape n, Shape rows, Shape k) noexcept {
+  auto x = m::read(X,1,2,1,1,1,1,1,n);
+  auto y = m::read(Y,1,rows,1,1,1,1,1,k);
+  m::publish(x,Early);
+  m::observe(Early);
+
+  // Same terminal pair and ranks, distinct producers and operand order.
+  auto delta = m::sub(x,y,m::Numerics::strict_f32);
+  auto square = m::mul(delta,delta,m::Numerics::strict_f32);
+  auto twice = m::add(square,square,m::Numerics::strict_f32);
+  m::publish(twice,Early);
+  m::observe(Early);
+  auto ratio = m::div(y,x,m::Numerics::strict_f32);
+  auto product = m::mul(ratio,ratio,m::Numerics::strict_f32);
+  auto scaled = m::add(product,product,m::Numerics::strict_f32);
+  m::publish(scaled,Ratio);
+  m::observe(Ratio);
+
+  auto pair = m::add(x,y,m::Numerics::strict_f32);
+  auto sq = m::mul(pair,pair,m::Numerics::strict_f32);
+  auto doubled = m::add(sq,sq,m::Numerics::strict_f32);
+  auto axis = m::sum_axis<7>(doubled,m::Numerics::strict_f32);
+  m::publish(axis,Rows);
+  m::observe(Rows);
+
+  // The terminal reduction itself counts towards the eight-site limit.
+  auto a = m::sub(x,y,m::Numerics::strict_f32);
+  auto b = m::mul(a,a,m::Numerics::strict_f32);
+  auto c = m::add(b,b,m::Numerics::strict_f32);
+  auto d = m::mul(c,c,m::Numerics::strict_f32);
+  auto e = m::add(d,d,m::Numerics::strict_f32);
+  auto f = m::mul(e,e,m::Numerics::strict_f32);
+  auto g = m::add(f,f,m::Numerics::strict_f32);
+  auto total = m::sum(g,m::Numerics::strict_f32);
+  m::publish(total,Total);
+  m::observe(Total);
+  return m::complete();
+}
