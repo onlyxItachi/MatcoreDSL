@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#171](https://github.com/onlyxItachi/MatcoreDSL/pull/171),
-normal merge `1201ebdf9594540ee200d79322a74955f1935d7a`.
+Latest canonical engineering checkpoint: [#172](https://github.com/onlyxItachi/MatcoreDSL/pull/172),
+normal merge `4d9645012a5f850bbd6b456e7bcb3df42ef01777`.
 
 ## Architecture
 
@@ -18,14 +18,15 @@ normal merge `1201ebdf9594540ee200d79322a74955f1935d7a`.
 - Only exp uses explicit host_libm_f32; it is not a general numerical relaxation.
 - Selection is eager. Reshape and axis exchange are dense, not zero-copy views.
 - [Issued libraries](REGION_SHARED_SDK_V1.md) link with matching ordinary C++ callers.
-- Last-use reuse and broadcast projection are opt-in, separately or together.
+- Projection and last-use reuse work alone or together. Map/sum fusion is a
+  separate opt-in. Neither numerical permissions nor defaults changed.
 - Pair fusion, CPU schedules, provider and GPU candidates keep separate gates.
 
 ## Material change
 
-[Projection then reuse](agent-reports/composed-storage-v1.md) now skips eligible
-broadcast results and reuses last-use left inputs on other maps. A projected
-consumer gets fresh output; a request must realize both parts.
+An eligible strict binary tensor map followed immediately by its sole-use
+ordered sum can skip the mapped tensor. [The issued fused body](agent-reports/mapped-sum-mlir-v1.md)
+retains separate arithmetic and both checked frontiers.
 
 ## Unsupported or unproven
 
@@ -36,5 +37,5 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Fuse a sole-use map into its ordered sum. This can remove an intermediate that
-cannot be eliminated just by changing its storage lifetime.
+Retire private tensor handles after their final successful use. A result that
+cannot be fused need not keep its storage alive through region completion.
