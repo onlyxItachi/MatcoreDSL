@@ -14,16 +14,18 @@ import shared
 b1 = scalar.b1
 check = b1.require
 FLAGS = [*scalar.FLAGS, "--optimization", "fuse-map-chain"]
-# Terminal frontier -> source operations (1..4: add, mul, sub, div; A: axis; S: full).
-CHAINS = {7: "321", 12: "421", 18: "121A", 28: "3212121S"}
-OPS = {"1": "addf", "2": "mulf", "3": "subf", "4": "divf", "A": "addf", "S": "addf"}
-RETIRED = "8:7,13:12,19:18,28:1,28:2"
+# Terminal frontier -> source operations (1..4: add, mul, sub, div; S: full sum).
+AXES = {"A": 7, "M": 4}
+FOLDS = {*AXES, "S"}
+CHAINS = {7: "321", 12: "421", 18: "121A", 28: "3212121S", 34: "421M"}
+OPS = {"1": "addf", "2": "mulf", "3": "subf", "4": "divf", **dict.fromkeys(FOLDS, "addf")}
+RETIRED = "8:7,13:12,19:18,34:1,34:2,35:34"
 
 
 def signature(rank, ops):
     last = ops[-1]
-    if last in "AS":
-        base = map_sum.mapped(rank, int(ops[-2]), 7 if last == "A" else None)
+    if last in FOLDS:
+        base = map_sum.mapped(rank, int(ops[-2]), AXES.get(last))
     else:
         base = map_pair.signature(rank, int(ops[-2]), int(last))
     return f"{base}_pre{ops[:-2]}"
@@ -34,20 +36,20 @@ def check_body(bundle, rank, spec, ops):
     fn = re.search(r"func.func @__mdsl_tensor_body_" + spec + r"\(.*?\n  \}", loops, re.S)
     check(fn, "no scheduled " + spec)
     body = fn[0]
-    fold = ops[-1] in "AS"
+    fold = ops[-1] in FOLDS
     loads = dict(re.findall(r"(%\w+) = memref.load (%\w+)\[", body))
     writes = re.findall(r"memref.store (%\w+), (%\w+)\[", body)
     math = re.findall(r"(%\w+) = arith\.(\w+f) (%\w+), (%\w+) : f32", body)
     check(len(math) == len(ops) and len(loads) == 2 + fold and
           len(writes) == 1 + fold and writes[-1] == (math[-1][0], "%arg2") and
-          body.count("scf.for ") == rank + (rank-1 if ops[-1] == "A" else 0),
+          body.count("scf.for ") == rank + (rank-1 if ops[-1] in AXES else 0),
           "wrong loop or memory traffic: " + spec)
     # Follow both uses of *the same* rounded value. Only a reduction can
     # read the destination, and its old value is the left addend.
     for i, (op, (_, name, x, y)) in enumerate(zip(ops, math)):
         if not i:
             inputs = loads.get(x) == "%arg0" and loads.get(y) == "%arg1"
-        elif op in "AS":
+        elif op in FOLDS:
             inputs = loads.get(x) == "%arg2" and y == math[i-1][0]
         else:
             inputs = x == y == math[i-1][0]
@@ -110,7 +112,7 @@ def inspect(output, rank, chains, count, args, *, library=False, retired="", fre
     originals = sum(map(len, set(chains.values()))) + len(set((fresh or {}).values()))
     check("tensor<" in before and before.count("linalg.generic") == originals and
           after.count("linalg.generic") == len(set(sites.values())) and
-          after.count("linalg.fill") == sum(ops[-1] in "AS" for ops in set(chains.values())) and
+          after.count("linalg.fill") == sum(ops[-1] in FOLDS for ops in set(chains.values())) and
           not any(k in after for k in ("tensor<", "memref.alloc", "memref.copy")), "wrong fusion or bufferization")
     for ops in set(chains.values()):
         spec = signature(rank, ops)
@@ -190,13 +192,22 @@ def main():
     driver, root, sdk = scalar.producer("map-chain")
     source, exe = root / "chains.mdsl", root / "chains"
     text = (scalar.HERE / "map_chain.mdsl").read_text()
+    # Keep the frontend substitution fixture at four terminals. Exercise
+    # the fifth in all three driver variants without another compilation.
+    text = text.replace("  // Driver-only middle chain.", """  auto p = m::div(x,y,m::Numerics::strict_f32);
+  auto q = m::mul(p,p,m::Numerics::strict_f32);
+  auto r = m::add(q,q,m::Numerics::strict_f32);
+  auto middle = m::sum_axis<4>(r,m::Numerics::strict_f32);
+  m::publish(middle,Middle);
+  m::observe(Middle);""")
     if sdk:
         declarations, region = text.split("MATCORE_REGION ")
         (root / "chains.h").write_text(declarations)
         text = '#include "chains.h"\nMATCORE_REGION ' + region
     oracle = ""
     for key, token in (("readYLine", "auto y ="), ("mapLine", "auto delta ="),
-                       ("totalLine", "m::publish(total,")):
+                       ("totalLine", "m::publish(total,"), ("middleLine", "m::sum_axis<4>("),
+                       ("publishLine", "m::publish(middle,")):
         line = next(i for i, t in enumerate(text.splitlines(), 1) if token in t)
         oracle += f"constexpr unsigned {key} = {line};\n"
     oracle += (scalar.HERE / "strict_oracle.h").read_text() + (scalar.HERE / "map_chain.cpp").read_text()
@@ -216,7 +227,7 @@ def main():
         output = exe
         b1.cmd([driver, source, *FLAGS, "-o", output])
     check(b1.cmd([exe]) == "map chains passed\n", "map chain oracle")
-    fused = inspect(output, 8, CHAINS, 30, {7: (0, 1), 12: (1, 0), 18: (0, 1), 28: (0, 1)},
+    fused = inspect(output, 8, CHAINS, 36, {7: (0, 1), 12: (1, 0), 18: (0, 1), 28: (0, 1), 34: (0, 1)},
                     library=bool(sdk), retired=RETIRED if sdk else "")
     if not sdk:
         baseline = root / "baseline"
