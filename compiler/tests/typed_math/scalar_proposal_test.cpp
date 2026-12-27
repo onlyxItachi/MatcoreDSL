@@ -30,7 +30,8 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   require(bool(input), input.error);
   const auto &e = *input.evidence;
   std::string error;
-  const auto opt = mode=="--reuse" ? cg::ClosedHostOptimization::ReuseLastUse :
+  const auto opt = mode=="--map-pair" ? cg::ClosedHostOptimization::FuseMapPair :
+                   mode=="--reuse" ? cg::ClosedHostOptimization::ReuseLastUse :
                    (mode=="--map-sum" || mode=="--retire") ? cg::ClosedHostOptimization::FuseMapSum :
                    mode=="--project" ? cg::ClosedHostOptimization::ProjectBroadcast :
                                        cg::ClosedHostOptimization::None;
@@ -107,27 +108,28 @@ void run(const std::filesystem::path &source, const std::string &mode) {
     }
     return;
   }
-  if (mode=="--map-sum") {
+  if (mode=="--map-sum" || mode=="--map-pair") {
+    const bool pointwise=mode=="--map-pair";
     auto fresh=cg::MlirNativeRegion::issue(e,cg::ClosedHostOptimization::None,false,error);
     require(bool(fresh),error);
     require(!cg::verifyMlirNativeRegionProposal(e,opt,fresh->structuredRegion(),error),
-            "mapped-sum plan accepted an unfused payload");
+            "fusion plan accepted an unfused payload");
     require(!cg::verifyMlirNativeRegionProposal(e,cg::ClosedHostOptimization::None,
                                                 native->structuredRegion(),error),
-            "fresh plan accepted a mapped sum");
-    for (unsigned trial=0;trial<6;++trial) {
+            "fresh plan accepted a fused map");
+    for (unsigned trial=0;trial<(pointwise ? 7u : 6u);++trial) {
       mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone();
-      llvm::SmallVector<mlir::func::CallOp> guards, sums;
+      llvm::SmallVector<mlir::func::CallOp> guards, consumers;
       copy->walk([&](mlir::func::CallOp call) {
         if (call.getCallee()=="__mdsl_native_check_map_v1") guards.push_back(call);
-        if (call.getCallee().starts_with("__mdsl_native_checked_tensor_")) sums.push_back(call);
+        if (call.getCallee().starts_with("__mdsl_native_checked_tensor_")) consumers.push_back(call);
       });
-      require(guards.size()==5 && sums.size()==5 && guards[0].getOperand(3)!=guards[0].getOperand(4),
-              "wrong map/sum structure");
+      require(guards.size()==5 && consumers.size()==(pointwise ? 6u : 5u) && guards[0].getOperand(3)!=guards[0].getOperand(4),
+              "wrong map fusion structure");
       // The sub is not commutative. A consistent substitution even on
       // both sides of a success edge must disagree with the source.
-      for (auto call : {guards[0],sums[0]}) {
-        if (trial==2 || (trial==0 && call==guards[0]) || (trial==1 && call==sums[0])) {
+      for (auto call : {guards[0],consumers[0]}) {
+        if (trial==2 || (trial==0 && call==guards[0]) || (trial==1 && call==consumers[0])) {
           auto lhs=call.getOperand(3);
           call->setOperand(3,call.getOperand(4));
           call->setOperand(4,lhs);
@@ -149,12 +151,25 @@ void run(const std::filesystem::path &source, const std::string &mode) {
           sub->setOperand(1,lhs);
           ++changed;
         });
-        require(changed==1,"missing single subtraction in transported map");
+        require(changed==(pointwise ? 3u : 1u),"wrong subtraction count in transported maps");
       }
-      require(mlir::succeeded(mlir::verify(*copy)),"map-sum probe must remain valid MLIR");
+      if (trial==6) {
+        // Still well typed, but reads the fresh destination in place of
+        // the second use of the first map's rounded element. Never execute.
+        unsigned changed=0;
+        copy->walk([&](mlir::arith::MulFOp mul) {
+          if (mul.getLhs()!=mul.getRhs()) return;
+          auto *block=mul->getBlock();
+          require(block->getNumArguments()==2,"self-map must have a single tensor input");
+          mul->setOperand(1,block->getArgument(1));
+          ++changed;
+        });
+        require(changed==1,"missing shared scalar in transported map");
+      }
+      require(mlir::succeeded(mlir::verify(*copy)),"fusion probe must remain valid MLIR");
       require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
-              error.starts_with("MLIR-native source frontier verification failed:")==(trial!=5),
-              "substituted mapped sum accepted or refused at wrong gate: "+error);
+              error.starts_with("MLIR-native source frontier verification failed:")==(trial<5),
+              "substituted fused map accepted or refused at wrong gate: "+error);
     }
     return;
   }
@@ -612,7 +627,8 @@ int main(int argc, char **argv) {
                                  std::string(argv[2])=="--snapshot" || std::string(argv[2])=="--view2" ||
                                  std::string(argv[2])=="--reuse" || std::string(argv[2])=="--project" ||
                                  std::string(argv[2])=="--retire" ||
-                                 std::string(argv[2])=="--map-sum" || std::string(argv[2])=="--general"))) return 2;
+                                 std::string(argv[2])=="--map-sum" || std::string(argv[2])=="--map-pair" ||
+                                 std::string(argv[2])=="--general"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
     if (argc==3 && std::string(argv[2])=="--general")
