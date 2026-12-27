@@ -174,8 +174,16 @@ MATCORE_REGION m::Result pipeline(V X,V Y,V Out) noexcept {
 int main() { return 0; }
 """
     three = short.replace("  m::publish(b", "  auto c=m::add(b,b,m::Numerics::strict_f32);\n  m::publish(c")
+    # Adding a root edge to a previously self-only eight-op subrun
+    # must not silently fall back to fusing the shorter suffix.
+    steps = ["  auto b=m::mul(a,x,m::Numerics::strict_f32);"]
+    for prev, new in zip("bcdefg", "cdefgh"):
+        steps.append(f"  auto {new}=m::mul({prev},{prev},m::Numerics::strict_f32);")
+    mixed = short.replace("  auto b=m::mul(a,a,m::Numerics::strict_f32);",
+                          "\n".join([*steps, "  auto i=m::sub(h,h,m::Numerics::strict_f32);"]))
+    mixed = mixed.replace("publish(b,Out)", "publish(i,Out)")
     for label, text in (
-        ("nine", ninth), ("short", short),
+        ("nine", ninth), ("nine-mixed", mixed), ("short", short),
         # Same descriptor, fresh snapshot: a third logical input, not X.
         ("wrong-input", three.replace("  auto a=", "  auto z=m::read(X,2);\n  auto a=")
                              .replace("add(b,b", "add(b,z")),
@@ -185,7 +193,7 @@ int main() { return 0; }
     ):
         source, out = root / (label + ".mdsl"), root / label
         source.write_text(text)
-        reason = "exceeds" if label == "nine" else "requires"
+        reason = "exceeds" if label.startswith("nine") else "requires"
         b1.cmd([driver, source, *FLAGS, "-o", out], refuse="fuse-map-chain " + reason)
         check(not out.exists() and not Path(str(out) + ".mdslc-private").exists(), "published " + label)
 

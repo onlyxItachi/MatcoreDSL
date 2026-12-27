@@ -528,7 +528,9 @@ bool fuseAdjacentMap(mlir::ModuleOp module, const Recipe &recipe) {
   if (!recipe.tail.empty()) {
     // A repeated root operand is the same immutable SSA value and map,
     // not a noalias assertion. Let Linalg coalesce those inputs before
-    // One-Shot; require exactly one physical read stream per original id.
+    // One-Shot; require exactly one load per formal root input.
+    // replaceOp erased the previous insertion anchor. Attach to the new sink.
+    rewriter.setInsertionPoint(consumer);
     auto unique=mlir::linalg::deduplicateOperandsAndRemoveDeadResults(
         rewriter,consumer,/*removeOutputs=*/false);
     if (mlir::failed(unique) || unique->getInputs().size()!=2 ||
