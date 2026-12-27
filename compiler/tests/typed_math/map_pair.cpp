@@ -56,9 +56,11 @@ static void exercise(Shape n, Shape rows, Shape k, bool shortLate = false) {
     // it only after squaring gives 1+2^-23 instead of the required 1.
     volatile float delta = a-b, quotient = b/a, reverse = b-a;
     const float square = times(delta,delta), twice = plus(square,square);
-    const float scaled = plus(quotient,quotient), sum = plus(a,scaled);
+    const float scaled = plus(quotient,quotient), sum = plus(square,scaled);
     const float product = times(a,a), signedDiff = plus(reverse,reverse);
     if (!i) need(twice==2.F, "f32 midpoint control");
+    // This element gives inf - inf, not +0 as it would with X in place of square.
+    if (i==9) need(std::isinf(sum) && std::isfinite(plus(a,scaled)), "late square control");
     need(same(y[i+1],twice) && same(result.observation(1).data()[i],twice), "rounded square");
     need(same(ratio[i+1],scaled), "division direction or signed zero");
     need(same(cancel[i+1],std::isfinite(sum) ? 0.F : NAN), "invalid self subtraction");
