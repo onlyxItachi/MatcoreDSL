@@ -1220,16 +1220,21 @@ Status SessionAbiV2::strictScalarMap(Frontier f, std::uint64_t spec, float x,
 
 Status SessionAbiV2::checkBroadcast(Frontier f, std::uint64_t spec,
                                     const Value &small, const Value &like) noexcept {
-  return checkTensorProducer(f, spec, small, like, /*broadcast=*/true);
+  return checkTensorProducer(f, spec, small, &like, /*broadcast=*/true);
 }
 
 Status SessionAbiV2::checkMap(Frontier f, std::uint64_t spec,
                               const Value &x, const Value &y) noexcept {
-  return checkTensorProducer(f, spec, x, y, /*broadcast=*/false);
+  return checkTensorProducer(f, spec, x, &y, /*broadcast=*/false);
+}
+
+Status SessionAbiV2::checkScalarRhsMap(Frontier f, std::uint64_t spec,
+                                       const Value &x) noexcept {
+  return checkTensorProducer(f, spec, x, nullptr, /*broadcast=*/false);
 }
 
 Status SessionAbiV2::checkTensorProducer(Frontier f, std::uint64_t spec,
-                                         const Value &x, const Value &y, bool broadcast) noexcept {
+                                         const Value &x, const Value *y, bool broadcast) noexcept {
   if (!begin(f)) return status_;
   ActiveCall active(*this);
   candidate_report_ = {f, options_.candidate, Implementation::none, Numeric::strict_f32};
@@ -1239,11 +1244,12 @@ Status SessionAbiV2::checkTensorProducer(Frontier f, std::uint64_t spec,
   };
   const TensorSignature sig(spec);
   const bool matches = broadcast ? sig.op == TensorOp::Broadcast
-                                 : sig.binaryMap() && sig.rank == sig.rhs_rank;
-  if (!matches || !sig.valid() || !x.valid() || !y.valid())
+                                 : sig.binaryMap() && !sig.projected();
+  if (!matches || !sig.valid() || (y != nullptr) != (sig.rhs_rank != 0) ||
+      !x.valid() || (y && !y->valid()))
     return reject(Code::invalid_value);
   TensorShape shape;
-  auto code = bindTensorShape(sig, x, &y, shape);
+  auto code = bindTensorShape(sig, x, y, shape);
   if (code != Code::ok) return reject(code);
   if (options_.candidate != Candidate::generated_strict)
     return reject(Code::candidate_incompatible);

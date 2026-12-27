@@ -334,6 +334,44 @@ static void projectionRefusals(float *data) {
 #endif
 }
 
+static void scalarRhsGuardRefusals(const Value &x, const Value &empty, float *data) {
+  constexpr U guard = tensorSpec(Op::Sub, 4);
+  const auto rankZero = snapshot({}, data);
+  auto reject = [&](U spec, const Value &a, Code code = Code::invalid_value,
+                    h::Candidate candidate = forced) {
+    Session s({candidate});
+    const auto status = s.checkScalarRhsMap(2, spec, a);
+    const auto report = s.candidateReport();
+    check(status.code == code && status.failed_frontier == 2 && !status.completed_frontier &&
+          report.code == code && report.frontier == 2 && report.actual == I::none &&
+          !report.invocation_attempted && !report.value_issued && !s.allocationAttemptsForTesting() &&
+          s.checkScalarRhsMap(3, guard, x).failed_frontier == 2 && s.candidateReport().frontier == 2,
+          "scalar RHS guard refuses before work and preserves the first failure");
+  };
+  reject(0, x);
+  for (U spec : {tensorSpec(Op::Sub, 4, 4), tensorSpec(Op::Mul, 4, 2, 1, 128),
+                 tensorSpec(Op::Broadcast, 4, 5), tensorSpec(Op::MapPair, 4, 4, 1, 2),
+                 tensorSpec(Op::Div, 4, 0, 1), tensorSpec(Op::Add, 0), tensorSpec(Op::Add, 9),
+                 tensorSpec(Op::ScalarSub, 0), tensorSpec(Op::Sqrt, 4), tensorSpec(Op::Exp, 4),
+                 tensorSpec(Op::Sum, 4), guard | (U{1} << 40)})
+    reject(spec, x);
+  reject(guard, Value{});
+  reject(guard, rankZero, Code::shape_mismatch);
+  reject(guard, empty, Code::shape_mismatch, h::Candidate::automatic);
+  reject(guard, x, Code::candidate_incompatible, h::Candidate::generated_reassociate);
+  reject(tensorSpec(Op::Div, 3), empty, Code::candidate_incompatible, h::Candidate::automatic);
+  Session tensor({forced}), injected({forced});
+  injected.configureForTesting({0, [](h::detail::CandidateInput, h::detail::CandidateInput,
+                                     h::detail::CandidateOutput, void *) -> Code { std::abort(); }});
+  check(tensor.checkMap(1, guard, x, rankZero).code == Code::invalid_value &&
+        injected.checkScalarRhsMap(1, guard, x).code == Code::candidate_incompatible,
+        "neither rank-zero storage nor a callback authorizes scalar RHS fusion");
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+  reject(guard, x, Code::candidate_unavailable);
+  reject(tensorSpec(Op::Div, 3), empty, Code::candidate_unavailable);
+#endif
+}
+
 static void fusedMapRefusals(float *data) {
   auto x = snapshot({2, 3, 4}, data), y = snapshot({2, 3, 4}, data);
   const auto other = snapshot({3, 2, 4}, data), flat = snapshot({24}, data);
@@ -556,6 +594,40 @@ static void projectedMaps(float *data) {
         closed_fp_fixture::snapshot() == prior, "huge empty projection never issues a leaf");
   expectShape(out, {INT64_MAX, INT64_MAX, 0, 2});
   check(!std::fesetround(rounding), "restore caller rounding after projections");
+}
+
+static void scalarRhsGuards(const Value &x) {
+  const auto huge = snapshot({INT64_MAX, INT64_MAX, 0});
+  const auto before = calls;
+  std::fenv_t saved;
+  check(!std::fegetenv(&saved) && !std::fesetround(FE_DOWNWARD) && !std::feraiseexcept(FE_INEXACT),
+        "set caller FP state for scalar RHS guards");
+  const auto prior = closed_fp_fixture::snapshot();
+  for (auto *a : {&x, &huge}) {
+    for (auto op : {Op::Add, Op::Sub, Op::Mul, Op::Div}) {
+      for (bool fault : {false, true}) {
+        Session s({forced});
+        s.configureForTesting({1});
+        float published = 0;
+        h::RankedResourceView sink{&published, 0, nullptr, 1, h::Access::read_write};
+        check(bool(s.publishScalar(1, 42, sink)), "prior publication before scalar RHS guard");
+        failCapture = fault ? 1 : 0;
+        const auto status = s.checkScalarRhsMap(2, tensorSpec(op, a->rank()), *a);
+        const auto report = s.candidateReport();
+        check(status.code == (fault ? Code::unsupported_fp_environment : Code::ok) &&
+              status.completed_frontier == (fault ? 1u : 2u) && status.completed_effect_frontier == 1 &&
+              report.code == status.code && report.frontier == 2 && report.requested == forced &&
+              report.numeric == h::Numeric::strict_f32 && report.actual == I::none &&
+              !report.invocation_attempted && !report.actual_threads && !report.value_issued &&
+              !s.allocationAttemptsForTesting() && calls == before && !failCapture && a->valid() &&
+              closed_fp_fixture::snapshot() == prior, "strict guard only, even for a late zero");
+        if (fault)
+          check(status.failed_frontier == 2 && !s.publishScalar(3, -1, sink) && published == 42,
+                "guard FP failure keeps prior effects and blocks later publication");
+      }
+    }
+  }
+  check(!std::fesetenv(&saved), "restore caller FP state after scalar RHS guards");
 }
 
 static void fusedMaps(float *data) {
@@ -1094,10 +1166,12 @@ int main() {
   scalarRefusals(data);
   consumeRefusals(data);
   projectionRefusals(data);
+  scalarRhsGuardRefusals(x, empty, data);
   fusedMapRefusals(data);
 #if defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
   nonempty(x, data);
   projectedMaps(data);
+  scalarRhsGuards(x);
   fusedMaps(data);
   emptyMappedSums();
   emptyMapPairs();

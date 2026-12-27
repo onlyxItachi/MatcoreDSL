@@ -198,6 +198,9 @@ public:
   // sole consumer (sum or self-map). No value or pending state.
   Status checkMap(Frontier, std::uint64_t spec, const Value &x,
                   const Value &y) noexcept;
+  // Guard-only dense tensor/scalar map. The compiler binds the scalar SSA
+  // operand at the terminal leaf; no rank-zero tensor or arithmetic here.
+  Status checkScalarRhsMap(Frontier, std::uint64_t spec, const Value &x) noexcept;
   // Source-issued strict f32 tensor operations and the separately authorized
   // host-libm f32 exp. The signature fixes the operation, profile, ranks and
   // axes or predicate; dynamic extents come from owned values.
@@ -269,7 +272,7 @@ public:
 private:
   struct ActiveCall;
   Status checkTensorProducer(Frontier, std::uint64_t spec, const Value &,
-                             const Value &, bool broadcast) noexcept;
+                             const Value *, bool broadcast) noexcept;
   template<Implementation P>
   Status checkedScalar(Frontier, Numeric, float &, float, float, const Value *, const Value *) noexcept;
   template<Implementation P, class Right>
