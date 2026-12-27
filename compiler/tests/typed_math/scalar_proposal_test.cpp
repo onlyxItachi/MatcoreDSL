@@ -82,6 +82,43 @@ void checkChainStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &context
             "unexpected memory effect or constant input index must fail after LLVM verification");
   }
 }
+void checkRootStages(const cpu::GemmArtifactV1 &leaf, mlir::MLIRContext &context) {
+  namespace ten=cg::tensor;
+  using Op=ten::abi::TensorOp;
+  using I=ten::MapInputs;
+  // (x / (x+y)) * y. Independent sites use the other operand order
+  // with identical ABI, prefix opcodes, ranks and terminal math.
+  const ten::Recipe recipe{ten::abi::tensorSpec(Op::MapPair,3,3,2,4),
+                           ten::Destination::Fresh,{Op::Add},{I::XP,I::PY}};
+  auto flipped=recipe;
+  flipped.tail.front()=I::YP;
+  context.getOrLoadDialect<mlir::memref::MemRefDialect>();
+  context.getOrLoadDialect<mlir::scf::SCFDialect>();
+  auto loops=mlir::parseSourceString<mlir::ModuleOp>(leaf.scheduled_ir,&context);
+  require(bool(loops),"missing scheduled root maps");
+  auto fn=loops->lookupSymbol<mlir::func::FuncOp>(ten::name(recipe));
+  require(fn && ten::detail::orderedMappedLoops(fn,recipe) &&
+          !ten::detail::orderedMappedLoops(fn,flipped),"schedule must bind both operand roles");
+  fn.walk([](mlir::arith::DivFOp div) {
+    auto left=div.getLhs();
+    div->setOperand(0,div.getRhs());
+    div->setOperand(1,left);
+  });
+  require(mlir::succeeded(mlir::verify(*loops)) && !ten::detail::orderedMappedLoops(fn,recipe),
+          "schedule allowed reversal of the root division");
+
+  llvm::LLVMContext lc;
+  llvm::SMDiagnostic diag;
+  auto ir=llvm::parseAssemblyString(leaf.llvm_ir,diag,lc);
+  require(bool(ir),"missing LLVM root maps");
+  auto *kernel=ir->getFunction(ten::name(recipe));
+  require(kernel && ten::detail::mappedArithmetic(*kernel,recipe) &&
+          !ten::detail::mappedArithmetic(*kernel,flipped),"LLVM allowed a different root");
+  for (auto &bb:*kernel) for (auto &op:bb)
+    if (op.getOpcode()==llvm::Instruction::FMul) op.setOperand(1,op.getOperand(0));
+  require(!llvm::verifyModule(*ir,&llvm::errs()) && !ten::detail::mappedArithmetic(*kernel,recipe),
+          "LLVM allowed a terminal self-map instead of Y");
+}
 void run(const std::filesystem::path &source, const std::string &mode) {
   const auto sdk = dr::Installation::pinnedBuildTreeForTesting();
   auto input = fe::admitExperimentalRegionHost(sdk.options(source, {}), source.parent_path().string(),
@@ -89,7 +126,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   require(bool(input), input.error);
   const auto &e = *input.evidence;
   std::string error;
-  const auto opt = mode=="--map-chain" ? cg::ClosedHostOptimization::FuseMapChain :
+  const auto opt = (mode=="--map-chain" || mode=="--root-maps") ? cg::ClosedHostOptimization::FuseMapChain :
                    mode=="--map-pair" ? cg::ClosedHostOptimization::FuseMapPair :
                    mode=="--reuse" ? cg::ClosedHostOptimization::ReuseLastUse :
                    (mode=="--map-sum" || mode=="--retire") ? cg::ClosedHostOptimization::FuseMapSum :
@@ -166,6 +203,25 @@ void run(const std::filesystem::path &source, const std::string &mode) {
               error.find("source frontier")!=std::string::npos,
               "a valid but unsafe lifetime graph passed source verification: "+error);
     }
+    return;
+  }
+  if (mode=="--root-maps") {
+    checkRootStages(native->generalLeaf(),context);
+    llvm::SmallVector<mlir::func::CallOp> calls;
+    graph->walk([&](mlir::func::CallOp call) {
+      if (call.getCallee().starts_with("__mdsl_native_checked_tensor_")) calls.push_back(call);
+    });
+    require(calls.size()==4,"wrong number of materialized root-map endpoints");
+    auto x=calls[0].getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+    auto y=calls[1].getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+    require(x && y && x.getValue()!=y.getValue(),"recipe collision across operand orders");
+    auto ref=x.getValueAttr(), callee=calls[0].getCalleeAttr();
+    x.setValueAttr(y.getValueAttr()); y.setValueAttr(ref);
+    calls[0].setCalleeAttr(calls[1].getCalleeAttr()); calls[1].setCalleeAttr(callee);
+    require(mlir::succeeded(mlir::verify(*graph)) &&
+            !cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*graph),error) &&
+            error.starts_with("MLIR-native source frontier verification failed:"),
+            "valid mixed-root callee exchange must fail at its source site: "+error);
     return;
   }
   if (mode=="--map-chain") {
@@ -740,7 +796,7 @@ int main(int argc, char **argv) {
                                  std::string(argv[2])=="--reuse" || std::string(argv[2])=="--project" ||
                                  std::string(argv[2])=="--retire" ||
                                  std::string(argv[2])=="--map-sum" || std::string(argv[2])=="--map-pair" ||
-                                 std::string(argv[2])=="--map-chain" || std::string(argv[2])=="--general"))) return 2;
+                                 std::string(argv[2])=="--root-maps" || std::string(argv[2])=="--map-chain" || std::string(argv[2])=="--general"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
     if (argc==3 && std::string(argv[2])=="--general")

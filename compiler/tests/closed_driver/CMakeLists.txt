@@ -96,6 +96,9 @@ if(TARGET mdslc-region)
     add_test(NAME frontend.mlir_native_map_chain_proposal
       COMMAND matcore_scalar_proposal_test "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/map_chain.mdsl" --map-chain)
     set_tests_properties(frontend.mlir_native_map_chain_proposal PROPERTIES TIMEOUT 180)
+    add_test(NAME frontend.mlir_native_root_maps_proposal
+      COMMAND matcore_scalar_proposal_test "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/root_maps.mdsl" --root-maps)
+    set_tests_properties(frontend.mlir_native_root_maps_proposal PROPERTIES TIMEOUT 180)
     add_test(NAME frontend.mlir_native_retirement_proposal
       COMMAND matcore_scalar_proposal_test "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/map_sum.mdsl" --retire)
     set_tests_properties(frontend.mlir_native_retirement_proposal PROPERTIES TIMEOUT 180)

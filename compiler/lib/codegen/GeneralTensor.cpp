@@ -212,7 +212,7 @@ static mlir::Value mapElement(T op, mlir::OpBuilder &b, mlir::Location l,
 static bool validOperands(const Recipe &r) {
   if (r.tail.empty()) return true;
   Sig s(r.spec);
-  return s.fusedMap() && r.dst==Destination::Fresh &&
+  return s.fusedMap() && !r.prefix.empty() && r.dst==Destination::Fresh &&
          r.tail.size()==r.prefix.size()+s.mapPair() &&
          llvm::all_of(r.tail,[](auto v){return v<=MapInputs::YP;}) &&
          llvm::any_of(r.tail,[](auto v){return v!=MapInputs::PP;});
