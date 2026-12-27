@@ -1,0 +1,4 @@
+interface:
+  display_name: "MDSLC Mathematical Regions"
+  short_description: "Write and test C++ regions with the MDSLC SDK"
+  default_prompt: "Use $write-mdslc-region to implement and verify a mathematical region using my installed MDSLC SDK."
