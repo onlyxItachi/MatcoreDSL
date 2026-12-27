@@ -20,7 +20,7 @@ for caller in check rounding; do
   /usr/bin/clang++-21 --no-default-config -std=c++20 -O2 -I"$sdk/include" \
     -c "$caller.cpp" -o "$out/$caller.o"
 done
-for policy in none reuse-last-use project-broadcast; do
+for policy in none reuse-last-use project-broadcast project-then-reuse; do
   dir="$out/$policy"
   mkdir "$dir"
   "$sdk/bin/mdslc-region" score.mdsl --region score --pipeline mlir-native \
@@ -34,7 +34,7 @@ done
 ```
 
 Expect two PASS lines per policy. Use separate processes and library
-directories: all three libraries intentionally implement the same entry.
+directories: all four libraries intentionally implement the same entry.
 Keep the SDK in place. The adjacent private directories are issuance
 evidence, not interchangeable inputs.
 
@@ -49,5 +49,7 @@ evidence, not interchangeable inputs.
 
 The [installed regression](../../tests/typed_math/shared.py) also verifies
 that the loader uses the intended library and checks the realized plan:
-fresh destinations, reuse at sites 8/9, **or** projection at site 7.
-These are alternatives, not a combined schedule or a timing claim.
+fresh destinations, reuse at sites 8/9, projection at site 7, or
+`project-then-reuse` (project 7, keep 8 fresh, reuse the self-map at 9).
+The combined policy avoids the same number of dense destinations here as
+reuse alone. That is not a timing claim.
