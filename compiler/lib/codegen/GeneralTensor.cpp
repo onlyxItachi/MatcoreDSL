@@ -21,6 +21,7 @@
 #include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Export.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -687,21 +688,22 @@ bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
   llvm::SmallVector<I *> body;
   // Dynamic memref.dim lowering spills the i64 extent arrays. Do not
   // mistake an integer access through a tensor pointer for such a spill.
-  auto local=[](llvm::Value *address) {
-    auto *slot=llvm::dyn_cast<llvm::AllocaInst>(llvm::getUnderlyingObject(address));
-    auto *type=slot ? llvm::dyn_cast<llvm::ArrayType>(slot->getAllocatedType()) : nullptr;
-    return type && type->getElementType()->isIntegerTy(64);
-  };
+  llvm::SmallPtrSet<const llvm::Value *,16> spills;
   for (auto &block : kernel) for (auto &inst : block) {
     if (auto *load=llvm::dyn_cast<llvm::LoadInst>(&inst)) {
       if (!load->isSimple()) return false;
       if (load->getType()->isFloatTy()) loads.push_back(load);
-      else if (!load->getType()->isIntegerTy(64) || !local(load->getPointerOperand())) return false;
+      else if (!load->getType()->isIntegerTy(64) ||
+               !spills.contains(llvm::getUnderlyingObject(load->getPointerOperand()))) return false;
     } else if (auto *store=llvm::dyn_cast<llvm::StoreInst>(&inst)) {
       if (!store->isSimple()) return false;
       if (store->getValueOperand()->getType()->isFloatTy()) stores.push_back(store);
-      else if (!store->getValueOperand()->getType()->isArrayTy() || !local(store->getPointerOperand()))
-        return false;
+      else {
+        auto *slot=llvm::dyn_cast<llvm::AllocaInst>(store->getPointerOperand());
+        auto *type=slot ? llvm::dyn_cast<llvm::ArrayType>(slot->getAllocatedType()) : nullptr;
+        if (!type || !type->getElementType()->isIntegerTy(64) ||
+            store->getValueOperand()->getType()!=type || !spills.insert(slot).second) return false;
+      }
     } else if (inst.mayReadOrWriteMemory() || llvm::isa<llvm::CallBase>(inst)) return false;
     else if (llvm::isa<llvm::FPMathOperator>(inst)) body.push_back(&inst);
   }
@@ -714,8 +716,8 @@ bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
   auto *inner=stores.back()->getParent();
   if (loops.getLoopDepth(inner)!=s.rank) return false;
   // Recover each aligned descriptor base. SCF checks the exact indexing
-  // relation. Both dense inputs must still vary in the innermost loop;
-  // this is not an independent proof of every lowered GEP expression.
+  // relation. Reject manifestly invariant dense input offsets. This
+  // cannot prove the contents of an arbitrary loop-local expression.
   const unsigned width=3+2*s.rank;
   if (kernel.arg_size()!=2*width+3+2*outputRank(s)) return false;
   auto from=[&](llvm::Value *ptr,unsigned arg) {

@@ -46,7 +46,7 @@ void checkChainStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &context
   require(mlir::succeeded(mlir::verify(*loops)) && !ten::detail::orderedMappedLoops(chain,recipe),
           "unexpected input deallocation must be valid MLIR but fail the scheduled check");
 
-  for (unsigned trial=0;trial<3;++trial) {
+  for (unsigned trial=0;trial<4;++trial) {
     llvm::LLVMContext lc;
     llvm::SMDiagnostic diag;
     auto module=llvm::parseAssemblyString(leaf.llvm_ir,diag,lc);
@@ -68,6 +68,15 @@ void checkChainStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &context
       auto *y=llvm::dyn_cast<llvm::GetElementPtrInst>(reads.back()->getPointerOperand());
       require(y && y->getNumIndices()==1,"expected indexed RHS");
       y->setOperand(1,b.getInt64(0));
+    }
+    if (trial==3) {
+      llvm::StoreInst *spill=nullptr;
+      for (auto &bb : *fn) for (auto &op : bb)
+        if (auto *s=llvm::dyn_cast<llvm::StoreInst>(&op);s && s->getValueOperand()->getType()->isArrayTy())
+          spill=s;
+      require(spill,"expected extent spill for dynamic rank-eight input");
+      b.SetInsertPoint(spill->getNextNode());
+      b.CreateStore(llvm::Constant::getNullValue(spill->getValueOperand()->getType()),spill->getPointerOperand());
     }
     require(!llvm::verifyModule(*module,&llvm::errs()) && !ten::detail::mappedArithmetic(*fn,recipe),
             "unexpected memory effect or constant input index must fail after LLVM verification");
