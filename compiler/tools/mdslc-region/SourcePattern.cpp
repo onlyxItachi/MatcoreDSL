@@ -845,16 +845,18 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   else if (peel_n || (native && !scalar)) add("realization", peel_n ? "output-tiled-peel-n-mkn" : "output-tiled-mkn");
   add("optimization", codegen::closedHostOptimizationName(optimization));
   if (tensorOpt) {
-    const bool project = optimization == codegen::ClosedHostOptimization::ProjectBroadcast;
-    const auto eligible = project ? codegen::mayProjectBroadcast : codegen::mayConsumeLhs;
-    std::string frontiers;
-    for (std::size_t i = 0; i < body.size(); ++i)
-      if (eligible(source, facts.regions.front(), i + 1))
-        frontiers += (frontiers.empty() ? "" : ",") + std::to_string(i + 1);
-    if (frontiers.empty())
-      reject(project ? "project-broadcast has no source-bound producer sites" :
-                       "reuse-last-use has no source-bound consumption sites");
-    add(project ? "projected_broadcast_frontiers" : "reuse_lhs_frontiers", frontiers);
+    codegen::TensorFrontiers sites;
+    std::string siteError;
+    if (!codegen::deriveTensorFrontiers(source, facts.regions.front(), optimization, sites, siteError))
+      reject(siteError);
+    const auto bindSites = [&](const char *key, const auto &selected) {
+      std::string frontiers;
+      for (const auto f : selected)
+        frontiers += (frontiers.empty() ? "" : ",") + std::to_string(f);
+      if (!frontiers.empty()) add(key, frontiers);
+    };
+    bindSites("projected_broadcast_frontiers", sites.projected);
+    bindSites("reuse_lhs_frontiers", sites.consumed);
   }
   add("pattern_parameters", math ? "none;baseline-only" : avx2 ? "none;row-contiguous-mkn" : pair ? "none;serial-row-panel-4" : scalar ? "none;scalar-mnk" :
       "M:" + std::to_string(tiles.m) + ",N:" + std::to_string(tiles.n) + ",K:untiled");

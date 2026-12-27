@@ -1,0 +1,65 @@
+#include <matcore/region.h>
+
+namespace m = matcore::mdsl;
+using V = m::tensor_view<float, 1>;
+using M = m::tensor_view<float, 2>;
+
+// The first multiply may not consume v. Two broadcasts still need that
+// snapshot even though the publication in between overwrites its source.
+// Only the last multiply may take it. Both projected maps stay fresh.
+MATCORE_REGION m::Result pipeline(V Bias, M Samples, V Early, M Out, V Late,
+                                  m::Shape n, m::Shape k, float scale) noexcept {
+  auto v = m::read(Bias, k);
+  auto x = m::read(Samples, n, 3);
+  auto d = m::mul(v, scale, m::Numerics::strict_f32);
+  m::publish(d, Early);
+  m::observe(Early);
+  auto b = m::broadcast<1>(v, x, m::Numerics::strict_f32);
+  auto y = m::sub(x, b, m::Numerics::strict_f32);
+  auto c = m::broadcast<1>(v, y, m::Numerics::strict_f32);
+  auto z = m::mul(y, c, m::Numerics::strict_f32);
+  auto t = m::div(v, scale, m::Numerics::strict_f32);
+  m::publish(z, Out);
+  m::publish(t, Late);
+  return m::complete();
+}
+
+#include <array>
+#include <cstdio>
+
+static bool run(m::Shape rows, m::Shape channels, bool shortOutput) {
+  std::array<float, 10> data{2, -4, 6, 7, 8, 9, 10, 11, 12, 13};
+  auto expect = data;
+  const auto count = rows * 3;
+  const auto rw = m::Access::read_write;
+  const auto r = pipeline({data.data(), {channels}, channels},
+                          {data.data() + 1, {rows, 3}, count},
+                          {data.data(), {channels}, channels, rw},
+                          {data.data() + 2, {rows, 3}, shortOutput ? 0 : count, rw},
+                          {data.data() + 7, {channels}, channels, rw}, rows, channels, 2.0f);
+  const auto before = r.observation(0);
+  if (!before.valid() || before.extent(0) != channels || r.observation_count() != 1) return false;
+  for (m::Shape i = 0; i < channels; ++i)
+    if (before.data()[i] != 2 * expect[i]) return false;
+  const auto original = expect;
+  for (m::Shape i = 0; i < channels; ++i) expect[i] = original[i] * 2;
+  if (channels != 3 || shortOutput) {
+    const auto badShape = channels != 3;
+    if (r || r.failed_frontier() != (badShape ? 6 : 11) ||
+        r.completed_frontier() + 1 != r.failed_frontier() || r.completed_effect_frontier() != 5 ||
+        r.error() != (badShape ? m::Error::shape_mismatch : m::Error::insufficient_capacity) ||
+        r.publication_count() != 1) return false;
+  } else {
+    if (!r || r.completed_frontier() != 13 || r.publication_count() != 3) return false;
+    for (m::Shape i = 0; i < count; ++i)
+      expect[i + 2] = (original[i + 1] - original[i % 3]) * original[i % 3];
+    for (m::Shape i = 0; i < channels; ++i) expect[i + 7] = original[i] / 2;
+  }
+  return data == expect;
+}
+
+int main() {
+  if (!run(2, 3, false) || !run(2, 3, true) || !run(2, 2, true) ||
+      !run(0, 3, false) || !run(0, 2, false)) return 1;
+  std::puts("projected lifetimes passed");
+}

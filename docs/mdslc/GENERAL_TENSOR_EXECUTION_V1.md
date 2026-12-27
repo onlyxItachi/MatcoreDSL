@@ -114,6 +114,27 @@ avoided is `4*S*B*T*(D+2)` bytes of dense elements for this expression.
 That is not a measurement of allocator overhead or memory traffic.
 See the [controlled latency comparison](../performance/cpu/packed-attnres-projection-20261212.md).
 
+## Project first, then reuse elsewhere
+
+`--optimization project-then-reuse` is one explicit opt-in on the same
+scalar route. It requires **both** an eligible adjacent projection and
+at least one remaining eligible take. Repeating the option is an error.
+Neither single policy changes, and no policy is selected automatically.
+
+Project each eligible producer at p, keep its guard, and use fresh storage
+for its map at p+1. This extends the small tensor's lifetime through p+1.
+Earlier takes were already excluded by its use at p; there is no intervening
+site. Only the other maps can consume their last-use private lhs. This
+reasoning does not extend to nonadjacent projections or host control flow.
+The source binding records both ordered site lists. Execution retains the
+same checks, effect order and sticky failure rules, not identical physical
+allocation counts or failure on the same allocator call.
+
+For packed aggregation the guard sites are 9, 15 and 19 and the takes are
+6, 7, 12 and 22. Sites 16 and 20 **cannot** also take a destination.
+See the [filter bank](../../compiler/examples/filter_bank/README.md) for
+the analogous decision when an earlier publication aliases a later read.
+
 ## Runnable compositions
 
 For an independent host application see the [filter bank](../../compiler/examples/filter_bank/README.md):

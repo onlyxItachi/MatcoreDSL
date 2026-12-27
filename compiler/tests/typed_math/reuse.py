@@ -12,6 +12,7 @@ import projection
 b1 = scalar.b1
 OPT = ["--optimization", "reuse-last-use"]
 FLAGS = [*scalar.FLAGS, *OPT]
+COMPOSE = [*scalar.FLAGS, "--optimization", "project-then-reuse"]
 
 
 def checked_binding(output):
@@ -27,12 +28,13 @@ def checked_binding(output):
     return record
 
 
-def inspect(output, expected, *, shared=False):
+def inspect(output, expected, *, shared=False, projected=()):
     bundle = Path(str(output) + ".mdslc-private")
     record = checked_binding(output)
     taken = [f for f, suffix in expected.items() if suffix]
     check = b1.require
-    check(record["optimization"] == ("reuse-last-use" if taken else "none") and
+    policy = "project-then-reuse" if projected else ("reuse-last-use" if taken else "none")
+    check(record["optimization"] == policy and
           record.get("reuse_lhs_frontiers", "") == ",".join(map(str, taken)), "incorrect source binding")
     sites = {}
     control = (bundle / "region.executable.mlir").read_text()
@@ -62,6 +64,41 @@ def inspect(output, expected, *, shared=False):
     linked = host if shared else b1.calls(b1.objdump(bundle / record["candidate_soname"]))
     for method in consumed + fresh:
         check("__matcore_strict_tensor_v2" in b1.reachable(linked, [method]), "missing leaf edge from " + method)
+    if projected:
+        guards = [s.removesuffix("@plt") for s in imports if "SessionAbiV214checkBroadcastE" in s]
+        check(record["projected_broadcast_frontiers"] == ",".join(map(str, projected)) and
+              control.count("call @__mdsl_native_check_broadcast_v1(") == len(projected) and
+              guards and all(g in linked for g in guards) and
+              "__matcore_strict_tensor_v2" not in b1.reachable(linked, guards),
+              "wrong composed broadcast guards")
+    return record
+
+
+def composed_attention(driver, root, source):
+    output = root / "composed-attn"
+    b1.cmd([driver, source, *COMPOSE, "-o", output])
+    b1.require(b1.cmd([output]) == "packed attention residuals passed\n", "composed attention oracle")
+    # Project first: f16 and f20 would otherwise consume their lhs. Only
+    # destination relations may differ from the checked projection-only run.
+    projected = (9, 15, 19)
+    expected = {i: "_lhs" if i in (6, 7, 12, 22) else "" for i in range(4, 24) if i not in projected}
+    record = inspect(output, expected, projected=projected)
+    bundle = Path(str(output) + ".mdslc-private")
+    reference = root / "projected-attn.mdslc-private"
+    sites = (bundle / "tensor.ll.sites.txt").read_text().splitlines()
+    b1.require(sorted(line.removesuffix("_lhs") for line in sites) ==
+               sorted((reference / "tensor.ll.sites.txt").read_text().splitlines()),
+               "composition changed projected frontiers or arithmetic signatures")
+    needed = b1.needed(output)
+    b1.require([n for n in needed if n.startswith("libmdslc-pattern-")] == [record["candidate_soname"]] and
+               b1.STOCK not in needed and
+               record["object_sha256"] == b1.sha(bundle / "math.o") and
+               all(record["binding_sha256"] != checked_binding(root / name)["binding_sha256"]
+                   for name in ("attn", "projected-attn")), "composed artifact not independently bound")
+    # A schedule declaration appended after the digest is not bound by it.
+    prefix = (bundle / "source-pattern.manifest").read_text().partition("\nbinding_sha256=")[0]
+    for key in ("optimization", "projected_broadcast_frontiers", "reuse_lhs_frontiers"):
+        b1.require(f"{key}={record[key]}" in prefix.splitlines(), "unbound composition field " + key)
 
 
 def refusals(driver, root):
@@ -81,6 +118,17 @@ def refusals(driver, root):
     deny([source, *scalar.FLAGS[:-1], "generated-strict-avx2", *OPT])
     deny(["--program", *OPT], "unavailable for --program")
     deny([scalar.HERE / "max_exp.mdsl", *FLAGS], "eligible last-use binary lhs")
+
+    # Neither single policy is a fallback. In projected.mdsl every reusable
+    # map is already a projected consumer; general_bound.mdsl has no broadcast.
+    deny([scalar.HERE / "projected.mdsl", *COMPOSE],
+         "project-then-reuse requires at least one eligible last-use binary lhs")
+    deny([scalar.HERE / "general_bound.mdsl", *COMPOSE],
+         "project-then-reuse requires at least one eligible adjacent broadcast")
+    packed = scalar.HERE.parents[1] / "examples" / "experimental" / "attention_residuals.mdsl"
+    deny([packed, *COMPOSE, *OPT], "duplicate --optimization")
+    for extra in (["--native-shims", "optimized"], ["--gemm-output-tiles", "2,3"], ["-c"]):
+        deny([packed, *COMPOSE, *extra], "project-then-reuse requires --pipeline")
 
     # Same number of elements is not a liveness proof. Dimensions are read
     # where used, even when the source captured the dimension before the map.
@@ -245,6 +293,15 @@ def main():
     b1.require(b1.cmd([output]) == "packed attention residuals passed\n", "packed aggregation with reuse")
     inspect(output, {i: "_lhs" if i in (6, 7, 12, 16, 20, 22) else "" for i in range(4, 24)})
     projection.exercise(driver, root, sdk, checked_binding)
+    composed_attention(driver, root, source.with_name("attention_residuals.mdsl"))
+    energy = root / "composed-energy"
+    b1.cmd([driver, root / "energy.mdsl", *COMPOSE, "-o", energy])
+    b1.require(b1.cmd([energy]) == "energy oracle passed\n", "composed numerical and effect oracle")
+    inspect(energy, {3: "", 8: "", 9: "_self", 10: "", 11: ""}, projected=(7,))
+    lifetime = root / "composed-lifetime"
+    b1.cmd([driver, scalar.HERE / "composed_lifetime.mdsl", *COMPOSE, "-o", lifetime])
+    b1.require(b1.cmd([lifetime]) == "projected lifetimes passed\n", "projection changed a live snapshot")
+    inspect(lifetime, {3: "", 7: "", 9: "", 10: "_lhs"}, projected=(6, 8))
     shared_mse(driver, root, sdk)
     print("last-use eligibility, oracles and shared caller passed")
 

@@ -39,8 +39,10 @@ result method resolution is shared by same-SDK DSOs. A trusted consumer,
 matching headers and ordinary trusted native loader are required; no
 interposition, mixed SDKs, ABI stability, arbitrary plugin loading, automatic
 cross-module optimization or post-install tamper resistance is claimed.
-Raw MLIR-native -c, combined schedules, accelerator kits and extra producer
-definitions are outside this profile. Other driver modes retain their gates.
+Eligible general tensor graphs can request one checked storage policy:
+[`project-broadcast`, `reuse-last-use` or `project-then-reuse`](GENERAL_TENSOR_EXECUTION_V1.md#project-first-then-reuse-elsewhere).
+Raw MLIR-native -c, GEMM scheduling requests, accelerator kits and extra
+producer definitions are outside this profile. Other modes retain their gates.
 
 ## Local evidence
 

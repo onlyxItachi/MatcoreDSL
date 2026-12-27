@@ -202,6 +202,37 @@ void run(const std::filesystem::path &source, const std::string &mode) {
     return;
   }
   if (mode=="--general") {
+    // Projection-only and composed proposals use the same guard and axes.
+    // The composed graph takes the difference at the subsequent self-map;
+    // neither graph can serve as the other's storage authorization.
+    const auto proj=cg::ClosedHostOptimization::ProjectBroadcast;
+    const auto both=cg::ClosedHostOptimization::ProjectThenReuse;
+    auto projected=cg::MlirNativeRegion::issue(e,proj,false,error);
+    require(bool(projected),error);
+    auto combined=cg::MlirNativeRegion::issue(e,both,false,error);
+    require(bool(combined),error);
+    require(cg::verifyMlirNativeRegionProposal(e,both,combined->structuredRegion(),error),error);
+    require(cg::verifyMlirNativeRegionProposal(e,proj,projected->structuredRegion(),error),error);
+    require(!cg::verifyMlirNativeRegionProposal(e,proj,combined->structuredRegion(),error) &&
+            error.starts_with("MLIR-native source frontier verification failed:"),
+            "projection accepted an unrequested private take");
+    require(!cg::verifyMlirNativeRegionProposal(e,both,projected->structuredRegion(),error) &&
+            error.starts_with("MLIR-native source frontier verification failed:"),
+            "composition accepted a missing private take");
+    // A well-typed, dominating pointer need not denote a still-live value.
+    // Retarget the reduction to the difference already taken by the square.
+    auto stale = mlir::parseSourceString<mlir::ModuleOp>(combined->structuredRegion(), &context);
+    require(bool(stale), "invalid combined control");
+    llvm::SmallVector<mlir::func::CallOp> maps;
+    stale->walk([&](mlir::func::CallOp op) {
+      if (op.getCallee().starts_with("__mdsl_native_checked_tensor_")) maps.push_back(op);
+    });
+    require(maps.size()==5 && maps[2].getCallee().ends_with("_self"), "missing composed take");
+    maps[3]->setOperand(3, maps[2].getOperand(3));
+    require(mlir::succeeded(mlir::verify(*stale)), "composed stale use must be valid MLIR");
+    require(!cg::verifyMlirNativeRegionProposal(e,both,cr::printModule(*stale),error) &&
+            error.find("tensor still live after consuming map")!=std::string::npos,
+            "wrong composed take verification: "+error);
     for (unsigned trial=0; trial<3; ++trial) {
       mlir::OwningOpRef<mlir::ModuleOp> clone = graph->clone();
       llvm::SmallVector<mlir::func::CallOp> sites;

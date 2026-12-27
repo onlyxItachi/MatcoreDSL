@@ -56,7 +56,8 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
   }
   if (isGeneralTensorOptimization(optimization) &&
       (!native || !native->generalLeaf() || policy != ClosedCpuPolicy::GeneratedStrict)) {
-    result.error = "reuse-last-use or project-broadcast requires source-issued MLIR-native generated-strict general tensor math";
+    result.error = std::string(closedHostOptimizationName(optimization)) +
+                   " requires source-issued MLIR-native generated-strict general tensor math";
     return result;
   }
   if (optimization == ClosedHostOptimization::StrictFusedPair) {
