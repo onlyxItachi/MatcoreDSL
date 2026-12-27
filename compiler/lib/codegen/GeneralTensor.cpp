@@ -836,30 +836,31 @@ bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
   llvm::LoopInfo loops(dom);
   auto *inner=stores.back()->getParent();
   if (loops.getLoopDepth(inner)!=s.rank) return false;
-  // Recover each aligned descriptor base. SCF checks the exact indexing
-  // relation. Reject manifestly invariant dense input offsets. This
-  // cannot prove the contents of an arbitrary loop-local expression.
+  // The three descriptors precede an optional immutable f32 capture.
   const unsigned xWidth=3+2*s.rank, yWidth=3+2*s.rhs_rank;
   if (kernel.arg_size()!=xWidth+yWidth+3+2*outputRank(s)+recipe.capturesScalar()) return false;
   auto *scalar=recipe.capturesScalar() ? kernel.getArg(kernel.arg_size()-1) : nullptr;
   if (scalar && !scalar->getType()->isFloatTy()) return false;
   const unsigned aligned[]={1,xWidth+1,xWidth+yWidth+1};
-  // The projected RHS may legitimately omit the innermost IV. Check its
-  // own pre-optimization identity-memref offset instead: each selected IV
-  // times its RHS stride, with a direct unit-stride IV in the last term.
-  auto projectedIndex=[&](llvm::Value *index) {
+  // Check the pinned identity-memref offset for every load and store.
+  // A projected RHS may omit the innermost IV; an axis fold moves the
+  // selected input dimension to that IV. Dst and its fill use free axes.
+  auto hasIndex=[&](llvm::Value *index, unsigned arg, llvm::BasicBlock *block) {
     using namespace llvm::PatternMatch;
-    for (unsigned n=s.rhs_rank;n;--n) {
-      const unsigned i=n-1, axis=s.projection_axis+i;
+    const unsigned rank=arg==0 ? s.rank : arg==1 ? s.rhs_rank : outputRank(s);
+    const unsigned offset=arg==1 ? s.projection_axis : 0;
+    for (unsigned n=rank;n;--n) {
+      const unsigned i=n-1, axis=offset+i;
       unsigned depth=axis+1; // LoopInfo depths are one-based.
-      if (s.op==T::ProjectedMappedSumAxis && axis>=s.axis)
+      if (arg<2 && s.mappedSum() && !full(s) && axis>=s.axis)
         depth=axis==s.axis ? s.rank : axis;
-      auto *loop=loops.getLoopFor(inner);
+      auto *loop=loops.getLoopFor(block);
+      if (!loop || loop->getLoopDepth()<depth) return false;
       while (loop->getLoopDepth()>depth) loop=loop->getParentLoop();
       auto *iv=loop->getCanonicalInductionVariable();
       llvm::Value *term=index;
       if (!iv || (i && !match(index,m_Add(m_Value(index),m_Value(term))))) return false;
-      if (n==s.rhs_rank) {
+      if (n==rank) {
         if (term!=iv) return false;
         continue;
       }
@@ -869,17 +870,15 @@ bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
       if (!field || field->getNumIndices()!=2 || field->getIndices()[0]!=4 ||
           field->getIndices()[1]!=i ||
           llvm::FindInsertedValue(field->getAggregateOperand(),field->getIndices())!=
-              kernel.getArg(xWidth+3+s.rhs_rank+i)) return false;
+              kernel.getArg(aligned[arg]+2+rank+i)) return false;
     }
     return true;
   };
-  auto from=[&](llvm::Value *ptr,unsigned arg) {
+  auto from=[&](llvm::Value *ptr,unsigned arg,llvm::BasicBlock *block) {
     if (arg<2 || outputRank(s)) {
       auto *gep=llvm::dyn_cast<llvm::GetElementPtrInst>(ptr);
       if (!gep || !gep->getSourceElementType()->isFloatTy() || gep->getNumIndices()!=1) return false;
-      if (arg==1 && s.projectedFusion()) {
-        if (!projectedIndex(gep->getOperand(1))) return false;
-      } else if (arg<2 && loops.getLoopFor(inner)->isLoopInvariant(gep->getOperand(1))) return false;
+      if (!hasIndex(gep->getOperand(1),arg,block)) return false;
       ptr=gep->getPointerOperand();
     }
     auto *base=llvm::dyn_cast<llvm::ExtractValueInst>(ptr);
@@ -888,9 +887,9 @@ bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
                kernel.getArg(aligned[arg]);
   };
   for (auto [i,load]:llvm::enumerate(loads))
-    if (load->getParent()!=inner || !from(load->getPointerOperand(),i)) return false;
+    if (load->getParent()!=inner || !from(load->getPointerOperand(),i,inner)) return false;
   for (auto *store:stores)
-    if (!from(store->getPointerOperand(),2)) return false;
+    if (!from(store->getPointerOperand(),2,store->getParent())) return false;
   if (s.mappedSum()) {
     auto *zero=llvm::dyn_cast<llvm::ConstantFP>(stores.front()->getValueOperand());
     if (!zero || !zero->getValueAPF().isPosZero() ||

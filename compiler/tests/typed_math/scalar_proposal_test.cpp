@@ -46,7 +46,7 @@ void checkChainStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &context
   require(mlir::succeeded(mlir::verify(*loops)) && !ten::detail::orderedMappedLoops(chain,recipe),
           "unexpected input deallocation must be valid MLIR but fail the scheduled check");
 
-  for (unsigned trial=0;trial<4;++trial) {
+  for (unsigned trial=0;trial<6;++trial) {
     llvm::LLVMContext lc;
     llvm::SMDiagnostic diag;
     auto module=llvm::parseAssemblyString(leaf.llvm_ir,diag,lc);
@@ -78,8 +78,18 @@ void checkChainStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &context
       b.SetInsertPoint(spill->getNextNode());
       b.CreateStore(llvm::Constant::getNullValue(spill->getValueOperand()->getType()),spill->getPointerOperand());
     }
+    if (trial>=4) {
+      llvm::GetElementPtrInst *dst=nullptr;
+      for (auto &bb : *fn) for (auto &op : bb)
+        if (auto *s=llvm::dyn_cast<llvm::StoreInst>(&op);s && s->getValueOperand()->getType()->isFloatTy())
+          dst=llvm::dyn_cast<llvm::GetElementPtrInst>(s->getPointerOperand());
+      auto *src=llvm::dyn_cast<llvm::GetElementPtrInst>(x);
+      require(dst && src && dst->getNumIndices()==1,"expected ranked source and destination");
+      // A valid LLVM address expression is not necessarily dst's offset.
+      dst->setOperand(1,trial==4 ? b.getInt64(0) : src->getOperand(1));
+    }
     require(!llvm::verifyModule(*module,&llvm::errs()) && !ten::detail::mappedArithmetic(*fn,recipe),
-            "unexpected memory effect or constant input index must fail after LLVM verification");
+            "unexpected effect, constant index or substituted stride must fail after LLVM verification");
   }
 }
 void checkRootStages(const cpu::GemmArtifactV1 &leaf, mlir::MLIRContext &context) {
