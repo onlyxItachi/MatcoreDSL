@@ -189,6 +189,48 @@ int main() { return 0; }
               "published refused source: " + label)
 
 
+def shared_scalar(driver, root):
+    # Two full sums have one shape and recipe, not one captured value.
+    # Site 14 uses a scalar only in the terminal, requiring no scalar guard.
+    src, exe = root / "parameters.mdsl", root / "parameters"
+    src.write_text(scalar.PRE + """
+MATCORE_REGION m::Result pipeline(V X,V Y,float gain,S A,S B,V C) noexcept {
+  auto x=m::read(X,2);
+  auto y=m::read(Y,2);
+  auto gain2=m::mul(gain,gain,m::Numerics::strict_f32);
+  auto p=m::sub(x,y,m::Numerics::strict_f32);
+  auto first=m::mul(p,gain,m::Numerics::strict_f32);
+  auto a=m::sum(first,m::Numerics::strict_f32);
+  m::publish(a,A);
+  auto q=m::sub(x,y,m::Numerics::strict_f32);
+  auto second=m::mul(q,gain2,m::Numerics::strict_f32);
+  auto b=m::sum(second,m::Numerics::strict_f32);
+  m::publish(b,B);
+  auto t=m::sub(x,y,m::Numerics::strict_f32);
+  auto sq=m::mul(t,t,m::Numerics::strict_f32);
+  auto c=m::div(sq,gain,m::Numerics::strict_f32);
+  m::publish(c,C);
+  return m::complete();
+}
+int main() {
+  float x[]={5,3}, y[]={3,2}, a=-1, b=-1;
+  constexpr auto rw=m::Access::read_write;
+  auto r=pipeline({x,{2},2},{y,{2},2},2.0f,{&a,1,rw},{&b,1,rw},{x,{2},2,rw});
+  return !r || r.completed_frontier()!=16 || a!=6 || b!=12 || x[0]!=2 || x[1]!=0.5f;
+}
+""")
+    b1.cmd([driver, src, *scalar.FLAGS, "--optimization", "fuse-map-chain", "-o", exe])
+    b1.cmd([exe])
+    record = reuse.checked_binding(exe)
+    check(record["fused_map_frontiers"] == "4,5,8,9,12,13", "unexpected shared map guards")
+    bundle = Path(str(exe) + ".mdslc-private")
+    sites = dict(re.findall(r"frontier=(\d+) signature=(\w+)", (bundle / "tensor.ll.sites.txt").read_text()))
+    check(sites.keys() == {"6", "10", "14"} and sites["6"] == sites["10"] != sites["14"],
+          "scalar parameter identity was confused with recipe identity")
+    token = "func.func @__mdsl_tensor_body_" + sites["6"] + "("
+    check((bundle / "tensor.ll.scheduled.mlir").read_text().count(token) == 1, "duplicate sum body")
+
+
 def main():
     driver, root, sdk = scalar.producer("scalar-chain")
     source = root / "scalar_chain.mdsl"
@@ -235,6 +277,7 @@ def main():
     check(fresh["source_context_sha256"] == fused["source_context_sha256"] and
           fresh["binding_sha256"] != fused["binding_sha256"], "source drift or policy collision")
     if not sdk:
+        shared_scalar(driver, root)
         refusals(driver, root)
     print("Strict scalar chain tests passed")
 
