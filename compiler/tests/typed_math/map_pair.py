@@ -177,6 +177,57 @@ int main() {
     deny(path, [*FLAGS, "--optimization", "fuse-map-sum"], "duplicate --optimization")
 
 
+def repeated_chain(driver, root):
+    source, exe = root / "pair-chain.mdsl", root / "pair-chain"
+    source.write_text("""#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using M = m::tensor_view<float,2>;
+using S = m::tensor_view<float,0>;
+MATCORE_REGION m::Result pipeline(M X, M Y, M Early, S Out, m::Shape k) noexcept {
+  auto x = m::read(X,2,3);
+  auto y = m::read(Y,2,k);
+  m::publish(x,Early);
+  auto p = m::sub(x,y,m::Numerics::strict_f32);
+  auto q = m::mul(p,p,m::Numerics::strict_f32);
+  auto r = m::sub(q,y,m::Numerics::strict_f32);
+  auto s = m::mul(r,r,m::Numerics::strict_f32);
+  auto rows = m::sum_axis<1>(s,m::Numerics::strict_f32);
+  auto total = m::sum(rows,m::Numerics::strict_f32);
+  m::publish(total,Out);
+  return m::complete();
+}
+int main() {
+  float x[] = {64,1,1,3,0,5}, y[] = {0,0,0,1,2,3}, total = -1;
+  const auto rw = m::Access::read_write;
+  auto result = pipeline({x,{2,3},6}, {y,{2,3},6}, {y,{2,3},6,rw}, {&total,1,rw}, 3);
+  // Both pairs need the original Y. The second reads Q, not X.
+  // S = [2^24,1,1; 9,4,1]. Both unit additions round back to 2^24.
+  for (unsigned i = 0; i < 6; ++i) if (y[i] != x[i]) return 1;
+  return !result || result.completed_frontier()!=11 || result.publication_count()!=2 ||
+         total != 16777230.F;
+}
+""")
+    b1.cmd([driver, source, *FLAGS, "--retire-temporaries", "-o", exe])
+    b1.cmd([exe])
+    record = reuse.checked_binding(exe)
+    check(record["optimization"] == "fuse-map-pair" and record["fused_map_frontiers"] == "4,6",
+          "wrong back-to-back map producers")
+    # At 6, Q's source use ends. Its realized use and Y's end at 7.
+    retirement.control_edges(exe, record, 10, "5:1,7:2,7:5,8:7,9:8")
+    bundle = Path(str(exe) + ".mdslc-private")
+    pair = signature(2, SUB, MUL)
+    sites = {5: pair, 7: pair, 8: 6 | 2 << 8 | 1 << 24, 9: 5 | 1 << 8}
+    check(sorted((bundle / "tensor.ll.sites.txt").read_text().splitlines()) ==
+          sorted(f"frontier={f} signature={s}" for f, s in sites.items()), "wrong mixed-rank recipes")
+    control = (bundle / "region.executable.mlir").read_text()
+    linked = (bundle / "math.ll").read_text()
+    check(control.count(f"call @__mdsl_native_checked_tensor_{pair}(") == 2 and
+          record["llvm_sha256"] == b1.sha(bundle / "math.ll") and
+          linked.count(f"call void @__mdsl_tensor_body_{pair}(") == 1,
+          "expected two source sites sharing one fused body")
+    check_link(exe, record, bundle, True, False)
+
+
 def main():
     driver, root, sdk = scalar.producer("map-pair")
     source = root / "pairs.mdsl"
@@ -224,6 +275,7 @@ def main():
           fresh["binding_sha256"] != fused["binding_sha256"], "source drift or identical bindings")
     if not sdk:
         rank_one(driver, root)
+        repeated_chain(driver, root)
     print("Strict adjacent map-pair tests passed")
 
 
