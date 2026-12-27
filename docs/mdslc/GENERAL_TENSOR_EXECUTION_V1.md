@@ -62,8 +62,8 @@ The session checks shapes, result footprint (including disappearing zero axes),
 FP state and private destination before invocation. No noalias from descriptor
 identity. Most dense recipes start directly at memory-DPS Linalg generic with affine
 maps and explicit reduction iterators; upstream loop, SCF, Arith/Math, MemRef
-and LLVM conversions lower the actual transported bodies. Only the mapped
-sums below run One-Shot Bufferize. None require a Transform script here.
+and LLVM conversions lower the actual transported bodies. Only the two map
+fusion policies below run One-Shot Bufferize. None require a Transform script here.
 Contiguous descriptors are expanded
 at the private boundary. Scalar bodies return f32 directly. There is no
 imported execution, dynamic callback or fallback. The private v2 slot adds
@@ -169,6 +169,31 @@ and both the original structured and fused stages. No arbitrary imported
 MLIR executes. For some low ranks this explicit request changes the whole
 graph from a fixed kit to the general kit; a timing difference would not
 isolate fusion alone. See the [end-to-end test](../../compiler/tests/typed_math/map_sum.py).
+
+## Strict map pairs
+
+For a pointwise chain, try `--optimization fuse-map-pair` on the same
+scalar CPU installation instead. For example:
+
+```cpp
+auto delta = m::sub(x, y, m::Numerics::strict_f32);
+auto square = m::mul(delta, delta, m::Numerics::strict_f32);
+```
+
+Both operations are dense tensor/tensor add, sub, mul or div. The first
+result must supply **both** operands of the next operation and have no other
+uses. The compiler selects non-overlapping pairs in source order, earliest
+first, and refuses an empty selection. No scalar RHS or implicit broadcast.
+
+The first check stays at its source frontier. The second reads the original
+inputs and writes a fresh private result. Linalg fusion passes the first
+rounded f32 to the second operation twice; the intermediate needs no buffer.
+The same allocation-failure qualification as mapped sums applies. The
+manifest records `fused_map_frontiers`; the selected policy distinguishes
+which edge is fused. A subsequent sum still runs separately. Conversely,
+`fuse-map-sum` can remove the square buffer but keeps the delta. Neither
+implies reassociation, FMA or a latency advantage.
+See [source, artifact and alias checks](../../compiler/tests/typed_math/map_pair.py).
 
 ## Early release of dead private handles
 

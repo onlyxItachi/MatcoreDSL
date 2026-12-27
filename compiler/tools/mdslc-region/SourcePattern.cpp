@@ -748,7 +748,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
       reject("source-issued math leaf lacks its real structured, bufferized or owning LLVM stages");
     stages.emplace_back(stem, leaf.llvm_ir); stages.emplace_back(stem + ".manifest", leaf.manifest);
     if (stem=="tensor.ll") {
-      // Only mapped sums cross Linalg fusion and One-Shot Bufferize.
+      // Only mapped sums and map pairs cross Linalg fusion and One-Shot Bufferize.
       // Other recipes start as scalar SSA or operate directly on memrefs.
       stages.emplace_back(stem + ".sites.txt", leaf.semantic_ir);
       stages.emplace_back(stem + ".structured.mlir", leaf.structured_ir);
