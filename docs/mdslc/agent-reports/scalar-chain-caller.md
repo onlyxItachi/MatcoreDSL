@@ -19,6 +19,9 @@ issued shared regions from the relocated SDK.
   scalar parameters or two separate reads of the same scalar view.
 - The harness checks issued sites, scalar SSA edges, original guard order,
   destination traffic, handle retirements, stage digests and linked owners.
+  The scalar guard must be reachable from the fused entry, exported by
+  the executable's issued runtime or owned locally in the shared region,
+  and must not dispatch the arithmetic leaf.
   These are structural storage checks, not measured allocation counts or
   speed claims.
 

@@ -17,6 +17,29 @@ SCALAR_MAPS = {6, 12, 13, 17, 18}
 RETIRED = "8:7,14:13,20:1,20:2,21:20"
 
 
+def check_scalar_guard(output, record, bundle, fused, library):
+    host = b1.calls(b1.objdump(output))
+    entries = ([b1.fields(bundle / "shared-region.manifest")["entry"]] if library else
+               [name for name in host if name.startswith("_Z8pipeline") and "." not in name])
+    method = "checkScalarRhsMap"
+    tag = f"SessionAbiV2{len(method)}{method}E"
+    calls = [name for name in b1.reachable(host, entries) if tag in name]
+    check(len(entries) == 1 and len(calls) == int(fused), "wrong reachable scalar guard")
+    if not fused:
+        return
+    guard = calls[0].removesuffix("@plt")
+    owner = host
+    if not library:
+        candidate = bundle / record["candidate_soname"]
+        exports = b1.cmd(["nm", "-D", "--defined-only", "--format=posix", candidate])
+        check(calls[0].endswith("@plt") and guard not in host and
+              any(row.split()[0] == guard for row in exports.splitlines() if row.strip()),
+              "scalar guard not imported from the issued runtime")
+        owner = b1.calls(b1.objdump(candidate))
+    check(guard in owner and "__matcore_strict_tensor_v2" not in b1.reachable(owner, [guard]),
+          "missing owned scalar guard or guard dispatches arithmetic")
+
+
 def inspect_loops(scheduled, sites):
     # Follow the rounded values, including the *same* scalar for both
     # centering and normalization. Obtain the body names from the receipt.
@@ -125,6 +148,7 @@ def inspect(output, policy, library):
         inspect_loops(loops, sites)
     retirement.control_edges(output, record, 22, RETIRED if fused else "", shared=library)
     map_pair.check_link(output, record, bundle, fused, library)
+    check_scalar_guard(output, record, bundle, fused, library)
     return record
 
 
