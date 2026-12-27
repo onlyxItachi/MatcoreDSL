@@ -1,0 +1,44 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Cube = m::tensor_view<float, 3>;
+using Mat = m::tensor_view<float, 2>;
+using Slot = m::tensor_view<float, 0>;
+using m::Shape;
+m::Result pipeline(Cube, Mat, Slot, float, Cube, Mat, Cube,
+                   Shape, Shape, Shape, Shape, Shape) noexcept;
+
+MATCORE_REGION m::Result pipeline(Cube X, Mat V, Slot Scale, float gain, Cube Work,
+                                  Mat Fold, Cube Final, Shape b, Shape n, Shape k,
+                                  Shape h, Shape w) noexcept {
+  auto x = m::read(X, b, n, k);
+  auto v = m::read(V, h, w);
+  m::publish(x, Work);
+  m::observe(Work);
+  auto s = m::read(Scale);
+
+  // X is full-rank on both uses. Only V follows the projected axes.
+  auto first = m::broadcast<1>(v, x, m::Numerics::strict_f32);
+  auto delta = m::sub(x, first, m::Numerics::strict_f32);
+  auto ratio = m::div(x, delta, m::Numerics::strict_f32);
+  auto scaled = m::mul(ratio, s, m::Numerics::strict_f32);
+  auto middle = m::sum_axis<1>(scaled, m::Numerics::strict_f32);
+  m::publish(middle, Fold);
+  m::observe(Fold);
+
+  // This projection has only two maps; the scalar is a terminal input.
+  auto second = m::broadcast<1>(v, x, m::Numerics::strict_f32);
+  auto diff = m::sub(x, second, m::Numerics::strict_f32);
+  auto adjusted = m::div(diff, gain, m::Numerics::strict_f32);
+  m::publish(adjusted, Work);
+  m::observe(Work);
+
+  // The extra use of Y requires a real dense root. Both V and Scale may
+  // have been overwritten by publication, but their snapshots survive.
+  auto y = m::broadcast<1>(v, x, m::Numerics::strict_f32);
+  auto gap = m::sub(x, y, m::Numerics::strict_f32);
+  auto relative = m::div(y, gap, m::Numerics::strict_f32);
+  auto out = m::mul(relative, s, m::Numerics::strict_f32);
+  m::publish(out, Final);
+  m::observe(Final);
+  return m::complete();
+}
