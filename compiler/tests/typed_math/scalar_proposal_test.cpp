@@ -777,7 +777,7 @@ int main(int argc, char **argv) {
                                  std::string(argv[2])=="--matrix" || std::string(argv[2])=="--dense" ||
                                  std::string(argv[2])=="--snapshot" || std::string(argv[2])=="--view2" ||
                                  std::string(argv[2])=="--reuse" || std::string(argv[2])=="--project" ||
-                                 std::string(argv[2])=="--retire" ||
+                                 std::string(argv[2])=="--retire" || std::string(argv[2])=="--project-chain" ||
                                  std::string(argv[2])=="--map-sum" || std::string(argv[2])=="--map-pair" ||
                                  std::string(argv[2])=="--map-chain" || std::string(argv[2])=="--general"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
