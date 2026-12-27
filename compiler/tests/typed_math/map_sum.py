@@ -174,8 +174,7 @@ int main() {
     return lib
 
 
-def main():
-    driver, root, sdk = scalar.producer("map-sum")
+def oracle_source(root):
     text = (scalar.HERE / "map_sum.mdsl").read_text()
     for name, token in (("mapLine", "m::sub("), ("sumLine", "m::sum_axis<1>("),
                         ("dotLine", "m::publish(p, Dot)")):
@@ -184,6 +183,12 @@ def main():
     source = root / "mapped.mdsl"
     source.write_text(text + (scalar.HERE / "strict_oracle.h").read_text() +
                       (scalar.HERE / "map_sum_oracle.h").read_text())
+    return source
+
+
+def main():
+    driver, root, sdk = scalar.producer("map-sum")
+    source = oracle_source(root)
     for policy, flags in (("reference", scalar.FLAGS), ("fused", FLAGS)):
         exe = root / policy
         b1.cmd([driver, source, *flags, "-o", exe])
