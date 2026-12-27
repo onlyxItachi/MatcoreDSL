@@ -73,6 +73,18 @@ static void exercise(Shape n, Shape rows, Shape k, bool shortLate = false) {
 
 int main() {
   need(std::fesetenv(FE_DFL_ENV)==0, "oracle RNE");
+  // Neither case allocates any elements. A bad axis is a read error;
+  // a representable but unequal one is a later map error after effects.
+  for (bool tooLarge : {false,true}) {
+    const Shape rows=(1ULL<<63)-(tooLarge ? 0 : 1);
+    T x{nullptr,{1,2,1,1,1,1,1,0},0};
+    T y{nullptr,{1,rows,1,1,1,1,1,0},0};
+    T early=x;
+    early.access=m::Access::read_write;
+    auto result=checked([&] { return pipeline(x,y,early,{},{},{},{},0,rows,0); });
+    if (tooLarge) failed(result, 2, m::Error::extent_overflow, 0, 0, readYLine);
+    else failed(result, 5, m::Error::shape_mismatch, 4, 1, mapLine);
+  }
   exercise(17,2,17);
   exercise(6,2,6,true);
   exercise(0,2,0);

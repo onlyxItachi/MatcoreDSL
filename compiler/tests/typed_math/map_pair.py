@@ -237,7 +237,8 @@ def main():
         (root / "pairs.h").write_text(declarations)
         text = '#include "pairs.h"\nMATCORE_REGION ' + region
     oracle = ""
-    for key, token in (("mapLine", "auto delta ="), ("lateLine", "m::publish(signedDiff,")):
+    for key, token in (("readYLine", "auto y ="), ("mapLine", "auto delta ="),
+                       ("lateLine", "m::publish(signedDiff,")):
         line = next(i for i, t in enumerate(text.splitlines(), 1) if token in t)
         oracle += f"constexpr unsigned {key} = {line};\n"
     oracle += (scalar.HERE / "strict_oracle.h").read_text() + (scalar.HERE / "map_pair.cpp").read_text()

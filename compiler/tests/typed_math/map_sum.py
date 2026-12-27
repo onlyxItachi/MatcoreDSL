@@ -177,7 +177,8 @@ int main() {
 def main():
     driver, root, sdk = scalar.producer("map-sum")
     text = (scalar.HERE / "map_sum.mdsl").read_text()
-    for name, token in (("mapLine", "m::sub("), ("dotLine", "m::publish(p, Dot)")):
+    for name, token in (("mapLine", "m::sub("), ("sumLine", "m::sum_axis<1>("),
+                        ("dotLine", "m::publish(p, Dot)")):
         line = next(i for i, t in enumerate(text.splitlines(), 1) if token in t)
         text += f"constexpr unsigned {name} = {line};\n"
     source = root / "mapped.mdsl"
