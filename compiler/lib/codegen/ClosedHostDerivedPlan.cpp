@@ -1,4 +1,5 @@
 #include "ClosedHostDerivedPlan.h"
+#include "MapInputs.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/SHA256.h"
 
@@ -44,7 +45,8 @@ bool mayConsumeLhs(const closed_region::Region &region, const closed_region::Reg
 // A checked dense map can stay virtual until the next site. One
 // *consumer* is required, not one use: op(p,p) uses the SSA element twice.
 bool mayFuseMap(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
-                std::uint64_t frontier, ClosedHostOptimization optimization) {
+                std::uint64_t frontier, ClosedHostOptimization optimization,
+                const closed_region::Operation *chainRoot = nullptr) {
   using namespace closed_region;
   if (!frontier || frontier >= region.body.size()) return false;
   const auto &map = region.body[frontier - 1];
@@ -59,13 +61,16 @@ bool mayFuseMap(const closed_region::Region &region, const closed_region::Region
     default: return false;
     }
   };
-  if (!strictBinary(map) || !map.result || map.result != consumer.lhs ||
+  if (!strictBinary(map) || !map.result ||
       map.numerical_profile != NumericalProfile::StrictF32 ||
       consumer.numerical_profile != NumericalProfile::StrictF32)
     return false;
   if (optimization == ClosedHostOptimization::FuseMapPair) {
-    if (!strictBinary(consumer) || consumer.rhs != map.result) return false;
-  } else if (optimization != ClosedHostOptimization::FuseMapSum || consumer.rhs ||
+    if (!strictBinary(consumer)) return false;
+    auto order = tensor::mapInputs(chainRoot ? *chainRoot : map, map.result, consumer);
+    if (!order || (!chainRoot && *order != tensor::MapInputs::PP)) return false;
+  } else if (optimization != ClosedHostOptimization::FuseMapSum || consumer.lhs != map.result ||
+             consumer.rhs ||
              (consumer.kind != Operation::Kind::Sum && consumer.kind != Operation::Kind::ReduceAxis)) {
     return false;
   }
@@ -144,7 +149,8 @@ bool deriveTensorFrontiers(const closed_region::Region &region, const closed_reg
     // dimension) cuts the chain. Reductions may only be terminals.
     for (std::size_t first = 1; first < region.body.size(); ) {
       auto last = first;
-      while (mayFuseMap(region, types, last, ClosedHostOptimization::FuseMapPair) ||
+      while (mayFuseMap(region, types, last, ClosedHostOptimization::FuseMapPair,
+                        &region.body[first - 1]) ||
              mayFuseMap(region, types, last, ClosedHostOptimization::FuseMapSum)) {
         ++last;
         if (last - first + 1 > maxMapChainOperations) {
@@ -160,7 +166,7 @@ bool deriveTensorFrontiers(const closed_region::Region &region, const closed_reg
     }
     if (sites.mapped.empty()) {
       error = "fuse-map-chain requires three or more adjacent strict tensor operations "
-              "(a binary map, self-maps, optional terminal sum)";
+              "(a binary map, maps of its running result and root inputs, optional terminal sum)";
       return false;
     }
   } else if (fusesTensorMap(optimization)) {

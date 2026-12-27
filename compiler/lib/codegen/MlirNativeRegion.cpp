@@ -307,11 +307,20 @@ tensor::Recipe siteRecipe(const cr::Region &region, const cr::RegionValueTypes &
   if (tensorSites.fusesMap(frontier-1)) {
     // The last two operations describe the private checked ABI. Distinct
     // prefixes with this same ABI must not share a symbol or an outline.
-    tensor::Recipe recipe{tensor::fusedMapSignature(region.body.at(frontier-2),op,types),dst};
-    for (auto f=mapRoot(tensorSites,frontier); f<frontier-1; ++f) {
-      tensor::abi::TensorSignature first(tensor::signature(region.body.at(f-1),types));
-      recipe.prefix.push_back(first.op);
+    const auto first=mapRoot(tensorSites,frontier);
+    const auto &root=region.body.at(first-1);
+    tensor::Recipe recipe{tensor::fusedMapSignature(root,region.body.at(frontier-2),op,types),dst};
+    for (auto f=first; f<frontier; ++f) {
+      const auto &producer=region.body.at(f-1), &consumer=region.body.at(f);
+      if (f+1<frontier)
+        recipe.prefix.push_back(tensor::abi::TensorSignature(tensor::signature(producer,types)).op);
+      if (consumer.kind==cr::Operation::Kind::ElementwiseBinary) {
+        auto inputs=tensor::mapInputs(root,producer.result,consumer);
+        if (!inputs) return {0};
+        recipe.tail.push_back(*inputs);
+      }
     }
+    if (llvm::all_of(recipe.tail,[](auto v){return v==tensor::MapInputs::PP;})) recipe.tail.clear();
     return recipe;
   }
   if (tensorSites.consumes(frontier))
@@ -605,8 +614,8 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
         // consumer. The internal producer has no physical result or slot.
         if (tensorSites.guardOnly(frontier)) {
           const auto *guard=tensorSites.projects(frontier) ? projectionCheck : mapCheck;
-          // A subsequent map uses its predecessor twice. The successful
-          // first guard established that every such value has x's shape.
+          // Subsequent maps use only the previous result and/or x and y.
+          // The first successful guard established that all have x's shape.
           // Use x as the shape witness, never as the mathematical result.
           const auto root=mapRoot(tensorSites,frontier);
           const auto &input=region.body.at(root-1);
@@ -854,9 +863,10 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
       return reject("broken map chain");
     if (!pendingMaps.empty()) {
       const auto id=pendingMaps.back()->result;
-      const bool self=op.kind==Kind::ElementwiseBinary && op.rhs==id;
-      const bool sum=!guard && (op.kind==Kind::Sum || op.kind==Kind::ReduceAxis) && !op.rhs;
-      if (op.lhs!=id || (!self && !sum) || issued.contains(id) || tensorSites.projects(frontier))
+      const bool sum=!guard && (op.kind==Kind::Sum || op.kind==Kind::ReduceAxis) &&
+                     op.lhs==id && !op.rhs;
+      if ((!sum && !tensor::mapInputs(*pendingMaps.front(),id,op)) ||
+          issued.contains(id) || tensorSites.projects(frontier))
         return reject("map chain lost its virtual operand");
     }
     const bool returnsScalar = scalarResult(op,types);
@@ -964,7 +974,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
         // Two chains may have identical ABI fields but distinct arithmetic.
         // Authenticate every earlier opcode against this site's guards.
         if (spec.dst!=tensor::Destination::Fresh || spec.prefix.size()+1!=pendingMaps.size() ||
-            spec.spec!=tensor::fusedMapSignature(*pendingMaps.back(),op,types))
+            spec.spec!=tensor::fusedMapSignature(*pendingMaps.front(),*pendingMaps.back(),op,types))
           return reject("map chain recipe or destination");
         for (std::size_t i=0; i<spec.prefix.size(); ++i) {
           tensor::abi::TensorSignature input(tensor::signature(*pendingMaps[i],types));
@@ -972,6 +982,24 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
         }
         lhs=pendingMaps.front()->lhs;
         rhs=pendingMaps.front()->rhs;
+        // Resolve recipe roles back to actual Program ids independently of
+        // the producer-to-role matcher. A reversed sub/div is not equivalent.
+        const auto count=spec.prefix.size()+(op.kind==Kind::ElementwiseBinary);
+        if (!spec.tail.empty() && spec.tail.size()!=count) return reject("map operand count");
+        for (std::size_t i=0; i<count; ++i) {
+          auto p=pendingMaps[i]->result;
+          const auto &use=i+1<pendingMaps.size() ? *pendingMaps[i+1] : op;
+          cr::Id left=p, right=p;
+          switch (spec.operands(i)) {
+          case tensor::MapInputs::PP: break;
+          case tensor::MapInputs::PX: right=lhs; break;
+          case tensor::MapInputs::PY: right=rhs; break;
+          case tensor::MapInputs::XP: left=lhs; break;
+          case tensor::MapInputs::YP: left=rhs; break;
+          default: return reject("invalid map operand role");
+          }
+          if (use.lhs!=left || use.rhs!=right) return reject("map operand identity or order");
+        }
         pendingMaps.clear();
       }
       auto ref=operation.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();

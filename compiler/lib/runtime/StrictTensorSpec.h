@@ -20,7 +20,8 @@ inline constexpr std::uint64_t maxTensorRank = 8;
 // 24 bits zero. SelectCmp uses the axis byte for lt/le/eq/ne/gt/ge (0..5).
 // Only projected binary maps set axis2 to 128, with axis the RHS offset.
 // Fused maps use axis2 for the producer's dense binary opcode. MapPair
-// uses axis for the consumer opcode (both operands are the producer result).
+// uses axis for the consumer opcode. The compiler binds the exact scalar
+// operands by site; all fused bodies read the two original dense inputs.
 // A zero RHS rank denotes no tensor RHS, never rank-zero storage.
 constexpr std::uint64_t tensorSpec(TensorOp op, std::uint64_t rank,
                                    std::uint64_t rhs_rank = 0,

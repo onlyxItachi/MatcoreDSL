@@ -1,5 +1,5 @@
 #pragma once
-#include "../ir/ClosedRegionProgram.h"
+#include "MapInputs.h"
 #include "../mlir/MatcoreCpuGemmCandidate.h"
 #include "../runtime/StrictTensorSpec.h"
 #include <map>
@@ -21,9 +21,16 @@ struct Recipe {
   // Earlier maps, in source order. The final two operations use the
   // existing fused signature. The runtime receives only site and spec.
   std::vector<abi::TensorOp> prefix{};
+  // Operand order of each binary map AFTER the first. Encode the all-PP
+  // case as empty to retain one canonical name for the existing bodies.
+  std::vector<MapInputs> tail{};
+  MapInputs operands(unsigned i) const {
+    return tail.empty() ? MapInputs::PP : tail.at(i);
+  }
   bool operator<(const Recipe &r) const {
     if (spec!=r.spec) return spec<r.spec;
-    return dst!=r.dst ? dst<r.dst : prefix<r.prefix;
+    if (dst!=r.dst) return dst<r.dst;
+    return prefix!=r.prefix ? prefix<r.prefix : tail<r.tail;
   }
   std::string suffix() const {
     auto result=std::to_string(spec)+(dst==Destination::Fresh ? "" :
@@ -31,6 +38,10 @@ struct Recipe {
     if (!prefix.empty()) {
       result+="_pre";
       for (auto op:prefix) result+=std::to_string(static_cast<unsigned>(op));
+    }
+    if (!tail.empty()) {
+      result+="_args";
+      for (auto pair:tail) result+=std::to_string(static_cast<unsigned>(pair));
     }
     return result;
   }
@@ -46,7 +57,8 @@ bool required(const cr::Region &, const cr::RegionValueTypes &);
 std::uint64_t signature(const cr::Operation &, const cr::RegionValueTypes &);
 std::uint64_t projectedSignature(const cr::Operation &broadcast, const cr::Operation &map,
                                  const cr::RegionValueTypes &);
-std::uint64_t fusedMapSignature(const cr::Operation &map, const cr::Operation &consumer,
+std::uint64_t fusedMapSignature(const cr::Operation &root, const cr::Operation &map,
+                                const cr::Operation &consumer,
                                 const cr::RegionValueTypes &);
 bool seed(mlir::ModuleOp, const Recipes &, std::string &);
 // Internal postconditions on two compiler-issued stages, not import validators.

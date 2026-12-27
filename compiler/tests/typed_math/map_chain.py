@@ -176,7 +176,9 @@ int main() { return 0; }
     three = short.replace("  m::publish(b", "  auto c=m::add(b,b,m::Numerics::strict_f32);\n  m::publish(c")
     for label, text in (
         ("nine", ninth), ("short", short),
-        ("wrong-input", three.replace("add(b,b", "add(b,x")),
+        # Same descriptor, fresh snapshot: a third logical input, not X.
+        ("wrong-input", three.replace("  auto a=", "  auto z=m::read(X,2);\n  auto a=")
+                             .replace("add(b,b", "add(b,z")),
         ("effect", three.replace("  auto b=", "  m::observe(X);\n  auto b=")),
         ("escape", three.replace("  return m::", "  m::publish(b,Out);\n  return m::")),
         ("extent", three.replace("  return m::", "  auto n=m::extent(a,0);\n  auto z=m::read(Y,n);\n  return m::")),

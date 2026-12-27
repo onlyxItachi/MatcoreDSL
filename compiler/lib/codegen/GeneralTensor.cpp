@@ -120,14 +120,14 @@ std::uint64_t projectedSignature(const cr::Operation &broadcast, const cr::Opera
   return abi::tensorSpec(base.op,base.rank,producer.rank,producer.axis,128);
 }
 
-std::uint64_t fusedMapSignature(const cr::Operation &map, const cr::Operation &consumer,
-                               const cr::RegionValueTypes &types) {
-  const bool pair=consumer.kind==K::ElementwiseBinary && consumer.rhs==map.result;
-  const bool sum=(consumer.kind==K::Sum || consumer.kind==K::ReduceAxis) && !consumer.rhs;
+std::uint64_t fusedMapSignature(const cr::Operation &root, const cr::Operation &map,
+                                const cr::Operation &consumer, const cr::RegionValueTypes &types) {
+  const bool pair=mapInputs(root,map.result,consumer).has_value();
+  const bool sum=(consumer.kind==K::Sum || consumer.kind==K::ReduceAxis) &&
+                 map.result==consumer.lhs && !consumer.rhs;
   if (map.kind!=K::ElementwiseBinary || (!sum && !pair) ||
       map.numerical_profile!=cr::NumericalProfile::StrictF32 ||
-      consumer.numerical_profile!=cr::NumericalProfile::StrictF32 ||
-      map.result!=consumer.lhs) return 0;
+      consumer.numerical_profile!=cr::NumericalProfile::StrictF32) return 0;
   for (auto id : {map.lhs,map.rhs,map.result}) {
     auto it=types.find(id);
     if (!id || it==types.end() || it->second.kind!=cr::ValueKind::Tensor ||
@@ -208,8 +208,32 @@ static mlir::Value mapElement(T op, mlir::OpBuilder &b, mlir::Location l,
   }
 }
 
-// Only for checked fused recipes. The terminal add of a fold takes the
-// accumulator on the left; all other maps after the first repeat a scalar.
+// No ambiguous all-self suffix, missing operands or non-map recipes.
+static bool validOperands(const Recipe &r) {
+  if (r.tail.empty()) return true;
+  Sig s(r.spec);
+  return s.fusedMap() && r.dst==Destination::Fresh &&
+         r.tail.size()==r.prefix.size()+s.mapPair() &&
+         llvm::all_of(r.tail,[](auto v){return v<=MapInputs::YP;}) &&
+         llvm::any_of(r.tail,[](auto v){return v!=MapInputs::PP;});
+}
+
+// Read the source positions back against real SSA at each postcondition.
+template<typename V>
+static std::pair<V,V> sourceOperands(const Recipe &r, unsigned i, V x, V y, V prev, V acc) {
+  if (!i) return {x,y};
+  if (acc) return {acc,prev};
+  switch (r.operands(i-1)) {
+  case MapInputs::PP: return {prev,prev};
+  case MapInputs::PX: return {prev,x};
+  case MapInputs::PY: return {prev,y};
+  case MapInputs::XP: return {x,prev};
+  case MapInputs::YP: return {y,prev};
+  }
+  llvm_unreachable("invalid map inputs");
+}
+
+// The terminal add of a fold takes the accumulator on the left.
 static auto fusedArithmetic(const Recipe &recipe) {
   Sig s(recipe.spec);
   llvm::SmallVector<T,maxMapPrefix+2> codes(recipe.prefix.begin(),recipe.prefix.end());
@@ -222,13 +246,14 @@ static auto fusedArithmetic(const Recipe &recipe) {
 // the original x for its DPS shape, never the preceding virtual tensor.
 // Its init is not read and grants no writable or disjoint input.
 static mlir::Value mapProducer(mlir::OpBuilder &b, mlir::Location loc, unsigned rank,
-                               T op, mlir::Value x, mlir::ValueRange inputs) {
+                               T op, mlir::Value x, mlir::ValueRange inputs, bool reverse) {
   llvm::SmallVector<mlir::AffineMap> maps(inputs.size()+1,b.getMultiDimIdentityMap(rank));
   llvm::SmallVector<mlir::utils::IteratorType> parallel(rank,mlir::utils::IteratorType::parallel);
   auto map=mlir::linalg::GenericOp::create(b,loc,mlir::TypeRange{x.getType()},
       inputs,mlir::ValueRange{x},maps,parallel,"","",
       [&](mlir::OpBuilder &at, mlir::Location l, mlir::ValueRange args) {
-        auto z=mapElement(op,at,l,args[0],inputs.size()==1 ? args[0] : args[1]);
+        auto other=inputs.size()==1 ? args[0] : args[1];
+        auto z=reverse ? mapElement(op,at,l,other,args[0]) : mapElement(op,at,l,args[0],other);
         mlir::linalg::YieldOp::create(at,l,mlir::ValueRange{z});
       });
   return map->getResult(0);
@@ -253,6 +278,7 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
       if (!site || !frontiers.insert(site).second) {
         error="invalid or duplicate tensor frontier"; return false;
       }
+    if (!validOperands(spec)) { error="invalid strict map chain operands"; return false; }
     if (!spec.prefix.empty() &&
         (!s.fusedMap() || spec.dst!=Destination::Fresh || spec.prefix.size()>maxMapPrefix ||
          !llvm::all_of(spec.prefix,[](T op){return Sig::mapCode(static_cast<unsigned>(op));}))) {
@@ -328,10 +354,21 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
     }
     const auto args=block->getArguments().drop_back();
     llvm::SmallVector<mlir::Value> inputs(args.begin(),args.end());
+    bool reverse=false;
     if (pair) {
       auto producers=fusedArithmetic(spec);
       producers.pop_back(); // The sink below owns the final map or reduction.
-      for (auto op:producers) inputs={mapProducer(b,loc,s.rank,op,args.front(),inputs)};
+      for (auto [i,op]:llvm::enumerate(producers)) {
+        // Keep the virtual edge at DPS input 0 even for X-P or Y/P.
+        // Arithmetic order lives in the scalar region, not the map list.
+        auto p=mapProducer(b,loc,s.rank,op,args.front(),inputs,reverse);
+        inputs={p};
+        if (s.mappedSum() && i+1==producers.size()) break;
+        auto order=spec.operands(i);
+        reverse=order==MapInputs::XP || order==MapInputs::YP;
+        if (order!=MapInputs::PP)
+          inputs.push_back(args[order==MapInputs::PY || order==MapInputs::YP ? 1 : 0]);
+      }
     }
     if (reduction(s)) {
       auto identity=mlir::arith::ConstantOp::create(
@@ -356,6 +393,7 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
       if(reduction(s) && !full(s) && i==s.axis) return rank;
       return free++;
     });
+    if (pair && inputs.size()==2) maps.push_back(maps.front());
     if (second && !pair) map(s.rhs_rank,[&](unsigned i) -> unsigned {
       if (s.projected()) return i+s.axis;
       return s.op==T::Contract ? (i==s.axis2 ? rank : free++) : i;
@@ -386,10 +424,12 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
           case T::Sub:
           case T::Div:
           case T::Mul: z=mapElement(s.op,at,l,z,rhs()); break;
-          case T::MapPair:
-            // One tensor use, two scalar uses of the same rounded value.
-            z=mapElement(static_cast<T>(s.axis),at,l,z,z);
+          case T::MapPair: {
+            auto other=inputs.size()==1 ? z : args[1];
+            auto op=static_cast<T>(s.axis);
+            z=reverse ? mapElement(op,at,l,other,z) : mapElement(op,at,l,z,other);
             break;
+          }
           case T::Contract: z=mlir::arith::MulFOp::create(at,l,z,rhs()); break;
           case T::Exp: z=mlir::math::ExpOp::create(at,l,z); break;
           case T::Max:
@@ -432,14 +472,15 @@ bool orderedArithmetic(const Recipe &recipe, llvm::ArrayRef<mlir::Operation *> o
     return false;
   };
   auto codes=fusedArithmetic(recipe);
-  if (ops.size()!=codes.size()) return false;
+  if (!validOperands(recipe) || ops.size()!=codes.size()) return false;
+  mlir::Value prev;
   for (auto [i,op]:llvm::enumerate(ops)) {
-    if (acc && i+1==codes.size()) x=acc;
+    auto [left,right]=sourceOperands(recipe,i,x,y,prev,i+1==codes.size() ? acc : mlir::Value{});
     if (!matches(op,codes[i]) || !op->getResult(0).getType().isF32() ||
-        op->getOperand(0)!=x || op->getOperand(1)!=y) return false;
-    x=y=op->getResult(0);
+        op->getOperand(0)!=left || op->getOperand(1)!=right) return false;
+    prev=op->getResult(0);
   }
-  return x==result;
+  return prev==result;
 }
 
 // Keep all source-bound generics until outline transport and exact replay.
@@ -453,12 +494,18 @@ bool fuseAdjacentMap(mlir::ModuleOp module, const Recipe &recipe) {
   auto consumer=ops.pop_back_val();
   auto maps=consumer.getIndexingMapsArray();
   auto iters=consumer.getIteratorTypesArray();
-  if (maps.size()!=2) return false;
-  const llvm::SmallVector<mlir::AffineMap> projected{maps[0],maps[0],maps[1]};
+  if (maps.size()<2 || maps.size()>3 || (maps.size()==3 && maps[0]!=maps[1])) return false;
+  const llvm::SmallVector<mlir::AffineMap> projected{maps[0],maps[0],maps.back()};
   mlir::IRRewriter rewriter(fn.getContext());
   while (!ops.empty()) {
     auto producer=ops.pop_back_val();
-    if (consumer.getInputs().size()!=1 || consumer->getNumResults()!=1) return false;
+    if (consumer.getInputs().empty() || consumer->getNumResults()!=1) return false;
+    // The first edge remains virtual until the final fusion. All other
+    // operands must propagate in order with the same dense indexing.
+    auto expected=llvm::to_vector(producer.getInputs());
+    for (auto extra:consumer.getInputs().drop_front()) expected.push_back(extra);
+    llvm::SmallVector<mlir::AffineMap> expectedMaps(expected.size(),maps.front());
+    expectedMaps.push_back(maps.back());
     auto *edge=consumer.getDpsInputOperand(0);
     if (edge->get().getDefiningOp()!=producer || !edge->get().hasOneUse() ||
         !mlir::linalg::areElementwiseOpsFusable(edge)) return false;
@@ -468,14 +515,26 @@ bool fuseAdjacentMap(mlir::ModuleOp module, const Recipe &recipe) {
     auto next=mlir::dyn_cast<Generic>(result->fusedOp);
     if (!next || next->getNumResults()!=1 ||
         result->replacements.lookup(consumer->getResult(0))!=next->getResult(0) ||
-        !llvm::equal(next.getInputs(),producer.getInputs()) ||
+        !llvm::equal(next.getInputs(),expected) ||
         !llvm::equal(next.getOutputs(),consumer.getOutputs()) ||
         next.getIteratorTypesArray()!=iters ||
-        next.getIndexingMapsArray()!=(ops.empty() ? projected : maps)) return false;
+        next.getIndexingMapsArray()!=expectedMaps) return false;
     rewriter.replaceOp(consumer,next->getResults());
     if (!producer->use_empty()) return false;
     rewriter.eraseOp(producer);
     consumer=next;
+  }
+
+  if (!recipe.tail.empty()) {
+    // A repeated root operand is the same immutable SSA value and map,
+    // not a noalias assertion. Let Linalg coalesce those inputs before
+    // One-Shot; require exactly one physical read stream per original id.
+    auto unique=mlir::linalg::deduplicateOperandsAndRemoveDeadResults(
+        rewriter,consumer,/*removeOutputs=*/false);
+    if (mlir::failed(unique) || unique->getInputs().size()!=2 ||
+        unique->getInputs()[0]!=fn.getArgument(0) || unique->getInputs()[1]!=fn.getArgument(1) ||
+        unique->getIndexingMapsArray()!=projected || unique->getIteratorTypesArray()!=iters)
+      return false;
   }
 
   // One-Shot sees only this isolated tensor function. No alias promises
@@ -741,14 +800,16 @@ bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
     if (!zero || !zero->getValueAPF().isPosZero() ||
         loops.getLoopDepth(stores.front()->getParent())!=outputRank(s)) return false;
   }
-  llvm::Value *x=loads[0], *y=loads[1];
+  if (!validOperands(recipe)) return false;
+  llvm::Value *prev=nullptr;
   for (auto [i,op]:llvm::enumerate(body)) {
-    if (s.mappedSum() && i+1==codes.size()) x=loads.back();
+    auto [left,right]=sourceOperands<llvm::Value *>(recipe,i,loads[0],loads[1],prev,
+                            s.mappedSum() && i+1==codes.size() ? loads.back() : nullptr);
     if (!op->getType()->isFloatTy() || op->getParent()!=inner || op->getOpcode()!=opcode(codes[i]) ||
-        op->getOperand(0)!=x || op->getOperand(1)!=y) return false;
-    x=y=op;
+        op->getOperand(0)!=left || op->getOperand(1)!=right) return false;
+    prev=op;
   }
-  return stores.back()->getValueOperand()==x;
+  return stores.back()->getValueOperand()==prev;
 }
 
 namespace {
