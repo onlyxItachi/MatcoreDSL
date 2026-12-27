@@ -10,7 +10,7 @@ MATCORE_REGION m::Result pipeline(T X, T Y, T Early, T Ratio, T Cancel, T Unit, 
   auto y = m::read(Y,1,rows,1,1,1,1,1,k);
   m::publish(x,Early);
   m::observe(Early);
-  // Both 5->6 and 6->7 would qualify individually. Only 5->6 may fuse.
+  // The late use at 13 requires a real square; only 5->6 may fuse.
   auto delta = m::sub(x,y,m::Numerics::strict_f32);
   auto square = m::mul(delta,delta,m::Numerics::strict_f32);
   auto twice = m::add(square,square,m::Numerics::strict_f32);
@@ -19,8 +19,8 @@ MATCORE_REGION m::Result pipeline(T X, T Y, T Early, T Ratio, T Cancel, T Unit, 
   auto ratio = m::div(y,x,m::Numerics::strict_f32);
   auto scaled = m::add(ratio,ratio,m::Numerics::strict_f32);
   m::publish(scaled,Ratio);
-  // The published result is also a deferred input of the next pair.
-  auto pair = m::add(x,scaled,m::Numerics::strict_f32);
+  // Both earlier results are still needed by the next pair.
+  auto pair = m::add(square,scaled,m::Numerics::strict_f32);
   auto zero = m::sub(pair,pair,m::Numerics::strict_f32);
   m::publish(zero,Cancel);
   auto product = m::mul(x,x,m::Numerics::strict_f32);
