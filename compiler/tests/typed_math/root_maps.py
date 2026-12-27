@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 import map_pair
+import map_sum
 import retirement
 import reuse
 import scalar
@@ -45,6 +46,12 @@ def inspect(output, policy, library):
     check(sorted(row.split()[0] for row in sites) == sorted(f"frontier={f}" for f in expected),
           f"missing arithmetic site or materialized guard: {sites}")
     if fused:
+        sig = {7: f"{map_pair.signature(3, 4, 2)}_pre1_args32",
+               12: f"{map_pair.signature(3, 4, 2)}_pre1_args43",
+               21: f"{map_sum.mapped(3, 2, 1)}_pre34_args10",
+               31: f"{map_sum.mapped(3, 2)}_pre342334_args223410"}
+        check(sorted(sites) == sorted(f"frontier={f} signature={v}" for f, v in sig.items()),
+              f"wrong ordered operand recipe: {sites}")
         for suffix in ("fused", "scheduled"):
             stage = (bundle / f"tensor.ll.{suffix}.mlir").read_text()
             check(not any(token in stage for token in ("tensor<", "memref.alloc", "memref.copy")),
@@ -52,6 +59,35 @@ def inspect(output, policy, library):
     retirement.control_edges(output, record, 33, RETIRED if fused else "", shared=library)
     map_pair.check_link(output, record, bundle, fused, library)
     return record
+
+
+def repeated_root(driver, root):
+    # The two initial operands are the very same SSA value. Later references
+    # canonicalize to X; do not duplicate the retirement or commute X/P.
+    src, exe = root / "self.mdsl", root / "self"
+    src.write_text(scalar.PRE + """
+MATCORE_REGION m::Result pipeline(V X, V Out) noexcept {
+  auto x=m::read(X,3);
+  auto p=m::mul(x,x,m::Numerics::strict_f32);
+  auto q=m::sub(x,p,m::Numerics::strict_f32);
+  auto r=m::div(x,q,m::Numerics::strict_f32);
+  m::publish(r,Out);
+  return m::complete();
+}
+int main() {
+  float x[]={2,-3,0.5f};
+  auto r=pipeline({x,{3},3},{x,{3},3,m::Access::read_write});
+  return !r || r.completed_frontier()!=6 || x[0]!=-1 || x[1]!=0.25f || x[2]!=2;
+}
+""")
+    b1.cmd([driver, src, *scalar.FLAGS, "--optimization", "fuse-map-chain",
+            "--retire-temporaries", "-o", exe])
+    b1.cmd([exe])
+    rec = reuse.checked_binding(exe)
+    retirement.control_edges(exe, rec, 5, "4:1,5:4")
+    spec = f"{map_pair.signature(1, 3, 4)}_pre2_args33"
+    sites = Path(str(exe) + ".mdslc-private") / "tensor.ll.sites.txt"
+    check(sites.read_text().splitlines() == [f"frontier=4 signature={spec}"], "root tie break")
 
 
 def main():
@@ -98,6 +134,8 @@ def main():
     fresh, fused = records
     check(fresh["source_context_sha256"] == fused["source_context_sha256"] and
           fresh["binding_sha256"] != fused["binding_sha256"], "source drift or policy collision")
+    if not sdk:
+        repeated_root(driver, root)
     print("Strict root map tests passed")
 
 
