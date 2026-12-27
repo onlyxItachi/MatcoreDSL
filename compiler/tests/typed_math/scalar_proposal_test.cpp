@@ -30,7 +30,8 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   require(bool(input), input.error);
   const auto &e = *input.evidence;
   std::string error;
-  const auto opt = mode=="--map-pair" ? cg::ClosedHostOptimization::FuseMapPair :
+  const auto opt = mode=="--map-chain" ? cg::ClosedHostOptimization::FuseMapChain :
+                   mode=="--map-pair" ? cg::ClosedHostOptimization::FuseMapPair :
                    mode=="--reuse" ? cg::ClosedHostOptimization::ReuseLastUse :
                    (mode=="--map-sum" || mode=="--retire") ? cg::ClosedHostOptimization::FuseMapSum :
                    mode=="--project" ? cg::ClosedHostOptimization::ProjectBroadcast :
@@ -105,6 +106,57 @@ void run(const std::filesystem::path &source, const std::string &mode) {
       require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error,true) &&
               error.find("source frontier")!=std::string::npos,
               "a valid but unsafe lifetime graph passed source verification: "+error);
+    }
+    return;
+  }
+  if (mode=="--map-chain") {
+    for (unsigned trial=0;trial<6;++trial) {
+      mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone();
+      llvm::SmallVector<mlir::func::CallOp> guards, terminals;
+      copy->walk([&](mlir::func::CallOp call) {
+        if (call.getCallee()=="__mdsl_native_check_map_v1") guards.push_back(call);
+        if (call.getCallee().starts_with("__mdsl_native_checked_tensor_")) terminals.push_back(call);
+      });
+      require(guards.size()==14 && terminals.size()==4 && guards[0].getOperand(3)!=guards[0].getOperand(4) &&
+              guards[1].getOperand(3)==guards[1].getOperand(4),"incorrect map-chain frontier structure");
+      if (trial==0) {
+        // Same rank and last two opcodes. Exchanging both the symbols and
+        // checked callees still assigns the wrong prefix to each source.
+        auto a=terminals[0].getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+        auto b=terminals[1].getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+        require(a && b && a.getValue()!=b.getValue(),"aliased arithmetic recipes");
+        auto ref=a.getValueAttr(),callee=terminals[0].getCalleeAttr();
+        a.setValueAttr(b.getValueAttr()); b.setValueAttr(ref);
+        terminals[0].setCalleeAttr(terminals[1].getCalleeAttr()); terminals[1].setCalleeAttr(callee);
+      }
+      if (trial==1) guards[1]->setOperand(4,guards[0].getOperand(4));
+      if (trial==2) terminals[3]->setOperand(4,terminals[3].getOperand(3));
+      if (trial==3) guards[12]->setOperand(2,guards[12].getOperand(1));
+      if (trial==4) {
+        unsigned changed=0;
+        copy->walk([&](mlir::arith::MulFOp mul) {
+          if (changed || mul.getLhs()!=mul.getRhs()) return;
+          auto *bb=mul->getBlock();
+          require(bb->getNumArguments()==2,"missing single tensor edge");
+          mul->setOperand(1,bb->getArgument(1));
+          ++changed;
+        });
+        require(changed==1,"no intermediate self map");
+      }
+      if (trial==5) {
+        unsigned changed=0;
+        copy->walk([&](mlir::arith::DivFOp div) {
+          auto lhs=div.getLhs();
+          div->setOperand(0,div.getRhs());
+          div->setOperand(1,lhs);
+          ++changed;
+        });
+        require(changed==1,"missing prefix division");
+      }
+      require(mlir::succeeded(mlir::verify(*copy)),"map-chain probe must be valid MLIR");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:")==(trial<4),
+              "chain substitution accepted or wrong gate: "+error);
     }
     return;
   }
@@ -628,7 +680,7 @@ int main(int argc, char **argv) {
                                  std::string(argv[2])=="--reuse" || std::string(argv[2])=="--project" ||
                                  std::string(argv[2])=="--retire" ||
                                  std::string(argv[2])=="--map-sum" || std::string(argv[2])=="--map-pair" ||
-                                 std::string(argv[2])=="--general"))) return 2;
+                                 std::string(argv[2])=="--map-chain" || std::string(argv[2])=="--general"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
     if (argc==3 && std::string(argv[2])=="--general")
