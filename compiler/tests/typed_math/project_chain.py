@@ -18,7 +18,7 @@ def main():
     source, exe, output = map_chain.build(driver, root, sdk, text, FLAGS, "project_chain.cpp", markers)
     check(b1.cmd([exe]) == "projected chains passed\n", "projected chain oracle")
     record = map_chain.inspect(
-        output, 3, {9: "32B", 15: "32B", 20: "42", 25: "1S"}, 27,
+        output, 3, {9: "32B", 15: "32B", 20: "42", 25: "2S"}, 27,
         {9: (0, 1), 15: (0, 1), 20: (0, 2), 25: (0, 2)},
         projections={9: (2, 0), 15: (2, 1), 20: (1, 1), 25: (1, 2)},
         reads=3, library=bool(sdk), retired="10:9,15:2,16:15,21:20,25:1,25:3" if sdk else "")

@@ -35,8 +35,8 @@ MATCORE_REGION m::Result pipeline(Cube X, Mat V, Vec Gain, Cube Early, Mat Rows,
   auto qq=m::mul(q,q,m::Numerics::strict_f32);
   m::publish(qq,Ratio);
   m::observe(Ratio);
-  auto offset=m::broadcast<2>(gain,x,m::Numerics::strict_f32);
-  auto z=m::add(x,offset,m::Numerics::strict_f32);
+  auto weights=m::broadcast<2>(gain,x,m::Numerics::strict_f32);
+  auto z=m::mul(x,weights,m::Numerics::strict_f32);
   auto total=m::sum(z,m::Numerics::strict_f32);
   m::publish(total,Total);
   m::observe(Total);

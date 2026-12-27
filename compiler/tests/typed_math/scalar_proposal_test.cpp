@@ -82,6 +82,48 @@ void checkChainStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &context
             "unexpected memory effect or constant input index must fail after LLVM verification");
   }
 }
+void checkProjectedStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &context) {
+  namespace ten = cg::tensor;
+  using Op = ten::abi::TensorOp;
+  auto dense=ten::abi::tensorSpec(Op::MappedSumAxis,3,3,0,2);
+  const ten::Recipe recipe{ten::abi::projectedFusionSpec(dense,2,0),ten::Destination::Fresh,{Op::Sub}};
+  context.getOrLoadDialect<mlir::memref::MemRefDialect>();
+  context.getOrLoadDialect<mlir::scf::SCFDialect>();
+  auto loops=mlir::parseSourceString<mlir::ModuleOp>(leaf.scheduled_ir,&context);
+  require(bool(loops),"missing projected loops");
+  auto fn=loops->lookupSymbol<mlir::func::FuncOp>(ten::name(recipe));
+  require(fn && ten::detail::orderedMappedLoops(fn,recipe),"missing projected axis fold");
+  mlir::memref::LoadOp rhs;
+  fn.walk([&](mlir::memref::LoadOp load) {
+    if (load.getMemRef()==fn.getArgument(1)) rhs=load;
+  });
+  require(rhs && rhs.getIndices().size()==2,"missing projected matrix");
+  rhs->setOperand(1,rhs.getIndices()[1]);
+  require(mlir::succeeded(mlir::verify(*loops)) && !ten::detail::orderedMappedLoops(fn,recipe),
+          "wrong projected IV must fail after MLIR verification");
+
+  llvm::LLVMContext lc;
+  llvm::SMDiagnostic diag;
+  auto module=llvm::parseAssemblyString(leaf.llvm_ir,diag,lc);
+  require(bool(module),"missing projected LLVM");
+  auto *body=module->getFunction(ten::name(recipe));
+  require(body && ten::detail::mappedArithmetic(*body,recipe),"missing projected arithmetic");
+  llvm::SmallVector<llvm::LoadInst *> loads;
+  for (auto &bb : *body) for (auto &op : bb)
+    if (auto *load=llvm::dyn_cast<llvm::LoadInst>(&op);load && load->getType()->isFloatTy())
+      loads.push_back(load);
+  require(loads.size()==3,"expected projection and reduction");
+  auto *gep=llvm::dyn_cast<llvm::GetElementPtrInst>(loads[1]->getPointerOperand());
+  require(gep && gep->getNumIndices()==1,"expected RHS GEP");
+  auto *offset=llvm::dyn_cast<llvm::BinaryOperator>(gep->getOperand(1));
+  require(offset && offset->getOpcode()==llvm::Instruction::Add,"expected rank-two offset");
+  auto *scaled=llvm::dyn_cast<llvm::BinaryOperator>(offset->getOperand(0));
+  require(scaled && scaled->getOpcode()==llvm::Instruction::Mul,"expected scaled leading index");
+  scaled->setOperand(1,llvm::ConstantInt::get(scaled->getType(),0));
+  require(!llvm::verifyModule(*module,&llvm::errs()) && !ten::detail::mappedArithmetic(*body,recipe),
+          "wrong projected stride must fail after LLVM verification");
+}
+
 void run(const std::filesystem::path &source, const std::string &mode) {
   const auto sdk = dr::Installation::pinnedBuildTreeForTesting();
   auto input = fe::admitExperimentalRegionHost(sdk.options(source, {}), source.parent_path().string(),
@@ -170,6 +212,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
     return;
   }
   if (mode=="--project-chain") {
+    checkProjectedStages(native->generalLeaf(),context);
     const auto dense=cg::ClosedHostOptimization::FuseMapChain;
     auto expanded=cg::MlirNativeRegion::issue(e,dense,false,error);
     require(bool(expanded),error);

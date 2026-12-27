@@ -30,7 +30,7 @@ static void exercise(Shape b, Shape n, Shape k, Shape h, Shape w, Shape g, bool 
   need(first.front()==pad && first.back()==pad && second.front()==pad && second.back()==pad &&
        ratio.front()==pad && ratio.back()==pad && same(v[0],backing[0]),"canary damage");
   F a(n*k), c(n*k);
-  float z=0.F;
+  float z=0.F, wrongRow=0.F, wrongBatch=0.F;
   for (Shape i=0;i<volume;++i) {
     const Shape u=i/(n*k), t=i/k%n, d=i%k;
     need(same(x[i],original[i]) && same(backing[i+1],x[i]) &&
@@ -49,7 +49,9 @@ static void exercise(Shape b, Shape n, Shape k, Shape h, Shape w, Shape g, bool 
       need(same(ratio[1+i],expected),"projected ratio");
       ratio[1+i]=pad;
       need(same(r.observation(3).data()[i],expected),"owned ratio");
-      z=plus(z,plus(x[i],gains[d]));
+      z=plus(z,times(x[i],gains[d]));
+      wrongRow=plus(wrongRow,times(x[i],gains[t]));
+      wrongBatch=plus(wrongBatch,times(x[i],gains[u]));
     } else need(ratio[i+1]==pad,"write after failure");
   }
   for (Shape i=0;i<n*k;++i) {
@@ -61,6 +63,8 @@ static void exercise(Shape b, Shape n, Shape k, Shape h, Shape w, Shape g, bool 
   }
   if (b==3 && !bad1 && !bad2)
     need(a[0]==0x1p24F && a[1]!=c[1],"rounding or offset fixture lost discrimination");
+  if (volume && r.ok())
+    need(z!=wrongRow && z!=wrongBatch,"weighted total must discriminate both wrong axes");
   need(same(total,r.ok() ? z : pad),"full sum or late write");
   if (r.ok()) observed(r.observation(4),z);
 }
