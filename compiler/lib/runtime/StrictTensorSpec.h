@@ -12,14 +12,15 @@ enum class TensorOp : std::uint8_t {
   Max = 8, MaxAxis = 9, Contract = 10, Broadcast = 11, Exp = 12,
   SwapAxes = 13, ReshapeLike = 14, SelectCmp = 15,
   ScalarSub = 16, ScalarDiv = 17, ScalarSqrt = 18, ScalarExp = 19,
-  MappedSum = 20, MappedSumAxis = 21
+  MappedSum = 20, MappedSumAxis = 21, MapPair = 22
 };
 inline constexpr std::uint64_t maxTensorRank = 8;
 
 // Fields occupy successive bytes, low to high. Keep unused axes and the high
 // 24 bits zero. SelectCmp uses the axis byte for lt/le/eq/ne/gt/ge (0..5).
 // Only projected binary maps set axis2 to 128, with axis the RHS offset.
-// Mapped sums use axis2 for the original dense binary map opcode.
+// Fused maps use axis2 for the producer's dense binary opcode. MapPair
+// uses axis for the consumer opcode (both operands are the producer result).
 // A zero RHS rank denotes no tensor RHS, never rank-zero storage.
 constexpr std::uint64_t tensorSpec(TensorOp op, std::uint64_t rank,
                                    std::uint64_t rhs_rank = 0,
@@ -71,6 +72,13 @@ struct TensorSignature {
             (op == TensorOp::MappedSumAxis && rank >= 2 && axis < rank));
   }
 
+  constexpr bool mapPair() const noexcept {
+    return op == TensorOp::MapPair && rank && rank <= maxTensorRank &&
+           rhs_rank == rank && mapCode(axis) && mapCode(axis2);
+  }
+
+  constexpr bool fusedMap() const noexcept { return mappedSum() || mapPair(); }
+
   constexpr bool valid() const noexcept {
     // axis2 retains the reserved bits so every case below rejects them.
     if (!rank || rank > maxTensorRank || rhs_rank > maxTensorRank) return false;
@@ -82,7 +90,8 @@ struct TensorSignature {
       return ((!rhs_rank || rhs_rank == rank) && !axis && !axis2) || projected();
     case TensorOp::MappedSum:
     case TensorOp::MappedSumAxis:
-      return mappedSum();
+    case TensorOp::MapPair:
+      return fusedMap();
     case TensorOp::Sum:
     case TensorOp::Max:
     case TensorOp::Sqrt:

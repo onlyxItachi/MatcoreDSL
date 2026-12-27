@@ -1150,6 +1150,7 @@ Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
     break;
   }
   case TensorOp::SelectCmp:
+  case TensorOp::MapPair: // Both opcode bytes are arithmetic, never axis indices.
   case TensorOp::Add:
   case TensorOp::Mul:
   case TensorOp::Sub:
@@ -1286,7 +1287,7 @@ Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x
                       sig.op == TensorOp::MappedSum;
   const bool select = sig.op == TensorOp::SelectCmp;
   if (!sig.valid() || (y != nullptr) != (sig.rhs_rank != 0) ||
-      ((sig.projected() || sig.mappedSum()) && (out == &x || out == y)) ||
+      ((sig.projected() || sig.fusedMap()) && (out == &x || out == y)) ||
       (on_true != nullptr) != select || (on_false != nullptr) != select ||
       (select && (!on_true->valid() || !on_false->valid())) ||
       (scalar_out != nullptr) != scalar || (out != nullptr) == scalar ||
