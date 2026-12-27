@@ -12,7 +12,7 @@ namespace matcore::mdslc::codegen {
 // retains the original read-at-frontier snapshot realization.
 enum class ClosedHostOptimization {
   None, PublicationReadForwarding, StrictFusedPair, ReuseLastUse, ProjectBroadcast,
-  ProjectThenReuse, FuseMapSum, FuseMapPair, FuseMapChain, ProjectMapChain
+  ProjectThenReuse, FuseMapSum, FuseMapChain
 };
 const char *closedHostOptimizationName(ClosedHostOptimization) noexcept;
 constexpr bool projectsBroadcast(ClosedHostOptimization opt) noexcept {
@@ -22,8 +22,7 @@ constexpr bool reusesLastUse(ClosedHostOptimization opt) noexcept {
   return opt == ClosedHostOptimization::ReuseLastUse || opt == ClosedHostOptimization::ProjectThenReuse;
 }
 constexpr bool fusesTensorMap(ClosedHostOptimization opt) noexcept {
-  return opt == ClosedHostOptimization::FuseMapSum || opt == ClosedHostOptimization::FuseMapPair ||
-         opt == ClosedHostOptimization::FuseMapChain || opt == ClosedHostOptimization::ProjectMapChain;
+  return opt == ClosedHostOptimization::FuseMapSum || opt == ClosedHostOptimization::FuseMapChain;
 }
 constexpr bool isGeneralTensorOptimization(ClosedHostOptimization optimization) noexcept {
   return reusesLastUse(optimization) || projectsBroadcast(optimization) ||

@@ -45,8 +45,7 @@ bool mayConsumeLhs(const closed_region::Region &region, const closed_region::Reg
 // A checked dense map can stay virtual until the next site. One
 // *consumer* is required, not one use: op(p,p) uses the SSA element twice.
 bool mayFuseMap(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
-                std::uint64_t frontier, ClosedHostOptimization optimization,
-                const closed_region::Operation *chainRoot = nullptr) {
+                std::uint64_t frontier, const closed_region::Operation *chainRoot) {
   using namespace closed_region;
   if (!frontier || frontier >= region.body.size()) return false;
   const auto &map = region.body[frontier - 1];
@@ -65,12 +64,11 @@ bool mayFuseMap(const closed_region::Region &region, const closed_region::Region
       map.numerical_profile != NumericalProfile::StrictF32 ||
       consumer.numerical_profile != NumericalProfile::StrictF32)
     return false;
-  if (optimization == ClosedHostOptimization::FuseMapPair) {
-    if (!strictBinary(consumer)) return false;
-    auto order = tensor::mapInputs(chainRoot ? *chainRoot : map, map.result, consumer, types);
-    if (!order || (!chainRoot && *order != tensor::MapInputs::PP)) return false;
-  } else if (optimization != ClosedHostOptimization::FuseMapSum || consumer.lhs != map.result ||
-             consumer.rhs ||
+  // Only the chain policy admits an additional binary consumer. The
+  // original map/sum selector still proves a single adjacent fold.
+  if (chainRoot && strictBinary(consumer)) {
+    if (!tensor::mapInputs(*chainRoot, map.result, consumer, types)) return false;
+  } else if (consumer.lhs != map.result || consumer.rhs ||
              (consumer.kind != Operation::Kind::Sum && consumer.kind != Operation::Kind::ReduceAxis)) {
     return false;
   }
@@ -145,18 +143,14 @@ bool deriveTensorFrontiers(const closed_region::Region &region, const closed_reg
     error = "expected a tensor optimization";
     return false;
   }
-  const bool projectChain = optimization == ClosedHostOptimization::ProjectMapChain;
-  if (optimization == ClosedHostOptimization::FuseMapChain || projectChain) {
-    // An edge p -> q can be represented virtually only after the usual
-    // independent pair proof. In particular any later use (even for a
-    // dimension) cuts the chain. Reductions may only be terminals.
-    for (std::size_t first = 1; first < region.body.size(); ) {
+  if (fusesTensorMap(optimization)) {
+    const bool chain = optimization == ClosedHostOptimization::FuseMapChain;
+    // Scan left to right. A use outside the immediate consumer (including
+    // a shape use) ends the run. Reductions can only be terminal.
+    for (std::size_t first = 1; first < region.body.size();) {
       auto last = first;
       closed_region::Id scalar = 0;
-      while (mayFuseMap(region, types, last, ClosedHostOptimization::FuseMapPair,
-                        &region.body[first - 1]) ||
-             mayFuseMap(region, types, last, ClosedHostOptimization::FuseMapSum,
-                        &region.body[first - 1])) {
+      while (mayFuseMap(region, types, last, chain ? &region.body[first - 1] : nullptr)) {
         const auto &use = region.body[last];
         if (use.kind == closed_region::Operation::Kind::ElementwiseBinary &&
             tensor::scalarValue(types, use.rhs)) {
@@ -172,34 +166,18 @@ bool deriveTensorFrontiers(const closed_region::Region &region, const closed_reg
           return false;
         }
       }
-      // Only a projection directly feeding the first map is part of a
-      // chain. Two maps (or map + sum) suffice with that third operation.
-      // A separate projection elsewhere cannot satisfy the combined policy.
-      const bool project = projectChain && last > first && mayProjectBroadcast(region, types, first - 1);
-      if (project) sites.projected.push_back(first - 1);
-      if (project || last > first + 1)
+      if (last > first) {
+        // Only a broadcast used exclusively by this root may lose its
+        // storage. An unrelated projection elsewhere is not part of a run.
+        if (chain && mayProjectBroadcast(region, types, first - 1))
+          sites.projected.push_back(first - 1);
         for (auto f = first; f < last; ++f) sites.mapped.push_back(f);
+      }
       first = last + 1;
     }
-    if (projectChain && sites.projected.empty()) {
-      error = "project-broadcast+fuse-map-chain requires a sole-use broadcast into the first "
-              "binary map followed by a self-map or an ordered sum";
-      return false;
-    }
     if (sites.mapped.empty()) {
-      error = "fuse-map-chain requires three or more adjacent strict tensor operations "
-              "(a binary map, maps of its running result and root inputs, optional terminal sum)";
-      return false;
-    }
-  } else if (fusesTensorMap(optimization)) {
-    for (std::size_t f = 1; f < region.body.size(); ++f) {
-      if (!mayFuseMap(region, types, f, optimization)) continue;
-      sites.mapped.push_back(f);
-      ++f; // A fused consumer cannot also become a guard-only producer.
-    }
-    if (sites.mapped.empty()) {
-      error = optimization == ClosedHostOptimization::FuseMapPair
-                  ? "fuse-map-pair requires a dense binary map consumed only by the next binary map on itself"
+      error = chain
+                  ? "fuse-map-chain requires an adjacent strict dense binary map and compatible map or sum"
                   : "fuse-map-sum requires an adjacent sole-use tensor-tensor binary map and strict sum";
       return false;
     }
@@ -564,9 +542,7 @@ const char *closedHostOptimizationName(ClosedHostOptimization optimization) noex
   case ClosedHostOptimization::ProjectBroadcast: return "project-broadcast";
   case ClosedHostOptimization::ProjectThenReuse: return "project-then-reuse";
   case ClosedHostOptimization::FuseMapSum: return "fuse-map-sum";
-  case ClosedHostOptimization::FuseMapPair: return "fuse-map-pair";
   case ClosedHostOptimization::FuseMapChain: return "fuse-map-chain";
-  case ClosedHostOptimization::ProjectMapChain: return "project-broadcast+fuse-map-chain";
   }
   return nullptr;
 }

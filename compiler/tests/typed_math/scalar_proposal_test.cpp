@@ -168,9 +168,8 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   require(bool(input), input.error);
   const auto &e = *input.evidence;
   std::string error;
-  const auto opt = mode=="--project-chain" ? cg::ClosedHostOptimization::ProjectMapChain :
-                   (mode=="--map-chain" || mode=="--root-maps" || mode=="--scalar-chain") ? cg::ClosedHostOptimization::FuseMapChain :
-                   mode=="--map-pair" ? cg::ClosedHostOptimization::FuseMapPair :
+  const auto opt = (mode=="--map-chain" || mode=="--root-maps" || mode=="--scalar-chain" ||
+                    mode=="--map-pair" || mode=="--project-chain") ? cg::ClosedHostOptimization::FuseMapChain :
                    mode=="--reuse" ? cg::ClosedHostOptimization::ReuseLastUse :
                    (mode=="--map-sum" || mode=="--retire") ? cg::ClosedHostOptimization::FuseMapSum :
                    mode=="--project" ? cg::ClosedHostOptimization::ProjectBroadcast :
@@ -294,7 +293,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   }
   if (mode=="--project-chain") {
     checkProjectedStages(native->generalLeaf(),context);
-    const auto dense=cg::ClosedHostOptimization::FuseMapChain;
+    const auto dense=cg::ClosedHostOptimization::None;
     auto expanded=cg::MlirNativeRegion::issue(e,dense,false,error);
     require(bool(expanded),error);
     require(!cg::verifyMlirNativeRegionProposal(e,opt,expanded->structuredRegion(),error) &&
