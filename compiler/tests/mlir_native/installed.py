@@ -88,6 +88,9 @@ def main():
     report = {"installed_driver": str(driver), "installed_sha256": sdk_hashes,
               "producer_sanitized": sanitized, "products": {}}
     evidence = root / "evidence.json"
+    # An alias outside the relocated tree still selects the physical SDK.
+    driver_alias = root / "sdk alias"
+    driver_alias.symlink_to(driver)
 
     def compile_args(pipeline, exe, consumer_source=fixture, opt="none"):
         return [driver, consumer_source, "--region", "pipeline", "--pipeline", pipeline, "--candidate",
@@ -102,7 +105,10 @@ def main():
             ("native-peeled-forward-shims","mlir-native",consumer / "forward.mdsl","publication-read-forwarding",
              ["--native-shims","optimized","--gemm-output-tiles-peel-n","5,3"],"output-tiled-peel-n-mkn")]:
         exe = output / label
-        run([*compile_args(pipeline, exe, consumer_source, opt), *flags])
+        argv = compile_args(pipeline, exe, consumer_source, opt)
+        if label == "mlir-native":
+            argv[0] = driver_alias
+        run([*argv, *flags])
         bundle = Path(str(exe) + ".mdslc-private")
         if pipeline == "hybrid":
             b1.require(not bundle.exists() and b1.needed(exe).count(b1.STOCK) == 1 and not any(

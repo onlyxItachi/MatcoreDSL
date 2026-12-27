@@ -32,6 +32,7 @@ struct Staging {
   fs::path path;
   explicit Staging(const fs::path &parent);
   ~Staging();
+  Artifact captureHostIR(const std::string &issued) const;
   Staging(const Staging &) = delete;
   Staging &operator=(const Staging &) = delete;
 };
