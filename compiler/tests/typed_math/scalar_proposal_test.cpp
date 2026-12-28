@@ -137,7 +137,7 @@ void checkRootStages(const cpu::GemmArtifactV1 &leaf, mlir::MLIRContext &context
           "LLVM allowed a terminal self-map instead of Y");
 }
 
-void checkProjectedStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &context) {
+void checkProjectedStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &context,bool inputOrder) {
   namespace ten = cg::tensor;
   using Op = ten::abi::TensorOp;
   auto dense=ten::abi::tensorSpec(Op::MappedSumAxis,3,3,0,2);
@@ -147,14 +147,15 @@ void checkProjectedStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &con
   auto loops=mlir::parseSourceString<mlir::ModuleOp>(leaf.scheduled_ir,&context);
   require(bool(loops),"missing projected loops");
   auto fn=loops->lookupSymbol<mlir::func::FuncOp>(ten::name(recipe));
-  require(fn && ten::detail::orderedMappedLoops(fn,recipe),"missing projected axis fold");
+  require(fn && ten::detail::orderedMappedLoops(fn,recipe,inputOrder),"missing projected axis fold");
+  require(!ten::detail::orderedMappedLoops(fn,recipe,!inputOrder),"wrong SCF traversal accepted");
   mlir::memref::LoadOp rhs;
   fn.walk([&](mlir::memref::LoadOp load) {
     if (load.getMemRef()==fn.getArgument(1)) rhs=load;
   });
   require(rhs && rhs.getIndices().size()==2,"missing projected matrix");
   rhs->setOperand(1,rhs.getIndices()[1]);
-  require(mlir::succeeded(mlir::verify(*loops)) && !ten::detail::orderedMappedLoops(fn,recipe),
+  require(mlir::succeeded(mlir::verify(*loops)) && !ten::detail::orderedMappedLoops(fn,recipe,inputOrder),
           "wrong projected IV must fail after MLIR verification");
 
   llvm::LLVMContext lc;
@@ -162,7 +163,8 @@ void checkProjectedStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &con
   auto module=llvm::parseAssemblyString(leaf.llvm_ir,diag,lc);
   require(bool(module),"missing projected LLVM");
   auto *body=module->getFunction(ten::name(recipe));
-  require(body && ten::detail::mappedArithmetic(*body,recipe),"missing projected arithmetic");
+  require(body && ten::detail::mappedArithmetic(*body,recipe,inputOrder),"missing projected arithmetic");
+  require(!ten::detail::mappedArithmetic(*body,recipe,!inputOrder),"wrong LLVM traversal accepted");
   llvm::SmallVector<llvm::LoadInst *> loads;
   for (auto &bb : *body) for (auto &op : bb)
     if (auto *load=llvm::dyn_cast<llvm::LoadInst>(&op);load && load->getType()->isFloatTy())
@@ -183,13 +185,13 @@ void checkProjectedStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &con
     wrong->setOperand(1,llvm::ConstantInt::get(original->getOperand(1)->getType(),0));
     wrong->insertBefore(op.getIterator());
     op.setOperand(index,wrong);
-    require(!llvm::verifyModule(*module,&llvm::errs()) && !ten::detail::mappedArithmetic(*body,recipe),
+    require(!llvm::verifyModule(*module,&llvm::errs()) && !ten::detail::mappedArithmetic(*body,recipe,inputOrder),
             "constant offset accepted in projected reduction");
     op.setOperand(index,original);
     wrong->eraseFromParent();
     ++probed;
   }
-  require(probed==5 && ten::detail::mappedArithmetic(*body,recipe),
+  require(probed==5 && ten::detail::mappedArithmetic(*body,recipe,inputOrder),
           "expected X, projected Y, fill, accumulator and update");
 
   auto *gep=llvm::dyn_cast<llvm::GetElementPtrInst>(loads[1]->getPointerOperand());
@@ -199,7 +201,7 @@ void checkProjectedStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &con
   auto *scaled=llvm::dyn_cast<llvm::BinaryOperator>(offset->getOperand(0));
   require(scaled && scaled->getOpcode()==llvm::Instruction::Mul,"expected scaled leading index");
   scaled->setOperand(1,llvm::ConstantInt::get(scaled->getType(),0));
-  require(!llvm::verifyModule(*module,&llvm::errs()) && !ten::detail::mappedArithmetic(*body,recipe),
+  require(!llvm::verifyModule(*module,&llvm::errs()) && !ten::detail::mappedArithmetic(*body,recipe,inputOrder),
           "wrong projected stride must fail after LLVM verification");
 }
 void run(const std::filesystem::path &source, const std::string &mode) {
@@ -333,7 +335,48 @@ void run(const std::filesystem::path &source, const std::string &mode) {
     return;
   }
   if (mode=="--project-chain") {
-    checkProjectedStages(native->generalLeaf(),context);
+    using Order=cg::MappedSumOrder;
+    constexpr auto policy=cg::ClosedCpuPolicy::GeneratedStrict;
+    auto issue=[&](Order order) {
+      return cg::MlirNativeRegion::issue(e,opt,false,error,cpu::StrictGemmScheduleV1::ScalarMNK,
+          {},policy,false,order);
+    };
+    require(!issue(static_cast<Order>(7)),"unknown traversal accepted");
+    auto ordered=issue(Order::Input);
+    require(bool(ordered),error);
+    // The pre-schedule control graph intentionally does not distinguish
+    // traversal. Only the separately issued math and its binding do.
+    require(native->mappedInputSites().empty() && ordered->mappedInputSites()=="9,15" &&
+            ordered->structuredRegion()==native->structuredRegion() &&
+            ordered->controlLLVM()==native->controlLLVM() &&
+            ordered->generalLeaf().bufferized_ir==native->generalLeaf().bufferized_ir &&
+            ordered->mathLLVM()!=native->mathLLVM() && ordered->identity()!=native->identity(),
+            "mapped input order did not isolate the eligible folds");
+    require(cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error,false,Order::Input),error);
+    checkProjectedStages(native->generalLeaf(),context,false);
+    checkProjectedStages(ordered->generalLeaf(),context,true);
+    require(!cg::emitExperimentalRegion(e,policy,opt,ordered.get()) &&
+            !cg::emitExperimentalRegion(e,policy,opt,native.get(),Order::Input) &&
+            !cg::emitExperimentalRegion(e,policy,opt,nullptr,Order::Input),
+            "cross-schedule request accepted by shell emitter");
+    if (sdk.accelerators.empty()) {
+      for (auto expected : {Order::Default,Order::Input}) {
+        dr::Staging fixture(std::filesystem::temp_directory_path());
+        dr::SourcePatternBundle bundle(fixture.path/"program");
+        const auto stage=fixture.path/"helper";
+        std::filesystem::create_directory(stage);
+        auto instance=dr::SourcePatternInstance::issue(sdk,bundle,e,"pipeline",policy,opt,
+            {0,0,dr::SourcePatternRealizationV1::ScalarMNK,cg::ExperimentalCompilerPipeline::MlirNative},
+            false,expected);
+        auto inputs=instance.compilerInputs(stage,e);
+        require(inputs.mapped_sum_order==expected,"issuer lost mapped traversal");
+        inputs.mapped_sum_order=expected==Order::Default ? Order::Input : Order::Default;
+        auto denied=cg::compileExperimentalRegionToLLVM(e,inputs,policy,opt);
+        require(!denied && denied.error=="MLIR-native issuance differs from authenticated source/plan/controls" &&
+                !std::filesystem::exists(stage/"region-helper.cpp"),
+                "missing schedule binding before helper construction: "+denied.error);
+      }
+    }
     const auto dense=cg::ClosedHostOptimization::None;
     auto expanded=cg::MlirNativeRegion::issue(e,dense,false,error);
     require(bool(expanded),error);
