@@ -19,3 +19,24 @@ No builds, executable tests or timings in this handoff. The integration
 owner must run the documented baseline and fused/retired commands with
 the matching installed SDK; prior runs of the independent client do not
 validate the revised checker.
+
+## Integration owner's external run, 28 December 2026 UTC
+
+Ran the revised example at `c723aee5abb16fc1f33b9bb832b43658e5ec6b37`
+with a relocated development SDK from `c5d483526aaa49a2480f6ad1d409e22eed8e80a5`
+(Linux x86-64 Release, testing on, scalar Clang/MLIR 21.1.8,
+OpenBLAS off; accelerator issuer built, no accelerator requested).
+This checks these consumer sources, not a later compiler revision.
+
+Both separately linked clients passed all ten cases, including both
+late failures with one publication and observation still live. The
+source context matched across policies. The unfused tensor leaf
+sites 3,4,5,6,7,11 became 7,11 under fusion plus retirement. The
+failure trace still distinguished sites 3,10,12. Rechecked all 51/52
+issued stage hashes, generated DSOs, linked callers and SDK paths.
+No latency, target support or blanket zero-allocation claim.
+
+Local receipt SHA-256:
+`01b372327e99f81c101ae4f6f54a31644b9f02ef3e26910248347727ceb9a45a`.
+Post-run file checks recorded in `rotor-client-v1-verified.json`:
+`58eaccea477268c6657fc547e41a229bccf973121eb84ce08d97d507270f6732`.
