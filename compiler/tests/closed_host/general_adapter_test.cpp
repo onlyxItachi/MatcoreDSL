@@ -741,6 +741,32 @@ static void loanInputs() {
         closed_fp_fixture::snapshot() == prior, "only result allocated, sNaN and -0 survive");
   expectShape(out, {1, 1, 1, 1, 1, 1, 1, 2});
   expected = {};
+
+  auto mapPair = [&](Input a, Input b, const LoanProbe &probe) {
+    const auto guard = s.status().completed_frontier + 1;
+    const auto attempts = s.allocationAttemptsForTesting();
+    const auto entries = calls;
+    check(s.checkMapInputs(guard, tensorSpec(Op::Sub, 8, 8), a, b) &&
+          !s.candidateReport().value_issued && !s.candidateReport().invocation_attempted &&
+          s.allocationAttemptsForTesting() == attempts && calls == entries,
+          "borrowed map producer retires without scratch or invocation");
+    expected = {guard + 1, tensorSpec(Op::MapPair, 8, 8, U(Op::Div), U(Op::Sub)),
+                nullptr, nullptr};
+    expected.loan = &probe;
+    Value result;
+    check(s.strictTensorInputs(guard + 1, expected.spec, a, b, 0, &result, nullptr) &&
+          calls == entries + 1 && s.allocationAttemptsForTesting() == attempts + 3 &&
+          s.candidateReport().value_issued && result.valid() && result.data()[0] == -813 &&
+          closed_fp_fixture::snapshot() == prior, "borrowed map pair issues only its fresh result");
+    expectShape(result, {1, 1, 1, 1, 1, 1, 1, 2});
+    expected = {};
+  };
+  mapPair(Input{&x}, Input{&y}, pair);
+  mapPair(Input{&old}, Input{&y}, {old.data(), data + 1, dims});
+  mapPair(Input{&x}, Input{&old}, {data, old.data(), dims});
+  check(std::bit_cast<unsigned>(data[0]) == 0x7f800123u &&
+        std::bit_cast<unsigned>(data[1]) == 0x80000000u && data[2] == 1,
+        "overlapping loan payloads survive each map pair");
 }
 
 static void loanLifetimes() {
@@ -841,6 +867,40 @@ static void loanFaults(float *data) {
   const auto before = calls;
   auto y = snapshot({1, 2}, data), out = y;
   const auto *old = y.data();
+  constexpr U pair = tensorSpec(Op::MapPair, 2, 2, U(Op::Sub), U(Op::Mul));
+  const auto small = snapshot({2}, data), swapped = snapshot({2, 1}, data);
+  auto rejectPair = [&](U spec, const Value &rhs, Value &dst, Code code) {
+    Session s({forced});
+    Loan x;
+    check(s.borrow(1, view, 1, 2, x) &&
+          s.strictTensorInputs(2, spec, Input{&x}, Input{&rhs}, 0, &dst, nullptr).code == code &&
+          !s.allocationAttemptsForTesting() && !s.candidateReport().invocation_attempted &&
+          dst.data() == old && calls == before, "invalid mixed pair refused before work");
+  };
+  rejectPair(pair, y, y, Code::invalid_value);
+  rejectPair(pair, swapped, out, Code::shape_mismatch);
+  rejectPair(projectedFusionSpec(pair, 1, 1), small, out, Code::invalid_value);
+
+  Session stale({forced});
+  Loan rhs;
+  float sink = 0;
+  check(stale.borrow(1, view, 1, 2, rhs) &&
+        stale.checkMapInputs(2, tensorSpec(Op::Mul, 2, 2), Input{&y}, Input{&rhs}) &&
+        stale.publishScalar(3, 9, {&sink, 0, nullptr, 1, h::Access::read_write}) &&
+        stale.strictTensorInputs(4, pair, Input{&y}, Input{&rhs}, 0, &out, nullptr).code ==
+            Code::invalid_value && stale.status().failed_frontier == 4 &&
+        stale.status().completed_effect_frontier == 3 && sink == 9 && out.data() == old &&
+        !stale.allocationAttemptsForTesting() && calls == before,
+        "producer guard cannot extend the rhs loan through a publication");
+
+  Session scalar({forced});
+  Loan b;
+  float sentinel = -7;
+  check(scalar.borrow(1, view, 1, 2, b) &&
+        scalar.strictTensorInputs(2, pair, Input{&y}, Input{&b}, 0, nullptr, &sentinel).code ==
+            Code::invalid_value && sentinel == -7 && !scalar.allocationAttemptsForTesting(),
+        "a mixed tensor pair cannot issue a scalar");
+
   Session alias({forced}), projected({forced}), missing({forced});
   Loan a, p;
   const auto nullLoan = static_cast<const Loan *>(nullptr);
@@ -852,16 +912,17 @@ static void loanFaults(float *data) {
         projected.strictTensorInputs(2, tensorSpec(Op::Div, 2, 1, 1, 128), Input{&p},
                                      Input{&y}, 0, &out, nullptr).code == Code::invalid_value &&
         missing.strictTensorInputs(1, tensorSpec(Op::Sqrt, 2), Input{&y}, Input{nullLoan}, 0,
-                                   &out, nullptr).code == Code::invalid_value,
-        "owned alias, projected combination and null loan refused");
+                                   &out, nullptr).code == Code::invalid_value &&
+        calls == before, "owned alias, projected combination and null loan refused");
   const auto prior = closed_fp_fixture::snapshot();
   const LoanProbe probe{data, old, dims};
-  for (unsigned mode : {1u, 2u, 3u}) {
+  auto fault = [&](U spec, unsigned mode) {
+    const auto entries = calls;
     Session s({forced});
     s.configureForTesting({mode == 1 ? 1u : 0u});
     Loan x;
     check(s.borrow(1, view, 1, 2, x) && !s.allocationAttemptsForTesting(), "allocation-free loan");
-    expected = {2, tensorSpec(Op::Mul, 2, 2), nullptr, nullptr, 0};
+    expected = {2, spec, nullptr, nullptr, 0};
     expected.loan = &probe;
     if (mode == 2) failCapture = 1;
     auto status = s.strictTensorInputs(2, expected.spec, Input{&x}, Input{&y}, 0, &out, nullptr);
@@ -869,8 +930,12 @@ static void loanFaults(float *data) {
                           mode == 2 ? Code::unsupported_fp_environment : Code::candidate_failure) &&
           status.failed_frontier == 2 && status.completed_frontier == 1 &&
           !s.candidateReport().value_issued && s.candidateReport().invocation_attempted == (mode == 3) &&
-          calls == before + unsigned(mode == 3) && out.data() == old &&
+          calls == entries + unsigned(mode == 3) && out.data() == old &&
           closed_fp_fixture::snapshot() == prior, "loan failure does not issue partial result");
+  };
+  for (unsigned mode : {1u, 2u, 3u}) {
+    fault(tensorSpec(Op::Mul, 2, 2), mode);
+    fault(pair, mode);
   }
   expected = {};
 }
