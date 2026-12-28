@@ -15,7 +15,7 @@ execute_process(COMMAND "${TEST}" "${WORK}/actual-clang.ll"
   RESULT_VARIABLE tested OUTPUT_VARIABLE output ERROR_VARIABLE error)
 string(STRIP "${output}" output)
 if(NOT tested STREQUAL "0" OR NOT error STREQUAL "" OR
-   NOT output STREQUAL "Call-interface checks 36, failures 0")
+   NOT output STREQUAL "Call-interface checks 44, failures 0")
   message(FATAL_ERROR "Callsite contract test failed: ${tested}\n${output}\n${error}")
 endif()
 message(STATUS "Real-Clang callsite ABI/effects: ${output}")
