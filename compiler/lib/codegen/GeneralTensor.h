@@ -22,7 +22,7 @@ inline constexpr unsigned maxMapPrefix = 6;
 // so the last definition must be the yielded result. Count and f32 operands
 // are actual arguments, not values baked into the key.
 struct ScalarStep {
-  enum class Kind { Add, Mul };
+  using Kind = cr::ElementwiseKind;
   Kind kind;
   cr::Id lhs, rhs;
   auto operator<=>(const ScalarStep &) const = default;
@@ -65,7 +65,13 @@ struct Recipe {
       for (auto pair:tail) result+=std::to_string(static_cast<unsigned>(pair));
     }
     for (auto s:steps) {
-      result+=s.kind==ScalarStep::Kind::Add ? "_add" : "_mul";
+      switch (s.kind) {
+      case ScalarStep::Kind::Add: result+="_add"; break;
+      case ScalarStep::Kind::Mul: result+="_mul"; break;
+      case ScalarStep::Kind::Sub: result+="_sub"; break;
+      case ScalarStep::Kind::Div: result+="_div"; break;
+      default: return {};
+      }
       result+=std::to_string(s.lhs)+"_"+std::to_string(s.rhs);
     }
     if (projectedLhs) result+="_left";

@@ -10,7 +10,33 @@ import shared
 
 b1 = scalar.b1
 check = b1.require
-STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|4damp|7advance|6refine)ff"
+STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|4damp|7advance|6refine|6settle|7rescale)ff"
+
+
+def ordered_flow(module, symbol, recipe):
+    # Reconstruct operand roles from actual SSA. The two division bodies
+    # have the same opcode sequence but opposite roles for both operations.
+    fn = re.search(r"^define internal float @" + symbol + r"\(.*?\n\}", module, re.M | re.S)
+    check(fn and module.count("call float @" + symbol + "(") == 1, "disconnected loop: " + recipe)
+    params = re.findall(r"float (%[\w.-]+)", fn[0].splitlines()[0])
+    phis = re.findall(r"(%[\w.-]+) = phi float (.*)", fn[0])
+    ops = re.findall(r"(%[\w.-]+) = f(\w+) float (%[\w.-]+), (%[\w.-]+)", fn[0])
+    check(len(params) == 2 and len(phis) == 1 and "icmp slt i64" in fn[0] and
+          re.findall(r"\bf(\w+) float\b", fn[0]) == [op[1] for op in ops] and
+          not re.search(r"\b(?:fast|reassoc|contract|afn|arcp|nsz|nnan|ninf|load|store|call|alloca)\b", fn[0]),
+          "wrong carry body: " + recipe)
+    seed, invariant = params
+    state, incoming = phis[0]
+    roles = {state: 1, invariant: 2}
+    actual = "28"
+    for result, op, left, right in ops:
+        check(left in roles and right in roles, "unexpected step input: " + recipe)
+        actual += f"_{op}{roles[left]}_{roles[right]}"
+        roles[result] = len(roles) + 1
+    check(ops and actual == recipe and
+          sorted(re.findall(r"\[ (%[\w.-]+),", incoming)) == sorted([seed, ops[-1][0]]) and
+          re.findall(r"ret float (%[\w.-]+)", fn[0]) == [state],
+          "wrong operands, backedge or result: " + recipe)
 
 
 def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"):
@@ -42,6 +68,7 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
     check(sites == expected, f"wrong scalar recurrences {sites}")
     loops = (bundle / "tensor.ll.scheduled.mlir").read_text()
     ir = (bundle / "tensor.ll").read_text()
+    linked_ir = (bundle / "math.ll").read_text()
     check(not re.search(r"\b(fast|reassoc|contract|afn|arcp|nsz|nnan|ninf)\b", ir),
           "relaxed numerical permissions")
     for recipe in set(expected.values()):
@@ -49,10 +76,8 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
         fn = re.search("func.func @" + symbol + r"\(.*?\n  \}", loops, re.S)
         check(fn and "scf.for" in fn[0] and "iter_args" in fn[0] and "scf.yield" in fn[0] and
               not re.search(r"(?:call|memref|alloc|fastmath)", fn[0]), "not a pure loop: " + recipe)
-        lowered = re.search("define internal float @" + symbol + r"\(.*?\n\}", ir, re.S)
-        check(lowered and "phi float " in lowered[0] and "icmp slt i64" in lowered[0] and
-              re.findall(r"\bf(add|mul) float\b", lowered[0]) == re.findall(r"_(add|mul)", recipe) and
-              not re.search(r"\b(load|store|call|alloca)\b", lowered[0]), "wrong carry body: " + recipe)
+        for module in (ir, linked_ir):
+            ordered_flow(module, symbol, recipe)
     soname = record["candidate_soname"]
     needed = b1.needed(exe)
     if library:
@@ -97,15 +122,21 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
     # Limit machine evidence to the issued leaf and its direct-call closure:
     # other kernels in the private candidate have separate contracts.
     selected = b1.reachable(linked, [leaf])
-    owner, arithmetic = "", set()
+    owner, arithmetic = "", {}
     for line in disassembly.splitlines():
         header = re.fullmatch(r"[0-9a-f]+ <(.*)>:", line)
         if header:
             owner = header[1]
         elif owner in selected:
-            check(not re.search(r"\bv?fn?m(?:add|sub)", line), "unexpected contraction: " + line)
-            arithmetic.update(re.findall(r"\bv?(add|mul)ss\b", line))
-    check(arithmetic == {"add", "mul"}, "missing linked scalar multiply or add")
+            check(not re.search(r"\bv?(?:fn?m(?:add|sub)|rcp)", line),
+                  "unexpected contraction or reciprocal: " + line)
+            if op := re.search(r"\bv?(add|mul|sub|div)ss\b", line):
+                arithmetic.setdefault(owner, []).append(op[1])
+    required = {op for recipe in expected.values() for op in re.findall(r"_(add|mul|sub|div)", recipe)}
+    check({op for ops in arithmetic.values() for op in ops} == required, "wrong linked scalar arithmetic")
+    if "div" in required:
+        check(any(("div", "sub") in zip(ops, ops[1:]) for ops in arithmetic.values()),
+              "no linked scalar division followed by subtraction in the same reachable function")
     if sanitized:
         targets = {s.removesuffix("@plt") for s in selected}
         check({"__asan_report_load4", "__asan_report_store4"} <= targets, "uninstrumented source leaf")
@@ -132,18 +163,18 @@ def shared_caller(lib, caller, sdk, expected, sanitized, *, region, stdout, fp_m
     check(b1.cmd([app]) == stdout, f"{region} separate caller oracle did not finish")
 
 
-def shared_recurrence(driver, root, sdk, expected, sanitized):
+def issue_fixture(driver, root, sdk, expected, sanitized, name, parameters):
     # Keep the same source line numbers for failure_location and use the
     # same independent oracle as the executable, now in a separate TU.
-    example = (scalar.HERE / "iterate.mdsl").read_text()
+    example = (scalar.HERE / (name + ".mdsl")).read_text()
     producer, oracle = example.split("// APPEND_ORACLE")
     header = root / "pipeline.h"
-    header.write_text("""#pragma once
+    header.write_text(f"""#pragma once
 #include <matcore/region.h>
 namespace m = matcore::mdsl;
 using S = m::tensor_view<float,0>;
 using m::Shape;
-m::Result pipeline(S,S,S,S,S,S,Shape,Shape,Shape) noexcept;
+m::Result pipeline({parameters}) noexcept;
 """)
     producer = producer.replace("#include <matcore/region.h>", '#include "pipeline.h"', 1)
     source, lib = root / "library.mdsl", root / "librecurrence.so"
@@ -152,9 +183,20 @@ m::Result pipeline(S,S,S,S,S,S,Shape,Shape,Shape) noexcept;
     b1.cmd([*issue, lib])
     caller = root / "caller.cpp"
     caller.write_text('#include "pipeline.h"\n' + (scalar.HERE / "strict_oracle.h").read_text() + oracle)
-    shared_caller(lib, caller, sdk, expected, sanitized, region="pipeline", stdout="iterate passed\n")
+    shared_caller(lib, caller, sdk, expected, sanitized, region="pipeline",
+                  stdout=name.replace("_", " ") + " passed\n")
+    return source, producer, issue, header
+
+
+def shared_recurrence(driver, root, sdk, cases, sanitized):
+    source, producer, issue, header = issue_fixture(
+        driver, root, sdk, cases["iterate"], sanitized, "iterate", "S,S,S,S,S,S,Shape,Shape,Shape")
 
     if sdk:
+        division = root / "division"
+        division.mkdir()
+        issue_fixture(driver, division, sdk, cases["iterate_division"], sanitized,
+                      "iterate_division", "S,S,Shape,Shape,Shape")
         # Compile the published example unchanged, with its own declaration
         # header and oracle. Both dynamic sites use the same Newton step.
         example = scalar.HERE.parents[1] / "examples" / "iterate_library"
@@ -208,7 +250,8 @@ def main():
     sanitized = b1.producer_sanitized(b1.cmd([driver, "--version"]))
     sq, affine = "28_mul1_1_add3_2", "28_mul1_2_add3_2"
     cases = {"iterate": {3: sq, 7: sq, 10: affine, 13: sq, 16: affine},
-             "iterate_unseen": {7: "28_mul1_1_mul2_1_mul3_4_add1_5"}}
+             "iterate_unseen": {7: "28_mul1_1_mul2_1_mul3_4_add1_5"},
+             "iterate_division": {3: "28_div2_1_sub1_3", 6: "28_div1_2_sub3_2", 9: "28_div2_1_sub1_3"}}
     for name, expected in cases.items():
         src = root / (name + ".mdsl")
         exe = root / name
@@ -223,7 +266,7 @@ def main():
     b1.cmd([driver, total, *scalar.FLAGS, "-o", exe])
     check(b1.cmd([exe]) == "total = 2\n", "rank-four sum and recurrence failed")
     artifacts(exe, sdk, {3: "28_mul1_2_add1_3"}, sanitized)
-    shared_recurrence(driver, root, sdk, cases["iterate"], sanitized)
+    shared_recurrence(driver, root, sdk, cases, sanitized)
     if not sdk:
         refusals(driver, root)
         # A real rank-four read feeding sum would otherwise be loanable.

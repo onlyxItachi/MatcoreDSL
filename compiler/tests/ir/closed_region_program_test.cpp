@@ -59,6 +59,13 @@ static bool checkIteration(cr::Program p) {
   for (auto kind : {K::ReadScalar, K::PublishScalar, K::Observe, K::ShapeIf, K::Iterate,
                     K::Gemm, K::Sqrt, K::Exp, K::ElementwiseBinary})
     if (!rejectStep([&](auto &s) { s.body.front().kind = kind; })) return false;
+  for (auto tag : {cr::ElementwiseKind::Add, cr::ElementwiseKind::Mul,
+                   static_cast<cr::ElementwiseKind>(99)}) {
+    if (!rejectStep([&](auto &s) {
+          s.body.front().kind = K::ElementwiseBinary;
+          s.body.front().elementwise = tag;
+        })) return false;
+  }
   for (cr::Id id : {0, 1, 2, 3, 5, 11})
     if (!rejectStep([&](auto &s) { s.yield = id; })) return false;
   if (!reject([](auto &ops) { ops[1].iteration.reset(); }) ||

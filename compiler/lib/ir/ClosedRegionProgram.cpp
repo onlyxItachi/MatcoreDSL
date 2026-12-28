@@ -434,9 +434,9 @@ bool verifyIterationBody(const Iteration &iteration, const std::vector<SourceFil
     return fail(error, "iterate step must have one to eight operations");
   Id next = 3;
   for (const auto &op : iteration.body) {
-    if ((op.kind != Operation::Kind::ScalarAdd && op.kind != Operation::Kind::ScalarMul) ||
+    if (!iterationOperator(op) ||
         op.result != next || !op.helper_calls.empty() || !withinDefinition(op.site))
-      return fail(error, "iterate step requires local add/multiply definitions in order");
+      return fail(error, "iterate step requires local strict binary arithmetic definitions in order");
     ++next;
   }
   // Reuse the ordinary scalar legality and dominance checks, with no outer

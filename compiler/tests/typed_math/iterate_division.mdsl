@@ -1,0 +1,94 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Cell = m::tensor_view<float, 0>;
+using m::Shape;
+
+// Same operation sequence, different operand positions for BOTH operations.
+static float settle(float s, float c) noexcept {
+  auto q = m::div(c, s, m::Numerics::strict_f32);
+  return m::sub(s, q, m::Numerics::strict_f32);
+}
+static float rescale(float s, float c) noexcept {
+  auto q = m::div(s, c, m::Numerics::strict_f32);
+  return m::sub(q, c, m::Numerics::strict_f32);
+}
+
+MATCORE_REGION m::Result pipeline(Cell X, Cell C, Shape n, Shape k, Shape last) noexcept {
+  auto x = m::read(X);
+  auto c = m::read(C);
+  auto a = m::iterate(n, x, settle, c);
+  m::publish(a, C);
+  m::observe(C);
+  auto b = m::iterate(k, x, rescale, c);
+  m::publish(b, X);
+  m::observe(X);
+  auto unused = m::iterate(last, b, settle, a);
+  return m::complete();
+}
+
+// APPEND_ORACLE
+
+static float quotient(float a, float b) { volatile float r = a / b; return r; }
+static float difference(float a, float b) { volatile float r = a - b; return r; }
+static unsigned bits(float value) { return std::bit_cast<unsigned>(value); }
+
+static void exercise(float seed, float invariant, Shape n, Shape k) {
+  float x = seed, c = invariant;
+  // A previous reference division must not hide leaked FP exception flags.
+  need(!std::feclearexcept(FE_ALL_EXCEPT), "reset reference exceptions");
+  auto result = checked([&]{ return pipeline(one(&x), one(&c), n, k, 1); });
+  done(result, 10, 2);
+  need(result.completed_effect_frontier() == 8, "dead step became an effect");
+
+  // B must use the original invariant, even after A overwrites its storage.
+  float a = seed, b = seed;
+  for (Shape i = 0; i < n; ++i) a = difference(a, quotient(invariant, a));
+  for (Shape i = 0; i < k; ++i) b = difference(quotient(b, invariant), invariant);
+  need(same(c, a) && same(x, b), "division/subtraction operand, order or rounding");
+  if (!n) need(bits(c) == bits(seed), "settle changed the zero-trip seed");
+  if (!k) need(bits(x) == bits(seed), "rescale changed the zero-trip seed");
+  x = c = 71.F;
+  observed(result.observation(0), a);
+  observed(result.observation(1), b);
+  if (!n) need(bits(*result.observation(0).data()) == bits(seed), "zero-trip observation A");
+  if (!k) need(bits(*result.observation(1).data()) == bits(seed), "zero-trip observation B");
+}
+
+static void failures() {
+  constexpr Shape bad = 1ULL << 63;
+  for (unsigned f : {2, 3, 6, 9}) {
+    float x = 4.F, c = 2.F;
+    auto result = checked([&]{
+      return pipeline(one(&x), one(&c, f != 2), f == 2 ? 0 : f == 3 ? bad : 1,
+                      f <= 6 ? bad : 1, ~0ULL);
+    });
+    const unsigned line = f == 2 ? 18 : f == 3 ? 19 : f == 6 ? 22 : 25;
+    failed(result, f, f == 2 ? m::Error::insufficient_capacity : m::Error::extent_overflow,
+           f < 6 ? 0 : f == 6 ? 5 : 8, f < 6 ? 0 : f == 6 ? 1 : 2, line);
+    need(c == (f < 6 ? 2.F : 3.5F) && bits(x) == bits(f == 9 ? 0.F : 4.F),
+         "wrong surviving publications");
+    if (f >= 6) observed(result.observation(0), 3.5F);
+    if (f == 9) observed(result.observation(1), 0.F);
+  }
+}
+
+int main() {
+  need(!std::fesetenv(FE_DFL_ENV), "reference needs default FP state");
+  // This one-bit witness distinguishes direct division from a rounded reciprocal.
+  need(bits(difference(3.F, quotient(5.F, 3.F))) == 0x3faaaaabU &&
+       bits(difference(3.F, times(5.F, quotient(1.F, 3.F)))) == 0x3faaaaaaU,
+       "invalid reciprocal discriminator");
+  exercise(3.F, 5.F, 1, 1);
+  exercise(5.F, 3.F, 2, 1);
+  exercise(0.625F, -0.75F, 13, 7);
+  exercise(-0.F, 0.F, 0, 0);
+  exercise(std::bit_cast<float>(0x7fa12345U), 0.F, 0, 0);
+  exercise(0.F, 0.F, 1, 1);
+  exercise(-0.F, 1.F, 1, 2);
+  exercise(1.F, -0.F, 2, 1);
+  exercise(std::numeric_limits<float>::infinity(), 2.F, 1, 1);
+  exercise(std::numeric_limits<float>::denorm_min(), 0.F, 2, 1);
+  exercise(0x1p-126F, std::numeric_limits<float>::denorm_min(), 1, 1);
+  failures();
+  std::puts("iterate division passed");
+}
