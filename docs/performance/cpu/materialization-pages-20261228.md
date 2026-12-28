@@ -75,10 +75,15 @@ compiler or numerical policy changed.
 ## Evidence boundary
 
 Start from the original [preparation](map-chain-axes-20261228.md);
-materials are in the operator's ignored `alpha-advancement-20261217`
-directory. Each diagnostic requires its own new output directory under
-the exclusive workstation lease. These are local scripts, not package
-entry points. Never overwrite old receipts. `chain-faults`: run
+plans and runners are under the operator's ignored
+`benchmark_reports/alpha-advancement-20261217/{chain-faults,chain-pages-deps}`.
+The corresponding receipts are instead under
+`/var/tmp/mdslc-aa17-1TwGXbvJ/{chain-faults,chain-pages-deps}`. Both runners
+use fixed, create-once output paths. Commands below record the original
+invocations, not in-place replays. A new experiment needs a fresh destination,
+new pins and the exclusive workstation lease. Never overwrite receipts.
+
+`chain-faults`:
 `taskset -c 10 nice -n 10 /usr/bin/python3 -IB faults.py`. Its
 compiler depfile and three resource-accounting headers were not
 included in the original pin set. Independent verification matched
@@ -97,7 +102,7 @@ faults | `2b99615c7f073a8b67f31900115693f001ab89344d521365661ab17bdaa65640`
 The first `chain-pages` preflight split a Clang dependency path at an
 escaped space and stopped after the build, before launching any trace.
 `chain-pages-deps` used the original benchmark's shell-token parsing,
-pinned all 322 paths and reran no timed code. Run
+pinned all 322 paths and reran no timed code. Invocation:
 `taskset -c 10 nice -n 10 /usr/bin/python3 -IB pages.py`. Each successful
 process leaves stdout, stderr markers, loader settings and syscalls.
 The operator runner checked the original artifact set. A separate raw

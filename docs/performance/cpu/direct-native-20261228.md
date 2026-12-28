@@ -35,14 +35,18 @@ No benchmark runner, worker, adaptive timer, snapshots or whole regions.
   4096 full packed entries. No debugger in timing.
 
 Row-major f32 AB, alpha=1 beta=0, nearest and denormals enabled, native
-contraction allowed, not MLIR-native generated-strict. SplitMix64 seed
-5566823262476977457, one LHS, same benchmark values. Independent
+contraction allowed, not MLIR-native generated-strict. SplitMix64 initial
+state `5566823262476977457 ^ M ^ (N << 17) ^ (K << 33)` in unsigned
+64-bit arithmetic. Fill A then B, one LHS, using each result's high
+24 bits, subtract 8,388,608 and scale by 2⁻²⁴. Independent
 binary64 ordered oracle checked all elements. Use float epsilon e,
 g=Ke/(1−Ke); allow max(1e−6,8g sum|a·b|) and the M6 factored checksum
 gate max(1e−5,8g sum over k of column absolute sum times row absolute
 sum). Twelve matching native/provider checksums from raw-clean; not bitwise
-parity of different implementations. Poison then check guards, same-arm
-bits, inputs and final output per batch, not every repetition.
+parity of different implementations. Poison before each batch. Check
+guards and final same-arm output bits after the batch, not every repetition.
+Compare input bytes at admission and after each arm group of two warmups
+and five timed batches.
 
 ## Measured controls
 
