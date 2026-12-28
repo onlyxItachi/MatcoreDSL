@@ -1,0 +1,121 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Signal = m::tensor_view<float, 1>;
+using Scalar = m::tensor_view<float, 0>;
+
+// For y = s*x, damping dy/dt = -||y||^2 y gives ds/dt = -||x||^2 s^3.
+// One Euler step with c = -dt*||x||^2. The multiplication order matters.
+static float damp(float s, float c) noexcept {
+  auto square = m::mul(s, s, m::Numerics::strict_f32);
+  auto scaled = m::mul(c, s, m::Numerics::strict_f32);
+  auto delta = m::mul(square, scaled, m::Numerics::strict_f32);
+  return m::add(s, delta, m::Numerics::strict_f32);
+}
+
+MATCORE_REGION m::Result pipeline(Signal X, Scalar Energy, Scalar Seed, Scalar Gain,
+                                  Signal Out, float negativeDt, m::Shape n,
+                                  m::Shape steps) noexcept {
+  auto x = m::read(X, n);
+  auto energy = m::dot(x, x, m::Numerics::strict_f32);
+  m::publish(energy, Energy);
+  m::observe(Energy);
+  auto initial = m::read(Seed);
+  auto coefficient = m::mul(negativeDt, energy, m::Numerics::strict_f32);
+  auto gain = m::iterate(steps, initial, damp, coefficient);
+  m::publish(gain, Gain);
+  m::observe(Gain);
+  auto y = m::mul(x, gain, m::Numerics::strict_f32);
+  m::publish(y, Out);
+  m::observe(Out);
+  return m::complete();
+}
+
+// APPEND_ORACLE
+
+enum class Trial { normal, lateSeed, shortSeed, shortGain, shortOut };
+
+static void exercise(const F &x, float seed, float negativeDt, m::Shape steps,
+                     Trial trial = Trial::normal) {
+  // Energy, Gain and Out start one element into X. A late Seed can refer
+  // to that same cell, but scaling must still use the original X.
+  const m::Shape n = x.size();
+  F cells(n + 4, -71.F);
+  for (m::Shape i = 0; i < n; ++i) cells[1 + i] = x[i];
+  auto expected = cells;
+  const float energy = inner(x, x);
+  expected[2] = energy;
+  const bool late = trial == Trial::lateSeed;
+  const bool shortSeed = trial == Trial::shortSeed;
+  const bool overflow = steps >= (1ULL << 63);
+  const bool publishGain = !shortSeed && !overflow && trial != Trial::shortGain;
+  const bool success = publishGain && trial != Trial::shortOut;
+  float gain = late ? energy : seed;
+  if (publishGain) {
+    const float c = times(negativeDt, energy);
+    for (m::Shape i = 0; i < steps; ++i)
+      gain = plus(gain, times(times(gain, gain), times(c, gain)));
+    expected[2] = gain;
+  }
+  if (success)
+    for (m::Shape i = 0; i < n; ++i) expected[2 + i] = times(x[i], gain);
+
+  // All failures compete with a short Out; count overflow also competes
+  // with a short Gain. No invalid descriptor should be checked early.
+  auto *slot = cells.data() + 2;
+  const auto seedBits = std::bit_cast<unsigned>(seed);
+  auto result = pipeline(vec(cells.data() + 1, n, n), one(slot),
+                         one(late ? slot : &seed, shortSeed ? 0 : 1),
+                         one(slot, publishGain ? 1 : 0), vec(slot, n, success ? n : 0),
+                         negativeDt, n, steps);
+  need(std::bit_cast<unsigned>(seed) == seedBits, "external seed changed");
+  if (shortSeed) failed(result, 5, m::Error::insufficient_capacity, 4, 1, 22);
+  else if (overflow) failed(result, 7, m::Error::extent_overflow, 4, 1, 24);
+  else if (!publishGain) failed(result, 8, m::Error::insufficient_capacity, 4, 1, 25);
+  else if (!success) failed(result, 11, m::Error::insufficient_capacity, 9, 2, 28);
+  else {
+    done(result, 13, 3);
+    need(result.completed_effect_frontier() == 12, "wrong final damping effect");
+  }
+  for (m::Shape i = 0; i < cells.size(); ++i) {
+    need(same(expected[i], cells[i]), "damping output, prefix or guard changed");
+    cells[i] = 93.F;
+  }
+  observed(result.observation(0), energy);
+  if (publishGain) {
+    const auto held = result.observation(1);
+    observed(held, gain);
+    if (!steps)
+      need(std::bit_cast<unsigned>(*held.data()) == std::bit_cast<unsigned>(gain),
+           "zero trips changed seed bits");
+  }
+  if (success) {
+    const auto held = result.observation(2);
+    need(held.valid() && held.rank() == 1 && held.extent(0) == n, "damped signal shape");
+    for (m::Shape i = 0; i < n; ++i)
+      need(held.data() && same(held.data()[i], expected[2 + i]), "damped signal snapshot");
+  }
+}
+
+int main() {
+  need(!std::fesetenv(FE_DFL_ENV), "reference requires default FP environment");
+  const F signal{0.5F, -0.75F, 0.375F, -0.F, 0.125F};
+  for (auto steps : {0, 1, 2, 9})
+    exercise(signal, 1.125F, -0.0625F, steps);
+  exercise(signal, -5.F, -0.09375F, 4, Trial::lateSeed);
+  exercise({}, -0.625F, -0.5F, 3);
+  exercise(signal, -0.F, -0.25F, 0);
+  exercise(signal, std::bit_cast<float>(0xffc12345U), -0.25F, 0);
+  exercise(signal, std::numeric_limits<float>::denorm_min(), -0.25F, 2);
+  // s=1+2^-23. Rounded square and scaled are 1+2^-22 and -1+2^-23.
+  // Rounding their product before adding s gives +0; FMA gives 2^-45.
+  exercise({1.F}, 0x1.000002p0F, -0x1.fffff8p-1F, 1);
+  // Ordered accumulation loses each unit after 2^24.
+  exercise({4096.F, 1.F, 1.F, 1.F}, 1.F, -0x1p-26F, 2);
+
+  exercise(signal, 1.F, -0.125F, 0, Trial::shortSeed);
+  exercise(signal, 1.F, -0.125F, 1ULL << 63, Trial::shortSeed);
+  exercise(signal, 1.F, -0.125F, 1ULL << 63);
+  exercise(signal, 1.F, -0.125F, 3, Trial::shortGain);
+  exercise(signal, 1.F, -0.125F, 7, Trial::shortOut);
+  std::puts("iterate unseen passed");
+}
