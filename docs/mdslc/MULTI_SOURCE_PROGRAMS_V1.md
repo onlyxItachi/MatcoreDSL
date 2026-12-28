@@ -43,8 +43,13 @@ including their ABI and effect attributes.
 A host TU that includes the region header also participates in
 [owned declaration checks](agent-reports/program-owned-declarations-v1.md),
 even when it calls no region. Keep the header outside local packing,
-attribute and macro overrides. The checks cover the actual owning types
-and their members, not just an entry's function type. They do not make
+attribute and macro overrides. As on the region side, include the canonical
+header instead of redeclaring its types. Even an ordinary forward declaration
+of `matcore::mdsl::Storage` before or after the include is valid C++ but outside
+this authenticated subset. On rejection, check the input translation unit as
+well as the physical declaration location (which may be in a shared header).
+The checks cover the actual owning types and their members, not just an
+entry's function type. They do not make
 ordinary host functions subject to the region expression restrictions.
 
 Source-visible Value/Shape mathematical helpers still require an admitted body

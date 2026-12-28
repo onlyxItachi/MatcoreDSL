@@ -137,7 +137,8 @@ ExperimentalProgramCompilation compileProgram(
   for (std::size_t i = 0; i < units.size(); ++i) {
     auto &unit = units[i];
     auto inspected = fe::detail::inspectProgramHost(unit.options, cwd, headers, entries, i, unit.snapshot);
-    if (!inspected) reject("INTERFACE: " + inspected.error);
+    if (!inspected)
+      reject("INTERFACE: " + inspected.error + " (translation unit: " + unit.path.string() + ")");
     unit.snapshot = std::move(inspected.snapshot);
     mains += inspected.interface.main_definitions;
     if (inspected.interface.main_definitions) main_owner = i;

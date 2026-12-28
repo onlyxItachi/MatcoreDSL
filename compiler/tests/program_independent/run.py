@@ -86,6 +86,10 @@ def main():
     cases = [
         ("baseline", fixtures / "main.cpp", False, None),
         ("ordinary-owned-utility", fixtures / "main.cpp", "utility_ordinary.cpp", None),
+        ("forward-before", fixtures / "main.cpp", "utility_forward_before.cpp",
+         "canonical record/enum redeclaration or opaque definition is untrusted"),
+        ("forward-after", fixtures / "main.cpp", "utility_forward_after.cpp",
+         "canonical record/enum redeclaration or opaque definition is untrusted"),
         ("member-injection", fixtures / "main_member.cpp", False,
          "ambient attributes cannot alter canonical member contract"),
         ("member-utility", fixtures / "main.cpp", "utility_member.cpp",
@@ -137,6 +141,8 @@ def main():
                     "member-utility": r"region\.h",
                     "foreign-destructor": r"utility_destructor\.cpp",
                     "macro-utility": r"region\.h",
+                    "forward-before": r"utility_forward_before\.cpp",
+                    "forward-after": r"utility_forward_after\.cpp",
                 }
                 if name in physical:
                     pattern = (r"INTERFACE: [^\n]*/" + physical[name] +
@@ -144,6 +150,9 @@ def main():
                                re.escape(diagnostic))
                     demand(re.search(pattern, result.stderr),
                            name + " lacks the physical location of the altered declaration")
+                    unit = own / utility if utility else host
+                    demand("(translation unit: " + str(unit) + ")" in result.stderr,
+                           name + " does not identify the responsible translation unit")
             else:
                 demand(result.returncode == 0 and executable.is_file(), name + " did not compile")
                 frozen[str(executable)] = digest(executable)
