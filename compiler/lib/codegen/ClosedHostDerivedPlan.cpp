@@ -1,4 +1,5 @@
 #include "ClosedHostDerivedPlan.h"
+#include "MapInputs.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/SHA256.h"
 
@@ -41,27 +42,35 @@ bool mayConsumeLhs(const closed_region::Region &region, const closed_region::Reg
          lastUseInStraightLine(region, site.lhs, frontier);
 }
 
-// A disappearing map result is internal only. Its validation cannot move,
-// and delaying its arithmetic is legal only across the immediate success
-// edge to the single strict fold. No reads of external storage move here.
-bool mayFuseMapSum(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
-                   std::uint64_t frontier) {
+// A checked dense map can stay virtual until the next site. One
+// *consumer* is required, not one use: op(p,p) uses the SSA element twice.
+bool mayFuseMap(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
+                std::uint64_t frontier, const closed_region::Operation *chainRoot) {
   using namespace closed_region;
   if (!frontier || frontier >= region.body.size()) return false;
   const auto &map = region.body[frontier - 1];
-  const auto &sum = region.body[frontier];
-  if (map.kind != Operation::Kind::ElementwiseBinary ||
-      (sum.kind != Operation::Kind::Sum && sum.kind != Operation::Kind::ReduceAxis) ||
+  const auto &consumer = region.body[frontier];
+  const auto strictBinary = [](const Operation &op) {
+    if (op.kind != Operation::Kind::ElementwiseBinary) return false;
+    switch (op.elementwise) {
+    case ElementwiseKind::Add:
+    case ElementwiseKind::Sub:
+    case ElementwiseKind::Mul:
+    case ElementwiseKind::Div: return true;
+    default: return false;
+    }
+  };
+  if (!strictBinary(map) || !map.result ||
       map.numerical_profile != NumericalProfile::StrictF32 ||
-      sum.numerical_profile != NumericalProfile::StrictF32 ||
-      !map.result || sum.lhs != map.result || sum.rhs)
+      consumer.numerical_profile != NumericalProfile::StrictF32)
     return false;
-  switch (map.elementwise) {
-  case ElementwiseKind::Add:
-  case ElementwiseKind::Sub:
-  case ElementwiseKind::Mul:
-  case ElementwiseKind::Div: break;
-  default: return false;
+  // Only the chain policy admits an additional binary consumer. The
+  // original map/sum selector still proves a single adjacent fold.
+  if (chainRoot && strictBinary(consumer)) {
+    if (!tensor::mapInputs(*chainRoot, map.result, consumer, types)) return false;
+  } else if (consumer.lhs != map.result || consumer.rhs ||
+             (consumer.kind != Operation::Kind::Sum && consumer.kind != Operation::Kind::ReduceAxis)) {
+    return false;
   }
   const auto result = types.find(map.result);
   if (result == types.end() || result->second.kind != ValueKind::Tensor ||
@@ -71,11 +80,13 @@ bool mayFuseMapSum(const closed_region::Region &region, const closed_region::Reg
   // static contradictions; the checked map still compares every extent.
   const auto rank = result->second.shape.extents.size();
   const auto lhs = types.find(map.lhs), rhs = types.find(map.rhs);
-  return map.lhs && map.rhs && lhs != types.end() && rhs != types.end() &&
-         lhs->second == result->second && rhs->second.kind == ValueKind::Tensor &&
-         rhs->second.element == ElementType::F32 && rhs->second.shape.extents.size() == rank &&
+  const bool scalar = chainRoot && chainRoot != &map && tensor::scalarValue(types, map.rhs);
+  const bool tensorRhs = rhs != types.end() && rhs->second.kind == ValueKind::Tensor &&
+                         rhs->second.element == ElementType::F32 && rhs->second.shape.extents.size() == rank;
+  return map.lhs && map.rhs && lhs != types.end() && lhs->second == result->second &&
+         (scalar || tensorRhs) &&
          rank && rank <= maxDenseRank &&
-         (sum.kind == Operation::Kind::Sum || (rank > 1 && sum.axis < rank)) &&
+         (consumer.kind != Operation::Kind::ReduceAxis || (rank > 1 && consumer.axis < rank)) &&
          lastUseInStraightLine(region, map.result, frontier + 1);
 }
 
@@ -120,7 +131,7 @@ bool TensorFrontiers::projects(std::uint64_t frontier) const {
 bool TensorFrontiers::consumes(std::uint64_t frontier) const {
   return std::binary_search(consumed.begin(), consumed.end(), frontier);
 }
-bool TensorFrontiers::mapsToSum(std::uint64_t frontier) const {
+bool TensorFrontiers::fusesMap(std::uint64_t frontier) const {
   return std::binary_search(mapped.begin(), mapped.end(), frontier);
 }
 
@@ -132,11 +143,42 @@ bool deriveTensorFrontiers(const closed_region::Region &region, const closed_reg
     error = "expected a tensor optimization";
     return false;
   }
-  if (optimization == ClosedHostOptimization::FuseMapSum) {
-    for (std::size_t f = 1; f < region.body.size(); ++f)
-      if (mayFuseMapSum(region, types, f)) sites.mapped.push_back(f);
+  if (fusesTensorMap(optimization)) {
+    const bool chain = optimization == ClosedHostOptimization::FuseMapChain;
+    // Scan left to right. A use outside the immediate consumer (including
+    // a shape use) ends the run. Reductions can only be terminal.
+    for (std::size_t first = 1; first < region.body.size();) {
+      auto last = first;
+      closed_region::Id scalar = 0;
+      while (mayFuseMap(region, types, last, chain ? &region.body[first - 1] : nullptr)) {
+        const auto &use = region.body[last];
+        if (use.kind == closed_region::Operation::Kind::ElementwiseBinary &&
+            tensor::scalarValue(types, use.rhs)) {
+          if (scalar && scalar != use.rhs) {
+            error = "fuse-map-chain supports at most one distinct scalar SSA operand per run";
+            return false;
+          }
+          scalar = use.rhs;
+        }
+        ++last;
+        if (last - first + 1 > maxMapChainOperations) {
+          error = "fuse-map-chain exceeds the eight-operation issuance bound";
+          return false;
+        }
+      }
+      if (last > first) {
+        // Only a broadcast used exclusively by this root may lose its
+        // storage. An unrelated projection elsewhere is not part of a run.
+        if (chain && mayProjectBroadcast(region, types, first - 1))
+          sites.projected.push_back(first - 1);
+        for (auto f = first; f < last; ++f) sites.mapped.push_back(f);
+      }
+      first = last + 1;
+    }
     if (sites.mapped.empty()) {
-      error = "fuse-map-sum requires an adjacent sole-use tensor-tensor binary map and strict sum";
+      error = chain
+                  ? "fuse-map-chain requires an adjacent strict dense binary map and compatible map or sum"
+                  : "fuse-map-sum requires an adjacent sole-use tensor-tensor binary map and strict sum";
       return false;
     }
   }
@@ -466,11 +508,11 @@ std::string planIdentity(const Snapshot &snapshot, ClosedHostOptimization optimi
           << ':' << pair.a_read_frontier << ':' << pair.b_read_frontier
           << ':' << pair.d_read_frontier;
   const auto &sites = snapshot.tensor_frontiers;
-  if (optimization == ClosedHostOptimization::FuseMapSum) {
-    bytes << ":fuse-map-sum-v1:" << sites.mapped.size();
+  if (fusesTensorMap(optimization)) {
+    bytes << ':' << closedHostOptimizationName(optimization) << "-v1:" << sites.mapped.size();
     for (auto frontier : sites.mapped) bytes << ':' << frontier;
   }
-  if (projectsBroadcast(optimization)) {
+  if (!sites.projected.empty()) {
     bytes << ":project-broadcast-v1:" << sites.projected.size();
     for (auto frontier : sites.projected) bytes << ':' << frontier;
   }
@@ -502,6 +544,7 @@ const char *closedHostOptimizationName(ClosedHostOptimization optimization) noex
   case ClosedHostOptimization::ProjectThenReuse: return "project-then-reuse";
   case ClosedHostOptimization::FuseMapSum: return "fuse-map-sum";
   case ClosedHostOptimization::CarryReductions: return "carry-reductions";
+  case ClosedHostOptimization::FuseMapChain: return "fuse-map-chain";
   }
   return nullptr;
 }

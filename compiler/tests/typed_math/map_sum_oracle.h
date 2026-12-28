@@ -103,7 +103,24 @@ static void exercise(m::Shape b, m::Shape r, m::Shape k, m::Shape s, bool shortD
   if (!shortDot) need(same(dot,inner(x,original)),"strict product sum");
 }
 
+// No large caller allocation: both reads, the publication and the map
+// are empty. Only dropping the middle axis exposes 2^62 floats.
+static void disappearingZero() {
+  constexpr m::Shape h=1ULL<<31;
+  Cube x{nullptr,{h,0,h},0};
+  Cube early{nullptr,{h,0,h},0,m::Access::read_write};
+  auto result=checked([&] {
+    return pipeline(x,x,early,{},{},{},{},{},h,0,h,0);
+  });
+  need(!result && result.error()==m::Error::extent_overflow &&
+       result.completed_frontier()==4 && result.failed_frontier()==5 &&
+       result.completed_effect_frontier()==3 && result.publication_count()==1 &&
+       !result.observation_count() && result.failure_location().file &&
+       result.failure_location().line==sumLine, "zero axis hid output overflow");
+}
+
 int main() {
+  disappearingZero();
   exercise(2,3,5,3,false);
   exercise(3,5,2,5,true);
   exercise(1,1,1,1,false);

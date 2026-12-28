@@ -1,8 +1,13 @@
 #pragma once
-#include "../ir/ClosedRegionProgram.h"
+#include "MapInputs.h"
 #include "../mlir/MatcoreCpuGemmCandidate.h"
 #include "../runtime/StrictTensorSpec.h"
+#include <algorithm>
 #include <map>
+#include <vector>
+
+namespace llvm { class Function; }
+namespace mlir::func { class FuncOp; }
 
 namespace matcore::mdslc::codegen::tensor {
 namespace cr = closed_region;
@@ -10,22 +15,46 @@ namespace abi = runtime::closed_host_v1;
 // A recipe key includes its proven destination relation. It is not passed as
 // a capability to the runtime. Source signatures retain their reserved bits.
 enum class Destination { Fresh, LastLhs, LastSelf };
+inline constexpr unsigned maxMapPrefix = 6;
 struct Recipe {
   std::uint64_t spec;
   Destination dst = Destination::Fresh;
+  // Earlier maps, in source order. The final two operations use the
+  // existing fused signature. The runtime receives only site and spec.
+  std::vector<abi::TensorOp> prefix{};
+  // Operand order of each binary map AFTER the first. Encode the all-PP
+  // case as empty to retain one canonical name for the existing bodies.
+  std::vector<MapInputs> tail{};
+  bool capturesScalar() const {
+    return std::find(tail.begin(),tail.end(),MapInputs::PS)!=tail.end();
+  }
+  MapInputs operands(unsigned i) const {
+    return tail.empty() ? MapInputs::PP : tail.at(i);
+  }
   bool operator<(const Recipe &r) const {
-    return spec!=r.spec ? spec<r.spec : dst<r.dst;
+    if (spec!=r.spec) return spec<r.spec;
+    if (dst!=r.dst) return dst<r.dst;
+    return prefix!=r.prefix ? prefix<r.prefix : tail<r.tail;
   }
   std::string suffix() const {
-    return std::to_string(spec)+(dst==Destination::Fresh ? "" :
-                                dst==Destination::LastLhs ? "_lhs" : "_self");
+    auto result=std::to_string(spec)+(dst==Destination::Fresh ? "" :
+                                    dst==Destination::LastLhs ? "_lhs" : "_self");
+    if (!prefix.empty()) {
+      result+="_pre";
+      for (auto op:prefix) result+=std::to_string(static_cast<unsigned>(op));
+    }
+    if (!tail.empty()) {
+      result+="_args";
+      for (auto pair:tail) result+=std::to_string(static_cast<unsigned>(pair));
+    }
+    return result;
   }
 };
 using Recipes = std::map<Recipe, std::vector<std::uint64_t>>;
 
-inline std::string name(Recipe recipe) { return "__mdsl_tensor_body_" + recipe.suffix(); }
-inline std::string checked(Recipe recipe) { return "__mdsl_native_checked_tensor_" + recipe.suffix(); }
-inline std::string bridge(Recipe recipe) { return "__mdsl_native_tensor_" + recipe.suffix(); }
+inline std::string name(const Recipe &recipe) { return "__mdsl_tensor_body_" + recipe.suffix(); }
+inline std::string checked(const Recipe &recipe) { return "__mdsl_native_checked_tensor_" + recipe.suffix(); }
+inline std::string bridge(const Recipe &recipe) { return "__mdsl_native_tensor_" + recipe.suffix(); }
 
 bool operation(cr::Operation::Kind);
 bool carryEligible(Recipe);
@@ -33,9 +62,15 @@ bool required(const cr::Region &, const cr::RegionValueTypes &);
 std::uint64_t signature(const cr::Operation &, const cr::RegionValueTypes &);
 std::uint64_t projectedSignature(const cr::Operation &broadcast, const cr::Operation &map,
                                  const cr::RegionValueTypes &);
-std::uint64_t mappedSumSignature(const cr::Operation &map, const cr::Operation &sum,
+std::uint64_t fusedMapSignature(const cr::Operation &root, const cr::Operation &map,
+                                const cr::Operation &consumer,
                                 const cr::RegionValueTypes &);
 bool seed(mlir::ModuleOp, const Recipes &, std::string &);
-std::string shim(Recipe recipe);
+// Internal postconditions on two compiler-issued stages, not import validators.
+namespace detail {
+bool orderedMappedLoops(mlir::func::FuncOp, const Recipe &);
+bool mappedArithmetic(llvm::Function &, const Recipe &);
+}
+std::string shim(const Recipe &recipe);
 cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp, const Recipes &, bool sanitized, bool carry = false);
 } // namespace matcore::mdslc::codegen::tensor
