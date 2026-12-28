@@ -124,6 +124,39 @@ def mapped(driver, root, sdk):
     control_edges(lib, reuse.checked_binding(lib), 9, "8:1,8:2", shared=True)
 
 
+def left_projection_liveness(driver, root):
+    # The old chain request has a real handle to retire in each case.
+    # Losing the left broadcast here would leave *no* early retirement:
+    # first the small input, then the grid itself is the sole early death.
+    for tail, frontier, early in ((False, 5, "3:1"), (True, 6, "5:3")):
+        name = f"left{frontier}"
+        source, exe = root / (name + ".mdsl"), root / name
+        source.write_text(scalar.PRE + """using Mat=m::tensor_view<float,2>;
+MATCORE_REGION m::Result pipeline(V W,Mat Y""" + (",Mat Tail" if tail else "") + """) noexcept {
+  auto s=m::read(W,2);
+  auto y=m::read(Y,2,3);
+  auto grid=m::broadcast<0>(s,y,m::Numerics::strict_f32);
+  auto p=m::sub(grid,y,m::Numerics::strict_f32);
+  auto q=m::sum(p,m::Numerics::strict_f32);
+""" + ("""  auto n=m::extent(s,0);
+  auto k=m::cols(y);
+  auto last=m::read(Tail,n,k);
+""" if tail else "") + """  return m::complete();
+}
+int main() {
+  float x[6]={1,2,3,4,5,6};
+  Mat a{x,{2,3},6};
+  auto r=pipeline({x,{2},6},a""" + (",a" if tail else "") + """);
+  return !(r.ok() && !r.completed_effect_frontier() && r.completed_frontier()==""" + str(frontier) + """);
+}
+""")
+        b1.cmd([driver, source, *scalar.FLAGS, "--optimization", "fuse-map-chain", FLAG, "-o", exe])
+        b1.cmd([exe])
+        record = reuse.checked_binding(exe)
+        check("projected_broadcast_frontiers" not in record, "lost sole early retirement")
+        control_edges(exe, record, frontier, early)
+
+
 def main():
     driver, root, sdk = scalar.producer("retirement")
     out = root / "refused"
@@ -154,6 +187,7 @@ int main() {{ float x=1; return !pipeline({{&x,{{{dims}}},1}}); }}
         b1.cmd([driver, source, *scalar.FLAGS, FLAG, "-o", out], refuse="--retire-temporaries " + why)
         check(not out.exists() and not Path(str(out) + ".mdslc-private").exists(),
               "published an unsupported policy")
+    left_projection_liveness(driver, root)
     payloads(driver, root)
     mapped(driver, root, sdk)
     print("Success-edge tensor retirement passed")

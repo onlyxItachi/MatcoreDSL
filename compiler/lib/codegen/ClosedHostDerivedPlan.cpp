@@ -155,6 +155,17 @@ bool deriveTensorFrontiers(const closed_region::Program &program, const closed_r
   }
   if (fusesTensorMap(optimization)) {
     const bool chain = optimization == ClosedHostOptimization::FuseMapChain;
+    // Projecting a formerly materialized left operand can remove the only
+    // early release or move the small input's last use to the final call.
+    // A final effect consumes at most one tensor. The distinct full and
+    // small inputs therefore leave a real earlier retirement opportunity,
+    // even when the run uses both until its terminal. Do not regress an
+    // existing --retire-temporaries request on a trailing math/shape use.
+    using Kind = closed_region::Operation::Kind;
+    const bool endsInEffect = !region.body.empty() &&
+                              (region.body.back().kind == Kind::Publish ||
+                               region.body.back().kind == Kind::PublishScalar ||
+                               region.body.back().kind == Kind::Observe);
     // Both callers have verified source identities and site bounds.
     const auto location = [&](const closed_region::Operation &op) {
       const auto &site = op.site;
@@ -191,7 +202,7 @@ bool deriveTensorFrontiers(const closed_region::Program &program, const closed_r
       if (last > first) {
         // Only a broadcast used exclusively by this root may lose its
         // storage. An unrelated projection elsewhere is not part of a run.
-        if (chain && mayProjectBroadcast(region, types, first - 1, /*eitherSide=*/true))
+        if (chain && mayProjectBroadcast(region, types, first - 1, /*eitherSide=*/endsInEffect))
           sites.projected.push_back(first - 1);
         for (auto f = first; f < last; ++f) sites.mapped.push_back(f);
       }
