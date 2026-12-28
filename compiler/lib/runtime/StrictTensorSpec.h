@@ -13,7 +13,8 @@ enum class TensorOp : std::uint8_t {
   SwapAxes = 13, ReshapeLike = 14, SelectCmp = 15,
   ScalarSub = 16, ScalarDiv = 17, ScalarSqrt = 18, ScalarExp = 19,
   MappedSum = 20, MappedSumAxis = 21, MapPair = 22,
-  ProjectedMapPair = 23, ProjectedMappedSum = 24, ProjectedMappedSumAxis = 25
+  ProjectedMapPair = 23, ProjectedMappedSum = 24, ProjectedMappedSumAxis = 25,
+  BridgedMappedSum = 26, BridgedMappedSumAxis = 27
 };
 inline constexpr std::uint64_t maxTensorRank = 8;
 
@@ -22,8 +23,10 @@ inline constexpr std::uint64_t maxTensorRank = 8;
 // Only projected binary maps set axis2 to 128, with axis the RHS offset.
 // Fused maps use axis2 for the producer's dense binary opcode. MapPair
 // uses axis for the consumer opcode. The compiler binds exact operand
-// order at each site. Only projected fusions use bits 40..47 for a
-// separate RHS offset; all other tags reserve bits 40..63.
+// order at each site. Projected fusions use bits 40..47 for the RHS offset.
+// Bridged sums retain two full inputs and project a third, smaller input:
+// its offset occupies bits 40..47 and its rank bits 48..55. All remaining
+// high bits are reserved; check the entire final field before narrowing.
 // A zero RHS rank denotes no tensor RHS, never rank-zero storage.
 constexpr std::uint64_t tensorSpec(TensorOp op, std::uint64_t rank,
                                    std::uint64_t rhs_rank = 0,
@@ -36,13 +39,14 @@ constexpr std::uint64_t tensorSpec(TensorOp op, std::uint64_t rank,
 
 struct TensorSignature {
   TensorOp op;
-  std::uint64_t rank, rhs_rank, axis, axis2, projection_axis;
+  std::uint64_t rank, rhs_rank, axis, axis2, projection_axis, extra_rank;
 
   constexpr explicit TensorSignature(std::uint64_t bits) noexcept
       : op(static_cast<TensorOp>(bits & 0xff)), rank((bits >> 8) & 0xff),
         rhs_rank((bits >> 16) & 0xff), axis((bits >> 24) & 0xff),
-        axis2(projectedFusion() ? (bits >> 32) & 0xff : bits >> 32),
-        projection_axis(projectedFusion() ? bits >> 40 : 0) {}
+        axis2(projectedFusion() || bridged() ? (bits >> 32) & 0xff : bits >> 32),
+        projection_axis(bridged() ? (bits >> 40) & 0xff : projectedFusion() ? bits >> 40 : 0),
+        extra_rank(bridged() ? bits >> 48 : 0) {}
 
   // SSA scalars have neither tensor descriptors nor axis fields. Keep
   // these signatures disjoint from all tensor operations and rank-zero views.
@@ -81,15 +85,23 @@ struct TensorSignature {
            op == TensorOp::ProjectedMappedSumAxis;
   }
 
+  constexpr bool bridged() const noexcept {
+    return op == TensorOp::BridgedMappedSum || op == TensorOp::BridgedMappedSumAxis;
+  }
+
   constexpr bool fusionInputs() const noexcept {
-    return mapCode(axis2) && (projectedFusion() ? projectionFits(rank, rhs_rank, projection_axis)
-                                               : rank && rank <= maxTensorRank && rhs_rank == rank);
+    if (!mapCode(axis2)) return false;
+    if (projectedFusion()) return projectionFits(rank, rhs_rank, projection_axis);
+    return rank && rank <= maxTensorRank && rhs_rank == rank &&
+           (!bridged() || projectionFits(rank, extra_rank, projection_axis));
   }
 
   constexpr bool mappedSum() const noexcept {
-    if (op == TensorOp::MappedSum || op == TensorOp::ProjectedMappedSum)
+    if (op == TensorOp::MappedSum || op == TensorOp::ProjectedMappedSum ||
+        op == TensorOp::BridgedMappedSum)
       return !axis && fusionInputs();
-    return (op == TensorOp::MappedSumAxis || op == TensorOp::ProjectedMappedSumAxis) &&
+    return (op == TensorOp::MappedSumAxis || op == TensorOp::ProjectedMappedSumAxis ||
+            op == TensorOp::BridgedMappedSumAxis) &&
            rank >= 2 && axis < rank && fusionInputs();
   }
 
@@ -114,6 +126,8 @@ struct TensorSignature {
     case TensorOp::ProjectedMapPair:
     case TensorOp::ProjectedMappedSum:
     case TensorOp::ProjectedMappedSumAxis:
+    case TensorOp::BridgedMappedSum:
+    case TensorOp::BridgedMappedSumAxis:
       return fusedMap();
     case TensorOp::Sum:
     case TensorOp::Max:
@@ -159,6 +173,18 @@ constexpr std::uint64_t projectedFusionSpec(std::uint64_t dense, std::uint64_t s
   default: return 0;
   }
   return tensorSpec(op, sig.rank, smallRank, sig.axis, sig.axis2) | (offset << 40);
+}
+
+constexpr std::uint64_t bridgedFusionSpec(std::uint64_t dense, std::uint64_t smallRank,
+                                         std::uint64_t offset) noexcept {
+  const TensorSignature sig(dense);
+  if ((sig.op != TensorOp::MappedSum && sig.op != TensorOp::MappedSumAxis) ||
+      !sig.mappedSum() || !TensorSignature::projectionFits(sig.rank, smallRank, offset))
+    return 0;
+  const auto op = sig.op == TensorOp::MappedSum ? TensorOp::BridgedMappedSum
+                                               : TensorOp::BridgedMappedSumAxis;
+  return tensorSpec(op, sig.rank, sig.rhs_rank, sig.axis, sig.axis2) |
+         (offset << 40) | (smallRank << 48);
 }
 
 } // namespace matcore::mdslc::runtime::closed_host_v1
