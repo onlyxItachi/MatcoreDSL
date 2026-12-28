@@ -58,6 +58,7 @@ def issue(tag, source, out, driver, hashes, run):
                 source_authority="authenticated_in_process_source_closure",
                 manifest_authority="inspection_only_never_imported",
                 compiler_pipeline="mlir-native-v1", candidate="generated-strict",
+                realization="source-general-tensor-strict-f32",
                 optimization=policy, fused_map_frontiers="3,4" if chain else "4",
                 pattern_parameters="none;" + ("mapped-sum-input-order-v1" if ordered else "baseline-only"),
                 region_name_hex=name.encode().hex(), target="x86_64-pc-linux-gnu",
@@ -65,6 +66,9 @@ def issue(tag, source, out, driver, hashes, run):
                 toolchain="21.1.8", stage_count="52", object_sha256=sha(bundle / "math.o"),
                 **{k + "_sha256": value for k, value in hashes.items()})
     require(m.get("mapped_input_frontiers") == ("5" if ordered else None), "wrong schedule")
+    unrelated = {"retired_tensor_handles", "projected_broadcast_frontiers",
+                 "reuse_lhs_frontiers", "carried_reduction_frontiers"}
+    require(unrelated.isdisjoint(m), "unexpected optimization in study arm")
     stages = {m[f"stage_{i}_name"]: m[f"stage_{i}_sha256"] for i in range(52)}
     require(len(stages) == 52, "duplicate stage")
     for filename, expected in stages.items():

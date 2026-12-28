@@ -21,10 +21,13 @@ the arithmetic or proving any particular memory traffic.
 
 ## Reproduce
 
-Use a trusted relocated [SDK](../../../docs/mdslc/REGION_SHARED_SDK_V1.md)
-from this revision, Release scalar, no sanitizers or provider, coherent
+[Build and install](../../../docs/mdslc/REGION_COMPILER_V1.md#build-and-install)
+a trusted [SDK](../../../docs/mdslc/REGION_SHARED_SDK_V1.md) from this
+revision with experimental regions enabled and the default `bin`, `lib`,
+`include` layout. Use Release scalar, no sanitizers or provider, coherent
 Clang/LLVM/MLIR 21.1.8 with `/usr/bin/clang++-21` and GNU bfd. Keep the
-installation, compiler and host fixed. Use Python 3.11+ and choose an
+relocated installation, compiler and host fixed. The client needs `/proc`
+and `/usr/bin/taskset` on Linux x86-64. Use Python 3.11+ and choose an
 allowed, otherwise idle logical CPU. Record the exact Git revision,
 SDK identity and machine separately. For example, from this directory:
 
@@ -45,7 +48,8 @@ Inspect `log.jsonl` (commands, stdout, stderr), `check.txt`, `report.json`
 The scripts check stage hashes and required schedule changes, real entry
 owners, runtime identity and caller CPUs. Use the original compilation
 to issue code, never saved inspection IR. These checks detect drift in
-a trusted environment; they do not authenticate an unknown SDK.
+a trusted environment; they do not authenticate an unknown SDK. The client
+sets a 50-second alarm per process; a timeout (SIGALRM) invalidates that run.
 
 Checking exercises both shapes with shifted aliases into either input,
 competing short inputs, mismatched reduction extents, short and read-only
@@ -54,7 +58,11 @@ Additional controls include empty shapes, ordered accumulation, strict
 rounding, tiny products and separate multiply/add. C checks equivalent
 outcomes **for this corpus**. It has its own storage and FP guards: two FP
 scopes rather than three, different x87 and restore checks, and different
-allocation obligations. For example, an out-of-corpus simultaneous output
+allocation obligations. C materializes the full squared tensor and then
+reduces it in input order. The client and C use Clang `-O3`; the installed
+issuer uses `-O2 -fPIC` for generated math. Neither permits FMA contraction.
+This compares deployed recipes, not equal flags or the same algorithm.
+For example, an out-of-corpus simultaneous output
 shape and capacity error need not have the same precedence. This is not
 a drop-in replacement or a fully matched runtime contract.
 
