@@ -1396,7 +1396,7 @@ Status SessionAbiV2::strictTensorInputs(Frontier f, std::uint64_t spec, TensorIn
   const bool select = sig.op == TensorOp::SelectCmp;
   const auto epoch = status_.publications;
   if (!sig.valid() || y.present() != (sig.rhs_rank != 0) ||
-      ((sig.projected() || sig.projectedFusion() || sig.mapPair()) && (x.borrowed_ || y.borrowed_)) ||
+      ((sig.projected() || sig.projectedFusion()) && (x.borrowed_ || y.borrowed_)) ||
       ((sig.projected() || sig.fusedMap()) && out && (out == x.owner() || out == y.owner())) ||
       on_true.present() != select || on_false.present() != select ||
       (select && (!on_true.valid(this, epoch) || !on_false.valid(this, epoch))) ||

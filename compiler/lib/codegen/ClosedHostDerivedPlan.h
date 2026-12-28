@@ -27,6 +27,10 @@ constexpr bool reusesLastUse(ClosedHostOptimization opt) noexcept {
 constexpr bool fusesTensorMap(ClosedHostOptimization opt) noexcept {
   return opt == ClosedHostOptimization::FuseMapSum || opt == ClosedHostOptimization::FuseMapChain;
 }
+// Ownership-changing policies and a loan are mutually exclusive.
+constexpr bool supportsReadLoans(ClosedHostOptimization opt) noexcept {
+  return opt == ClosedHostOptimization::None || fusesTensorMap(opt);
+}
 constexpr bool isGeneralTensorOptimization(ClosedHostOptimization optimization) noexcept {
   return reusesLastUse(optimization) || projectsBroadcast(optimization) ||
          fusesTensorMap(optimization);

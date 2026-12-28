@@ -808,7 +808,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
 // after rewriting. Neither the order nor the uniqueness of descriptors
 // implies anything about the backing ranges.
 LoanPlan findLoans(mlir::func::FuncOp control, const cr::Region &region,
-                   const TensorFrontiers &sites) {
+                   const cr::RegionValueTypes &types, const TensorFrontiers &sites) {
   LoanPlan plan;
   llvm::SmallVector<mlir::Block *> blocks;
   llvm::DenseMap<mlir::Block *, std::size_t> index;
@@ -843,7 +843,16 @@ LoanPlan findLoans(mlir::func::FuncOp control, const cr::Region &region,
           i < 3 || i >= 7 || i >= call.getNumOperands() - unsigned(!guard)) {
         eligible = false; break;
       }
-      uses.emplace_back(f, 1U << (i - 3));
+      // A loan changes the physical handle for *all* users. Consult
+      // the source recipe, not a possibly already specialized callee.
+      // A scalar-RHS guard cannot accept the two-tensor adapter. Even
+      // a run whose root guard can borrow may need owners at its leaf.
+      const auto bit = 1U << (i - 3);
+      if (guard ? tensor::scalarValue(types, op.rhs)
+                : !(tensor::loanableInputs(siteRecipe(region, types, f, sites)) & bit)) {
+        eligible = false; break;
+      }
+      uses.emplace_back(f, bit);
       last = std::max(last, f);
     }
     if (!eligible) continue;
@@ -858,7 +867,7 @@ LoanPlan findLoans(mlir::func::FuncOp control, const cr::Region &region,
 bool applyLoans(RegionGraph &graph, const cr::Region &region,
                 const TensorFrontiers &sites, std::string &error) {
   auto control = graph.module->lookupSymbol<mlir::func::FuncOp>(entryName);
-  graph.loans = findLoans(control, region, sites);
+  graph.loans = findLoans(control, region, graph.types, sites);
   if (graph.loans.reads.empty()) {
     error = "--borrow-inputs requires a read-only general tensor input with no intervening publication";
     return false;
@@ -1354,7 +1363,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
   if (complete.getCallee() != "__mdsl_native_complete_v1" || complete.getNumOperands() != 2 ||
       complete.getOperand(0) != entry->getArgument(0) || !literal(complete.getOperand(1), frontier+1))
     return reject("checked completion invocation");
-  if (!loans.reads.empty() && findLoans(control, region, tensorSites) != loans)
+  if (!loans.reads.empty() && findLoans(control, region, types, tensorSites) != loans)
     return reject("borrowed tensor use, destination, or publication epoch");
   return true;
 }
@@ -1530,9 +1539,8 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
   }
   if (mode == TensorLifetime::Borrow) {
     if (graph.recipes.empty() || !bindings.empty() || !permissions.empty() ||
-        (plan.optimization() != ClosedHostOptimization::None &&
-         plan.optimization() != ClosedHostOptimization::FuseMapSum)) {
-      error = "--borrow-inputs requires general math with none or fuse-map-sum"; return false;
+        !supportsReadLoans(plan.optimization())) {
+      error = "--borrow-inputs requires general math with none, fuse-map-sum or fuse-map-chain"; return false;
     }
     if (!applyLoans(graph, region, plan.tensorFrontiers(), error) ||
         !sourceFrontiers(*graph.module, region, graph.types, {}, error, nullptr, nullptr,

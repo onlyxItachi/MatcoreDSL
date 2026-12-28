@@ -195,9 +195,7 @@ std::string shim(const Recipe &recipe, unsigned mask) {
            std::to_string(spec)+"ULL,x,"+(pair ? "y" : "0.0F")+",*out)?1:0;}\n";
   }
   const bool scalar = full(s), select = s.op==T::SelectCmp;
-  const unsigned allowed = select ? 15U : s.rhs_rank ? 3U : 1U;
-  if (mask && (take || s.projected() || s.projectedFusion() || s.mapPair() ||
-               !recipe.prefix.empty() || !recipe.tail.empty() || (mask & ~allowed))) return {};
+  if (mask && (mask & ~loanableInputs(recipe))) return {};
   auto param = [&](unsigned bit, const char *v) {
     return std::string(mask & bit ? "const mch::ReadLoanV1 *" : "const mch::Value *") + v + ",";
   };
@@ -246,6 +244,23 @@ static bool validOperands(const Recipe &r) {
          r.tail.size()==r.prefix.size()+s.mapPair() &&
          llvm::all_of(r.tail,[](auto v){return v<=MapInputs::PS;}) &&
          llvm::any_of(r.tail,[](auto v){return v!=MapInputs::PP;});
+}
+
+static bool validPrefix(const Recipe &r) {
+  return r.prefix.empty() || (Sig(r.spec).fusedMap() && r.dst==Destination::Fresh &&
+      r.prefix.size()<=maxMapPrefix &&
+      llvm::all_of(r.prefix,[](T op){return Sig::mapCode(static_cast<unsigned>(op));}));
+}
+
+unsigned loanableInputs(const Recipe &recipe) {
+  Sig s(recipe.spec);
+  // For a dense tensor-only run the two original inputs feed every
+  // guard and the terminal. The interior SSA values never escape.
+  // Keep projection and extra scalar captures on their owned adapters.
+  if (!s.valid() || recipe.dst != Destination::Fresh || s.projected() ||
+      s.projectedFusion() || recipe.capturesScalar() ||
+      !validPrefix(recipe) || !validOperands(recipe)) return 0;
+  return s.op == T::SelectCmp ? 15U : s.rhs_rank ? 3U : 1U;
 }
 
 // Read the source positions back against real SSA at each postcondition.
@@ -320,9 +335,7 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
         error="invalid or duplicate tensor frontier"; return false;
       }
     if (!validOperands(spec)) { error="invalid strict map chain operands"; return false; }
-    if (!spec.prefix.empty() &&
-        (!s.fusedMap() || spec.dst!=Destination::Fresh || spec.prefix.size()>maxMapPrefix ||
-         !llvm::all_of(spec.prefix,[](T op){return Sig::mapCode(static_cast<unsigned>(op));}))) {
+    if (!validPrefix(spec)) {
       error="invalid strict map chain prefix"; return false;
     }
     if (s.scalarValid() && !sites.empty() && spec.dst==Destination::Fresh) {
