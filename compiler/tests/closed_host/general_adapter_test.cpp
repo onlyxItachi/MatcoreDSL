@@ -17,6 +17,7 @@ namespace h = matcore::mdslc::runtime::closed_host_v1;
 using h::Code;
 using h::Session;
 using h::Value;
+using h::bridgedFusionSpec;
 using h::projectedFusionSpec;
 using h::tensorSpec;
 using Op = h::TensorOp;
@@ -44,6 +45,8 @@ static_assert(tensorSpec(Op::MapPair, 8, 8, U(Op::Sub), U(Op::Div)) == 0x0403080
 static_assert(projectedFusionSpec(0x0403080816ULL, 3, 5) == 0x050403030817ULL);
 static_assert(projectedFusionSpec(0x0200080814ULL, 1, 7) == 0x070200010818ULL);
 static_assert(projectedFusionSpec(0x0407080815ULL, 2, 0) == 0x0407020819ULL);
+static_assert(bridgedFusionSpec(0x0200080814ULL, 1, 7) == 0x0107020008081aULL);
+static_assert(bridgedFusionSpec(0x0407080815ULL, 3, 5) == 0x0305040708081bULL);
 
 static void check(bool value, const char *why) {
   if (!value) { std::fprintf(stderr, "FAIL: %s\n", why); std::abort(); }
@@ -460,6 +463,68 @@ static void projectedFusionSignatures() {
   }
 }
 
+constexpr U bridgeFull = bridgedFusionSpec(tensorSpec(Op::MappedSum, 3, 3, 0, U(Op::Mul)), 2, 1);
+constexpr U bridgeAxis = bridgedFusionSpec(tensorSpec(Op::MappedSumAxis, 3, 3, 1, U(Op::Mul)), 2, 1);
+
+static void bridgeRefusals(float *data) {
+  constexpr U dense = tensorSpec(Op::MappedSumAxis, 3, 3, 1, U(Op::Mul));
+  for (U spec : {bridgeFull, bridgeAxis}) {
+    const h::TensorSignature sig(spec);
+    check(sig.bridged() && sig.valid() && sig.mappedSum() && sig.fusedMap() &&
+          !sig.projectedFusion() && !sig.mapPair() && sig.extra_rank == 2 && sig.projection_axis == 1 &&
+          !bridgedFusionSpec(spec, 1, 1) && !projectedFusionSpec(spec, 1, 1),
+          "a bridge is a distinct mapped sum, not a projection or a composable tag");
+  }
+  for (U bad : {tensorSpec(Op::MapPair, 3, 3, 1, 2), projectedFusionSpec(dense, 1, 0),
+                dense | (U{1} << 40), dense | (U{1} << 63)})
+    check(!bridgedFusionSpec(bad, 1, 0), "only valid dense sums can bridge");
+  for (U bad : {U{3}, U{257}, U{1} << 16, U{1} << 24, UINT64_MAX})
+    check(!bridgedFusionSpec(dense, bad, 0) && !bridgedFusionSpec(dense, 2, bad),
+          "oversized rank and offset checked before shifting");
+  check(!bridgedFusionSpec(dense, 0, 0), "no rank-zero projection");
+  for (U bad : {tensorSpec(Op::BridgedMappedSumAxis, 3, 3, 1, 2), bridgeAxis | (U{1} << 41),
+                bridgeAxis | (U{1} << 48), bridgeAxis | (U{1} << 56), bridgeFull | (U{1} << 63),
+                bridgeFull | (U{1} << 24), bridgeAxis | (U{2} << 24), bridgeFull | (U{8} << 32),
+                bridgeAxis ^ (U{1} << 16)}) {
+    const h::TensorSignature sig(bad);
+    check(sig.bridged() && !sig.mappedSum() && !sig.valid() && !sig.scalarValid(),
+          "invalid bridge ranks, projection, axis, operation and reserved bits");
+  }
+
+  auto x = snapshot({2, 3, 4}, data), y = snapshot({2, 3, 4}, data), w = snapshot({3, 4}, data);
+  auto swapped = snapshot({3, 2, 4}, data), shortW = snapshot({2, 4}, data);
+  auto empty = snapshot({2, 0, 4}), wrongEmpty = snapshot({0, 3});
+  Value result = x, invalid;
+  float scalar = -51;
+  const auto reject = [&](U spec, const Value &a, const Value &b, const Value *small,
+                          const Value *extra, Value *out, float *sum, Code code = Code::invalid_value) {
+    Session s({forced});
+    const auto status = s.strictTensor(3, spec, a, &b, 0, out, sum, small, extra);
+    check(status.code == code && status.failed_frontier == 3 && !status.completed_frontier &&
+          !s.candidateReport().value_issued && !s.candidateReport().invocation_attempted &&
+          !s.allocationAttemptsForTesting() && !s.complete(4) && scalar == -51 &&
+          result.data() == x.data(), "bridge refusals precede allocation, invocation and issuance");
+  };
+  for (auto *out : {&x, &y, &w})
+    reject(bridgeAxis, x, y, &w, nullptr, out, nullptr);
+  reject(bridgeAxis, x, y, nullptr, nullptr, &result, nullptr);
+  reject(bridgeAxis, x, y, &invalid, nullptr, &result, nullptr);
+  reject(bridgeAxis, x, y, &w, &w, &result, nullptr);
+  reject(bridgeAxis, x, y, &w, nullptr, nullptr, &scalar);
+  reject(bridgeFull, x, y, &w, nullptr, &result, nullptr);
+  reject(bridgeFull, x, y, &w, nullptr, &result, &scalar);
+  reject(bridgeAxis, x, swapped, &w, nullptr, &result, nullptr, Code::shape_mismatch);
+  reject(bridgeAxis, x, y, &shortW, nullptr, &result, nullptr, Code::shape_mismatch);
+  reject(bridgeFull, x, y, &x, nullptr, nullptr, &scalar, Code::shape_mismatch);
+  reject(bridgeAxis, empty, empty, &wrongEmpty, nullptr, &result, nullptr, Code::shape_mismatch);
+  reject(dense, x, y, &w, nullptr, &result, nullptr);
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+  const auto emptyW = snapshot({0, 4});
+  reject(bridgeAxis, x, y, &w, nullptr, &result, nullptr, Code::candidate_unavailable);
+  reject(bridgeFull, empty, empty, &emptyW, nullptr, nullptr, &scalar, Code::candidate_unavailable);
+#endif
+}
+
 static void fusedMapRefusals(float *data) {
   auto x = snapshot({2, 3, 4}, data), y = snapshot({2, 3, 4}, data);
   auto small = snapshot({3, 4}, data);
@@ -611,6 +676,8 @@ struct LoanProbe {
   const float *x, *y;
   const U *dims;
   const float *on_true = nullptr, *on_false = nullptr;
+  const float *small = nullptr;
+  float parameter = 0;
 };
 struct Expected {
   U frontier, spec;
@@ -644,9 +711,13 @@ extern "C" std::uint32_t __matcore_strict_tensor_v2(
     if (sig.op == Op::SelectCmp) {
       check(extra && extra[0] == probe->on_true && extra[1] == probe->on_false &&
             extra[0] != out && extra[1] != out, "real eager selection arms");
+    } else if (sig.bridged()) {
+      check(extra && extra[0] == probe->small && extra[0] && extra[0] != out && !extra[1] &&
+            scalar == probe->parameter, "owned small operand and separate scalar in bridge");
     } else check(!extra, "no extra operands");
     std::feraiseexcept(FE_INVALID | FE_INEXACT);
     out[0] = -813;
+    if (expected.corrupt) std::fesetround(FE_UPWARD);
     return expected.result;
   }
   if (expected.scalar_slot) {
@@ -938,6 +1009,141 @@ static void loanFaults(float *data) {
     fault(pair, mode);
   }
   expected = {};
+}
+
+static void bridgeInputs(float *data) {
+  constexpr U broadcast = tensorSpec(Op::Broadcast, 2, 3, 1);
+  constexpr U scalarMap = tensorSpec(Op::Mul, 3);
+  const auto owned = snapshot({2, 3, 4}, data), w = snapshot({3, 4}, data);
+  const auto prior = closed_fp_fixture::snapshot();
+  const U dims[] = {2, 3, 4};
+  float backing[25] = {3, -7, 11};
+  // Same source signature, arbitrary read-only overlap and both mixed
+  // orders. Every virtual step must finish before the single invocation.
+  for (unsigned mask = 0; mask != 4; ++mask) {
+    Session s({forced});
+    const auto before = calls;
+    Loan a, b;
+    if (mask & 1) check(bool(s.borrowRanked(1, {backing, 3, dims, 24}, 3, dims, a)), "lhs loan");
+    if (mask & 2) check(bool(s.borrowRanked(2, {backing + 1, 3, dims, 24}, 3, dims, b)), "rhs loan");
+    const auto x = mask & 1 ? Input{&a} : Input{&owned};
+    const auto y = mask & 2 ? Input{&b} : Input{&owned};
+    const LoanProbe probe{mask & 1 ? backing : owned.data(), mask & 2 ? backing + 1 : owned.data(),
+                          dims, nullptr, nullptr, w.data(), 0.375F};
+    check(s.checkMapInputs(3, tensorSpec(Op::Sub, 3, 3), x, y) &&
+          s.checkBroadcastInputs(4, broadcast, Input{&w}, x) &&
+          s.checkMapInputs(5, tensorSpec(Op::Mul, 3, 3), x, x) &&
+          s.checkScalarRhsMapInput(6, scalarMap, x) && s.status().completed_frontier == 6 &&
+          calls == before && !s.allocationAttemptsForTesting() && closed_fp_fixture::snapshot() == prior,
+          "checked broadcast and scalar map use the full input only as a shape witness");
+    Value out;
+    expected = {7, bridgeAxis, nullptr, nullptr};
+    expected.loan = &probe;
+    check(s.strictTensorInputs(7, bridgeAxis, x, y, probe.parameter, &out, nullptr, Input{&w}) &&
+          calls == before + 1 && s.allocationAttemptsForTesting() == 2 && out.data()[0] == -813 &&
+          closed_fp_fixture::snapshot() == prior, "one fresh axis result and no materialized maps");
+    expectShape(out, {2, 4});
+    float scalar = 81;
+    expected = {8, bridgeFull, nullptr, nullptr};
+    expected.loan = &probe;
+    check(s.strictTensorInputs(8, bridgeFull, x, y, probe.parameter, nullptr, &scalar, Input{&w}) &&
+          calls == before + 2 && s.allocationAttemptsForTesting() == 2 && scalar == -813 &&
+          closed_fp_fixture::snapshot() == prior, "full bridge issues only a scalar");
+    expected = {};
+  }
+
+  const auto before = calls;
+  Value out = owned;
+  for (bool guard : {true, false}) {
+    Session s({forced});
+    Loan small;
+    check(bool(s.borrow(1, {data, 3, 4, 12}, 3, 4, small)), "otherwise valid weight loan");
+    auto status = guard ? s.checkBroadcastInputs(2, broadcast, Input{&small}, Input{&owned})
+        : s.strictTensorInputs(2, bridgeAxis, Input{&owned}, Input{&owned}, 0, &out, nullptr, Input{&small});
+    check(status.code == Code::invalid_value && status.failed_frontier == 2 &&
+          !s.allocationAttemptsForTesting() && calls == before, "both frontiers require owned weights");
+  }
+  for (unsigned site = 0; site < 4; ++site) {
+    Session s({forced});
+    Loan a;
+    float sink = 0;
+    check(s.borrowRanked(1, {backing, 3, dims, 24}, 3, dims, a) &&
+          s.checkBroadcastInputs(2, broadcast, Input{&w}, Input{&a}) &&
+          s.publishScalar(3, 9, {&sink, 0, nullptr, 1, h::Access::read_write}), "expire full loan");
+    const auto status = site == 0 ? s.checkBroadcastInputs(4, broadcast, Input{&w}, Input{&a})
+        : site == 1 ? s.checkScalarRhsMapInput(4, scalarMap, Input{&a})
+        : s.strictTensorInputs(4, bridgeAxis, site == 2 ? Input{&a} : Input{&owned},
+                               site == 3 ? Input{&a} : Input{&owned}, 0, &out, nullptr, Input{&w});
+    check(status.code == Code::invalid_value && status.failed_frontier == 4 &&
+          status.completed_effect_frontier == 3 && sink == 9 && out.data() == owned.data() &&
+          !s.allocationAttemptsForTesting() && calls == before, "all bridge uses recheck loan epochs");
+  }
+}
+
+static void bridgeFaults(float *data) {
+  const auto x = snapshot({2, 3, 4}, data), w = snapshot({3, 4}, data);
+  const U dims[] = {2, 3, 4};
+  const LoanProbe probe{data, x.data(), dims, nullptr, nullptr, w.data(), 0.5F};
+  const auto prior = closed_fp_fixture::snapshot();
+  enum Failure { broadcastFP, scalarFP, sinkFP, allocation, leaf, controls };
+  for (auto fault : {broadcastFP, scalarFP, sinkFP, allocation, leaf, controls}) {
+    Session s({forced});
+    s.configureForTesting({fault == allocation ? 1u : 0u});
+    Loan loan;
+    Value out = x;
+    float effect = -1;
+    check(s.publishScalar(1, 7, {&effect, 0, nullptr, 1, h::Access::read_write}) &&
+          s.borrowRanked(2, {data, 3, dims, 24}, 3, dims, loan), "effect and late read");
+    const auto before = calls;
+    expected = {5, bridgeAxis, nullptr, nullptr};
+    expected.loan = &probe;
+    expected.result = fault == leaf ? 0 : 1;
+    expected.corrupt = fault == controls;
+    failCapture = fault == broadcastFP ? 1 : fault == scalarFP ? 2 : fault == sinkFP ? 3 : 0;
+    const U failed = fault == broadcastFP ? 3 : fault == scalarFP ? 4 : 5;
+    const bool invoked = fault == leaf || fault == controls;
+    const auto code = invoked ? Code::candidate_failure :
+                      fault == allocation ? Code::allocation_failure : Code::unsupported_fp_environment;
+    check(bool(s.checkBroadcastInputs(3, tensorSpec(Op::Broadcast, 2, 3, 1), Input{&w}, Input{&loan})) ==
+              (failed > 3) &&
+          bool(s.checkScalarRhsMapInput(4, tensorSpec(Op::Mul, 3), Input{&loan})) == (failed > 4),
+          "bridge guard failure sticks at its original frontier");
+    const auto status = s.strictTensorInputs(5, bridgeAxis, Input{&loan}, Input{&x}, probe.parameter,
+                                             &out, nullptr, Input{&w});
+    check(!failCapture && status.code == code && status.failed_frontier == failed &&
+          status.completed_frontier + 1 == failed && status.completed_effect_frontier == 1 &&
+          effect == 7 && !s.complete(6) && calls == before + unsigned(invoked) &&
+          s.candidateReport().invocation_attempted == invoked && !s.candidateReport().value_issued &&
+          out.data() == x.data() && closed_fp_fixture::snapshot() == prior,
+          "failed bridge preserves the earlier effect, FP state and unissued output");
+    expected = {};
+  }
+}
+
+static void emptyBridges() {
+  const auto x = snapshot({2, 0, 4}), w = snapshot({0, 4});
+  const auto huge = snapshot({INT64_MAX, 0, INT64_MAX}), zero = snapshot({0});
+  const auto before = calls;
+  Session s({forced}), overflow({forced});
+  Value out;
+  float scalar = 17;
+  check(s.strictTensor(1, bridgeFull, x, &x, 0, nullptr, &scalar, &w) &&
+        std::bit_cast<unsigned>(scalar) == 0 && !s.allocationAttemptsForTesting() &&
+        s.strictTensor(2, bridgeAxis, x, &x, 0, &out, nullptr, &w) &&
+        s.candidateReport().actual == I::zero_reduction, "empty bridge has a positive zero identity");
+  expectShape(out, {2, 4});
+  for (unsigned i = 0; i != 8; ++i)
+    check(std::bit_cast<unsigned>(out.data()[i]) == 0, "positive zero on every surviving coordinate");
+  constexpr U outer = tensorSpec(Op::MappedSumAxis, 3, 3, 0, U(Op::Mul));
+  Value empty;
+  check(s.strictTensor(3, bridgedFusionSpec(outer, 2, 1), x, &x, 0, &empty, nullptr, &w) &&
+        s.candidateReport().actual == I::empty_output, "surviving zero axis keeps the bridge empty");
+  expectShape(empty, {0, 4});
+  constexpr U fold = tensorSpec(Op::MappedSumAxis, 3, 3, 1, U(Op::Mul));
+  const auto old = out;
+  check(overflow.strictTensor(1, bridgedFusionSpec(fold, 1, 1), huge, &huge, 0, &out, nullptr, &zero).code ==
+            Code::extent_overflow && !overflow.allocationAttemptsForTesting() && out.data() == old.data() &&
+        calls == before, "empty bridge cannot hide an oversized reduction output");
 }
 
 static void projectedMaps(float *data) {
@@ -1631,12 +1837,16 @@ int main() {
   scalarRhsGuardRefusals(x, empty, data);
   projectedFusionSignatures();
   fusedMapRefusals(data);
+  bridgeRefusals(data);
 #if defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
   nonempty(x, data);
   loanInputs();
   loanLifetimes();
   loanEmpty();
   loanFaults(data);
+  bridgeInputs(data);
+  bridgeFaults(data);
+  emptyBridges();
   projectedMaps(data);
   scalarRhsGuards(x);
   fusedMaps(data);
