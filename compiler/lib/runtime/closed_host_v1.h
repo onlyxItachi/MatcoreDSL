@@ -33,7 +33,8 @@ enum class Implementation : std::uint8_t {
   matrix_add_vv = 32, matrix_mul_vs = 33, rank3_add_vs = 34,
   rank3_mul_vv = 35, rank3_mul_vs = 36, generated_strict_tensor = 37,
   generated_host_libm_exp = 38, empty_maximum = 39,
-  generated_strict_scalar_map = 40, generated_host_libm_scalar_exp = 41
+  generated_strict_scalar_map = 40, generated_host_libm_scalar_exp = 41,
+  generated_strict_scalar_iterate = 42
 };
 enum class MatrixOrientation : std::uint8_t { Normal, Transpose };
 struct Options { Candidate candidate = Candidate::native_strict; };
@@ -188,6 +189,10 @@ public:
   // General source slot, SSA scalars only. Unary maps ignore y. No tensor
   // descriptor, storage handle or output publication crosses this frontier.
   Status strictScalarMap(Frontier, std::uint64_t spec, float x, float y, float &out) noexcept;
+  // A verified, total recurrence owns one frontier. The session receives
+  // scalar operands, never a source callback, body bytecode or mutable state.
+  Status strictIterate(Frontier, float initial, float invariant, std::uint64_t steps,
+                       float &out) noexcept;
   // Guard-only broadcast for an authenticated adjacent, sole RHS use. The
   // compiler keeps both operands live and binds that same like as the next
   // map's lhs. No Value, allocation, candidate invocation or borrowed pointer.
@@ -271,6 +276,8 @@ public:
 
 private:
   struct ActiveCall;
+  Status invokeStrictScalar(Frontier, std::uint64_t spec, float x, float y,
+                            const std::uint64_t *steps, float &out) noexcept;
   Status checkTensorProducer(Frontier, std::uint64_t spec, const Value &,
                              const Value *, bool broadcast) noexcept;
   template<Implementation P>
