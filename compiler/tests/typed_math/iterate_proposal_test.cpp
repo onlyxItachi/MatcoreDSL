@@ -9,6 +9,10 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
+#include "llvm/AsmParser/Parser.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Verifier.h"
+#include "llvm/Support/SourceMgr.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -23,6 +27,49 @@ namespace fe = matcore::mdslc::frontend;
 namespace {
 void require(bool ok, const std::string &message) {
   if (!ok) throw std::runtime_error(message);
+}
+
+// Check the issued ABI with LLVM objects, not just the existence of an
+// arithmetic loop. The two distinct bodies intentionally have the same type.
+void checkDispatch(const std::string &ir) {
+  llvm::LLVMContext ctx;
+  llvm::SMDiagnostic diag;
+  auto module=llvm::parseAssemblyString(ir,diag,ctx);
+  require(module && !llvm::verifyModule(*module),"invalid emitted LLVM");
+  auto *fn=module->getFunction("__matcore_strict_tensor_v2");
+  require(fn && !fn->isDeclaration() && fn->arg_size()==9,"missing dispatcher");
+  auto *sites=llvm::dyn_cast<llvm::SwitchInst>(fn->getEntryBlock().getTerminator());
+  require(sites && sites->getCondition()==fn->getArg(0) && sites->getNumCases()==5,"missing site key");
+  for (auto site:sites->cases()) {
+    auto f=site.getCaseValue()->getZExtValue();
+    const bool sq=f==3 || f==7 || f==13;
+    require(sq || f==10 || f==16,"unknown iteration frontier");
+    auto *check=site.getCaseSuccessor();
+    auto *branch=llvm::dyn_cast<llvm::BranchInst>(check->getTerminator());
+    require(branch && branch->isConditional() && branch->getSuccessor(1)==sites->getDefaultDest(),
+            "signature failure does not reject");
+    auto *apply=branch->getSuccessor(0);
+    llvm::CallInst *body=nullptr;
+    llvm::StoreInst *output=nullptr;
+    for (auto &i:*apply) {
+      if (auto *call=llvm::dyn_cast<llvm::CallInst>(&i)) {
+        require(!body,"multiple issued bodies"); body=call;
+      }
+      if (auto *store=llvm::dyn_cast<llvm::StoreInst>(&i)) {
+        require(!output,"multiple writes"); output=store;
+      }
+    }
+    const char *name=sq ? "__mdsl_tensor_body_28_mul1_1_add3_2" : "__mdsl_tensor_body_28_mul1_2_add3_2";
+    require(body && body->arg_size()==3 && body->getCalledFunction() &&
+            body->getCalledFunction()->getName()==name,"wrong step at frontier "+std::to_string(f));
+    auto loadFrom=[&](unsigned arg,unsigned slot) {
+      auto *value=llvm::dyn_cast<llvm::LoadInst>(body->getArgOperand(arg));
+      return value && value->getPointerOperand()==fn->getArg(slot);
+    };
+    require(loadFrom(0,2) && body->getArgOperand(1)==fn->getArg(7) && loadFrom(2,5) &&
+            output && output->getValueOperand()==body && output->getPointerOperand()==fn->getArg(4),
+            "swapped state, invariant, count or output slot");
+  }
 }
 
 void challenge(const std::filesystem::path &fixture) {
@@ -42,6 +89,7 @@ void challenge(const std::filesystem::path &fixture) {
   const auto opt=cg::ClosedHostOptimization::None;
   auto native=cg::MlirNativeRegion::issue(e,opt,false,error);
   require(bool(native),error);
+  checkDispatch(native->generalLeaf().llvm_ir);
   require(cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error),error);
   require(e.entryBinding() && e.entryBinding()->iteration_steps.size()==2 &&
           e.entryBinding()->value_helpers.empty(),"expected two distinct step definitions");
