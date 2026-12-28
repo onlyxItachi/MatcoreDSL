@@ -255,7 +255,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
     require(loan->borrowedReads()=="1:9,2:9" && loan->mathLLVM()==ordered->mathLLVM(),
             "unexpected bridge lifetime or changed math");
     require(cg::verifyMlirNativeRegionProposal(e,opt,loan->structuredRegion(),error,Life::Borrow,Order::Input),error);
-    for (unsigned variant=0; variant<5; ++variant) {
+    for (unsigned variant=0; variant<6; ++variant) {
       auto copy=mlir::parseSourceString<mlir::ModuleOp>(loan->structuredRegion(),&context);
       require(bool(copy),"could not parse borrowed bridge");
       llvm::SmallVector<mlir::func::CallOp> calls;
@@ -265,7 +265,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
               calls[8].getCallee().ends_with("_borrow_3"),"unexpected bridge masks");
       auto x=calls[8].getOperand(3), y=calls[8].getOperand(4), w=calls[8].getOperand(5);
       require(x!=y && y!=w && x!=w,"bridge lost input identities");
-      // All are opaque pointers and dominate the chosen site. Only
+      // X, Y and W are opaque pointers and dominate the chosen site. Only
       // source roles distinguish shape, arithmetic and owned storage.
       switch (variant) {
       case 0: calls[5]->setOperand(4,y); break;
@@ -273,10 +273,25 @@ void run(const std::filesystem::path &source, const std::string &mode) {
       case 2: calls[7]->setOperand(3,y); break;
       case 3: calls[8]->setOperand(3,y); break;
       case 4: calls[8]->setOperand(5,x); break;
+      case 5: {
+        // The projected weight precedes a separate scalar parameter.
+        // Change only that parameter while keeping the guards and ABI.
+        auto fold=calls[8];
+        require(fold.getNumOperands()==8 && fold.getOperand(6).getType().isF32(),
+                "missing scalar after projected weight");
+        mlir::OpBuilder b(fold.getOperation());
+        auto zero=mlir::arith::ConstantOp::create(b,fold.getLoc(),b.getF32FloatAttr(0.0f));
+        fold->setOperand(6,zero);
+        break;
+      }
       }
       require(mlir::succeeded(mlir::verify(*copy)),"invalid bridge mutation");
       require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error,Life::Borrow,Order::Input) &&
-              error.find("source frontier")!=std::string::npos,"accepted wrong bridge binding: "+error);
+              error.starts_with("MLIR-native source frontier verification failed:"),
+              "bridge binding not rejected at its source frontier: "+error);
+      if (variant==5)
+        require(error.ends_with("general tensor signature, axes or operand identity"),
+                "gain substitution not caught by operand identity: "+error);
     }
     return;
   }

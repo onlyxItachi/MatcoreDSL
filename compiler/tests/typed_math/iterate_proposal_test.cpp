@@ -138,6 +138,9 @@ void challenge(const std::filesystem::path &fixture) {
     require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
             !error.empty() && error!="invalid MLIR-native proposal",
             "source-unrelated recurrence accepted: "+std::to_string(change));
+    if (change<3)
+      require(error.starts_with("MLIR-native source frontier verification failed:"),
+              "recurrence operand reached structural comparison: "+error);
   }
 }
 } // namespace
