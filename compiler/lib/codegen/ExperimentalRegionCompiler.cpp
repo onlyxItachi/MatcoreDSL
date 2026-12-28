@@ -10,6 +10,7 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Linker/Linker.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SHA256.h"
@@ -276,8 +277,24 @@ static ExperimentalLLVMCompilationResult compileRegion(
         !original_module->ifunc_empty()) {
       result.error = "shared region requires one ordinary external source definition"; return result;
     }
+    // Clang must emit the referenced static step in this frozen TU. Only
+    // its authenticated identity may cross this *pre*-retirement check;
+    // the entry is still the sole producer definition after replacement.
+    llvm::SmallPtrSet<const llvm::Function *, 4> steps;
+    auto *f32 = llvm::Type::getFloatTy(context);
+    auto *stepType = llvm::FunctionType::get(f32,{f32,f32},false);
+    for (const auto &step : evidence.entryBinding()->iteration_steps) {
+      const auto *fn = original_module->getFunction(step.mangled_name);
+      if (!fn || fn->isDeclaration() || !fn->hasInternalLinkage() ||
+          fn->getFunctionType()!=stepType || fn->getCallingConv()!=llvm::CallingConv::C ||
+          fn->hasSection() || fn->hasComdat() || implementation->getNamedValue(step.mangled_name) ||
+          !steps.insert(fn).second) {
+        result.error = "shared region requires distinct, ordinary internal iteration steps";
+        return result;
+      }
+    }
     for (const auto &fn : *original_module)
-      if (&fn!=entry && !fn.isDeclaration()) {
+      if (&fn!=entry && !fn.isDeclaration() && !steps.contains(&fn)) {
         result.error = "shared region producer cannot define other functions: "+fn.getName().str();
         return result;
       }
@@ -358,6 +375,12 @@ static ExperimentalLLVMCompilationResult compileRegion(
       {compilation.emission.host_symbol, compilation.emission.helper_symbol,
        compilation.emission.retired_value_helpers});
   if (!linked) { result.error = linked.error; return result; }
+  if (compilation.host->regionLibrary())
+    for (const auto &step : evidence.entryBinding()->iteration_steps)
+      if (linked.module->getNamedValue(step.mangled_name)) {
+        result.error = "iteration step unexpectedly survived shared thunk replacement";
+        return result;
+      }
   if (!compilation.inputsUnchanged(result.error)) return result;
   {
     llvm::raw_string_ostream output(compilation.llvm_ir);

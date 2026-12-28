@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """Strict scalar recurrence: authenticated C++ -> actual CPU loop, with a relocated replay."""
+import os
 import re
 from pathlib import Path
 
 import reuse
 import scalar
+import shared
 
 b1 = scalar.b1
 check = b1.require
+STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|4damp|7advance|6refine)ff"
 
 
-def artifacts(exe, sdk, expected, sanitized):
+def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"):
     record = reuse.checked_binding(exe)
     bundle = Path(str(exe) + ".mdslc-private")
-    check(record["manifest_authority"] == "inspection_only_never_imported" and
-          record["optimization"] == "none", "unexpected execution authority or plan")
+    check(bytes.fromhex(record["region_name_hex"]).decode() == region and
+          record["manifest_authority"] == "inspection_only_never_imported" and
+          record["optimization"] == "none", "unexpected region, execution authority or plan")
     stages = {}
     for i in range(int(record["stage_count"])):
         key = f"stage_{i}"
@@ -50,16 +54,43 @@ def artifacts(exe, sdk, expected, sanitized):
               re.findall(r"\bf(add|mul) float\b", lowered[0]) == re.findall(r"_(add|mul)", recipe) and
               not re.search(r"\b(load|store|call|alloca)\b", lowered[0]), "wrong carry body: " + recipe)
     soname = record["candidate_soname"]
-    check([n for n in b1.needed(exe) if n.startswith("libmdslc-pattern-")] == [soname] and
-          b1.STOCK not in b1.needed(exe), "wrong candidate")
+    needed = b1.needed(exe)
+    if library:
+        shared_record = b1.fields(bundle / "shared-region.manifest")
+        def exports(path):
+            return {tuple(row.split()[1:]) for row in
+                    b1.cmd(["nm", "-D", "--defined-only", path]).splitlines()}
+
+        # Compare link-visible names and kinds; the candidate has private
+        # Session/Value symbols which the issued library must not re-export.
+        owners = {(kind, name) for kind, name in exports(bundle / soname)
+                  if re.match(r"_ZNK?7matcore4mdsl(6Result|11Observation)", name) or
+                  name == "_ZN7matcore5mdslc7runtime14closed_host_v17messageENS2_4CodeE"}
+        public = exports(exe)
+        check(shared_record["soname"] == exe.name and
+              shared_record["library_sha256"] == b1.sha(exe) and
+              shared_record["source_candidate_sha256"] == record["dso_sha256"] and
+              shared_record["authority"] == "inspection_only_never_imported" and
+              len(owners) == 22 and public == owners | {("T", shared_record["entry"])},
+              "wrong region library identity or public surface")
+        check(not any(n.startswith("libmdslc-") for n in needed) and b1.STOCK not in needed,
+              "shared recurrence still imports a candidate DSO")
+        # Inspect local symbols too: hidden C++ steps are not generated math.
+        symbols = b1.cmd(["nm", "--defined-only", exe])
+        check(not re.search(STEP_SYMBOL, symbols), "retired step left in shared object")
+    else:
+        check([n for n in needed if n.startswith("libmdslc-pattern-")] == [soname] and
+              b1.STOCK not in needed, "wrong candidate")
     host = b1.calls(b1.objdump(exe))
-    entry = [n for n in host if n.startswith("_Z8pipeline") and "." not in n]
+    entry = [n for n in host if n.startswith(f"_Z{len(region)}{region}") and "." not in n]
+    if library:
+        check(entry == [shared_record["entry"]], "linked region differs from issued entry")
     calls = b1.reachable(host, entry)
     checked = [n.removesuffix("@plt") for n in calls if "SessionAbiV213strictIterateE" in n]
     check(len(entry) == len(checked) == 1 and
-          not any(re.match(r"_ZL(?:6affine|12square_shift|4damp|7advance)ff", n) for n in host),
+          not any(re.match(STEP_SYMBOL, n) for n in host),
           "missing checked route or C++ step survived")
-    disassembly = b1.objdump(bundle / soname)
+    disassembly = b1.objdump(exe if library else bundle / soname)
     linked = b1.calls(disassembly)
     leaf = "__matcore_strict_tensor_v2"
     check(leaf in b1.reachable(linked, checked), "region cannot reach generated dispatch")
@@ -78,11 +109,84 @@ def artifacts(exe, sdk, expected, sanitized):
     if sanitized:
         targets = {s.removesuffix("@plt") for s in selected}
         check({"__asan_report_load4", "__asan_report_store4"} <= targets, "uninstrumented source leaf")
-    if sdk:
+    if sdk and not library:
         loaded = b1.cmd(["ldd", exe])
         for dep, owner in ((soname, bundle), ("libmatcore_runtime.so.0", sdk)):
             found = re.search(r"^\s*" + re.escape(dep) + r" => (.+?) \(0x", loaded, re.M)
             check(found and Path(found[1]).resolve(strict=True).is_relative_to(owner), "wrong " + dep)
+
+
+def shared_caller(lib, caller, sdk, expected, sanitized, *, region, stdout, fp_mode="-fno-fast-math"):
+    artifacts(lib, sdk, expected, sanitized, library=True, region=region)
+    root = lib.parent
+    obj, app = root / "caller.o", root / "separate"
+    include = sdk / "include" if sdk else scalar.HERE.parents[1] / "include"
+    clang = [os.environ["MDSLC_TEST_CXX"], "--no-default-config", "-std=c++20", "-O2",
+             fp_mode, "-ffp-contract=off", "-I", include]
+    if sanitized:
+        clang.append("-fsanitize=address,undefined")
+    b1.cmd([*clang, "-c", caller, "-o", obj])
+    b1.cmd([*clang, obj, lib, "-Xlinker", "-rpath", "-Xlinker", root, "-o", app])
+    check(lib.name in b1.needed(app), "caller did not link " + lib.name)
+    shared.check_owners(app, sdk, [lib])
+    check(b1.cmd([app]) == stdout, f"{region} separate caller oracle did not finish")
+
+
+def shared_recurrence(driver, root, sdk, expected, sanitized):
+    # Keep the same source line numbers for failure_location and use the
+    # same independent oracle as the executable, now in a separate TU.
+    example = (scalar.HERE / "iterate.mdsl").read_text()
+    producer, oracle = example.split("// APPEND_ORACLE")
+    header = root / "pipeline.h"
+    header.write_text("""#pragma once
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using S = m::tensor_view<float,0>;
+using m::Shape;
+m::Result pipeline(S,S,S,S,S,S,Shape,Shape,Shape) noexcept;
+""")
+    producer = producer.replace("#include <matcore/region.h>", '#include "pipeline.h"', 1)
+    source, lib = root / "library.mdsl", root / "librecurrence.so"
+    source.write_text(producer)
+    issue = [driver, source, *scalar.FLAGS, "--shared-region", "-o"]
+    b1.cmd([*issue, lib])
+    caller = root / "caller.cpp"
+    caller.write_text('#include "pipeline.h"\n' + (scalar.HERE / "strict_oracle.h").read_text() + oracle)
+    shared_caller(lib, caller, sdk, expected, sanitized, region="pipeline", stdout="iterate passed\n")
+
+    if sdk:
+        # Compile the published example unchanged, with its own declaration
+        # header and oracle. Both dynamic sites use the same Newton step.
+        example = scalar.HERE.parents[1] / "examples" / "iterate_library"
+        lib = root / "reciprocal" / "libreciprocal.so"
+        lib.parent.mkdir()
+        region = "refine_reciprocal"
+        b1.cmd([driver, example / "model.mdsl", "--region", region, *scalar.FLAGS[2:],
+                "--shared-region", "-o", lib])
+        step = "28_add1_1_mul2_1_mul4_1_add3_5"
+        shared_caller(lib, example / "caller.cpp", sdk, {3: step, 6: step}, sanitized,
+                      region=region, stdout="PASS: reciprocal refinement\n", fp_mode="-ffp-model=strict")
+        return
+
+    output = root / "librefused.so"
+    # The used attribute prevents Clang from dropping an unrelated internal
+    # function before the shared-producer check can see it.
+    for extra, why in (
+            ("[[gnu::used]] static float unrelated(float x,float) noexcept {return x;}", "other functions"),
+            ("[[gnu::weak]] int other() {return 1;}", "other functions"),
+            ("int external_data = 42;", "additional globals"),
+            ("int load(); int value = load();", "other functions"),
+            ("auto escaped = &affine;", "iterate step reference escapes"),
+            ('asm(".text");', "one ordinary external source definition")):
+        source.write_text(producer + "\n" + extra + "\n")
+        b1.cmd([*issue, output], refuse=why)
+        check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),
+              "invalid library producer published an artifact")
+    source.write_text(producer)
+    header.write_text(header.read_text().replace("m::Result pipeline", "int pipeline"))
+    b1.cmd([*issue, output], refuse="(?i)(return type|overload|conflict|source|declaration)")
+    check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),
+          "conflicting declaration published a library")
 
 
 def refusals(driver, root):
@@ -92,8 +196,7 @@ def refusals(driver, root):
             ("default", ["--region", "pipeline"], "iterate requires --pipeline mlir-native"),
             ("optimized", [*scalar.FLAGS, "--native-shims", "optimized"], "baseline private shims"),
             ("carry", [*scalar.FLAGS, "--optimization", "carry-reductions"], "iterate currently requires"),
-            ("retire", [*scalar.FLAGS, "--retire-temporaries"], "iterate does not admit"),
-            ("shared.so", [*scalar.FLAGS, "--shared-region"], "iterate currently requires a single executable translation unit")):
+            ("retire", [*scalar.FLAGS, "--retire-temporaries"], "iterate does not admit")):
         output = root / ("librefuse" + suffix)
         b1.cmd([driver, source, *flags, "-o", output], refuse=diagnostic)
         check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),
@@ -120,6 +223,7 @@ def main():
     b1.cmd([driver, total, *scalar.FLAGS, "-o", exe])
     check(b1.cmd([exe]) == "total = 2\n", "rank-four sum and recurrence failed")
     artifacts(exe, sdk, {3: "28_mul1_2_add1_3"}, sanitized)
+    shared_recurrence(driver, root, sdk, cases["iterate"], sanitized)
     if not sdk:
         refusals(driver, root)
         # A real rank-four read feeding sum would otherwise be loanable.
