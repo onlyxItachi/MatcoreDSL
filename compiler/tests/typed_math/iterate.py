@@ -10,7 +10,7 @@ import shared
 
 b1 = scalar.b1
 check = b1.require
-STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|4damp|7advance|6refine|6settle|7rescale|6newton)ff"
+STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay)ff"
 
 
 def verify_carry(body, recipe, seed, invariant, outputs, tag):
@@ -76,7 +76,7 @@ def tensor_flow(fn, bundle, recipe, symbol, ir, linked_ir):
         verify_carry(body[0], recipe, seeds[0], invariant, stores, str(spec))
 
 
-def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"):
+def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline", rank_eight_sum=False):
     record = reuse.checked_binding(exe)
     bundle = Path(str(exe) + ".mdslc-private")
     check(bytes.fromhex(record["region_name_hex"]).decode() == region and
@@ -103,7 +103,7 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
         if (int(pair[2].split("_")[0]) & 255) in (28, 29):
             sites[int(pair[1])] = pair[2]
     check(sites == expected, f"wrong recurrences {sites}")
-    dense = any(int(recipe.split("_")[0]) & 255 == 29 for recipe in sites.values())
+    tags = {int(recipe.split("_")[0]) & 255 for recipe in sites.values()}
     loops = (bundle / "tensor.ll.scheduled.mlir").read_text()
     ir = (bundle / "tensor.ll").read_text()
     linked_ir = (bundle / "math.ll").read_text()
@@ -152,15 +152,15 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
     if library:
         check(entry == [shared_record["entry"]], "linked region differs from issued entry")
     calls = b1.reachable(host, entry)
-    adapter = "19strictIterateTensor" if dense else "13strictIterate"
-    checked = [n.removesuffix("@plt") for n in calls if "SessionAbiV2" + adapter + "E" in n]
-    check(len(entry) == len(checked) == 1 and
-          not any(re.match(STEP_SYMBOL, n) for n in host),
-          "missing checked route or C++ step survived")
+    check(len(entry) == 1 and not any(re.match(STEP_SYMBOL, n) for n in host),
+          "missing entry or C++ step survived")
     disassembly = b1.objdump(exe if library else bundle / soname)
     linked = b1.calls(disassembly)
     leaf = "__matcore_strict_tensor_v2"
-    check(leaf in b1.reachable(linked, checked), "region cannot reach generated dispatch")
+    for tag, adapter in ((28, "13strictIterate"), (29, "19strictIterateTensor")):
+        checked = [n.removesuffix("@plt") for n in calls if "SessionAbiV2" + adapter + "E" in n]
+        check(len(checked) == int(tag in tags) and (not checked or leaf in b1.reachable(linked, checked)),
+              "wrong checked route to generated dispatch: " + adapter)
     # Limit machine evidence to the issued leaf and its direct-call closure:
     # other kernels in the private candidate have separate contracts.
     selected = b1.reachable(linked, [leaf])
@@ -175,6 +175,10 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
             if op := re.search(r"\bv?(add|mul|sub|div)ss\b", line):
                 arithmetic.setdefault(owner, []).append(op[1])
     required = {op for recipe in expected.values() for op in re.findall(r"_(add|mul|sub|div)", recipe)}
+    if rank_eight_sum:
+        check("frontier=9 signature=2053" in (bundle / "tensor.ll.sites.txt").read_text().splitlines(),
+              "rank-eight full sum missing")
+        required.add("add")
     check({op for ops in arithmetic.values() for op in ops} == required, "wrong linked scalar arithmetic")
     if "div" in required:
         check(any(("div", "sub") in zip(ops, ops[1:]) for ops in arithmetic.values()),
@@ -298,6 +302,7 @@ def main():
     sq, affine = "28_mul1_1_add3_2", "28_mul1_2_add3_2"
     newton = "797_mul1_1_sub3_2_add1_1_div4_5_sub1_6"
     cases = {"iterate_tensor": {3: newton, 7: newton, 10: newton},
+             "iterate_mixed": {3: "28_mul1_2_sub1_3", 6: "2077_mul1_2_sub1_3"},
              "iterate": {3: sq, 7: sq, 10: affine, 13: sq, 16: affine},
              "iterate_unseen": {7: "28_mul1_1_mul2_1_mul3_4_add1_5"},
              "iterate_division": {3: "28_div2_1_sub1_3", 6: "28_div1_2_sub3_2", 9: "28_div2_1_sub1_3"}}
@@ -309,7 +314,7 @@ def main():
         src.write_text(source.replace("// APPEND_ORACLE", (scalar.HERE / "strict_oracle.h").read_text()))
         b1.cmd([driver, src, *scalar.FLAGS, "-o", exe])
         check(b1.cmd([exe]) == name.replace("_", " ") + " passed\n", "source oracle did not complete")
-        artifacts(exe, sdk, expected, sanitized)
+        artifacts(exe, sdk, expected, sanitized, rank_eight_sum=name == "iterate_mixed")
     total = scalar.HERE.parents[1] / "examples" / "experimental" / "iterate_total.mdsl"
     exe = root / "iterate_total"
     b1.cmd([driver, total, *scalar.FLAGS, "-o", exe])
