@@ -840,6 +840,9 @@ void run(const std::filesystem::path &source, const std::string &mode) {
               "invalid conditional tensor probe");
       require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error),
               "mismatched selection arm or NaN law accepted");
+      if (!trial)
+        require(error.starts_with("MLIR-native source frontier verification failed:"),
+                "select-arm substitution reached structural comparison: "+error);
     }
     return;
   }
