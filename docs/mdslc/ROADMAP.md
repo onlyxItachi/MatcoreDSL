@@ -20,9 +20,11 @@ successful build or passing example does not qualify execution or speed.
   across execution boundaries. Keep the recurrence visible to MDSLC before
   lowering. Start by testing a pure, typed state transition with loop-carried
   state, an invariant and literal or dynamic counts. Check zero, numerical
-  order, failure and liveness before widening. This is not current user syntax
-  or an Alpha prerequisite. Development can proceed now in parallel with
-  optimizations. Formal reprioritization remains with the core maintainer.
+  order, failure and liveness before widening. The [named scalar step and
+  its coordinate-wise lift](ITERATE_SCALAR_V1.md) are experimental, not
+  general tensor transitions, frozen syntax or an Alpha prerequisite.
+  Development can proceed alongside optimizations. Formal reprioritization
+  remains with the core maintainer.
 - **Longer term, not a Beta gate:** record workload constraints separately
   from objectives, negotiate backend capabilities and diagnose unsupported
   requests. No universal scheduler, distributed implementation or device

@@ -1,7 +1,7 @@
-# An experimental scalar recurrence
+# An experimental scalar step over scalar or dense state
 
 This is the first narrow case of [algorithmic intent](THREE_LEVEL_INTENT_V1.md).
-It is not a general C++ loop, host callback, tensor loop or device scheduler.
+It is not a general C++ loop, host callback, coupled tensor loop or device scheduler.
 As with other [mathematical regions](WRITING_REGIONS.md), the ordinary C++
 source is input to the compiler. Including the header alone is not an
 implementation.
@@ -39,7 +39,7 @@ auto total = m::iterate(steps, initial, advance, rate);
   by-value `m::Shape` entry parameter. Larger dynamic counts fail with
   `extent_overflow` **at the iterate site**, not at entry. The check still
   matters when no one uses the result. Count is not a time or work budget.
-- Seed and invariant are explicit FP32 **values**. Both have already
+- In this example seed and invariant are explicit FP32 **values**. Both have already
   been evaluated, including any earlier checked reads. The body is
   verified even when the count is zero. Zero performs no arithmetic,
   forwarding the exact seed (including signed zero and NaN payloads).
@@ -90,6 +90,48 @@ FP32 state in a structured `scf.for`, not repeated entry into a session.
 Identical ordered bodies may share code. The dispatch site, count, seed and
 invariant are not interchangeable.
 
-This does not prove tensor storage reuse across a backedge. Before carrying
-a tensor, prove shape invariance, zero-trip ownership, live aliases and
-failure exits. A straight-line last use is not sufficient.
+## Lift a scalar step over tensor state
+
+The **same named step** may instead take its state from a dense FP32 value
+of compile-time rank 1–8 with dynamic extents. Pass the value (for example
+from `read`), **not** a storage view. The step's two parameters and return
+type are still scalar. The second operand is one explicit immutable FP32
+invariant shared by every element. For example, inside a region with two
+counts, a scalar parameter and a previously read rank-eight tensor:
+
+```cpp
+auto rate = m::iterate(warmup, initial_rate, decay, aging);
+auto remaining = m::iterate(steps, charges, decay, rate);
+auto total = m::sum(remaining, m::Numerics::strict_f32);
+```
+
+Here `decay(q, r)` subtracts the separately rounded product `q * r` from
+`q`. See the [mixed program](../../compiler/tests/typed_math/iterate_mixed.mdsl)
+and a [Newton update](../../compiler/tests/typed_math/iterate_tensor.mdsl)
+with overlapping inputs and publications. These test sources need the
+[oracle harness](../../compiler/tests/typed_math/iterate.py); the example
+above under **Try it** is standalone.
+
+For every coordinate `p`, `next[p] = step(previous[p], invariant)`.
+Rank, shape and index identity come from the seed. No coordinate reads
+another, no step observes external state, and there are no per-step checked
+failures. The compiler can therefore complete **all** steps for one element
+before touching the next. The executable uses a Linalg identity map over
+the domain with a scalar SCF carry inside. This is not a tensor copy per
+iteration. No backend or scheduling choice enters the semantic Program.
+
+The site always checks the count, including for empty tensors or an
+unused result. The source adapter checks candidate, shape and FP environment.
+Zero steps preserve the seed's bits. An empty domain does not attempt
+`count` trips. In either case the runtime may retain the immutable seed's
+storage under another handle. Positive counts on a nonempty tensor use
+one fresh output, issued only after successful execution. Allocation
+failure there does not erase prior effects. Neither path changes the
+original mathematical value or authorizes a later destructive update.
+
+A transition mixing coordinates (such as a stencil or matrix product),
+a tensor-valued invariant, a changing shape, a step index, early exit, or
+an observation *inside* the step is outside this lift. Split a computation
+at an externally required observation using two explicitly counted stages.
+A general tensor backedge will need its own lifetime and failure proof;
+a straight-line last use is insufficient.
