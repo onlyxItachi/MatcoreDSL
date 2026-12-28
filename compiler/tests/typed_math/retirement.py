@@ -14,7 +14,7 @@ RESET = "__mdsl_native_retire_v1"
 SOURCE = scalar.HERE / "retirement.mdsl"
 
 
-def control_edges(exe, record, count, expected, *, shared=False):
+def control_edges(exe, record, count, expected, *, shared=False, late_loan=False):
     bundle = Path(str(exe) + ".mdslc-private")
     prefix = (bundle / "source-pattern.manifest").read_text().partition("\nbinding_sha256=")[0]
     key = "retired_tensor_handles"
@@ -25,7 +25,10 @@ def control_edges(exe, record, count, expected, *, shared=False):
         check(key not in record, "default acquired a retirement policy")
     stages = {record[f"stage_{i}_name"]: record[f"stage_{i}_sha256"]
               for i in range(int(record["stage_count"]))}
-    for name in ("region.control.ll", "region.executable.mlir", "tensor.ll.sites.txt"):
+    required = ("region.control.ll", "region.executable.mlir", "tensor.ll.sites.txt")
+    if late_loan:
+        required += ("tensor.ll", "math.ll")
+    for name in required:
         check(stages[name] == b1.sha(bundle / name), "stale " + name)
     check(record["object_sha256"] == b1.sha(bundle / "math.o"), "stale math object")
 
@@ -54,7 +57,8 @@ def control_edges(exe, record, count, expected, *, shared=False):
     host = b1.calls(b1.objdump(exe))
     entries = ([b1.fields(bundle / "shared-region.manifest")["entry"]] if shared else
                [n for n in host if n.startswith("_Z8pipeline") and "." not in n])
-    check(len(entries) == 1 and (RESET in b1.reachable(host, entries)) == bool(expected),
+    reachable = b1.reachable(host, entries)
+    check(len(entries) == 1 and (RESET in reachable) == bool(expected),
           "wrong retirement reachability from public entry")
     dso = record["candidate_soname"]
     check([n for n in b1.needed(exe) if n.startswith("libmdslc-pattern-")] == ([] if shared else [dso]),
@@ -67,6 +71,29 @@ def control_edges(exe, record, count, expected, *, shared=False):
         moves = [n.removesuffix("@plt") for n in b1.reachable(host, [RESET]) if "ValueAbiV2aSEO" in n]
         linked = host if shared else b1.calls(b1.objdump(bundle / dso))
         check(moves and all(n in linked for n in moves), "reset not connected to owning Value move assignment")
+        if late_loan:
+            check_late_loan(ir, graph, issued, host, reachable, linked)
+
+
+def check_late_loan(ir, graph, issued, host, reachable, linked):
+    # Rank-two less-than select: only its fourth tensor input is a loan.
+    read = "__mdsl_native_borrow_rank2_v1"
+    select = f"__mdsl_native_tensor_{15 | (2 << 8) | (2 << 16)}_borrow_8"
+    typed = re.findall(r"\bcall @(__mdsl_native_\w*borrow\w*)\(", graph)
+    calls = re.findall(r"\bcall (?:ptr|i32|void) @(__mdsl_native_\w*borrow\w*)\(([^)]*)\)", ir)
+    check(typed == [read, select.replace("_tensor_", "_checked_tensor_")] and
+          [name for name, _ in calls] == [read, select], "wrong mixed loan shims")
+    args = calls[1][1].split(", ")
+    check(calls[0][1].split(", ")[1] == "i64 10" and args[1] == "i64 13" and
+          [issued.get(arg.removeprefix("ptr ")) for arg in args[2:-1]] == [11, 12, 1, 10],
+          "expected f13 select(z, twice, x, late) with a loan from f10")
+    for shim, method in ((read, "SessionAbiV26borrowE"), (select, "SessionAbiV218strictTensorInputsE")):
+        targets = [n.removesuffix("@plt") for n in b1.reachable(host, [shim]) if method in n]
+        check(shim in reachable and targets and all(n in linked for n in targets),
+              "missing linked loan path from " + shim)
+        if shim == select:
+            check("__matcore_strict_tensor_v2" in b1.reachable(linked, targets),
+                  "mixed select disconnected from the issued leaf")
 
 
 def payloads(driver, root):
@@ -107,6 +134,34 @@ def payloads(driver, root):
         control_edges(exe, record, 17, expected)
     check(len(fresh_math) == 1, "retiring handles changed the fresh tensor arithmetic")
     check(len(identities) == 3, "retirement requests collapsed into the same binding")
+
+
+def mixed_payload(driver, root):
+    # f6 invalidates earlier loans; f3 supplies deferred dimensions. Only
+    # f10 can borrow. At f13 x, observation 1, z, twice and t are live.
+    # The same host also faults requests 3, 5 and last (now 12) at f4/7/16.
+    exe = root / "mixed"
+    b1.cmd([driver, SOURCE, *scalar.FLAGS, "--optimization", "none", "--borrow-inputs", FLAG, "-o", exe])
+    result = b1.cmd([exe])
+    check(result == "matrix allocations=12 peak=5\n", f"mixed: unexpected {result}")
+    print("mixed", result.strip(), flush=True)
+
+    bundle = root / "mixed.mdslc-private"
+    record = reuse.checked_binding(exe)
+    retired = reuse.checked_binding(root / "retired")
+    prefix = (bundle / "source-pattern.manifest").read_text().partition("\nbinding_sha256=")[0]
+    key = "borrowed_tensor_reads"
+    check(key not in retired and record.get(key) == "10:13" and f"{key}=10:13" in prefix.splitlines(),
+          "expected only the late loan in the mixed binding")
+    check(record["optimization"] == "none" and record["manifest_authority"] == "inspection_only_never_imported" and
+          record["source_context_sha256"] == retired["source_context_sha256"] and
+          all(record[k] != retired[k] for k in ("binding_sha256", "region_derivation_sha256")),
+          "wrong mixed policy, source or derivation")
+    for name in ("tensor.ll.sites.txt", "tensor.ll", "math.ll"):
+        check(b1.sha(bundle / name) == b1.sha(root / "retired.mdslc-private" / name),
+              "mixed policy changed fresh arithmetic: " + name)
+    expected = "4:4,6:5,8:2,9:8,10:3,11:9,13:1,13:11,14:12,14:13"
+    control_edges(exe, record, 17, expected, late_loan=True)
 
 
 def mapped(driver, root, sdk):
@@ -155,6 +210,7 @@ int main() {{ float x=1; return !pipeline({{&x,{{{dims}}},1}}); }}
         check(not out.exists() and not Path(str(out) + ".mdslc-private").exists(),
               "published an unsupported policy")
     payloads(driver, root)
+    mixed_payload(driver, root)
     mapped(driver, root, sdk)
     print("Success-edge tensor retirement passed")
 
