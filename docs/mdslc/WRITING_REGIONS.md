@@ -196,6 +196,9 @@ oracle before measuring performance.
   map. In the example the generated loop indexes the bias directly and
   computes `delta` and `square` on the way to the ordered sum. Publishing
   a temporary or using its shape later changes which runs are legal.
+  Unlike standalone projection, a chain can also index a single-use
+  broadcast on the left when the region ends in publication or observation.
+  Preserve the intended operand order.
 - [`carry-reductions`](GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction):
   use a loop accumulator for GEMV or an eligible one-axis dense reduction.
   A fixed vector sum or DOT alone is not eligible. Check
