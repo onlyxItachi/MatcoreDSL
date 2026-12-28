@@ -201,6 +201,14 @@ oracle before measuring performance.
   A fixed vector sum or DOT alone is not eligible. Check
   `carried_reduction_frontiers`. Do not combine with retirement.
 
+For `fuse-map-sum` or `fuse-map-chain`, try
+[`--mapped-sum-input-order`](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order)
+only if a fused sum drops a non-final axis. The row example above drops
+the **last** axis, so this request would fail. The [packed aggregation](../../compiler/examples/experimental/attention_residuals.mdsl)
+has both: with `fuse-map-sum` the weights-times-values sum over axis 0
+qualifies, but the squared-norm sum over axis 3 does not. Check
+`mapped_input_frontiers` for the scheduled sums.
+
 Except with `carry-reductions`, optionally request [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)
 to drop eligible dead handles before completion in general tensor code.
 This does not shorten the required lifetime of your storage.
