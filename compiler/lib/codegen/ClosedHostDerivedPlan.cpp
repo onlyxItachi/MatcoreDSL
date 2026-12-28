@@ -94,15 +94,17 @@ bool mayFuseMap(const closed_region::Region &region, const closed_region::Region
 }
 
 bool mayProjectBroadcast(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
-                         std::uint64_t frontier) {
+                         std::uint64_t frontier, bool eitherSide = false) {
   using namespace closed_region;
   if (!frontier || frontier >= region.body.size()) return false;
   const auto &producer = region.body[frontier - 1];
   const auto &map = region.body[frontier];
+  const bool right = map.lhs == producer.rhs && map.rhs == producer.result;
+  const bool left = map.lhs == producer.result && map.rhs == producer.rhs;
   if (producer.kind != Operation::Kind::Broadcast || map.kind != Operation::Kind::ElementwiseBinary ||
       producer.numerical_profile != NumericalProfile::StrictF32 ||
       map.numerical_profile != NumericalProfile::StrictF32 ||
-      map.lhs != producer.rhs || map.rhs != producer.result || map.lhs == map.rhs)
+      !(right || (eitherSide && left)) || map.lhs == map.rhs)
     return false;
   switch (map.elementwise) {
   case ElementwiseKind::Add:
@@ -189,7 +191,7 @@ bool deriveTensorFrontiers(const closed_region::Program &program, const closed_r
       if (last > first) {
         // Only a broadcast used exclusively by this root may lose its
         // storage. An unrelated projection elsewhere is not part of a run.
-        if (chain && mayProjectBroadcast(region, types, first - 1))
+        if (chain && mayProjectBroadcast(region, types, first - 1, /*eitherSide=*/true))
           sites.projected.push_back(first - 1);
         for (auto f = first; f < last; ++f) sites.mapped.push_back(f);
       }

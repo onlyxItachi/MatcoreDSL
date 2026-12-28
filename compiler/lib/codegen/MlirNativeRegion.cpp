@@ -316,7 +316,9 @@ tensor::Recipe siteRecipe(const cr::Region &region, const cr::RegionValueTypes &
     tensor::Recipe recipe{tensor::fusedMapSignature(root,region.body.at(frontier-2),op,types),dst};
     if (tensorSites.projects(first-1)) {
       const auto &broadcast=region.body.at(first-2);
-      tensor::abi::TensorSignature projected(tensor::projectedSignature(broadcast,root,types));
+      recipe.projectedLhs=root.lhs==broadcast.result;
+      tensor::abi::TensorSignature projected(
+          tensor::projectedSignature(broadcast,root,types,recipe.projectedLhs));
       recipe.spec=projected.projected()
           ? tensor::abi::projectedFusionSpec(recipe.spec,projected.rhs_rank,projected.axis) : 0;
     }
@@ -638,9 +640,11 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
           const auto &input=region.body.at(root-1);
           // A projected root's broadcast has already checked the smaller
           // axes and proved that its logical shape is exactly like's.
-          const bool original=root==frontier && !tensorSites.projects(root-1);
+          const bool projected=tensorSites.projects(root-1);
+          const auto shape=projected ? region.body.at(root-2).rhs : input.lhs;
+          const auto other=root==frontier && !projected ? input.rhs : shape;
           result=call(guard,{session,at,constant(tensor::signature(op,out.types)),
-                      values.at(input.lhs),values.at(scalar ? op.rhs : original ? input.rhs : input.lhs)},{i32}).getResult(0);
+                      values.at(shape),values.at(scalar ? op.rhs : other)},{i32}).getResult(0);
           break;
         }
         const auto spec=siteRecipe(region,out.types,frontier,tensorSites);
@@ -648,10 +652,9 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
         auto body=mlir::func::ConstantOp::create(b,loc,fn.getFunctionType(),fn.getName());
         const auto root=mapRoot(tensorSites,frontier);
         const auto &inputs = region.body.at(root-1);
-        llvm::SmallVector<Value> operands{body,session,at,values.at(inputs.lhs)};
-        if (inputs.rhs)
-          operands.push_back(values.at(tensorSites.projects(root-1)
-              ? region.body.at(root-2).lhs : inputs.rhs));
+        const auto *projection=tensorSites.projects(root-1) ? &region.body.at(root-2) : nullptr;
+        llvm::SmallVector<Value> operands{body,session,at,values.at(projection ? projection->rhs : inputs.lhs)};
+        if (inputs.rhs) operands.push_back(values.at(projection ? projection->lhs : inputs.rhs));
         if (spec.capturesScalar()) {
           // Pass the original SSA value, not a late load from a resource.
           // Its id is local to each site and never part of a shared kernel key.
@@ -988,14 +991,16 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
         if (op.kind!=Kind::ElementwiseBinary || pendingMaps.size()+1 >= maxMapChainOperations)
           return reject("unbounded or non-map guard");
         if (!pendingMaps.empty()) {
-          lhs=pendingMaps.front()->lhs;
+          const auto root=frontier-pendingMaps.size();
+          lhs=tensorSites.projects(root-1) ? region.body.at(root-2).rhs : pendingMaps.front()->lhs;
           if (!tensor::scalarValue(types,rhs)) rhs=lhs;
         } else if (tensorSites.projects(frontier-1)) {
           const auto &broadcast=region.body.at(frontier-2);
-          if (broadcast.kind!=Kind::Broadcast || broadcast.rhs!=lhs ||
-              broadcast.result!=rhs || issued.contains(rhs))
+          if (broadcast.kind!=Kind::Broadcast || issued.contains(broadcast.result) ||
+              !((lhs==broadcast.result && rhs==broadcast.rhs) ||
+                (rhs==broadcast.result && lhs==broadcast.rhs)))
             return reject("projected chain lost its logical broadcast");
-          rhs=lhs;
+          lhs=rhs=broadcast.rhs;
         }
         pendingMaps.push_back(&op);
       }
@@ -1021,18 +1026,21 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
         // Authenticate every earlier opcode against this site's guards.
         auto required=tensor::fusedMapSignature(*pendingMaps.front(),*pendingMaps.back(),op,types);
         const auto root=frontier-pendingMaps.size();
-        lhs=pendingMaps.front()->lhs;
-        const auto logicalRhs=pendingMaps.front()->rhs;
+        const auto logicalLhs=pendingMaps.front()->lhs, logicalRhs=pendingMaps.front()->rhs;
+        lhs=logicalLhs;
         rhs=logicalRhs;
         if (tensorSites.projects(root-1)) {
           const auto &broadcast=region.body.at(root-2);
           tensor::abi::TensorSignature src(tensor::signature(broadcast,types));
           if (!src.valid() || src.op!=tensor::abi::TensorOp::Broadcast ||
-              broadcast.rhs!=lhs || broadcast.result!=rhs || issued.contains(rhs))
+              issued.contains(broadcast.result) ||
+              (spec.projectedLhs ? logicalLhs : logicalRhs)!=broadcast.result ||
+              (spec.projectedLhs ? logicalRhs : logicalLhs)!=broadcast.rhs)
             return reject("projected chain lacks checked broadcast source");
           required=tensor::abi::projectedFusionSpec(required,src.rank,src.axis);
+          lhs=broadcast.rhs;
           rhs=broadcast.lhs;
-        }
+        } else if (spec.projectedLhs) return reject("projected left operand without a broadcast");
         if (spec.dst!=tensor::Destination::Fresh || spec.prefix.size()+1!=pendingMaps.size() ||
             !required || spec.spec!=required)
           return reject("map chain recipe or destination");
@@ -1050,9 +1058,9 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
           cr::Id left=p, right=p;
           switch (spec.operands(i)) {
           case tensor::MapInputs::PP: break;
-          case tensor::MapInputs::PX: right=lhs; break;
+          case tensor::MapInputs::PX: right=logicalLhs; break;
           case tensor::MapInputs::PY: right=logicalRhs; break;
-          case tensor::MapInputs::XP: left=lhs; break;
+          case tensor::MapInputs::XP: left=logicalLhs; break;
           case tensor::MapInputs::YP: left=logicalRhs; break;
           case tensor::MapInputs::PS:
             if (!tensor::scalarValue(types,use.rhs) || (parameter && use.rhs!=parameter))
