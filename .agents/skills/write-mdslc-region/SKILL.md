@@ -62,8 +62,14 @@ not imply execution support.
    investigate `reuse-last-use`. `project-then-reuse` needs both
    opportunities at distinct maps. For a sole-use tensor/tensor binary
    map followed immediately by a strict sum, try `fuse-map-sum`.
-   Select at most one policy. Check flags on the actual build. Don't
-   change noncommuting operands, suppress effects, or invent new policies.
-   Confirm the selected mechanism in the issued artifacts, rerun the oracle,
-   and measure matched complete calls before claiming a speedup. Record
+   Select at most one math policy. On general tensor code only, the
+   separate `--retire-temporaries` flag can shorten private storage
+   lifetimes after final use. Caller buffers still have to remain live.
+   Check flags on the actual build. Don't change noncommuting operands,
+   suppress effects, or invent new policies.
+7. **Confirm what ran.** In `OUTPUT.mdslc-private/source-pattern.manifest`
+   check the requested optimization and relevant one-based source sites
+   (see [row distance](../../../compiler/examples/row_distance/README.md)).
+   This records issuance, not execution or speed. Rerun the consumer with
+   its oracle and measure matched complete calls before claiming a win. Record
    revision, flags, test scope, unresolved limitations and adverse results.
