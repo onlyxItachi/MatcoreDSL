@@ -101,6 +101,11 @@ public:
                       "preprocessing altered the compiler-owned declaration buffer");
     discover(anchor_->getTranslationUnitDecl());
     if (!error_.empty()) return false;
+    // A loaded file need not have contributed declarations (include guards).
+    // The owned storage buffer must have supplied its own namespace-level body.
+    if (policy_.experimental && !has_storage_status_)
+      return reject(result_type_ ? result_type_->getLocation() : clang::SourceLocation{},
+                    "canonical storage declaration set is incomplete");
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
         ops_.size() != (policy_.experimental ? 40 : 6) ||
         (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ ||
@@ -433,11 +438,16 @@ private:
                       "canonical record/enum redeclaration or opaque definition is untrusted");
     return true;
   }
-  void discover(const clang::DeclContext *context) {
+  void discover(const clang::DeclContext *context, bool collect_entries = true) {
     const std::string prefix = policy_.experimental ? "matcore::mdsl::" : "mdsl_probe::";
     for (const clang::Decl *declaration : context->decls()) {
       if (const auto *space = llvm::dyn_cast<clang::NamespaceDecl>(declaration)) {
-        discover(space);
+        discover(space, collect_entries);
+      } else if (const auto *linkage = llvm::dyn_cast<clang::LinkageSpecDecl>(declaration)) {
+        // C++ linkage is transparent for header ownership. This is not a new
+        // language form for selected definitions or a C-linkage admission.
+        if (policy_.experimental && linkage->getLanguage() == clang::LinkageSpecLanguageIDs::CXX)
+          discover(linkage, false);
       } else if (const auto *primary = llvm::dyn_cast<clang::FunctionTemplateDecl>(declaration)) {
         if (!policy_.experimental || !inHeader(primary->getLocation())) continue;
         // Only a specialization of this exact, annotated declaration may be
@@ -483,6 +493,9 @@ private:
         if (policy_.experimental &&
             (inHeader(record->getLocation()) || inOwnedStorage(record->getLocation()))) {
           if (!authenticateOwnedTag(record)) return;
+          if (inOwnedStorage(record->getLocation()) && record->isThisDeclarationADefinition() &&
+              record->getQualifiedNameAsString() == "matcore::mdslc::runtime::closed_host_v1::Status")
+            has_storage_status_ = true;
           for (const auto *attribute : record->attrs())
             if (!(llvm::isa<clang::WarnUnusedResultAttr>(attribute) &&
                   record->getQualifiedNameAsString() == "matcore::mdsl::Result" &&
@@ -543,7 +556,7 @@ private:
                                         name == "sub" || name == "div" || name == "sqrt" || name == "exp")))
             ops_[function->getCanonicalDecl()] = name;
         }
-        if (!selected_.empty() && inMain(function->getLocation()) &&
+        if (collect_entries && !selected_.empty() && inMain(function->getLocation()) &&
             qualifiedName(function) == selected_) {
           selected_declarations_.insert(function->getCanonicalDecl());
           if (function->hasBody()) entries_.insert(function->getDefinition());
@@ -1377,6 +1390,7 @@ private:
   cr::Program &program_;
   std::string &error_;
   ClosedRegionEntryBinding *entry_binding_;
+  bool has_storage_status_ = false;
   const clang::CXXRecordDecl *value_type_ = nullptr;
   const clang::CXXRecordDecl *storage_type_ = nullptr;
   const clang::CXXRecordDecl *result_type_ = nullptr;
