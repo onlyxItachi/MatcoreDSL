@@ -279,7 +279,7 @@ Replace the source path in the command above with any of:
 
 [Admission review](agent-reports/general-tensor-admission-v1.md) ·
 [Runtime review](agent-reports/general-tensor-runtime-v1.md).
-CTest: `general_(unavailable|strong_slot)|native_(general|map_sum|map_pair|map_chain|root_maps|scalar_chain|project_chain|retirement)_proposal|typed_math_(axis|closure|general|reuse|shared|map_sum|map_pair|map_chain|root_maps|scalar_chain|project_chain|retirement)`.
+CTest: `general_(unavailable|strong_slot)|native_(general|map_sum|map_pair|map_chain|root_maps|scalar_chain|project_chain|retirement|carry_reductions)_proposal|typed_math_(axis|closure|general|reuse|shared|map_sum|map_pair|map_chain|root_maps|scalar_chain|project_chain|retirement|carry_reductions)`.
 Independent programs exercise ranks 4, 5, 6 and 8, not all signatures. Tests
 check source and installed paths, sealed recipe substitutions, executable
 edges, numerical oracles, aliases and failure prefixes. No new accelerator,

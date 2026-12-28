@@ -57,7 +57,7 @@ inline std::string checked(const Recipe &recipe) { return "__mdsl_native_checked
 inline std::string bridge(const Recipe &recipe) { return "__mdsl_native_tensor_" + recipe.suffix(); }
 
 bool operation(cr::Operation::Kind);
-bool carryEligible(Recipe);
+bool carryEligible(const Recipe &);
 bool required(const cr::Region &, const cr::RegionValueTypes &);
 std::uint64_t signature(const cr::Operation &, const cr::RegionValueTypes &);
 std::uint64_t projectedSignature(const cr::Operation &broadcast, const cr::Operation &map,

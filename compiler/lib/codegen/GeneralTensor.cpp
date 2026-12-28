@@ -1029,7 +1029,7 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
 }
 } // namespace
 
-bool carryEligible(Recipe recipe) {
+bool carryEligible(const Recipe &recipe) {
   Sig s(recipe.spec);
   return recipe.dst==Destination::Fresh && s.valid() &&
          (s.op==T::Contract || s.op==T::SumAxis || (s.op==T::Sum && s.rank==1));
