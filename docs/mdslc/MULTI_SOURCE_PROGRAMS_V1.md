@@ -40,6 +40,13 @@ linker aliases, weakrefs and resolvers targeting an issued region are rejected;
 the compiler also compares actual direct calls with a clean call-site witness,
 including their ABI and effect attributes.
 
+A host TU that includes the region header also participates in
+[owned declaration checks](agent-reports/program-owned-declarations-v1.md),
+even when it calls no region. Keep the header outside local packing,
+attribute and macro overrides. The checks cover the actual owning types
+and their members, not just an entry's function type. They do not make
+ordinary host functions subject to the region expression restrictions.
+
 Source-visible Value/Shape mathematical helpers still require an admitted body
 in the consuming TU, typically through the [header-library route](EXPERIMENTAL_REGION_FRONTEND_V1.md).
 A separately compiled Value helper with an unavailable body is not an import.
