@@ -19,8 +19,9 @@ public:
       cpu_candidate::StrictGemmScheduleV1 schedule = cpu_candidate::StrictGemmScheduleV1::ScalarMNK,
       gemm_pattern::OutputTilePatternV1 tiles = {},
       ClosedCpuPolicy policy = ClosedCpuPolicy::GeneratedStrict, bool retire_temporaries = false);
-  // Sorted last-success:producer pairs. Empty for ordinary scope lifetimes.
+  // Comma-separated one-based source sites selected for an ordered loop carry.
   const std::string &carriedReductions() const { return carried_reductions_; }
+  // Sorted last-success:producer pairs. Empty for ordinary scope lifetimes.
   const std::string &retiredHandles() const { return retired_handles_; }
   const cpu_candidate::StrictGemmArtifactV1 &leaf() const { return leaf_; }
   const cpu_candidate::GemmArtifactV1 &generalLeaf() const { return general_leaf_; }
