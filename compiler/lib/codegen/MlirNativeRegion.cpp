@@ -1529,7 +1529,7 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
     }
   }
   if (mode == TensorLifetime::Borrow) {
-    if (order != MappedSumOrder::Default || graph.recipes.empty() || !bindings.empty() || !permissions.empty() ||
+    if (graph.recipes.empty() || !bindings.empty() || !permissions.empty() ||
         (plan.optimization() != ClosedHostOptimization::None &&
          plan.optimization() != ClosedHostOptimization::FuseMapSum)) {
       error = "--borrow-inputs requires general math with none or fuse-map-sum"; return false;

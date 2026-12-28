@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 
+import mapped_input
 import reuse
 import scalar
 import shared
@@ -95,9 +96,9 @@ def inspect(output, fused, baseline=None):
 
 
 def refusals(driver, root, source):
-    def deny(path, flags):
+    def deny(path, flags, reason="borrow-inputs"):
         out = root / ("librefused.so" if "--shared-region" in flags else "refused")
-        b1.cmd([driver, path, *flags, FLAG, "-o", out], refuse="borrow-inputs")
+        b1.cmd([driver, path, *flags, FLAG, "-o", out], refuse=reason)
         check(not out.exists() and not Path(str(out) + ".mdslc-private").exists(),
               "published output for a refused loan request")
 
@@ -106,11 +107,15 @@ def refusals(driver, root, source):
                   [*scalar.FLAGS, "-c"], [*scalar.FLAGS, FLAG], [*scalar.FLAGS, "--retire-temporaries"],
                   [*scalar.FLAGS, "--native-shims", "optimized"], [*scalar.FLAGS, "--gemm-output-tiles", "2,3"],
                   [*scalar.FLAGS, "--optimization", "fuse-map-chain"],
-                  [*scalar.FLAGS, "--optimization", "fuse-map-sum", "--mapped-sum-input-order"],
+                  [*scalar.FLAGS, "--optimization", "fuse-map-chain", mapped_input.FLAG],
                   [*scalar.FLAGS, "--optimization", "carry-reductions"],
                   [*scalar.FLAGS, "--optimization", "reuse-last-use"],
                   [*scalar.FLAGS, "--optimization", "project-broadcast"]):
         deny(source, flags)
+    # The masked product only has a full sum. A loan cannot make
+    # a non-existent non-final reduction axis schedulable.
+    deny(scalar.HERE / "borrow_masks.mdsl", [*scalar.FLAGS, "--optimization", "fuse-map-sum",
+                                              mapped_input.FLAG], "non-final axis")
     # Neither an early use nor a scalar destination permits a loan to
     # span a publication. Run the admitted control with actual overlap.
     old = root / "scalar-barrier.mdsl"
@@ -210,8 +215,9 @@ def main():
         clang.append("-fsanitize=address,undefined")
     obj = root / "caller.o"
     b1.cmd([*clang, "-c", caller, "-o", obj])
-    control = None
-    for label, flags in (("fused", []), ("combined", [FLAG])):
+    controls = {}
+    for label, flags in (("fused", []), ("combined", [FLAG]),
+                         ("input", [mapped_input.FLAG]), ("both", [mapped_input.FLAG, FLAG])):
         folder = root / label
         folder.mkdir()
         lib = folder / "libframe.so"
@@ -221,7 +227,18 @@ def main():
         b1.cmd([*clang, obj, lib, "-Xlinker", "-rpath", "-Xlinker", folder, "-o", app])
         shared.check_owners(app, sdk, [lib])
         check(b1.cmd([app]) == expected, label + " shared oracle")
-        control = inspect(lib, True, control)
+        ordered, loan = mapped_input.FLAG in flags, FLAG in flags
+        result = inspect(lib, True, controls.get((ordered, False)))
+        record = result[0]
+        mapped_input.inspect(lib, record, {4: (1, range(3))}, enabled=ordered)
+        if ordered:
+            prior = controls[False, loan][0]
+            for key in ("source_context_sha256", "region_structured_sha256",
+                        "region_control_llvm_sha256", "fused_map_frontiers", KEY):
+                check(prior.get(key) == record.get(key), "changing traversal changed " + key)
+            for key in ("binding_sha256", "region_derivation_sha256", "llvm_sha256"):
+                check(prior[key] != record[key], "unbound traversal: " + key)
+        controls[ordered, loan] = result
     print("Ordered input loans: executable and external shared caller passed")
 
 

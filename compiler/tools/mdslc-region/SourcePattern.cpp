@@ -677,7 +677,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (carry && (lifetime != codegen::TensorLifetime::Standard || !installation.accelerators.empty()))
     reject("carry-reductions requires CPU-only math without retirement");
   if (lifetime == codegen::TensorLifetime::Borrow &&
-      (inputOrder || !general || !installation.accelerators.empty() ||
+      (!general || !installation.accelerators.empty() ||
        tiles.pipeline != codegen::ExperimentalCompilerPipeline::MlirNative ||
        policy != codegen::ClosedCpuPolicy::GeneratedStrict ||
        (optimization != codegen::ClosedHostOptimization::FuseMapSum && optimization != codegen::ClosedHostOptimization::None)))
