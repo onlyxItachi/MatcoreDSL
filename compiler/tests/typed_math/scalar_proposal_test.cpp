@@ -137,11 +137,16 @@ void checkRootStages(const cpu::GemmArtifactV1 &leaf, mlir::MLIRContext &context
           "LLVM allowed a terminal self-map instead of Y");
 }
 
-void checkProjectedStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &context,bool inputOrder) {
+void checkProjectedStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &context,bool inputOrder,
+                          bool bridge=false) {
   namespace ten = cg::tensor;
   using Op = ten::abi::TensorOp;
-  auto dense=ten::abi::tensorSpec(Op::MappedSumAxis,3,3,0,2);
-  const ten::Recipe recipe{ten::abi::projectedFusionSpec(dense,2,0),ten::Destination::Fresh,{Op::Sub}};
+  auto dense=ten::abi::tensorSpec(Op::MappedSumAxis,3,3,bridge ? 1 : 0,2);
+  using Pair = ten::MapInputs;
+  const ten::Recipe recipe=bridge
+      ? ten::Recipe{ten::abi::bridgedFusionSpec(dense,2,1),ten::Destination::Fresh,
+                    {Op::Div,Op::Add,Op::Sub},{Pair::PP,Pair::PW,Pair::PS}}
+      : ten::Recipe{ten::abi::projectedFusionSpec(dense,2,0),ten::Destination::Fresh,{Op::Sub}};
   context.getOrLoadDialect<mlir::memref::MemRefDialect>();
   context.getOrLoadDialect<mlir::scf::SCFDialect>();
   auto loops=mlir::parseSourceString<mlir::ModuleOp>(leaf.scheduled_ir,&context);
@@ -151,7 +156,7 @@ void checkProjectedStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &con
   require(!ten::detail::orderedMappedLoops(fn,recipe,!inputOrder),"wrong SCF traversal accepted");
   mlir::memref::LoadOp rhs;
   fn.walk([&](mlir::memref::LoadOp load) {
-    if (load.getMemRef()==fn.getArgument(1)) rhs=load;
+    if (load.getMemRef()==fn.getArgument(bridge ? 2 : 1)) rhs=load;
   });
   require(rhs && rhs.getIndices().size()==2,"missing projected matrix");
   rhs->setOperand(1,rhs.getIndices()[1]);
@@ -169,7 +174,7 @@ void checkProjectedStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &con
   for (auto &bb : *body) for (auto &op : bb)
     if (auto *load=llvm::dyn_cast<llvm::LoadInst>(&op);load && load->getType()->isFloatTy())
       loads.push_back(load);
-  require(loads.size()==3,"expected projection and reduction");
+  require(loads.size()==(bridge ? 4u : 3u),"expected projection and reduction");
   // Misindex each access separately, even if the accumulator load and
   // update share a GEP. The pinned translation must reject every one.
   unsigned probed=0;
@@ -191,10 +196,10 @@ void checkProjectedStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &con
     wrong->eraseFromParent();
     ++probed;
   }
-  require(probed==5 && ten::detail::mappedArithmetic(*body,recipe,inputOrder),
-          "expected X, projected Y, fill, accumulator and update");
+  require(probed==(bridge ? 6u : 5u) && ten::detail::mappedArithmetic(*body,recipe,inputOrder),
+          "expected every input, fill, accumulator and update");
 
-  auto *gep=llvm::dyn_cast<llvm::GetElementPtrInst>(loads[1]->getPointerOperand());
+  auto *gep=llvm::dyn_cast<llvm::GetElementPtrInst>(loads[bridge ? 2 : 1]->getPointerOperand());
   require(gep && gep->getNumIndices()==1,"expected RHS GEP");
   auto *offset=llvm::dyn_cast<llvm::BinaryOperator>(gep->getOperand(1));
   require(offset && offset->getOpcode()==llvm::Instruction::Add,"expected rank-two offset");
@@ -213,6 +218,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   std::string error;
   const auto opt = (mode=="--map-chain" || mode=="--root-maps" || mode=="--scalar-chain" ||
                     mode=="--map-pair" || mode=="--project-chain" || mode=="--loan-chain") ? cg::ClosedHostOptimization::FuseMapChain :
+                   mode=="--bridge" ? cg::ClosedHostOptimization::FuseBroadcastReduction :
                    mode=="--reuse" ? cg::ClosedHostOptimization::ReuseLastUse :
                    (mode=="--map-sum" || mode=="--retire" || mode=="--borrow") ? cg::ClosedHostOptimization::FuseMapSum :
                    mode=="--project" ? cg::ClosedHostOptimization::ProjectBroadcast :
@@ -228,6 +234,67 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   if (mode=="--reindex") context.getOrLoadDialect<mlir::memref::MemRefDialect>();
   auto graph = mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(),&context);
   require(bool(graph),"could not parse actual scalar region");
+  if (mode=="--bridge") {
+    using Order=cg::MappedSumOrder;
+    using Life=cg::TensorLifetime;
+    constexpr auto policy=cg::ClosedCpuPolicy::GeneratedStrict;
+    auto issue=[&](Order order,Life life) {
+      return cg::MlirNativeRegion::issue(e,opt,false,error,cpu::StrictGemmScheduleV1::ScalarMNK,
+                                        {},policy,life,order);
+    };
+    auto ordered=issue(Order::Input,Life::Standard);
+    require(bool(ordered),error);
+    require(ordered->mappedInputSites()=="9" && native->mappedInputSites().empty() &&
+            ordered->controlLLVM()==native->controlLLVM() &&
+            ordered->generalLeaf().bufferized_ir==native->generalLeaf().bufferized_ir &&
+            ordered->mathLLVM()!=native->mathLLVM(),"bridge schedule changed source checks or did nothing");
+    checkProjectedStages(native->generalLeaf(),context,false,true);
+    checkProjectedStages(ordered->generalLeaf(),context,true,true);
+    auto loan=issue(Order::Input,Life::Borrow);
+    require(bool(loan),error);
+    require(loan->borrowedReads()=="1:9,2:9" && loan->mathLLVM()==ordered->mathLLVM(),
+            "unexpected bridge lifetime or changed math");
+    require(cg::verifyMlirNativeRegionProposal(e,opt,loan->structuredRegion(),error,Life::Borrow,Order::Input),error);
+    for (unsigned variant=0; variant<6; ++variant) {
+      auto copy=mlir::parseSourceString<mlir::ModuleOp>(loan->structuredRegion(),&context);
+      require(bool(copy),"could not parse borrowed bridge");
+      llvm::SmallVector<mlir::func::CallOp> calls;
+      copy->walk([&](mlir::func::CallOp call) { calls.push_back(call); });
+      require(calls.size()==15 && calls[5].getCallee().ends_with("_borrow_2") &&
+              calls[7].getCallee().ends_with("_borrow_1") &&
+              calls[8].getCallee().ends_with("_borrow_3"),"unexpected bridge masks");
+      auto x=calls[8].getOperand(3), y=calls[8].getOperand(4), w=calls[8].getOperand(5);
+      require(x!=y && y!=w && x!=w,"bridge lost input identities");
+      // X, Y and W are opaque pointers and dominate the chosen site. Only
+      // source roles distinguish shape, arithmetic and owned storage.
+      switch (variant) {
+      case 0: calls[5]->setOperand(4,y); break;
+      case 1: calls[5]->setOperand(3,x); break;
+      case 2: calls[7]->setOperand(3,y); break;
+      case 3: calls[8]->setOperand(3,y); break;
+      case 4: calls[8]->setOperand(5,x); break;
+      case 5: {
+        // The projected weight precedes a separate scalar parameter.
+        // Change only that parameter while keeping the guards and ABI.
+        auto fold=calls[8];
+        require(fold.getNumOperands()==8 && fold.getOperand(6).getType().isF32(),
+                "missing scalar after projected weight");
+        mlir::OpBuilder b(fold.getOperation());
+        auto zero=mlir::arith::ConstantOp::create(b,fold.getLoc(),b.getF32FloatAttr(0.0f));
+        fold->setOperand(6,zero);
+        break;
+      }
+      }
+      require(mlir::succeeded(mlir::verify(*copy)),"invalid bridge mutation");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error,Life::Borrow,Order::Input) &&
+              error.starts_with("MLIR-native source frontier verification failed:"),
+              "bridge binding not rejected at its source frontier: "+error);
+      if (variant==5)
+        require(error.ends_with("general tensor signature, axes or operand identity"),
+                "gain substitution not caught by operand identity: "+error);
+    }
+    return;
+  }
   if (mode=="--borrow" || mode=="--loan-chain") {
     const bool chain=mode=="--loan-chain";
     using Life = cg::TensorLifetime;
@@ -773,6 +840,9 @@ void run(const std::filesystem::path &source, const std::string &mode) {
               "invalid conditional tensor probe");
       require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error),
               "mismatched selection arm or NaN law accepted");
+      if (!trial)
+        require(error.starts_with("MLIR-native source frontier verification failed:"),
+                "select-arm substitution reached structural comparison: "+error);
     }
     return;
   }
@@ -1112,6 +1182,7 @@ int main(int argc, char **argv) {
                                  std::string(argv[2])=="--snapshot" || std::string(argv[2])=="--view2" ||
                                  std::string(argv[2])=="--reuse" || std::string(argv[2])=="--project" ||
                                  std::string(argv[2])=="--retire" || std::string(argv[2])=="--borrow" || std::string(argv[2])=="--project-chain" ||
+                                 std::string(argv[2])=="--bridge" ||
                                  std::string(argv[2])=="--map-sum" || std::string(argv[2])=="--map-pair" ||
                                  std::string(argv[2])=="--scalar-chain" || std::string(argv[2])=="--root-maps" || std::string(argv[2])=="--map-chain" || std::string(argv[2])=="--general"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);

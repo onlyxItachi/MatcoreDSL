@@ -42,16 +42,18 @@ cross-module optimization or post-install tamper resistance is claimed.
 Eligible graphs can request one checked optimization:
 [`project-broadcast`, `reuse-last-use` or `project-then-reuse`](GENERAL_TENSOR_EXECUTION_V1.md#project-first-then-reuse-elsewhere),
 [`fuse-map-sum`](GENERAL_TENSOR_EXECUTION_V1.md#strict-mapped-sums),
-[`fuse-map-chain`](GENERAL_TENSOR_EXECUTION_V1.md#strict-adjacent-map-chains), or
+[`fuse-map-chain`](GENERAL_TENSOR_EXECUTION_V1.md#strict-adjacent-map-chains),
+[`fuse-broadcast-reduction`](GENERAL_TENSOR_EXECUTION_V1.md#fuse-across-an-interior-broadcast), or
 [`carry-reductions`](GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction).
-Both fusion policies also accept [input-order traversal](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order)
+All three fusion policies also accept [input-order traversal](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order)
 when at least one fused sum drops a non-final axis.
 
 For general tensor code, select lifetime options at **producer**
 compilation. [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)
 can shorten private handle lifetimes except with carry.
 [`--borrow-inputs`](GENERAL_TENSOR_EXECUTION_V1.md#borrow-inputs) works only with
-`none`, `fuse-map-sum` or `fuse-map-chain` and at least one eligible read.
+`none`, `fuse-map-sum`, `fuse-map-chain` or `fuse-broadcast-reduction` and
+at least one eligible read.
 Request both only if a separate private owner can still be retired.
 The caller keeps the same signature and must keep buffers live, with no changes
 except region publications, until return. No input loan escapes through

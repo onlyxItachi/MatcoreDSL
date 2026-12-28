@@ -28,7 +28,7 @@ constexpr bool validLifetime(TensorLifetime mode) noexcept {
 // Private compilation choice, orthogonal to candidate/target selection.
 enum class ClosedHostOptimization {
   None, PublicationReadForwarding, StrictFusedPair, ReuseLastUse, ProjectBroadcast,
-  ProjectThenReuse, FuseMapSum, CarryReductions, FuseMapChain
+  ProjectThenReuse, FuseMapSum, CarryReductions, FuseMapChain, FuseBroadcastReduction
 };
 const char *closedHostOptimizationName(ClosedHostOptimization) noexcept;
 constexpr bool projectsBroadcast(ClosedHostOptimization opt) noexcept {
@@ -38,7 +38,8 @@ constexpr bool reusesLastUse(ClosedHostOptimization opt) noexcept {
   return opt == ClosedHostOptimization::ReuseLastUse || opt == ClosedHostOptimization::ProjectThenReuse;
 }
 constexpr bool fusesTensorMap(ClosedHostOptimization opt) noexcept {
-  return opt == ClosedHostOptimization::FuseMapSum || opt == ClosedHostOptimization::FuseMapChain;
+  return opt == ClosedHostOptimization::FuseMapSum || opt == ClosedHostOptimization::FuseMapChain ||
+         opt == ClosedHostOptimization::FuseBroadcastReduction;
 }
 // Ownership-changing policies and a loan are mutually exclusive.
 constexpr bool supportsReadLoans(ClosedHostOptimization opt) noexcept {
@@ -62,7 +63,8 @@ inline constexpr unsigned maxMapChainOperations = 8;
 // Ordered one-based sites of an already verified straight-line Program.
 // Projection and fusion record the guarded producer; reuse the consuming map.
 struct TensorFrontiers {
-  std::vector<std::uint64_t> projected, consumed, mapped;
+  std::vector<std::uint64_t> projected, consumed, mapped, bridged;
+  bool bridges(std::uint64_t frontier) const;
   bool projects(std::uint64_t frontier) const;
   bool fusesMap(std::uint64_t frontier) const;
   bool guardOnly(std::uint64_t frontier) const {

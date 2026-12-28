@@ -50,6 +50,24 @@ void checkDispatch(const std::string &ir) {
     auto *branch=llvm::dyn_cast<llvm::BranchInst>(check->getTerminator());
     require(branch && branch->isConditional() && branch->getSuccessor(1)==sites->getDefaultDest(),
             "signature failure does not reject");
+    // Follow the condition actually guarding the loads. A dead comparison
+    // or an OR with some unrelated predicate does not guard the call.
+    auto guards=[&](auto &&self, llvm::Value *v, unsigned slot, bool equal) -> bool {
+      if (auto *op=llvm::dyn_cast<llvm::BinaryOperator>(v);
+          op && op->getOpcode()==llvm::Instruction::And)
+        return self(self,op->getOperand(0),slot,equal) ||
+               self(self,op->getOperand(1),slot,equal);
+      auto *cmp=llvm::dyn_cast<llvm::ICmpInst>(v);
+      if (!cmp || cmp->getPredicate()!=(equal ? llvm::CmpInst::ICMP_EQ : llvm::CmpInst::ICMP_NE) ||
+          cmp->getOperand(0)!=fn->getArg(slot)) return false;
+      auto *other=cmp->getOperand(1);
+      if (slot!=1) return llvm::isa<llvm::ConstantPointerNull>(other);
+      auto *tag=llvm::dyn_cast<llvm::ConstantInt>(other);
+      return tag && tag->equalsInt(28);
+    };
+    for (unsigned slot : {1u,2u,3u,4u,5u,6u,8u})
+      require(guards(guards,branch->getCondition(),slot,slot==1 || slot==3 || slot==6 || slot==8),
+              "missing required iteration guard for slot "+std::to_string(slot));
     auto *apply=branch->getSuccessor(0);
     llvm::CallInst *body=nullptr;
     llvm::StoreInst *output=nullptr;
@@ -138,6 +156,9 @@ void challenge(const std::filesystem::path &fixture) {
     require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
             !error.empty() && error!="invalid MLIR-native proposal",
             "source-unrelated recurrence accepted: "+std::to_string(change));
+    if (change<3)
+      require(error.starts_with("MLIR-native source frontier verification failed:"),
+              "recurrence operand reached structural comparison: "+error);
   }
 }
 } // namespace

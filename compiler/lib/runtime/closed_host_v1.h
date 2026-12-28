@@ -247,6 +247,10 @@ public:
   // map's lhs. No Value, allocation, candidate invocation or borrowed pointer.
   Status checkBroadcast(Frontier, std::uint64_t spec, const Value &small,
                         const Value &like) noexcept;
+  // A bridged sum's broadcast still checks an owned small input. The
+  // shape witness for the virtual full-sized result may be a loan.
+  Status checkBroadcastInputs(Frontier, std::uint64_t spec, TensorInputV1 small,
+                              TensorInputV1 like) noexcept;
   // Guard-only dense tensor/tensor map. A checked broadcast or preceding
   // self-map may supply its shape through x twice. The compiler keeps the
   // original operands live for the terminal leaf. No value or pending state.
@@ -255,12 +259,15 @@ public:
   // Guard-only dense tensor/scalar map. The compiler binds the scalar SSA
   // operand at the terminal leaf; no rank-zero tensor or arithmetic here.
   Status checkScalarRhsMap(Frontier, std::uint64_t spec, const Value &x) noexcept;
+  Status checkScalarRhsMapInput(Frontier, std::uint64_t spec, TensorInputV1 x) noexcept;
   Status checkMapInputs(Frontier, std::uint64_t spec, TensorInputV1 x,
                         TensorInputV1 y) noexcept;
   // Source-issued strict f32 tensor operations and the separately authorized
   // host-libm f32 exp. The signature fixes the operation, profile, ranks and
-  // axes or predicate; dynamic extents come from owned values.
-  // SelectCmp alone requires both arms, with the exact same shape as x and y.
+  // axes or predicate; dynamic extents come from validated inputs.
+  // SelectCmp requires both auxiliary arms with the same shape as x and y.
+  // A bridged mapped sum takes just aux0, an owned broadcast operand. Its
+  // full inputs x and y may independently borrow. All other ops omit both.
   // A projected map rechecks the small y against x and writes fresh storage
   // through an output handle distinct from both inputs. It cannot consume x.
   // A mapped sum or map pair rechecks equal shapes (or every aligned
@@ -269,12 +276,12 @@ public:
   // Exactly one out-slot is required (scalar only for a full reduction).
   Status strictTensor(Frontier, std::uint64_t spec, const Value &x,
                       const Value *y, float scalar_rhs, Value *out,
-                      float *scalar_out, const Value *on_true = nullptr,
-                      const Value *on_false = nullptr) noexcept;
+                      float *scalar_out, const Value *aux0 = nullptr,
+                      const Value *aux1 = nullptr) noexcept;
   Status strictTensorInputs(Frontier, std::uint64_t spec, TensorInputV1 x,
                             TensorInputV1 y, float scalar_rhs, Value *out,
-                            float *scalar_out, TensorInputV1 on_true = {},
-                            TensorInputV1 on_false = {}) noexcept;
+                            float *scalar_out, TensorInputV1 aux0 = {},
+                            TensorInputV1 aux1 = {}) noexcept;
   // Only for a compiler-proved last use of x by a pointwise binary map.
   // No outstanding borrows or subsequent reads of x are permitted; runtime
   // additionally requires sole ownership and a distinct empty result slot.
