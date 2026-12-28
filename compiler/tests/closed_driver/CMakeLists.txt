@@ -93,6 +93,14 @@ if(TARGET mdslc-region)
     add_test(NAME frontend.mlir_native_retirement_proposal
       COMMAND matcore_scalar_proposal_test "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/map_sum.mdsl" --retire)
     set_tests_properties(frontend.mlir_native_retirement_proposal PROPERTIES TIMEOUT 180)
+    add_executable(matcore_carry_proposal_test ../typed_math/carry_proposal_test.cpp)
+    target_link_libraries(matcore_carry_proposal_test PRIVATE
+      matcore_region_driver_support matcore_experimental_region_compiler)
+    mdslc_target_enable_warnings(matcore_carry_proposal_test WERROR)
+    mdslc_target_match_llvm_rtti(matcore_carry_proposal_test)
+    add_test(NAME frontend.mlir_native_carry_reductions_proposal
+      COMMAND matcore_carry_proposal_test "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/carry_reductions.mdsl")
+    set_tests_properties(frontend.mlir_native_carry_reductions_proposal PROPERTIES TIMEOUT 180)
     add_executable(matcore_mlir_native_fused_proposal_test ../mlir_native/fused_proposal_test.cpp)
     target_link_libraries(matcore_mlir_native_fused_proposal_test PRIVATE
       matcore_region_driver_support matcore_experimental_region_compiler)
@@ -278,8 +286,15 @@ if(TARGET mdslc-region)
       add_test(NAME driver.typed_math_retirement_installed_relocated
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/retirement.py"
           --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
+      add_test(NAME driver.typed_math_carry_reductions
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/carry_reductions.py"
+          --driver "$<TARGET_FILE:mdslc-region>")
+      add_test(NAME driver.typed_math_carry_reductions_installed_relocated
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/carry_reductions.py"
+          --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
       set_tests_properties(driver.typed_math_reuse driver.typed_math_reuse_installed_relocated
         driver.typed_math_retirement driver.typed_math_retirement_installed_relocated
+        driver.typed_math_carry_reductions driver.typed_math_carry_reductions_installed_relocated
         driver.typed_math_map_sum driver.typed_math_map_sum_installed_relocated
         PROPERTIES RUN_SERIAL TRUE TIMEOUT 600
         ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1;MDSLC_TEST_CXX=${MDSLC_CLANGXX_EXECUTABLE}")

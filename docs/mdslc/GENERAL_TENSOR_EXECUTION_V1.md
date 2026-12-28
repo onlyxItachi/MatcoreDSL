@@ -170,12 +170,39 @@ MLIR executes. For some low ranks this explicit request changes the whole
 graph from a fixed kit to the general kit; a timing difference would not
 isolate fusion alone. See the [end-to-end test](../../compiler/tests/typed_math/map_sum.py).
 
+## Carry one strict reduction
+
+Use `--optimization carry-reductions` with MLIR-native, generated-strict,
+baseline shims, a scalar CPU installation and a fresh executable or
+`--shared-region` output. No `-c`, program mode, tiling, retirement or
+second optimization. This is an explicit schedule request, not a numerical
+permission or a change to candidate dispatch.
+
+- Carry the used normal or transposed GEMV body. In general tensor lowering,
+  carry each dense contraction, single-axis sum and full **rank-one** sum.
+  Deduplicated bodies keep all one-based source sites. The request must
+  select at least one eligible operation. A standalone vector sum in the
+  fixed vector kit is not promoted. DOT, maxima, higher-rank full sums and
+  GEMM are not rewritten.
+- After conversion to loops, [match the complete fill and fold](../../compiler/lib/mlir/StrictReductionCarry.cpp).
+  Use an SCF loop argument for the exact f32 accumulator starting at +0,
+  yield the original add result in ascending order and store once per
+  free coordinate. Multiplication, where present, still rounds separately.
+  Recheck the result before lowering. The destination is private and fresh;
+  there is no assertion that external inputs are disjoint. No snapshot,
+  allocation, failure check, publication or observation is moved or removed.
+- Check `carried_reduction_frontiers` in the source manifest and inspect
+  the corresponding scheduled body. The [example](../../compiler/tests/typed_math/carry_reductions.mdsl)
+  carries sites 3,6,7,8,12,13. Empty output and zero-length reduction
+  tests cover the existing runtime shortcuts, not physical loop execution.
+  This schedule need not be faster.
+
 ## Early release of dead private handles
 
 `--retire-temporaries` is a separate opt-in for MLIR-native
 `generated-strict` general math with baseline shims. Keep
-`--optimization none` or select one eligible general tensor policy. Not for a fixed
-low-rank kit, output tiling or a provider. A request with no eligible
+`--optimization none` or select one eligible general tensor policy. Not with
+`carry-reductions`, a fixed low-rank kit, output tiling or a provider. A request with no eligible
 handle is an error.
 
 Lifetimes come from the **realized** checked control graph, not source

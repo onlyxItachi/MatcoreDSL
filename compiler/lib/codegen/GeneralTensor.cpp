@@ -1,4 +1,5 @@
 #include "GeneralTensor.h"
+#include "../mlir/StrictReductionCarry.h"
 #include "../mlir/MatcoreBufferizedGemmHandoff.h"
 #include "../mlir/MatcoreClosedRegion.h"
 #include "mlir/Conversion/Passes.h"
@@ -706,7 +707,25 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
 }
 } // namespace
 
-cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes,bool sanitized) {
+bool carryEligible(Recipe recipe) {
+  Sig s(recipe.spec);
+  return recipe.dst==Destination::Fresh && s.valid() &&
+         (s.op==T::Contract || s.op==T::SumAxis || (s.op==T::Sum && s.rank==1));
+}
+
+// Match physical axes against the already checked dense recipe. The sole
+// reduction dimension follows all free dimensions in the iteration domain.
+static bool carryFold(mlir::func::FuncOp fn, Sig s, std::string &error) {
+  const unsigned k=outputRank(s);
+  unsigned free=0;
+  llvm::SmallVector<unsigned> lhs, rhs;
+  for (unsigned i=0; i<s.rank; ++i) lhs.push_back(i==s.axis ? k : free++);
+  if (s.op==T::Contract)
+    for (unsigned i=0; i<s.rhs_rank; ++i) rhs.push_back(i==s.axis2 ? k : free++);
+  return cpu_candidate::carryStrictReduction(fn,lhs,rhs,error);
+}
+
+cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes,bool sanitized,bool carry) {
   cpu_candidate::GemmArtifactV1 a;
   auto fail=[&](const char *error) { a.error=error; return a; };
   auto *ctx=actual.getContext();
@@ -720,6 +739,9 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     for (auto site:sites) a.semantic_ir += "frontier="+std::to_string(site)+" signature="+spec.suffix()+"\n";
   a.structured_ir=cr::printModule(actual);
   const bool paired=llvm::any_of(recipes,[](const auto &r){return Sig(r.first.spec).mappedSum();});
+  if (carry && (paired || llvm::any_of(recipes,[](const auto &r) {
+        return r.first.dst!=Destination::Fresh || Sig(r.first.spec).projected() || r.second.empty();
+      }))) return fail("carry-reductions requires fresh standalone recipes with source sites");
   if (paired) {
     mlir_bridge::registerBufferizedGemmHandoffDialectsV1(*ctx);
     for (const auto &r : recipes)
@@ -736,12 +758,21 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     loops.addPass(mlir::memref::createExpandStridedMetadataPass());
   loops.addPass(mlir::createLowerAffinePass());
   if(mlir::failed(loops.run(actual))) return fail("upstream tensor iteration lowering failed");
+  bool carried=false;
   for (const auto &r : recipes) {
     Sig s(r.first.spec);
+    if (carry && carryEligible(r.first)) {
+      auto body=actual.lookupSymbol<mlir::func::FuncOp>(name(r.first));
+      if (!body) return fail("carried reduction body not found");
+      if (!carryFold(body,s,a.error)) return a;
+      carried=true;
+    }
     if (!s.mappedSum()) continue;
     auto fn=actual.lookupSymbol<mlir::func::FuncOp>(name(r.first));
     if (!fn || !orderedMappedLoops(fn,s)) return fail("strict mapped sum loop order or indexing changed");
   }
+  if (carry && !carried) return fail("carry-reductions requires a transformed tensor body");
+  if (carry && mlir::failed(mlir::verify(actual))) return fail("invalid carried tensor outline");
   a.scheduled_ir=cr::printModule(actual);
   mlir::PassManager pm(ctx);
   pm.addPass(mlir::createSCFToControlFlowPass());
@@ -770,6 +801,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     "\ntoolchain=21.1.8\ntarget="+std::string(cpu_candidate::kCpuTargetV1)+
     "\naddress_sanitizer="+(sanitized ? "function_attributes" : "off")+
     "\nsemantic_sha256="+digest(a.semantic_ir)+"\nstructured_sha256="+digest(a.structured_ir)+
+    (carry ? "\nschedule=general-reduction-carry-v1" : "")+
     (paired ? "\nfused_sha256="+digest(a.bufferized_ir) : "")+
     "\nscheduled_sha256="+digest(a.scheduled_ir)+"\nllvm_sha256="+digest(a.llvm_ir)+"\n";
   return a;

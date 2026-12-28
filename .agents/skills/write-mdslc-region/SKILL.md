@@ -62,7 +62,10 @@ not imply execution support.
    investigate `reuse-last-use`. `project-then-reuse` needs both
    opportunities at distinct maps. For a sole-use tensor/tensor binary
    map followed immediately by a strict sum, try `fuse-map-sum`.
-   Select at most one math policy. On general tensor code only, the
+   For GEMV or [eligible general tensor folds](../../../docs/mdslc/GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction),
+   try `carry-reductions` alone. DOT alone is not eligible. Check
+   `carried_reduction_frontiers`; empty inputs can bypass the leaf.
+   Select at most one policy. On general tensor code without carry, the
    separate `--retire-temporaries` flag can shorten private storage
    lifetimes after final use. Caller buffers still have to remain live.
    Check flags on the actual build. Don't change noncommuting operands,

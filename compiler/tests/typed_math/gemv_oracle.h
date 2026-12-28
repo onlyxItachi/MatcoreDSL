@@ -140,6 +140,28 @@ int main() {
     shaped(2,0,{},{}); shaped(0,3,{},{1,2,3});
     shaped(1,3,{16777216.F,1.F,-16777216.F},{1,1,1});
     shaped(1,2,{-1.F,0x1.000002p0F},{1.F,0x1.fffffcp-1F});
+    // Exercise the main loop and remainder of the issued scalar schedules.
+    // Place the cancellation triple at every possible start, including
+    // across groups. Ordered f32 gives +0, whereas grouping the big terms
+    // first leaves 1. Test both orientations with the same logical rows.
+    for (Shape width : {8,11}) {
+      F a((width-2)*width,0.F);
+      for (Shape i=0;i+2<width;++i) {
+        a[i*width+i]=16777216.F;
+        a[i*width+i+1]=1.F;
+        a[i*width+i+2]=-16777216.F;
+      }
+      shaped(width-2,width,a,F(width,1.F));
+      // At each noninitial step the unrounded product is 1 - 2^-46.
+      // Fusing its addition to -1 leaves -2^-46 instead of +0.
+      for (Shape j=1;j<width;++j) {
+        F row(width,0.F), weights(width,1.F);
+        row[j-1]=-1.F;
+        row[j]=0x1.000002p0F;
+        weights[j]=0x1.fffffcp-1F;
+        shaped(1,width,row,weights);
+      }
+    }
     const float inf=std::numeric_limits<float>::infinity(), sub=std::numeric_limits<float>::denorm_min();
     shaped(3,1,{inf,sub,-0.F},{1.F}); shaped(1,1,{0.F},{inf});
     run(2,3,0,{2,3,5,7,11,13},{},{1},1);

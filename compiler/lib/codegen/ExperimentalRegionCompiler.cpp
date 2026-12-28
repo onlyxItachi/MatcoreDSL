@@ -59,6 +59,12 @@ bool SourcePatternCompilationBinding::matches(
     error = "source-pattern private tensor lifetimes differ from the requested controls";
     return false;
   }
+  if (optimization == ClosedHostOptimization::CarryReductions &&
+      (!native_ || native_->carriedReductions().empty() || policy != ClosedCpuPolicy::GeneratedStrict ||
+       inputs.retire_temporaries || inputs.optimize_native_shims || requires_worker_threads_)) {
+    error = "carry-reductions requires a baseline CPU-only MLIR-native reduction binding";
+    return false;
+  }
   if ((isGeneralTensorOptimization(optimization) || inputs.retire_temporaries) &&
       (!native_ || !native_->generalLeaf() || policy != ClosedCpuPolicy::GeneratedStrict ||
        inputs.optimize_native_shims || requires_worker_threads_)) {
