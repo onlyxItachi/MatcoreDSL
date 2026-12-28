@@ -31,7 +31,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   const auto &e = *input.evidence;
   std::string error;
   const auto opt = mode=="--reuse" ? cg::ClosedHostOptimization::ReuseLastUse :
-                   mode=="--map-sum" ? cg::ClosedHostOptimization::FuseMapSum :
+                   (mode=="--map-sum" || mode=="--retire") ? cg::ClosedHostOptimization::FuseMapSum :
                    mode=="--project" ? cg::ClosedHostOptimization::ProjectBroadcast :
                                        cg::ClosedHostOptimization::None;
   auto native = cg::MlirNativeRegion::issue(e,opt,false,error);
@@ -45,6 +45,68 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   if (mode=="--reindex") context.getOrLoadDialect<mlir::memref::MemRefDialect>();
   auto graph = mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(),&context);
   require(bool(graph),"could not parse actual scalar region");
+  if (mode=="--retire") {
+    auto retired=cg::MlirNativeRegion::issue(e,opt,false,error,cpu::StrictGemmScheduleV1::ScalarMNK,
+        {},cg::ClosedCpuPolicy::GeneratedStrict,true);
+    require(bool(retired),error);
+    require(native->retiredHandles().empty() && retired->retiredHandles()=="6:5,10:9,13:12,18:1,18:2" &&
+            native->mathLLVM()==retired->mathLLVM(),"retirement changed the leaf or its operand lifetimes");
+    require(cg::verifyMlirNativeRegionProposal(e,opt,retired->structuredRegion(),error,true),error);
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,retired->structuredRegion(),error) &&
+            !cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error,true),
+            "retirement and scope-cleanup proposals are not interchangeable");
+    // A real issuer with lifetime shortening cannot be re-presented to
+    // compileRegion as an ordinary lexical-scope instance.
+    if (sdk.accelerators.empty()) {
+      dr::Staging fixture(std::filesystem::temp_directory_path());
+      dr::SourcePatternBundle bundle(fixture.path/"program");
+      const auto stage=fixture.path/"helper";
+      std::filesystem::create_directory(stage);
+      const auto policy=cg::ClosedCpuPolicy::GeneratedStrict;
+      auto instance=dr::SourcePatternInstance::issue(sdk,bundle,e,"pipeline",policy,opt,
+          {0,0,dr::SourcePatternRealizationV1::ScalarMNK,cg::ExperimentalCompilerPipeline::MlirNative},true);
+      auto inputs=instance.compilerInputs(stage,e);
+      require(inputs.retire_temporaries,"issuer lost the lifetime request");
+      inputs.retire_temporaries=false;
+      auto rejected=cg::compileExperimentalRegionToLLVM(e,inputs,policy,opt);
+      require(!rejected && rejected.error=="source-pattern private tensor lifetimes differ from the requested controls" &&
+              !std::filesystem::exists(stage/"region-helper.cpp"),
+              "missing pre-emission lifetime refusal: "+rejected.error);
+    }
+    for (unsigned trial=0;trial<6;++trial) {
+      auto copy=mlir::parseSourceString<mlir::ModuleOp>(retired->structuredRegion(),&context);
+      require(bool(copy),"cannot parse retired graph");
+      llvm::SmallVector<mlir::func::CallOp> resets;
+      copy->walk([&](mlir::func::CallOp call) {
+        if (call.getCallee()=="__mdsl_native_retire_v1") resets.push_back(call);
+      });
+      require(resets.size()==5,"missing retirement edges");
+      auto first=resets.front();
+      auto x=resets[3];
+      switch (trial) {
+      case 0: first.erase(); break;
+      case 1: {
+        mlir::OpBuilder b(first.getOperation());
+        b.clone(*first.getOperation());
+        break;
+      }
+      case 2: first->setOperand(0, x.getOperand(0)); break; // history still live
+      case 3: x->setOperand(0, resets.back().getOperand(0)); break;
+      case 4: x->moveBefore(first.getOperation()); break; // before final use
+      case 5: {
+        auto *load=x->getPrevNode();
+        require(load && mlir::isa<mlir::LLVM::LoadOp>(load),"missing scalar success load");
+        x->moveBefore(load);
+        break;
+      }
+      }
+      require(mlir::succeeded(mlir::verify(*copy)),"malformed retirement probe");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error,true) &&
+              error.find("source frontier")!=std::string::npos,
+              "a valid but unsafe lifetime graph passed source verification: "+error);
+    }
+    return;
+  }
   if (mode=="--map-sum") {
     auto fresh=cg::MlirNativeRegion::issue(e,cg::ClosedHostOptimization::None,false,error);
     require(bool(fresh),error);
@@ -549,6 +611,7 @@ int main(int argc, char **argv) {
                                  std::string(argv[2])=="--matrix" || std::string(argv[2])=="--dense" ||
                                  std::string(argv[2])=="--snapshot" || std::string(argv[2])=="--view2" ||
                                  std::string(argv[2])=="--reuse" || std::string(argv[2])=="--project" ||
+                                 std::string(argv[2])=="--retire" ||
                                  std::string(argv[2])=="--map-sum" || std::string(argv[2])=="--general"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
