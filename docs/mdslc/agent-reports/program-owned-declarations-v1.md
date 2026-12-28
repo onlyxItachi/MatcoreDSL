@@ -8,7 +8,7 @@ compiled client of an issued shared library.
 
 At #172 head `61f33f9e4c983c9424e054d31c3f0759e1c41ec7`, a fresh relocated
 Clang 21.1.8 scalar SDK accepted the ordinary three-source fixture and
-the program returned its expected 37. Replacing only the ordinary main
+the control exited 0 with `PASS authenticated_multi_tu 37 checks`. Replacing only the ordinary main
 TU with [this member-only case](../../../compiler/tests/program/fixtures/main_member.cpp)
 also published an executable. The header bytes and selected free-function
 signature did not need to change. A member attribute can give a destructor
