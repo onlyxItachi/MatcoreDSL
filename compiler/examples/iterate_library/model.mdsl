@@ -1,0 +1,22 @@
+#include "api.h"
+
+static float refine(float estimate, float negative_divisor) noexcept {
+  auto twice = m::add(estimate, estimate, m::Numerics::strict_f32);
+  auto scaled = m::mul(negative_divisor, estimate, m::Numerics::strict_f32);
+  auto correction = m::mul(scaled, estimate, m::Numerics::strict_f32);
+  return m::add(twice, correction, m::Numerics::strict_f32);
+}
+
+MATCORE_REGION
+m::Result refine_reciprocal(Cell seed, Cell negative_divisor,
+                            m::Shape first_steps, m::Shape extra_steps,
+                            Cell checkpoint, Cell output) noexcept {
+  auto initial = m::read(seed);
+  auto factor = m::read(negative_divisor);
+  auto coarse = m::iterate(first_steps, initial, refine, factor);
+  m::publish(coarse, checkpoint);
+  m::observe(checkpoint);
+  auto fine = m::iterate(extra_steps, coarse, refine, factor);
+  m::publish(fine, output);
+  return m::complete();
+}
