@@ -195,7 +195,7 @@ ClosedHostEmissionResult emitClosedHostV1(
   FrontierIds ids;
   auto result = ledger(evidence, plan, &ids);
   if (!result) return result;
-  if (isGeneralTensorOptimization(plan.optimization()))
+  if (isSourceMathOptimization(plan.optimization()))
     return {{}, std::string(closedHostOptimizationName(plan.optimization())) +
                 " requires MLIR-native execution, not hybrid emission"};
   auto &emission = *result.emission;

@@ -191,8 +191,12 @@ oracle before measuring performance.
   a tensor/tensor binary map feeds only the immediately following sum.
   In the example `square` feeds the row sum; `delta` can still be
   read twice. The check on the map remains. No faster math is implied.
+- [`carry-reductions`](GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction):
+  use a loop accumulator for GEMV or an eligible one-axis dense reduction.
+  A fixed vector sum or DOT alone is not eligible. Check
+  `carried_reduction_frontiers`. Do not combine with retirement.
 
-Optionally request [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)
+Except with `carry-reductions`, optionally request [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)
 to drop eligible dead handles before completion in general tensor code.
 This does not shorten the required lifetime of your storage.
 

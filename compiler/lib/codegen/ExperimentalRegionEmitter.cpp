@@ -54,6 +54,11 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
   if (native && !native->matches(evidence, optimization, result.error, policy)) {
     return result;
   }
+  if (optimization == ClosedHostOptimization::CarryReductions &&
+      (!native || native->carriedReductions().empty() || policy != ClosedCpuPolicy::GeneratedStrict)) {
+    result.error = "carry-reductions requires source-issued MLIR-native generated-strict math";
+    return result;
+  }
   if (isGeneralTensorOptimization(optimization) &&
       (!native || !native->generalLeaf() || policy != ClosedCpuPolicy::GeneratedStrict)) {
     result.error = std::string(closedHostOptimizationName(optimization)) +

@@ -12,7 +12,7 @@ namespace matcore::mdslc::codegen {
 // retains the original read-at-frontier snapshot realization.
 enum class ClosedHostOptimization {
   None, PublicationReadForwarding, StrictFusedPair, ReuseLastUse, ProjectBroadcast,
-  ProjectThenReuse, FuseMapSum
+  ProjectThenReuse, FuseMapSum, CarryReductions
 };
 const char *closedHostOptimizationName(ClosedHostOptimization) noexcept;
 constexpr bool projectsBroadcast(ClosedHostOptimization opt) noexcept {
@@ -24,6 +24,11 @@ constexpr bool reusesLastUse(ClosedHostOptimization opt) noexcept {
 constexpr bool isGeneralTensorOptimization(ClosedHostOptimization optimization) noexcept {
   return reusesLastUse(optimization) || projectsBroadcast(optimization) ||
          optimization == ClosedHostOptimization::FuseMapSum;
+}
+
+// A schedule over strict GEMV bodies does not require a general tensor kit.
+constexpr bool isSourceMathOptimization(ClosedHostOptimization opt) noexcept {
+  return isGeneralTensorOptimization(opt) || opt == ClosedHostOptimization::CarryReductions;
 }
 
 // Ordered one-based sites of an already verified straight-line Program.
