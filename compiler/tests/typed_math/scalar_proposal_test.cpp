@@ -161,6 +161,30 @@ void checkProjectedStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &con
     if (auto *load=llvm::dyn_cast<llvm::LoadInst>(&op);load && load->getType()->isFloatTy())
       loads.push_back(load);
   require(loads.size()==3,"expected projection and reduction");
+  // Misindex each access separately, even if the accumulator load and
+  // update share a GEP. The pinned translation must reject every one.
+  unsigned probed=0;
+  for (auto &bb : *body) for (auto &op : bb) {
+    unsigned index;
+    if (llvm::isa<llvm::LoadInst>(op) && op.getType()->isFloatTy()) index=0;
+    else if (auto *store=llvm::dyn_cast<llvm::StoreInst>(&op);
+             store && store->getValueOperand()->getType()->isFloatTy()) index=1;
+    else continue;
+    auto *original=llvm::dyn_cast<llvm::GetElementPtrInst>(op.getOperand(index));
+    require(original && original->getNumIndices()==1,"expected indexed access");
+    auto *wrong=original->clone();
+    wrong->setOperand(1,llvm::ConstantInt::get(original->getOperand(1)->getType(),0));
+    wrong->insertBefore(op.getIterator());
+    op.setOperand(index,wrong);
+    require(!llvm::verifyModule(*module,&llvm::errs()) && !ten::detail::mappedArithmetic(*body,recipe),
+            "constant offset accepted in projected reduction");
+    op.setOperand(index,original);
+    wrong->eraseFromParent();
+    ++probed;
+  }
+  require(probed==5 && ten::detail::mappedArithmetic(*body,recipe),
+          "expected X, projected Y, fill, accumulator and update");
+
   auto *gep=llvm::dyn_cast<llvm::GetElementPtrInst>(loads[1]->getPointerOperand());
   require(gep && gep->getNumIndices()==1,"expected RHS GEP");
   auto *offset=llvm::dyn_cast<llvm::BinaryOperator>(gep->getOperand(1));
