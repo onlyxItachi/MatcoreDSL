@@ -212,7 +212,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   const auto &e = *input.evidence;
   std::string error;
   const auto opt = (mode=="--map-chain" || mode=="--root-maps" || mode=="--scalar-chain" ||
-                    mode=="--map-pair" || mode=="--project-chain") ? cg::ClosedHostOptimization::FuseMapChain :
+                    mode=="--map-pair" || mode=="--project-chain" || mode=="--loan-chain") ? cg::ClosedHostOptimization::FuseMapChain :
                    mode=="--reuse" ? cg::ClosedHostOptimization::ReuseLastUse :
                    (mode=="--map-sum" || mode=="--retire" || mode=="--borrow") ? cg::ClosedHostOptimization::FuseMapSum :
                    mode=="--project" ? cg::ClosedHostOptimization::ProjectBroadcast :
@@ -228,13 +228,14 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   if (mode=="--reindex") context.getOrLoadDialect<mlir::memref::MemRefDialect>();
   auto graph = mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(),&context);
   require(bool(graph),"could not parse actual scalar region");
-  if (mode=="--borrow") {
+  if (mode=="--borrow" || mode=="--loan-chain") {
+    const bool chain=mode=="--loan-chain";
     using Life = cg::TensorLifetime;
     const auto policy=cg::ClosedCpuPolicy::GeneratedStrict;
     auto issued=cg::MlirNativeRegion::issue(e,opt,false,error,cpu::StrictGemmScheduleV1::ScalarMNK,
                                           {},policy,Life::Borrow);
     require(bool(issued),error);
-    require(issued->borrowedReads()=="1:6" && native->borrowedReads().empty() &&
+    require(issued->borrowedReads()==(chain ? "1:6,2:8,15:19,20:23" : "1:6") && native->borrowedReads().empty() &&
             issued->retiredHandles().empty() && issued->identity()!=native->identity(),
             "mapped operand must live through the actual reduction");
     require(cg::verifyMlirNativeRegionProposal(e,opt,issued->structuredRegion(),error,Life::Borrow),error);
@@ -242,6 +243,31 @@ void run(const std::filesystem::path &source, const std::string &mode) {
             !cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error,Life::Borrow) &&
             !cg::verifyMlirNativeRegionProposal(e,opt,issued->structuredRegion(),error,Life::Retire),
             "borrowing is not a snapshot or a slot retirement");
+    if (chain) {
+      for (unsigned variant=0; variant<2; ++variant) {
+        auto copy=mlir::parseSourceString<mlir::ModuleOp>(issued->structuredRegion(),&context);
+        require(bool(copy),"cannot parse borrowed map chain");
+        llvm::SmallVector<mlir::func::CallOp> calls;
+        copy->walk([&](mlir::func::CallOp call) { calls.push_back(call); });
+        require(calls.size()==28 && calls[5].getCallee().ends_with("_borrow_1") &&
+                calls[7].getCallee().ends_with("_borrow_2") &&
+                calls[15].getCallee().ends_with("_borrow_2") &&
+                calls[16].getOperand(3)==calls[16].getOperand(4),"unexpected map-chain realization");
+        if (!variant) {
+          // Same pair recipe and pointer ABI, opposite physical owners.
+          auto mask=calls[5].getCalleeAttr();
+          calls[5].setCalleeAttr(calls[7].getCalleeAttr());
+          calls[7].setCalleeAttr(mask);
+        } else {
+          // The f15 loan is live but not the f17 shape witness.
+          calls[16]->setOperand(3,calls[15].getOperand(4));
+        }
+        require(mlir::succeeded(mlir::verify(*copy)),"invalid chain mutation");
+        require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error,Life::Borrow) &&
+                error.find("source frontier")!=std::string::npos,"accepted wrong map loan: "+error);
+      }
+      return;
+    }
     // All three subtractions use one function and opaque pointer arguments.
     // Only source-derived bindings distinguish their permitted adapters.
     for (unsigned variant=0;variant!=6;++variant) {
@@ -1052,6 +1078,8 @@ int main(int argc, char **argv) {
                                  std::string(argv[2])=="--scalar-chain" || std::string(argv[2])=="--root-maps" || std::string(argv[2])=="--map-chain" || std::string(argv[2])=="--general"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
+    if (argc==3 && std::string(argv[2])=="--borrow")
+      run(source.parent_path()/"borrow_chain.mdsl","--loan-chain");
     if (argc==3 && std::string(argv[2])=="--general")
       run(source.parent_path()/"general_unseen_reindex.mdsl","--reindex");
     if (argc==3 && std::string(argv[2])=="--general")

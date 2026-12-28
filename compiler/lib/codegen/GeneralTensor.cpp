@@ -254,8 +254,8 @@ static bool validPrefix(const Recipe &r) {
 
 unsigned loanableInputs(const Recipe &recipe) {
   Sig s(recipe.spec);
-  // For a dense tensor-only run the two original inputs feed every
-  // guard and the terminal. The interior SSA values never escape.
+  // A dense tensor-only run uses both root operands at the first
+  // guard and terminal, and only the full lhs at interior guards.
   // Keep projection and extra scalar captures on their owned adapters.
   if (!s.valid() || recipe.dst != Destination::Fresh || s.projected() ||
       s.projectedFusion() || recipe.capturesScalar() ||
