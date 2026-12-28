@@ -1,0 +1,149 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Grid = m::tensor_view<float, 3>;
+using Cell = m::tensor_view<float, 0>;
+using m::Shape;
+
+// Newton's method for s*s = c, from a batch of different initial estimates.
+static float newton(float s, float c) noexcept {
+  auto square = m::mul(s, s, m::Numerics::strict_f32);
+  auto residual = m::sub(square, c, m::Numerics::strict_f32);
+  auto slope = m::add(s, s, m::Numerics::strict_f32);
+  auto correction = m::div(residual, slope, m::Numerics::strict_f32);
+  return m::sub(s, correction, m::Numerics::strict_f32);
+}
+
+MATCORE_REGION m::Result pipeline(Grid X, Cell Target, Grid A, Grid B,
+                                  Shape d0, Shape d1, Shape d2, Shape n, Shape k, Shape last) noexcept {
+  auto seed = m::read(X, d0, d1, d2);
+  auto c = m::read(Target);
+  auto first = m::iterate(n, seed, newton, c);
+  m::publish(first, A);
+  m::observe(A);
+  auto late = m::read(X, d0, d1, d2);
+  auto second = m::iterate(k, late, newton, c);
+  m::publish(second, B);
+  m::observe(B);
+  auto unused = m::iterate(last, second, newton, c);
+  return m::complete();
+}
+
+// APPEND_ORACLE
+
+#include <algorithm>
+
+static unsigned bits(float x) { return std::bit_cast<unsigned>(x); }
+static float sub(float x, float y) { volatile float r = x - y; return r; }
+static float quotient(float x, float y) { volatile float r = x / y; return r; }
+
+static F reference(F grid, float target, Shape steps) {
+  for (float &s : grid)
+    for (Shape i = 0; i < steps; ++i) {
+      float residual = sub(times(s, s), target);
+      s = sub(s, quotient(residual, plus(s, s)));
+    }
+  return grid;
+}
+
+static void compare(const float *data, const F &expected, bool exact) {
+  need(data || expected.empty(), "missing tensor data");
+  for (Shape i = 0; i < expected.size(); ++i)
+    need(exact ? bits(data[i]) == bits(expected[i]) : same(data[i], expected[i]),
+         "wrong element, rounding, overlap or zero-trip bits");
+}
+
+static void exercise(Shape d0, Shape d1, Shape d2, const F &seed, float target,
+                     Shape n, Shape k, unsigned fault = 0) {
+  const Shape count = seed.size();
+  need(count == d0 * d1 * d2, "bad input dimensions");
+  // [guard, X..., target, guard]. A starts one cell after X, so it also
+  // covers target. B replaces X. The second read must see the shifted grid
+  // while both loops still use the original target.
+  F cells(count + 3, -91.F);
+  std::copy(seed.begin(), seed.end(), cells.begin() + 1);
+  cells[count + 1] = target;
+  F expected = cells;
+  m::tensor_view<float, 3> x{cells.data() + 1, {d0, d1, d2}, count, m::Access::read_write};
+  auto a = x, b = x;
+  ++a.data;
+  if (fault == 1) x.capacity_elements = 0;
+  if (fault == 4) std::swap(a.extents[1], a.extents[2]); // same size, wrong shape
+  if (fault == 8) b.capacity_elements = 0;
+  constexpr Shape bad = 1ULL << 63;
+  const Shape first = fault == 3 ? bad : n;
+  const Shape second = fault == 3 || fault == 4 || fault == 7 ? bad : k;
+  const Shape last = fault ? ~0ULL : (n || k ? 1 : 0);
+  const unsigned kept = !fault || fault == 10 ? 2 : fault >= 7 ? 1 : 0;
+  const unsigned effect = kept == 2 ? 9 : kept == 1 ? 5 : 0;
+  m::Observation before, after;
+  {
+    need(!std::feclearexcept(FE_ALL_EXCEPT), "reset reference exceptions");
+    auto result = checked([&] {
+      return pipeline(x, one(&cells[count + 1], fault != 2), a, b, d0, d1, d2, first, second, last);
+    });
+    if (fault) {
+      auto error = fault == 1 || fault == 2 || fault == 8 ? m::Error::insufficient_capacity :
+                   fault == 4 ? m::Error::shape_mismatch : m::Error::extent_overflow;
+      failed(result, fault, error, effect, kept, 17 + fault);
+    } else {
+      done(result, 11, 2);
+      need(result.completed_effect_frontier() == 9, "dead iteration became an effect");
+    }
+    if (kept) before = result.observation(0);
+    if (kept == 2) after = result.observation(1);
+  }
+
+  F left, right;
+  if (kept) {
+    left = reference(seed, target, n);
+    std::copy(left.begin(), left.end(), expected.begin() + 2);
+  }
+  if (kept == 2) {
+    F shifted(expected.begin() + 1, expected.begin() + 1 + count);
+    right = reference(shifted, target, k);
+    std::copy(right.begin(), right.end(), expected.begin() + 1);
+  }
+  compare(cells.data(), expected, !n && !k);
+  std::fill(cells.begin(), cells.end(), 71.F);
+  auto snapshot = [&](const m::Observation &o, const F &values, bool exact) {
+    need(o.valid() && o.rank() == 3 && o.extent(0) == d0 && o.extent(1) == d1 &&
+         o.extent(2) == d2, "wrong observation shape");
+    compare(o.data(), values, exact);
+  };
+  if (kept) snapshot(before, left, !n);
+  if (kept == 2) snapshot(after, right, !n && !k);
+}
+
+int main() {
+  need(!std::fesetenv(FE_DFL_ENV), "reference needs default FP state");
+  // A fused residual changes the update by one ulp.
+  const float s = 0x1.001p0F, c = std::bit_cast<float>(0x3f800fffU);
+  float fused = sub(s, quotient(std::fma(s, s, -c), plus(s, s)));
+  need(bits(reference({s}, c, 1)[0]) == bits(s) && bits(fused) == bits(s) - 1,
+       "invalid fused residual discriminator");
+  exercise(1, 1, 1, {s}, c, 1, 0);
+  // 3 - 10/6 also distinguishes direct division from reciprocal multiplication.
+  need(bits(reference({3.F}, -1.F, 1)[0]) == 0x3faaaaabU &&
+       bits(sub(3.F, times(10.F, quotient(1.F, 6.F)))) == 0x3faaaaaaU,
+       "invalid reciprocal discriminator");
+  exercise(1, 1, 2, {3.F, -3.F}, -1.F, 1, 1);
+
+  const F guesses{1.F, 2.F, 3.F, 0.125F, -1.F, 7.F};
+  exercise(1, 2, 3, guesses, 5.F, 0, 2);
+  exercise(3, 2, 1, guesses, 5.F, 2, 3);
+  exercise(2, 1, 3, guesses, 7.F, 13, 7);
+  exercise(2, 2, 3, {1.F, 2.F, 3.F, 4.F, 5.F, 6.F,
+                      -7.F, -8.F, -9.F, -10.F, -11.F, -12.F}, 2.F, 1, 2);
+  exercise(2, 2, 2, {-0.F, 0.F, std::bit_cast<float>(0x7fa12345U), 1.F,
+                      std::bit_cast<float>(0xffc32109U), -4.F, -0.F, 6.F}, 0.F, 0, 0);
+  const float tiny = std::numeric_limits<float>::denorm_min();
+  exercise(2, 1, 2, {tiny, -tiny, 0.F, -0.F}, tiny, 1, 2);
+  exercise(1, 1, 2, {0.F, -0.F}, 0.F, 1, 1);
+
+  for (unsigned fault : {1, 2}) exercise(1, 2, 3, guesses, 5.F, 0, 0, fault);
+  for (unsigned fault : {3, 4, 7, 8, 10}) exercise(1, 2, 3, guesses, 5.F, 2, 1, fault);
+  constexpr Shape maximum = (1ULL << 63) - 1;
+  exercise(0, 2, 3, {}, 5.F, maximum, maximum);
+  for (unsigned fault : {0, 2, 3, 4, 7, 10}) exercise(2, 0, 5, {}, 5.F, 0, 0, fault);
+  std::puts("iterate tensor passed");
+}
