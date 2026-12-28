@@ -15,7 +15,10 @@ mdslc-region compiler/examples/aten_mse/producer.mdsl --region pipeline \
 
 A producer is valid C++20 with one external region definition. Share a plain
 declaration header with each consumer and include it from the producer: return
-type and noexcept need not be encoded in a link name. Other definitions,
+type and noexcept need not be encoded in a link name. The one exception for
+[scalar recurrence](ITERATE_SCALAR_V1.md) is a compiler-authenticated
+static step used only as an iteration operand. It is removed, not linked
+as an extra function. The baseline policy applies. Other definitions,
 startup, globals and ordinary C++ computation belong in separate translation
 units. Include the SDK's installed include directory in the consumer build.
 Link the resulting libNAME.so with the ordinary Clang++ driver, using an

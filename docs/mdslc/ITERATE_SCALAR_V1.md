@@ -59,8 +59,14 @@ auto total = m::iterate(steps, initial, advance, rate);
   descriptor nor publishes anything by itself. Observe and publish
   explicitly outside the loop.
 
-Use a single TU with `main`, baseline private shims and the flags above.
-The hybrid default, shared producer, optimization, input borrowing
+Use baseline private shims and either the executable above or a
+[separately compiled library](REGION_SHARED_SDK_V1.md). Keep each step
+private to the producer TU. The compiler checks and retires its exact
+internal definition before the final link; the caller sees only the
+ordinary region declaration. See the [two-stage reciprocal example](../../compiler/examples/iterate_library/README.md)
+for a published checkpoint and a second, independently counted stage.
+
+The hybrid default, optimization policies, input borrowing
 (`--borrow-inputs`), early retirement and alternate traversal paths do not
 gain iteration authority. This also excludes a loan-eligible tensor read
 feeding a sum before the scalar step.

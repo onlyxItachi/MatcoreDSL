@@ -65,7 +65,9 @@ math operation. Keep ordinary C++ loops, branches, helpers, macros,
 callbacks, pointer access, assignments and host arithmetic out of MLIR-native
 regions. For repeated scalar math, see the [experimental recurrence](ITERATE_SCALAR_V1.md):
 a named, statically bound step describes a closed mathematical body, **not**
-a callable host helper. It requires the single-TU route above.
+a callable host helper. Define the step in the same TU as the region;
+the [separate caller](../../compiler/examples/iterate_library/README.md)
+does not declare or invoke it.
 
 ## Bind shapes and values
 
@@ -180,7 +182,8 @@ the same declaration, links to the library and finds it at run time via
 the embedded search path. See [the full example](../../compiler/examples/row_distance/README.md)
 for loader checks and alternative policies.
 
-Keep one external region definition per producer, no `main` or other definitions. Put the
+Keep one external region definition per producer. No `main` or other emitted
+functions; authenticated scalar steps are retired before linking. Put the
 plain prototype in a shared header; annotate only the producer definition.
 Compile ordinary callers against the same installed SDK with matching
 Clang++, C++ ABI and instrumentation. For a strict f32 host reference,
