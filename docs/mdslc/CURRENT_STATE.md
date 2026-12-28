@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#173](https://github.com/onlyxItachi/MatcoreDSL/pull/173),
-normal merge `5ca9e8c7fd0b7f4a07f6f5f6ab4389954be55ca7`.
+Latest canonical engineering checkpoint: [#174](https://github.com/onlyxItachi/MatcoreDSL/pull/174),
+normal merge `03bea7135cdb323087e81e0a8e8e7e3eeac8f7ed`.
 
 ## Architecture
 
@@ -24,9 +24,9 @@ normal merge `5ca9e8c7fd0b7f4a07f6f5f6ab4389954be55ca7`.
 
 ## Material change
 
-[Early retirement](agent-reports/retirement-controls-v1.md) releases private
-tensor handles only after final successful use. Published data and owning
-observations keep their contracts. No new default or timing guarantee.
+The sanitizer job now has 180 minutes instead of 135. Its test scope and
+per-test gates are unchanged. The full run passed on the refreshed head;
+[private retirement](agent-reports/retirement-controls-v1.md) remains opt-in.
 
 ## Unsupported or unproven
 
@@ -37,5 +37,6 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Make the full sanitizer run finish reliably without dropping any tests.
-The last installed check needed an exact-head retry after a job timeout.
+Exercise these materialization policies from independent installed-SDK
+clients so their costs and observable behavior are reproducible outside
+compiler-owned tests.
