@@ -86,6 +86,10 @@ def main():
     cases = [
         ("baseline", fixtures / "main.cpp", False, None),
         ("ordinary-owned-utility", fixtures / "main.cpp", "utility_ordinary.cpp", None),
+        ("owner-result", fixtures / "main.cpp", "utility_result.cpp",
+         "definition of matcore::mdsl::Result requires <matcore/region.h>"),
+        ("owner-observation", fixtures / "main.cpp", "utility_observation.cpp",
+         "definition of matcore::mdsl::Observation requires <matcore/region.h>"),
         ("consumer-result", own / "main_consumer.cpp", "utility_ordinary.cpp", None),
         ("forward-before", fixtures / "main.cpp", "utility_forward_before.cpp",
          "canonical record/enum redeclaration or opaque definition is untrusted"),
@@ -138,6 +142,8 @@ def main():
             if diagnostic:
                 demand(clean_refusal(result, executable, diagnostic), name + " did not fail closed before link")
                 physical = {
+                    "owner-result": r"utility_result\.cpp",
+                    "owner-observation": r"utility_observation\.cpp",
                     "member-injection": r"(?:detail/region_storage|region)\.h",
                     "member-utility": r"region\.h",
                     "foreign-destructor": r"utility_destructor\.cpp",
@@ -146,6 +152,10 @@ def main():
                     "forward-after": r"utility_forward_after\.cpp",
                 }
                 if name in physical:
+                    if name in ("owner-result", "owner-observation"):
+                        line = 3 if name == "owner-result" else 4
+                        demand(f"/{utility}:{line}:8:" in result.stderr,
+                               name + " did not identify the physical record name")
                     pattern = (r"INTERFACE: [^\n]*/" + physical[name] +
                                r":[1-9]\d*:[1-9]\d*: closed-region admission rejected: " +
                                re.escape(diagnostic))

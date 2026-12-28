@@ -43,7 +43,10 @@ including their ABI and effect attributes.
 A host TU that includes the region header also participates in
 [owned declaration checks](agent-reports/program-owned-declarations-v1.md),
 even when it calls no region. Keep the header outside local packing,
-attribute and macro overrides. As on the region side, include the canonical
+attribute and macro overrides, and outside `extern "C"` blocks (including
+nested C++ linkage inside them). Header-free utilities may use unrelated
+types, but may not supply the definitions of `matcore::mdsl::Result` or
+`matcore::mdsl::Observation`. As on the region side, include the canonical
 header instead of redeclaring its types. Even an ordinary forward declaration
 of `matcore::mdsl::Storage` before or after the include is valid C++ but outside
 this authenticated subset. On rejection, check the input translation unit as

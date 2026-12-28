@@ -42,7 +42,19 @@ public:
     if (record->getName() != "Result" && record->getName() != "Observation") return true;
     const auto name = record->getQualifiedNameAsString();
     if (name != "matcore::mdsl::Result" && name != "matcore::mdsl::Observation") return true;
-    return authenticateExperimentalRegionHeaders(context_, files_, headers_, policy_, error_);
+    if (authenticateExperimentalRegionHeaders(context_, files_, headers_, policy_, error_))
+      return true;
+    // The missing owner may be in a utility with no calls. Point at the
+    // physical definition that required it, not just the configured header.
+    const auto &sm = context_.getSourceManager();
+    const auto location = sm.getSpellingLoc(record->getLocation());
+    if (location.isValid())
+      error_ = sm.getFilename(location).str() + ":" +
+          std::to_string(sm.getSpellingLineNumber(location)) + ":" +
+          std::to_string(sm.getSpellingColumnNumber(location)) +
+          ": closed-region admission rejected: definition of " + name +
+          " requires <matcore/region.h>: " + error_;
+    return false;
   }
   bool VisitFunctionDecl(clang::FunctionDecl *function) override {
     // Weak references may disappear into their target during Clang CodeGen:
