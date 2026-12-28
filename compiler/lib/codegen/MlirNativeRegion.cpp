@@ -420,13 +420,13 @@ std::string loanGuardShim(llvm::StringRef callee, llvm::StringRef original, unsi
        << (mask & 1 ? "ReadLoanV1" : "Value") << " *x,";
   if (original == scalarMapCheck) {
     if (mask != 1) return {};
-    shim << "float) noexcept {return s->checkScalarRhsMapInput(f,spec,mch::TensorInputV1{x}) ? 1 : 0;}\\n";
+    shim << "float) noexcept {return s->checkScalarRhsMapInput(f,spec,mch::TensorInputV1{x}) ? 1 : 0;}\n";
   } else {
     if (original == projectionCheck ? mask != 2 : original != mapCheck || !mask || mask > 3)
       return {};
     shim << "const mch::" << (mask & 2 ? "ReadLoanV1" : "Value") << " *y) noexcept {return s->"
          << (original == projectionCheck ? "checkBroadcastInputs" : "checkMapInputs")
-         << "(f,spec,mch::TensorInputV1{x},mch::TensorInputV1{y}) ? 1 : 0;}\\n";
+         << "(f,spec,mch::TensorInputV1{x},mch::TensorInputV1{y}) ? 1 : 0;}\n";
   }
   return shim.str();
 }

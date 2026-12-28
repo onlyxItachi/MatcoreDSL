@@ -223,7 +223,7 @@ std::string shim(const Recipe &recipe, unsigned mask) {
   text += recipe.capturesScalar() ? ",parameter," : !s.rhs_rank && binary(s) ? ",y," : ",0.0F,";
   if (s.bridged()) {
     text += scalar ? "nullptr,out," : "out,nullptr,";
-    return text + input("w") + (scalar ? ")?1:0;}\\n" : ")?out:nullptr;}\\n");
+    return text + input("w") + (scalar ? ")?1:0;}\n" : ")?out:nullptr;}\n");
   }
   if (select) return text+"out,nullptr,"+input("t")+","+input("n")+")?out:nullptr;}\n";
   text += take ? "*out)?out:nullptr;}\n" : scalar ? "nullptr,out)?1:0;}\n" : "out,nullptr)?out:nullptr;}\n";
