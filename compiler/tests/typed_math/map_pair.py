@@ -182,7 +182,26 @@ int main() {
             # Same descriptor as X, but neither root value: a third SSA input.
             case = case.replace("  auto p=", "  auto z=m::read(X,n);\n  auto p=")
         bad.write_text(case)
-        deny(bad, FLAGS)
+        if label in ("extent", "mask", "escape"):
+            token = {"extent": "m::read(Y,d)", "mask": "m::select_cmp", "escape": "m::publish(p"}[label]
+            line, column = next((i, s.index(token) + 1) for i, s in enumerate(case.splitlines(), 1) if token in s)
+            kind = " (read extent)" if label == "extent" else ""
+            reason = f"map at frontier 3 is still needed at frontier 6{kind} at {bad}:{line}:{column}"
+            deny(bad, FLAGS, "fuse-map-chain requires.*" + re.escape(reason))
+        else:
+            deny(bad, FLAGS)
+        if label == "escape":
+            # A missed edge is not an error if a later run is legal. Use
+            # the suffix to publish the result expected by the same main.
+            tail = root / "suffix.mdsl"
+            later = root / "suffix"
+            tail.write_text(case.replace("  return m::", """  auto s=m::add(x,y,m::Numerics::strict_f32);
+  auto t=m::mul(s,s,m::Numerics::strict_f32);
+  m::publish(t,Out);
+  return m::"""))
+            b1.cmd([driver, tail, *FLAGS, "-o", later])
+            b1.cmd([later])
+            inspect(later, 1, {3: ADD, 4: MUL, 7: ADD, 8: MUL}, {7: (ADD, MUL, "PP")}, 9)
     for args in (["--region", "pipeline", *OPT], [*FLAGS, "-c"], [*FLAGS, "--native-shims", "optimized"],
                  [*scalar.FLAGS[:-1], "generated-strict-avx2", *OPT], [*FLAGS, "--gemm-output-tiles", "2,3"]):
         deny(path, args, "fuse-map-chain requires --pipeline")

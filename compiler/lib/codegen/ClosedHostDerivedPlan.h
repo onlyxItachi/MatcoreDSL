@@ -51,7 +51,7 @@ struct TensorFrontiers {
   bool consumes(std::uint64_t frontier) const;
   bool operator==(const TensorFrontiers &) const = default;
 };
-bool deriveTensorFrontiers(const closed_region::Region &, const closed_region::RegionValueTypes &,
+bool deriveTensorFrontiers(const closed_region::Program &, const closed_region::RegionValueTypes &,
                            ClosedHostOptimization, TensorFrontiers &, std::string &error);
 
 struct ClosedHostForwardedRead {

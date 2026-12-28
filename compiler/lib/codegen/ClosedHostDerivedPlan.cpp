@@ -12,7 +12,7 @@
 namespace matcore::mdslc::codegen {
 namespace {
 bool lastUseInStraightLine(const closed_region::Region &region, closed_region::Id id,
-                           std::uint64_t frontier) {
+                           std::uint64_t frontier, std::uint64_t *laterUse = nullptr) {
   using namespace closed_region;
   const auto usesValue = [&](const Dimension &dim) {
     return (dim.kind == Dimension::Kind::ValueRows || dim.kind == Dimension::Kind::ValueColumns ||
@@ -26,8 +26,10 @@ bool lastUseInStraightLine(const closed_region::Region &region, closed_region::I
     // uses. A shape-only RHS, dead computation or deferred extent still is.
     if (++position > frontier &&
         (op.lhs == id || op.rhs == id || op.on_true == id || op.on_false == id ||
-         std::any_of(op.read_extents.begin(), op.read_extents.end(), usesValue)))
+         std::any_of(op.read_extents.begin(), op.read_extents.end(), usesValue))) {
+      if (laterUse) *laterUse = position;
       return false;
+    }
   }
   return true;
 }
@@ -45,7 +47,8 @@ bool mayConsumeLhs(const closed_region::Region &region, const closed_region::Reg
 // A checked dense map can stay virtual until the next site. One
 // *consumer* is required, not one use: op(p,p) uses the SSA element twice.
 bool mayFuseMap(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
-                std::uint64_t frontier, const closed_region::Operation *chainRoot) {
+                std::uint64_t frontier, const closed_region::Operation *chainRoot,
+                std::uint64_t *laterUse) {
   using namespace closed_region;
   if (!frontier || frontier >= region.body.size()) return false;
   const auto &map = region.body[frontier - 1];
@@ -87,7 +90,7 @@ bool mayFuseMap(const closed_region::Region &region, const closed_region::Region
          (scalar || tensorRhs) &&
          rank && rank <= maxDenseRank &&
          (consumer.kind != Operation::Kind::ReduceAxis || (rank > 1 && consumer.axis < rank)) &&
-         lastUseInStraightLine(region, map.result, frontier + 1);
+         lastUseInStraightLine(region, map.result, frontier + 1, laterUse);
 }
 
 bool mayProjectBroadcast(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
@@ -135,8 +138,13 @@ bool TensorFrontiers::fusesMap(std::uint64_t frontier) const {
   return std::binary_search(mapped.begin(), mapped.end(), frontier);
 }
 
-bool deriveTensorFrontiers(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
+bool deriveTensorFrontiers(const closed_region::Program &program, const closed_region::RegionValueTypes &types,
                            ClosedHostOptimization optimization, TensorFrontiers &out, std::string &error) {
+  if (program.regions.size() != 1) {
+    error = "expected one verified region for tensor optimization";
+    return false;
+  }
+  const auto &region = program.regions.front();
   TensorFrontiers sites;
   const auto name = closedHostOptimizationName(optimization);
   if (!name || !isGeneralTensorOptimization(optimization)) {
@@ -145,12 +153,16 @@ bool deriveTensorFrontiers(const closed_region::Region &region, const closed_reg
   }
   if (fusesTensorMap(optimization)) {
     const bool chain = optimization == ClosedHostOptimization::FuseMapChain;
+    // Keep the first otherwise matching edge rejected for liveness.
+    // A later eligible run still wins; never turn this note into a veto.
+    std::uint64_t producer = 0, laterUse = 0;
     // Scan left to right. A use outside the immediate consumer (including
     // a shape use) ends the run. Reductions can only be terminal.
     for (std::size_t first = 1; first < region.body.size();) {
       auto last = first;
       closed_region::Id scalar = 0;
-      while (mayFuseMap(region, types, last, chain ? &region.body[first - 1] : nullptr)) {
+      while (mayFuseMap(region, types, last, chain ? &region.body[first - 1] : nullptr,
+                        producer ? nullptr : &laterUse)) {
         const auto &use = region.body[last];
         if (use.kind == closed_region::Operation::Kind::ElementwiseBinary &&
             tensor::scalarValue(types, use.rhs)) {
@@ -166,6 +178,7 @@ bool deriveTensorFrontiers(const closed_region::Region &region, const closed_reg
           return false;
         }
       }
+      if (laterUse && !producer) producer = last;
       if (last > first) {
         // Only a broadcast used exclusively by this root may lose its
         // storage. An unrelated projection elsewhere is not part of a run.
@@ -179,6 +192,16 @@ bool deriveTensorFrontiers(const closed_region::Region &region, const closed_reg
       error = chain
                   ? "fuse-map-chain requires an adjacent strict dense binary map and compatible map or sum"
                   : "fuse-map-sum requires an adjacent sole-use tensor-tensor binary map and strict sum";
+      if (producer) {
+        // Both calls are downstream of verifyProgram, including site bounds.
+        const auto &use = region.body[laterUse - 1];
+        const auto &site = use.site;
+        error += "; map at frontier " + std::to_string(producer) + " is still needed at frontier " +
+                 std::to_string(laterUse);
+        if (use.kind == closed_region::Operation::Kind::Read) error += " (read extent)";
+        error += " at " + program.source_files.at(site.file_id - 1).path + ":" +
+                 std::to_string(site.line) + ":" + std::to_string(site.column);
+      }
       return false;
     }
   }
@@ -299,7 +322,7 @@ bool authenticatedSnapshot(
     cr::VerifiedProgramTypes facts;
     if (!cr::verifyProgram(program,error,&facts)) return false;
     if (isGeneralTensorOptimization(optimization) &&
-        !deriveTensorFrontiers(region, facts.regions.front(), optimization,
+        !deriveTensorFrontiers(program, facts.regions.front(), optimization,
                                snapshot.tensor_frontiers, error)) return false;
   } else if (optimization != ClosedHostOptimization::None &&
       (evidence.hasMatrixViewParameter() || !region.scalar_parameters.empty() || !legacyOptimizationBody(region.body) ||
