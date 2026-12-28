@@ -6,15 +6,19 @@
 // The destination starts inside X. Late starts one element earlier and
 // Shifted one later: the late read must see the first publication and be
 // snapshotted before the second one, which overwrites the first destination.
-static void run(Shape b, Shape t, Shape d, unsigned fault = 0, bool cancellation = false) {
+enum class Values { regular, cancellation, contraction, subnormal, invalid };
+static void run(Shape b, Shape t, Shape d, unsigned fault = 0, Values values = Values::regular) {
+  const bool cancellation = values == Values::cancellation;
   const Shape ty = t - (fault == 4), tw = t - (fault == 4 || fault == 6);
   const Shape n = b*t*d, len = b*d;
-  const float gain = cancellation ? 1.F : -0.37F;
+  const float gain = values == Values::regular ? -0.37F :
+                     values == Values::contraction ? 0x1.fffffcp-1F : 1.F;
   constexpr float guard = -10101.F;
   F data(std::max(n,len)+5,guard), y(n+2,guard), bias(t*d+2,guard);
   for (Shape i = 0; i < n; ++i) {
-    data[i+1] = cancellation ? 0.F : float(int(i*11%29)-16)/5.F;
-    y[i+1] = cancellation ? 1.F : float(i*3%17+1)/7.F;
+    data[i+1] = values == Values::regular ? float(int(i*11%29)-16)/5.F : 0.F;
+    y[i+1] = values == Values::regular ? float(i*3%17+1)/7.F :
+             values == Values::invalid ? 0.F : 1.F;
   }
   for (Shape i = 0; i < t*d; ++i)
     bias[i+1] = float(int(i*7%23)-9)/11.F;
@@ -25,6 +29,14 @@ static void run(Shape b, Shape t, Shape d, unsigned fault = 0, bool cancellation
     bias[2] = -1.F;
     bias[3] = 0x1p24F;
   }
+  if (values == Values::contraction) {
+    // Each product rounds to +/-1. Contracting the second multiply
+    // with the reduction add would give -2^-46 instead of +0.
+    need(t == 2 && d == 1,"no-contraction dimensions");
+    bias[1] = 0x1.000002p0F;
+    bias[2] = -bias[1];
+  }
+  if (values == Values::subnormal) bias[1] = -std::numeric_limits<float>::denorm_min();
   const F oldY = y, oldBias = bias;
   F expected = data, folded(len), late(len);
   if (!fault || fault > 10) {
@@ -39,6 +51,10 @@ static void run(Shape b, Shape t, Shape d, unsigned fault = 0, bool cancellation
         sum = plus(sum,times(gap,gain));
       }
       if (cancellation) need(same(sum,0.F),"increasing fold order control");
+      if (values == Values::contraction) need(same(sum,0.F),"no-contraction control");
+      if (values == Values::subnormal)
+        need(same(sum,std::numeric_limits<float>::denorm_min()),"gradual underflow control");
+      if (values == Values::invalid) need(std::isnan(sum),"NaN classification control");
       folded[out] = expected[out+2] = sum;
     }
     if (!fault) {
@@ -97,7 +113,10 @@ static void run(Shape b, Shape t, Shape d, unsigned fault = 0, bool cancellation
 int main() {
   need(std::fesetenv(FE_DFL_ENV) == 0,"oracle rounding");
   run(2,5,7);
-  run(3,3,1,0,true);
+  run(3,3,1,0,Values::cancellation);
+  run(1,2,1,0,Values::contraction);
+  run(1,1,1,0,Values::subnormal);
+  run(1,1,1,0,Values::invalid);
   run(2,0,3);
   run(2,5,0);
   run(2,5,0,6); // Even an empty projection must check its aligned axes.
