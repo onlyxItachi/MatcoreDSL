@@ -1228,9 +1228,14 @@ private:
     }
     Binding first, second;
     if (name == "iterate") {
-      if (scope != Scope::Entry || !entry_binding_ || primary || call->getNumArgs() != 4 ||
-          !scalarType(callee->getReturnType()))
+      if (scope != Scope::Entry || !entry_binding_ || call->getNumArgs() != 4)
         return reject(call->getExprLoc(), "iterate requires a top-level experimental region site");
+      const auto seed = call->getArg(1)->getType();
+      const auto resultType = callee->getReturnType();
+      if (!scalarType(call->getArg(3)->getType()) ||
+          (primary ? (!valueType(seed) || valueRank(seed) != valueRank(resultType))
+                   : (!scalarType(seed) || !scalarType(resultType))))
+        return reject(call->getExprLoc(), "iterate requires the same scalar or dense state and one f32 invariant");
       operation.kind = cr::Operation::Kind::Iterate;
       if (!iteration(call, environment, operation)) return false;
       operation.result = next_value_++;

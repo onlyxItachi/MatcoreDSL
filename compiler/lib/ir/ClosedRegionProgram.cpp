@@ -306,14 +306,14 @@ static bool verifyBody(const std::vector<Operation> &body,
       const auto scalar = ValueType::scalar(ElementType::F32);
       if (depth || op.site.file_id != 1 || !op.helper_calls.empty() ||
           op.resource || hasShape || hasControl || !knownValue(op.lhs) || !knownValue(op.rhs) ||
-          values.at(op.lhs) != scalar || values.at(op.rhs) != scalar)
-        return atSite(fail(error, "iterate requires a top-level scalar seed and invariant"));
+          (values.at(op.lhs) != scalar && !denseTensor(values.at(op.lhs))) || values.at(op.rhs) != scalar)
+        return atSite(fail(error, "iterate requires a top-level f32 state and scalar invariant"));
       const auto &count = op.iteration->count;
       if (count.kind != Dimension::Kind::Literal && count.kind != Dimension::Kind::ShapeParameter)
         return atSite(fail(error, "iterate count must be a literal or shape parameter"));
       Extent ignored;
       if (!atSite(dimension(count, parameters, values, ignored, error)) ||
-          !atSite(verifyIterationBody(*op.iteration, files, error)) || !newValue(scalar))
+          !atSite(verifyIterationBody(*op.iteration, files, error)) || !newValue(values.at(op.lhs)))
         return false;
       break;
     }

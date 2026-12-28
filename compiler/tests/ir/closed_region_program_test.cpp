@@ -44,6 +44,23 @@ static bool checkIteration(cr::Program p) {
     return reject([&](auto &ops) { mutate(*ops[1].iteration); });
   };
   if (!valid()) return false; // zero count, still verify both operands and entire body
+  for (unsigned rank = 1; rank <= cr::maxDenseRank; ++rank) {
+    auto lifted = p;
+    auto &region = lifted.regions.front();
+    auto &ops = region.body;
+    region.resources.front().type = cr::ValueType::tensor(cr::ElementType::F32, rank);
+    ops[0].read_extents.assign(rank, {D::Literal, 2});
+    ops[0].read_extents[0] = {D::ShapeParameter, 0, 1};
+    if (rank > 1) ops[0].read_extents.back() = {D::Literal, 0};
+    ops[1].lhs = 13;
+    ops[2].kind = K::Publish;
+    ops[2].resource = 1;
+    if (!cr::verifyProgram(lifted, error, &types) ||
+        types.regions[0].at(14) != types.regions[0].at(13) ||
+        types.regions[0].at(14).shape.extents.size() != rank) return false;
+    ops[1].rhs = 13; // scalar invariant, never a second dense state
+    if (cr::verifyProgram(lifted, error, &types) || !types.regions.empty()) return false;
+  }
   for (auto count : {cr::Dimension{D::Literal, 0x8000000000000000ULL},
                      cr::Dimension{D::Literal, 2, 1}, cr::Dimension{D::Literal, 1, 0, 1},
                      cr::Dimension{D::ShapeParameter, 0, 2}, cr::Dimension{D::ShapeParameter, 1, 1},

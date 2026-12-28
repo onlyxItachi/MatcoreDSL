@@ -182,6 +182,14 @@ float add(float, float, Numerics) noexcept;
 #endif
 float iterate(Shape count, float initial, float (&step)(float, float) noexcept,
               float invariant) noexcept;
+// Independent state per element, one shared scalar invariant. Preserve every
+// axis. A step cannot access neighbours or publish intermediate state.
+template<detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.iterate.v1")]]
+#endif
+X iterate(Shape count, X initial, float (&step)(float, float) noexcept,
+          float invariant) noexcept;
 // Scalar SSA stays f32. Subtraction, division and square root require
 // strict_f32; exp alone requires the explicit host_libm_f32 permission.
 #if defined(__clang__)
