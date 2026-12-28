@@ -86,6 +86,7 @@ def main():
     cases = [
         ("baseline", fixtures / "main.cpp", False, None),
         ("ordinary-owned-utility", fixtures / "main.cpp", "utility_ordinary.cpp", None),
+        ("consumer-result", own / "main_consumer.cpp", "utility_ordinary.cpp", None),
         ("forward-before", fixtures / "main.cpp", "utility_forward_before.cpp",
          "canonical record/enum redeclaration or opaque definition is untrusted"),
         ("forward-after", fixtures / "main.cpp", "utility_forward_after.cpp",
@@ -157,8 +158,10 @@ def main():
                 demand(result.returncode == 0 and executable.is_file(), name + " did not compile")
                 frozen[str(executable)] = digest(executable)
                 execution = invoke([executable], case)
+                expected = ("PASS consumer inspects success and failure" if name == "consumer-result" else
+                            "PASS authenticated_multi_tu 37 checks")
                 demand(execution.returncode == 0 and not execution.stderr and
-                       execution.stdout.strip() == "PASS authenticated_multi_tu 37 checks",
+                       execution.stdout.strip() == expected,
                        name + " did not execute the independent expected fixture")
 
         case = work / "single-region-host-namespace"
