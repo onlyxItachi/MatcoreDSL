@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#177](https://github.com/onlyxItachi/MatcoreDSL/pull/177),
-normal merge `cb952adb7106412256907500b41addcd09a24873`.
+Latest canonical engineering checkpoint: [#178](https://github.com/onlyxItachi/MatcoreDSL/pull/178),
+normal merge `a2786a56d58149aea6d7369381564abb461df78f`.
 
 ## Architecture
 
@@ -24,10 +24,7 @@ normal merge `cb952adb7106412256907500b41addcd09a24873`.
 
 ## Material change
 
-The opt-in [ordered reduction schedule](GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction)
-carries the strict accumulator in the loop for qualified GEMV, contraction
-and sum bodies. It preserves separate rounding, checks and publications.
-It neither removes logical snapshots nor guarantees lower latency.
+[Strict map chains](GENERAL_TENSOR_EXECUTION_V1.md) can keep a bounded run of elementwise results inside a consuming map or ordered sum. The derived loop preserves operand and rounding order. Shape checks still happen at their original sites.
 
 ## Unsupported or unproven
 
@@ -38,6 +35,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Qualify chains of strictly ordered maps before their consumers. A carried
-sum can still receive an unnecessarily materialized input; distinguish the
-cost of that tensor from the cost of the recurrence.
+Qualify input-order traversal for mapped reductions on a non-final axis. Fusion removes temporaries but can leave strided inner loops. Preserve the order of contributions to each output.
