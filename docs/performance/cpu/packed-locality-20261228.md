@@ -29,7 +29,8 @@ R retires 1 at 22 and 22 at 23. P/C retain the checked frontier at 22,
 consume 21 and 1 directly and retire both at 23. H has 16 resets; R/P/C
 have 15. Check the actual releases and all 25 branches, not just op counts.
 
-At 23 use Linalg generic interchange before bufferization, from B,T,D,S
+At 23, after One-Shot bufferization and before Linalg-to-loops,
+interchange the buffer form of the Linalg generic from B,T,D,S
 to S,B,T,D, where S is the ordered reduction. This changes traversal
 among outputs, not the increasing-S sequence for any one output. Keep
 the +0 seed, separate f32 multiply and add, and fresh private result.
