@@ -6,16 +6,23 @@ unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH
 die() { echo "$*" >&2; exit 1; }
 [[ $# == 2 ]] || die "usage: bash $0 SDK_PREFIX NEW_WORKDIR"
 [[ $(uname -sm) == 'Linux x86_64' ]] || die "need native Linux x86-64"
-src=$(realpath -e -- "$(dirname -- "$0")")
-sdk=$(realpath -e -- "$1")
+# Command substitution would strip trailing newlines, possibly selecting
+# an existing sibling rather than the new directory supplied by the caller.
+IFS= read -r -d '' script < <(realpath -ze -- "$0") || die "cannot locate example"
+IFS= read -r -d '' sdk < <(realpath -ze -- "$1") || die "cannot locate SDK"
+IFS= read -r -d '' out < <(realpath -zm -- "$2") || die "cannot resolve output"
+src=${script%/*}
+for path in "$sdk" "$out"; do
+  [[ $path != *[$'\r\n:;$']* ]] || die "SDK and output must be single-line paths without ':', ';' or '$'"
+done
+[[ $out != "$src/"* && $out != "$sdk/"* && ! -e $out && ! -L $out ]] ||
+  die "choose a new directory outside source and SDK"
 driver="$sdk/bin/mdslc-region"
 runtime="$sdk/lib/libmatcore_runtime.so.0"
 clang=/usr/bin/clang++-21
 linker=/usr/bin/x86_64-linux-gnu-ld.bfd
-out=$(realpath -m -- "$2")
-[[ $out != "$src/"* && $out != "$sdk/"* && $out != *:* ]] ||
-  die "choose a new directory outside source and SDK, without ':'"
 mkdir -m 700 -- "$2"
+[[ "$2" -ef "$out" ]] || die "output directory identity changed"
 cd -- "$out"
 clean=(/usr/bin/env -i PATH="$PATH" LC_ALL=C TMPDIR="$out")
 [[ $("${clean[@]}" "$driver" --version) == *"Linux x86-64, Clang/MLIR 21.1.8, uninstrumented;"* ]] ||

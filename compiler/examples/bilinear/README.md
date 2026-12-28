@@ -11,7 +11,8 @@ work=$(mktemp -d)
 bash check.sh "$sdk" "$work/bilinear check"
 ```
 
-Use a **new** work directory outside the source and SDK. The script leaves
+Choose a **new** directory outside the source and SDK. Use single-line SDK
+and output paths without `:`, `;` or `$`; spaces are fine. The script leaves
 objects, libraries, inspection receipts and the caller there, including
 partial outputs on failure. Keep both SDK and output paths fixed. Expect:
 
