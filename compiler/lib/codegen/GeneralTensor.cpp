@@ -16,6 +16,7 @@
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/AffineMap.h"
+#include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -650,16 +651,47 @@ bool fuseAdjacentMap(mlir::ModuleOp module, const Recipe &recipe) {
   return true;
 }
 
+// The issuer already proved a unique direct buffer destination and strict
+// scalar SSA. On that body alone, move K back to its input position: each
+// output still visits +0, k=0, ..., k=K-1. The separate fill does not move.
+bool interchangeMappedAxis(mlir::func::FuncOp fn,const Recipe &recipe) {
+  if (!inputOrderEligible(recipe)) return false;
+  Sig s(recipe.spec);
+  auto generics=fn.front().getOps<mlir::linalg::GenericOp>();
+  if (!llvm::hasSingleElement(generics)) return false;
+  auto *ctx=fn.getContext();
+  mlir::IRRewriter b(ctx);
+  llvm::SmallVector<unsigned> permutation;
+  llvm::SmallVector<mlir::AffineExpr> output;
+  llvm::SmallVector<mlir::Attribute> iters;
+  using It=mlir::utils::IteratorType;
+  for (unsigned i=0;i<s.rank;++i) {
+    permutation.push_back(i==s.axis ? s.rank-1 : i-unsigned(i>s.axis));
+    if (i!=s.axis) output.push_back(b.getAffineDimExpr(i));
+    iters.push_back(mlir::linalg::IteratorTypeAttr::get(ctx,i==s.axis ? It::reduction : It::parallel));
+  }
+  // Specify postconditions separately from the upstream permutation. Y may
+  // cover just a slice of X's dimensions. The scalar stays a capture.
+  mlir::OwningOpRef<mlir::func::FuncOp> reference=fn.clone();
+  auto expected=*reference->front().getOps<mlir::linalg::GenericOp>().begin();
+  auto x=b.getMultiDimIdentityMap(s.rank);
+  expected.setIndexingMapsAttr(b.getAffineMapArrayAttr({
+      x,fusedRhsMap(s,x),mlir::AffineMap::get(s.rank,0,output,ctx)}));
+  expected.setIteratorTypesAttr(b.getArrayAttr(iters));
+  return mlir::succeeded(mlir::linalg::interchangeGenericOp(b,*generics.begin(),permutation)) &&
+         mlir::OperationEquivalence::isEquivalentTo(fn,*reference,mlir::OperationEquivalence::IgnoreLocations);
+}
+
 } // namespace
 
 // Recover the fused computation from the actual memory accesses after
 // Linalg lowering. A pointwise chain must not read its fresh destination.
 // A fold must initialize and visit it in the original per-output order.
-bool detail::orderedMappedLoops(mlir::func::FuncOp fn, const Recipe &recipe) {
+bool detail::orderedMappedLoops(mlir::func::FuncOp fn, const Recipe &recipe, bool inputOrder) {
   namespace mem=mlir::memref;
   namespace ar=mlir::arith;
   Sig s(recipe.spec);
-  if (!s.fusedMap()) return false;
+  if (!s.fusedMap() || (inputOrder && !inputOrderEligible(recipe))) return false;
   llvm::SmallVector<mem::LoadOp> loads;
   llvm::SmallVector<mem::StoreOp> stores;
   llvm::SmallVector<mlir::Operation *> body;
@@ -717,11 +749,15 @@ bool detail::orderedMappedLoops(mlir::func::FuncOp fn, const Recipe &recipe) {
   }
   mlir::Operation *parent=fn;
   for (unsigned i=0;i<s.rank;++i) {
-    const unsigned axis=(s.mapPair() || full(s)) ? i : i==rank ? s.axis : i+unsigned(i>=s.axis);
+    const unsigned axis=(inputOrder || s.mapPair() || full(s)) ? i :
+        i==rank ? s.axis : i+unsigned(i>=s.axis);
+    // Input order removes physical K from the output coordinates. A full
+    // fold has rank 0 and no output IV. Default order still uses free IVs first.
+    const unsigned out=inputOrder ? (axis==s.axis ? rank : axis-unsigned(axis>s.axis)) : i;
     auto iv=mlir::dyn_cast<mlir::BlockArgument>(x.getIndices()[axis]);
     auto loop=iv ? mlir::dyn_cast<mlir::scf::ForOp>(iv.getOwner()->getParentOp()) : mlir::scf::ForOp{};
     if (!loop || loop->getParentOp()!=parent || loop.getInductionVar()!=iv ||
-        (i<rank && write.getIndices()[i]!=iv)) return false;
+        (out<rank && write.getIndices()[out]!=iv)) return false;
     if (!i && fillRoot && (fillRoot->getBlock()!=loop->getBlock() || fillRoot==loop.getOperation() ||
                !fillRoot->isBeforeInBlock(loop.getOperation()))) return false;
     auto start=loop.getLowerBound().getDefiningOp<ar::ConstantIndexOp>();
@@ -733,7 +769,7 @@ bool detail::orderedMappedLoops(mlir::func::FuncOp fn, const Recipe &recipe) {
     auto bound=[&](mlir::Value source,unsigned dim) {
       return end.getSource()==source && end.getConstantIndex()==int64_t(dim);
     };
-    if (!bound(x.getMemRef(),axis) && !(i<rank && bound(dst,i)) &&
+    if (!bound(x.getMemRef(),axis) && !(out<rank && bound(dst,out)) &&
         !(axis>=offset && axis-offset<s.rhs_rank && bound(y.getMemRef(),axis-offset)))
       return false;
     parent=loop;
@@ -792,10 +828,10 @@ bool orderMaximum(llvm::Function &kernel, unsigned depth) {
 
 // Inspect the actual LLVM dataflow, not just the expected MLIR stages.
 // The common module check below also rejects every fast-math permission.
-bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
+bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe,bool inputOrder) {
   using I=llvm::Instruction;
   Sig s(recipe.spec);
-  if (!s.fusedMap()) return false;
+  if (!s.fusedMap() || (inputOrder && !inputOrderEligible(recipe))) return false;
   // Fresh vector<float> storage guarantees float alignment, not a wider
   // base or a wider promise on every contiguous element.
   constexpr unsigned alignment=alignof(float);
@@ -854,8 +890,9 @@ bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
   if (scalar && !scalar->getType()->isFloatTy()) return false;
   const unsigned aligned[]={1,xWidth+1,xWidth+yWidth+1};
   // Check the pinned identity-memref offset for every load and store.
-  // A projected RHS may omit the innermost IV; an axis fold moves the
-  // selected input dimension to that IV. Dst and its fill use free axes.
+  // A projected RHS can omit the reduction IV. Default axis folds place
+  // K last. Input order keeps K at its physical depth, so accumulator and
+  // update use the remaining IVs. The separate fill never has a K loop.
   auto hasIndex=[&](llvm::Value *index, unsigned arg, llvm::BasicBlock *block) {
     using namespace llvm::PatternMatch;
     const unsigned rank=arg==0 ? s.rank : arg==1 ? s.rhs_rank : outputRank(s);
@@ -863,8 +900,11 @@ bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
     for (unsigned n=rank;n;--n) {
       const unsigned i=n-1, axis=offset+i;
       unsigned depth=axis+1; // LoopInfo depths are one-based.
-      if (arg<2 && s.mappedSum() && !full(s) && axis>=s.axis)
+      if (inputOrder) {
+        if (arg==2 && block==inner && i>=s.axis) ++depth;
+      } else if (arg<2 && s.mappedSum() && !full(s) && axis>=s.axis) {
         depth=axis==s.axis ? s.rank : axis;
+      }
       auto *loop=loops.getLoopFor(block);
       if (!loop || loop->getLoopDepth()<depth) return false;
       while (loop->getLoopDepth()>depth) loop=loop->getParentLoop();
@@ -919,7 +959,7 @@ bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
 }
 
 namespace {
-bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
+bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,bool inputOrder) {
   auto &ctx=m.getContext();
   llvm::IRBuilder<> b(ctx);
   auto i64=b.getInt64Ty();
@@ -939,7 +979,7 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
         !(s.scalarValid() ? kernel->getReturnType()->isFloatTy() : kernel->getReturnType()->isVoidTy()))
       return false;
     kernel->setLinkage(llvm::GlobalValue::InternalLinkage);
-    if (s.fusedMap() && !detail::mappedArithmetic(*kernel,spec)) return false;
+    if (s.fusedMap() && !detail::mappedArithmetic(*kernel,spec,inputOrder && inputOrderEligible(spec))) return false;
     if (maximum(s)) {
       if (!orderMaximum(*kernel,full(s)?s.rank:1)) return false;
       kernel->addFnAttr(llvm::Attribute::NoInline);
@@ -1039,6 +1079,12 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized) {
 }
 } // namespace
 
+bool inputOrderEligible(const Recipe &recipe) {
+  Sig s(recipe.spec);
+  return recipe.dst==Destination::Fresh && s.valid() &&
+         (s.op==T::MappedSumAxis || s.op==T::ProjectedMappedSumAxis) && s.axis+1<s.rank;
+}
+
 bool carryEligible(const Recipe &recipe) {
   Sig s(recipe.spec);
   return recipe.dst==Destination::Fresh && s.valid() &&
@@ -1057,9 +1103,12 @@ static bool carryFold(mlir::func::FuncOp fn, Sig s, std::string &error) {
   return cpu_candidate::carryStrictReduction(fn,lhs,rhs,error);
 }
 
-cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes,bool sanitized,bool carry) {
+cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes,bool sanitized,FoldSchedule schedule) {
   cpu_candidate::GemmArtifactV1 a;
   auto fail=[&](const char *error) { a.error=error; return a; };
+  const bool carry=schedule==FoldSchedule::Carry;
+  const bool inputOrder=schedule==FoldSchedule::Input;
+  if (!carry && !inputOrder && schedule!=FoldSchedule::Default) return fail("unknown tensor fold schedule");
   auto *ctx=actual.getContext();
   if(recipes.empty() || mlir::failed(mlir::verify(actual))) return fail("invalid tensor outline");
   // The only producer is the native graph. Rebuild the prescribed structured
@@ -1082,6 +1131,17 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     if (mlir::failed(mlir::verify(actual))) return fail("invalid fused tensor outline");
   }
   a.bufferized_ir=paired ? cr::printModule(actual) : a.structured_ir;
+  if (inputOrder) {
+    bool changed=false;
+    for (const auto &[recipe,sites] : recipes) {
+      if (!inputOrderEligible(recipe)) continue;
+      auto fn=actual.lookupSymbol<mlir::func::FuncOp>(name(recipe));
+      if (sites.empty() || !fn || !interchangeMappedAxis(fn,recipe))
+        return fail("mapped sum input order changed the fused contract");
+      changed=true;
+    }
+    if (!changed || mlir::failed(mlir::verify(actual))) return fail("missing or invalid mapped sum traversal");
+  }
   mlir::OpBuilder b(ctx);
   actual->setAttr("llvm.target_triple",b.getStringAttr(cpu_candidate::kCpuTargetV1));
   mlir::PassManager loops(ctx);
@@ -1101,7 +1161,8 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     }
     if (!s.fusedMap()) continue;
     auto fn=actual.lookupSymbol<mlir::func::FuncOp>(name(r.first));
-    if (!fn || !detail::orderedMappedLoops(fn,r.first)) return fail("strict fused map loop order or indexing changed");
+    if (!fn || !detail::orderedMappedLoops(fn,r.first,inputOrder && inputOrderEligible(r.first)))
+      return fail("strict fused map loop order or indexing changed");
   }
   if (carry && !carried) return fail("carry-reductions requires a transformed tensor body");
   if (carry && mlir::failed(mlir::verify(actual))) return fail("invalid carried tensor outline");
@@ -1120,7 +1181,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   llvm::LLVMContext lc;
   auto obj=mlir::translateModuleToLLVMIR(actual,lc);
   if(!obj || obj->getTargetTriple().str()!=cpu_candidate::kCpuTargetV1 ||
-     !dispatch(*obj,recipes,sanitized)) return fail("invalid strict tensor ABI or lowered effects");
+     !dispatch(*obj,recipes,sanitized,inputOrder)) return fail("invalid strict tensor ABI or lowered effects");
   { llvm::raw_string_ostream os(a.llvm_ir); obj->print(os,nullptr); }
   auto digest=[](const std::string &s) {
     return llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(s)),true);
@@ -1134,6 +1195,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     "\naddress_sanitizer="+(sanitized ? "function_attributes" : "off")+
     "\nsemantic_sha256="+digest(a.semantic_ir)+"\nstructured_sha256="+digest(a.structured_ir)+
     (carry ? "\nschedule=general-reduction-carry-v1" : "")+
+    (inputOrder ? "\nschedule=mapped-sum-input-order-v1" : "")+
     (paired ? "\nfused_sha256="+digest(a.bufferized_ir) : "")+
     "\nscheduled_sha256="+digest(a.scheduled_ir)+"\nllvm_sha256="+digest(a.llvm_ir)+"\n";
   return a;

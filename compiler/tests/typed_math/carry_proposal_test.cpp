@@ -138,7 +138,7 @@ void run(const std::filesystem::path &source) {
     }
     OwningOpRef<ModuleOp> body=ModuleOp::create(UnknownLoc::get(&ctx));
     require(cg::tensor::seed(*body,recipes,error),error);
-    auto denied=cg::tensor::lower(*body,recipes,false,true);
+    auto denied=cg::tensor::lower(*body,recipes,false,cg::tensor::FoldSchedule::Carry);
     require(!denied && denied.error.find("carry-reductions")!=std::string::npos,
             "vacuous or combined private schedule accepted: "+denied.error);
   }
@@ -151,7 +151,7 @@ void run(const std::filesystem::path &source) {
     cg::tensor::Recipes recipes{{contract,{2}},{cg::tensor::Recipe{spec},{3}}};
     OwningOpRef<ModuleOp> body=ModuleOp::create(UnknownLoc::get(&ctx));
     require(cg::tensor::seed(*body,recipes,error),error);
-    auto denied=cg::tensor::lower(*body,recipes,false,true);
+    auto denied=cg::tensor::lower(*body,recipes,false,cg::tensor::FoldSchedule::Carry);
     require(!denied && denied.error.find("fresh standalone recipes")!=std::string::npos,
             "cross-schedule map pair accepted or failed elsewhere: "+denied.error);
   }
