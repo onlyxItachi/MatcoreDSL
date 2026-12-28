@@ -322,10 +322,18 @@ void run(const std::filesystem::path &source, const std::string &mode) {
             mixedCalls[8].getCallee()=="__mdsl_native_retire_v1","missing final reset");
     // Both are opaque, dead pointers here. Liveness alone cannot tell
     // whether the callee is permitted to destroy the handle.
+    const auto owner=mixedCalls[8].getOperand(0);
     mixedCalls[8]->setOperand(0,mixedCalls[1].getOperand(3));
     require(mlir::succeeded(mlir::verify(*swapped)),"invalid mixed mutation");
     require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*swapped),error,both) &&
             error.find("source frontier")!=std::string::npos,"accepted retirement of a loan: "+error);
+    mixedCalls[8]->setOperand(0,owner);
+    auto *load=mixedCalls[8]->getPrevNode();
+    require(load && mlir::isa<mlir::LLVM::LoadOp>(load),"missing combined scalar success load");
+    mixedCalls[8]->moveBefore(load);
+    require(mlir::succeeded(mlir::verify(*swapped)),"invalid combined scalar mutation");
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*swapped),error,both) &&
+            error.find("source frontier")!=std::string::npos,"accepted premature reset: "+error);
     if (!sdk.accelerators.empty()) return;
     for (auto requested : {Life::Borrow,both}) {
       dr::Staging fixture(std::filesystem::temp_directory_path());

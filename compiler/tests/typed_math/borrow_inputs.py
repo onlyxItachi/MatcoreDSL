@@ -281,10 +281,14 @@ int main() {
     b1.cmd([exe])
 
 
-def inspect_chain(output, baseline, sdk):
+def inspect_chain(output, baseline, sdk, *, retire=False):
     ranks = dict.fromkeys((1, 2, 15, 20), 2)
     masks = {5: 1, 6: 1, 7: 2, 8: 2, 16: 2, 19: 2, 21: 3, 22: 3, 23: 3}
-    record, calls = check_loans(output, baseline, "1:6,2:8,15:19,20:23", ranks, masks, 28, library=bool(sdk))
+    # Reads 3/4 share an external descriptor but have different final uses.
+    # The first crosses publication and is still needed at the reduction.
+    releases = "9:6,9:8,12:4,12:9,13:12,19:3,24:19" if retire else ""
+    record, calls = check_loans(output, baseline, "1:6,2:8,15:19,20:23", ranks, masks, 28,
+                                library=bool(sdk), releases=releases)
     guards = (5, 7, 10, 11, 16, 17, 18, 21, 22)
     check(record["optimization"] == "fuse-map-chain" and
           record["fused_map_frontiers"] == ",".join(map(str, guards)) and
@@ -348,7 +352,7 @@ def chains(driver, root, sdk, clang):
         b1.cmd([*clang, "-c", caller, "-o", obj])
 
     baseline = None
-    for label, flags in (("owned", []), ("borrowed", [FLAG])):
+    for label, flags in (("owned", []), ("borrowed", [FLAG]), ("mixed", [FLAG, retirement.FLAG])):
         dest = root / label
         dest.mkdir()
         exe = dest / "app"
@@ -360,7 +364,9 @@ def chains(driver, root, sdk, clang):
             b1.cmd([*clang, obj, output, "-Xlinker", "-rpath", "-Xlinker", dest, "-o", exe])
             shared.check_owners(exe, sdk, [output])
         check(b1.cmd([exe]) == "borrowed chain oracle passed\n", label + " chain oracle")
-        baseline = inspect_chain(output, baseline, sdk)
+        result = inspect_chain(output, baseline, sdk, retire=retirement.FLAG in flags)
+        if not baseline:
+            baseline = result
 
 
 def main():
