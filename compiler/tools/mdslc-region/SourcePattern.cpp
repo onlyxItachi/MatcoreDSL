@@ -670,7 +670,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (order != codegen::MappedSumOrder::Default && !inputOrder)
     reject("unknown mapped sum order");
   if (inputOrder && !fuseMap)
-    reject("--mapped-sum-input-order requires --optimization fuse-map-sum or fuse-map-chain");
+    reject("--mapped-sum-input-order requires --optimization fuse-map-sum, fuse-map-chain or fuse-broadcast-reduction");
   const bool general=fuseMap || codegen::tensor::required(source,facts.regions.front());
   const bool tensorOpt = codegen::isGeneralTensorOptimization(optimization);
   const bool carry = optimization == codegen::ClosedHostOptimization::CarryReductions;
@@ -681,7 +681,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
        tiles.pipeline != codegen::ExperimentalCompilerPipeline::MlirNative ||
        policy != codegen::ClosedCpuPolicy::GeneratedStrict ||
        !codegen::supportsReadLoans(optimization)))
-    reject("--borrow-inputs requires CPU-only MLIR-native generated-strict general math with none, fuse-map-sum or fuse-map-chain");
+    reject("--borrow-inputs requires CPU-only MLIR-native generated-strict general math with none, fuse-map-sum, fuse-map-chain or fuse-broadcast-reduction");
   if (!codegen::validLifetime(lifetime)) reject("unknown tensor lifetime request");
   if (codegen::retiresTemporaries(lifetime) && (!general || !installation.accelerators.empty() ||
       tiles.pipeline != codegen::ExperimentalCompilerPipeline::MlirNative))
@@ -901,6 +901,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
       if (!frontiers.empty()) add(key, frontiers);
     };
     bindSites("projected_broadcast_frontiers", sites.projected);
+    bindSites("bridged_broadcast_frontiers", sites.bridged);
     bindSites("reuse_lhs_frontiers", sites.consumed);
     bindSites("fused_map_frontiers", sites.mapped);
     // Fusion lists guarded producers; this schedule applies to issued terminals.
