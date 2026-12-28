@@ -1,0 +1,28 @@
+#include <matcore/region.h>
+
+namespace m = matcore::mdsl;
+using V = m::tensor_view<float, 1>;
+using S = m::tensor_view<float, 0>;
+
+// One subtraction outline with three different checked input bindings.
+// The separately guarded product also exercises a loan in the fused sum.
+MATCORE_REGION m::Result pipeline(V X, S Out, m::Shape n) noexcept {
+  auto x = m::read(X,n);
+  auto a = m::sub(x,x,m::Numerics::strict_f32);
+  auto b = m::sub(a,x,m::Numerics::strict_f32);
+  auto z = m::sub(a,b,m::Numerics::strict_f32);
+  auto q = m::mul(z,x,m::Numerics::strict_f32);
+  auto e = m::sum(q,m::Numerics::strict_f32);
+  m::publish(e,Out);
+  return m::complete();
+}
+
+int main() {
+  float v[] = {-3,4,0,-2,1};
+  // Deliberately overlap the input and the rank-zero output.
+  auto result = pipeline({v,{5},5},{v+2,1,m::Access::read_write},5);
+  return result.ok() && result.completed_frontier()==8 &&
+         result.completed_effect_frontier()==7 && result.publication_count()==1 &&
+         result.observation_count()==0 &&
+         v[0]==-3 && v[1]==4 && v[2]==30 && v[3]==-2 && v[4]==1 ? 0 : 1;
+}

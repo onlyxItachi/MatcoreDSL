@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <limits>
+#include <type_traits>
 
 namespace h = matcore::mdslc::runtime::closed_host_v1;
 using h::Code;
@@ -21,6 +22,11 @@ using h::tensorSpec;
 using Op = h::TensorOp;
 using I = h::Implementation;
 using U = std::uint64_t;
+using Loan = h::ReadLoanV1;
+using Input = h::TensorInputV1;
+static_assert(!std::is_copy_constructible_v<Loan> && !std::is_move_constructible_v<Loan> &&
+              !std::is_convertible_v<Loan, Value> && std::is_trivially_destructible_v<Loan>);
+static_assert(std::is_trivially_copyable_v<Input> && !std::is_convertible_v<Input, Value>);
 constexpr auto forced = h::Candidate::generated_strict;
 static_assert(tensorSpec(Op::Contract, 4, 3, 2, 1) == 0x010203040aULL);
 static_assert(tensorSpec(Op::SwapAxes, 6, 0, 1, 4) == 0x040100060dULL);
@@ -49,6 +55,56 @@ static Value snapshot(std::initializer_list<U> dims, float *data = nullptr) {
   h::RankedResourceView view{data, dims.size(), dims.begin(), data ? 24u : 0u};
   check(bool(s.readRanked(1, view, view.rank, view.extents, x)), "immutable snapshot");
   return x;
+}
+
+static void loanGuards(float *data) {
+  // Competing failures: same ordered checks as a snapshot, through the
+  // descriptor-rank split. No failed loan consumes an allocation opportunity.
+  auto ranked = [](h::RankedResourceView view, U rank, const U *dims, Code code) {
+    Session s({forced}), control({forced});
+    Value value;
+    Loan loan;
+    const auto status = s.borrowRanked(3, view, rank, dims, loan);
+    check(status.code == code && status.failed_frontier == 3 && !status.completed_frontier &&
+          control.readRanked(3, view, rank, dims, value).code == code &&
+          !s.allocationAttemptsForTesting() && !s.complete(4), "ranked loan guard precedence");
+  };
+  const U dims[] = {1, 2, 3}, mismatch[] = {1, 2, 4}, overflow[] = {0, UINT64_MAX, 1};
+  ranked({}, 3, overflow, Code::extent_overflow);
+  ranked({}, 3, nullptr, Code::invalid_view);
+  ranked({}, 3, dims, Code::shape_mismatch);
+  ranked({nullptr, 3}, 3, dims, Code::invalid_view);
+  ranked({nullptr, 3, mismatch, 0, h::Access(9)}, 3, dims, Code::shape_mismatch);
+  ranked({nullptr, 3, dims, 0, h::Access::read_only, h::DType(9)}, 3, dims, Code::invalid_view);
+  ranked({nullptr, 3, dims, 5}, 3, dims, Code::insufficient_capacity);
+  ranked({nullptr, 3, dims, 6}, 3, dims, Code::invalid_view);
+  auto matrix = [](h::ResourceView view, U m, U n, Code code) {
+    Session s({forced}), control({forced});
+    Value value;
+    Loan loan;
+    check(s.borrow(3, view, m, n, loan).code == code && s.status().failed_frontier == 3 &&
+          control.read(3, view, m, n, value).code == code && !s.allocationAttemptsForTesting(),
+          "matrix loan guard precedence");
+  };
+  matrix({}, INT64_MAX, 2, Code::extent_overflow);
+  matrix({nullptr, 1, 2, 0, h::Access(9)}, 1, 3, Code::shape_mismatch);
+  matrix({nullptr, 1, 3, 0, h::Access(9)}, 1, 3, Code::invalid_view);
+  matrix({nullptr, 1, 3, 2}, 1, 3, Code::insufficient_capacity);
+  matrix({nullptr, 1, 3, 3}, 1, 3, Code::invalid_view);
+  Session zero({forced}), high({forced}), wrong, invalid({forced});
+  Loan loan;
+  float scalar = 5;
+  check(zero.borrowRanked(1, {data, 0, nullptr, 1}, 0, nullptr, loan).code == Code::invalid_value &&
+        high.borrowRanked(1, {}, 9, nullptr, loan).code == Code::invalid_value &&
+        wrong.borrow(1, {data, 1, 3, 3}, 1, 3, loan).code == Code::candidate_incompatible &&
+        invalid.strictTensorInputs(1, tensorSpec(Op::Sum, 1), Input{&loan}, {}, 0,
+                                   nullptr, &scalar).code == Code::invalid_value && scalar == 5,
+        "loan rank, candidate and initialized slot required");
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+  Session unavailable({forced});
+  check(unavailable.borrow(1, {nullptr, 0, 3}, 0, 3, loan).code == Code::candidate_unavailable,
+        "no stock loan, including empty storage");
+#endif
 }
 
 static void refusals(const Value &x, const Value &empty, float *data) {
@@ -575,6 +631,11 @@ extern "C" float _mlir_ciface___matcore_strict_dot_f32_v1(M1*, M1*) { std::abort
 extern "C" float __matcore_strict_scalar_add_f32_v1(float, float) { std::abort(); }
 extern "C" float __matcore_strict_scalar_mul_f32_v1(float, float) { std::abort(); }
 
+struct LoanProbe {
+  const float *x, *y;
+  const U *dims;
+  const float *on_true = nullptr, *on_false = nullptr;
+};
 struct Expected {
   U frontier, spec;
   const Value *lhs, *rhs;
@@ -588,6 +649,7 @@ struct Expected {
   const Value *on_false = nullptr;
   const float *scalar_slot = nullptr;
   U trips = 0;
+  const LoanProbe *loan = nullptr;
 };
 static Expected expected;
 static unsigned calls;
@@ -598,6 +660,20 @@ extern "C" std::uint32_t __matcore_strict_tensor_v2(
   check(f == expected.frontier && spec == expected.spec &&
         std::fegetround() == FE_TONEAREST, "exact site, signature and FP controls");
   const h::TensorSignature sig(spec);
+  if (const auto *probe = expected.loan) {
+    check(a == probe->x && b == probe->y && a && b && lhs && rhs && out &&
+          out != a && out != b && sig.rank == sig.rhs_rank,
+          "real inputs, including a loan, and separate private output");
+    for (U i = 0; i < sig.rank; ++i)
+      check(lhs[i] == probe->dims[i] && rhs[i] == probe->dims[i], "copied loan dimensions");
+    if (sig.op == Op::SelectCmp) {
+      check(extra && extra[0] == probe->on_true && extra[1] == probe->on_false &&
+            extra[0] != out && extra[1] != out, "real eager selection arms");
+    } else check(!extra, "no extra operands");
+    std::feraiseexcept(FE_INVALID | FE_INEXACT);
+    out[0] = -813;
+    return expected.result;
+  }
   if (expected.scalar_slot) {
     const bool unary = sig.op == Op::ScalarSqrt || sig.op == Op::ScalarExp;
     const bool scalarInputs = sig.iterationValid() ? lhs && *lhs == expected.trips : sig.scalarValid() && !lhs;
@@ -652,6 +728,242 @@ static void expectShape(const Value &out, std::initializer_list<U> dims) {
   check(out.valid() && out.rank() == dims.size(), "output rank");
   U axis = 0;
   for (auto size : dims) check(size == out.extent(axis++), "output dimension order");
+}
+
+static void loanInputs() {
+  float data[24] = {std::bit_cast<float>(0x7f800123u), -0.0F, 1};
+  const U dims[] = {1, 1, 1, 1, 1, 1, 1, 2};
+  const auto old = snapshot({1, 1, 1, 1, 1, 1, 1, 2}, data);
+  const auto prior = closed_fp_fixture::snapshot();
+  const auto before = calls;
+  Session s({forced});
+  Loan x, y;
+  {
+    U local[] = {1, 1, 1, 1, 1, 1, 1, 2};
+    check(s.borrowRanked(1, {data, 8, local, 2}, 8, local, x) &&
+          s.borrowRanked(2, {data + 1, 8, local, 2}, 8, local, y),
+          "two partially overlapping rank-eight loans");
+    local[7] = 9;
+  }
+  check(s.checkMapInputs(3, tensorSpec(Op::Mul, 8, 8), Input{&x}, Input{&y}) &&
+        !s.candidateReport().invocation_attempted && !s.allocationAttemptsForTesting() &&
+        closed_fp_fixture::snapshot() == prior, "loan and producer need no snapshot or FP changes");
+  const LoanProbe pair{data, data + 1, dims};
+  expected = {4, tensorSpec(Op::MappedSum, 8, 8, 0, U(Op::Mul)), nullptr, nullptr};
+  expected.loan = &pair;
+  float scalar = 10;
+  check(s.strictTensorInputs(4, expected.spec, Input{&x}, Input{&y}, 0, nullptr, &scalar) &&
+        scalar == -813 && calls == before + 1 && !s.allocationAttemptsForTesting() &&
+        closed_fp_fixture::snapshot() == prior, "loan mapped sum with no owned attempts");
+  const LoanProbe mixed{old.data(), data, dims, data + 1, data};
+  expected = {5, tensorSpec(Op::SelectCmp, 8, 8), nullptr, nullptr};
+  expected.loan = &mixed;
+  Value out;
+  check(s.strictTensorInputs(5, expected.spec, Input{&old}, Input{&x}, 0, &out, nullptr,
+                             Input{&y}, Input{&x}) &&
+        out.data()[0] == -813 && calls == before + 2 && s.allocationAttemptsForTesting() == 3 &&
+        std::bit_cast<unsigned>(data[0]) == 0x7f800123u &&
+        std::bit_cast<unsigned>(data[1]) == 0x80000000u &&
+        closed_fp_fixture::snapshot() == prior, "only result allocated, sNaN and -0 survive");
+  expectShape(out, {1, 1, 1, 1, 1, 1, 1, 2});
+  expected = {};
+
+  auto mapPair = [&](Input a, Input b, const LoanProbe &probe) {
+    const auto guard = s.status().completed_frontier + 1;
+    const auto attempts = s.allocationAttemptsForTesting();
+    const auto entries = calls;
+    check(s.checkMapInputs(guard, tensorSpec(Op::Sub, 8, 8), a, b) &&
+          !s.candidateReport().value_issued && !s.candidateReport().invocation_attempted &&
+          s.allocationAttemptsForTesting() == attempts && calls == entries,
+          "borrowed map producer retires without scratch or invocation");
+    expected = {guard + 1, tensorSpec(Op::MapPair, 8, 8, U(Op::Div), U(Op::Sub)),
+                nullptr, nullptr};
+    expected.loan = &probe;
+    Value result;
+    check(s.strictTensorInputs(guard + 1, expected.spec, a, b, 0, &result, nullptr) &&
+          calls == entries + 1 && s.allocationAttemptsForTesting() == attempts + 3 &&
+          s.candidateReport().value_issued && result.valid() && result.data()[0] == -813 &&
+          closed_fp_fixture::snapshot() == prior, "borrowed map pair issues only its fresh result");
+    expectShape(result, {1, 1, 1, 1, 1, 1, 1, 2});
+    expected = {};
+  };
+  mapPair(Input{&x}, Input{&y}, pair);
+  mapPair(Input{&old}, Input{&y}, {old.data(), data + 1, dims});
+  mapPair(Input{&x}, Input{&old}, {data, old.data(), dims});
+  check(std::bit_cast<unsigned>(data[0]) == 0x7f800123u &&
+        std::bit_cast<unsigned>(data[1]) == 0x80000000u && data[2] == 1,
+        "overlapping loan payloads survive each map pair");
+}
+
+static void loanLifetimes() {
+  float data[24] = {1, 2, 3}, separate = 0;
+  const U dims[] = {2};
+  auto owned = snapshot({1, 2}, data);
+  const h::ResourceView view{data, 1, 2, 2};
+  const U map = tensorSpec(Op::Add, 2, 2), sum = tensorSpec(Op::Sum, 2);
+  const auto before = calls;
+  Session missing({forced});
+  Loan input;
+  const auto scalarMap = tensorSpec(Op::Add, 2, 0);
+  check(missing.borrow(1, view, 1, 2, input) &&
+        missing.checkMapInputs(2, scalarMap, Input{&input}, {}).code == Code::invalid_value &&
+        missing.status().failed_frontier == 2 && !missing.allocationAttemptsForTesting(),
+        "tensor map guard cannot impersonate the scalar-RHS guard");
+  Session scalarRhs({forced});
+  check(scalarRhs.checkScalarRhsMap(1, scalarMap, owned).code == Code::ok,
+        "the same signature is legal only at the scalar-RHS guard");
+  Session s({forced}), other({forced}), clash({forced});
+  Loan loan;
+  float scalar = 19;
+  check(s.borrow(1, view, 1, 2, loan) &&
+        other.strictTensorInputs(2, sum, Input{&loan}, {}, 0, nullptr, &scalar).code ==
+            Code::invalid_value && scalar == 19 &&
+        clash.borrow(2, view, 1, 2, loan).code == Code::invalid_value &&
+        s.checkMapInputs(2, map, Input{&loan}, Input{&owned}),
+        "loan is bound to its issuing session, single-assignment and still valid there");
+  check(s.publish(3, owned, {data + 1, 1, 2, 2, h::Access::read_write}) &&
+        data[1] == 1 && data[2] == 2 &&
+        s.strictTensorInputs(4, sum, Input{&loan}, {}, 0, nullptr, &scalar).code ==
+            Code::invalid_value &&
+        s.status().failed_frontier == 4 && s.status().completed_effect_frontier == 3 &&
+        s.status().publications == 1 && scalar == 19 && !s.allocationAttemptsForTesting() &&
+        !s.publishScalar(5, 32, {&separate, 0, nullptr, 1, h::Access::read_write}) &&
+        separate == 0, "stale overlapping loan fails after publication, failure sticks");
+  // Epochs are semantic, not inferred from touched ranges or byte counts.
+  Session empty({forced});
+  Loan consumed;
+  const auto none = snapshot({0, 2});
+  check(empty.borrow(1, view, 1, 2, consumed) &&
+        empty.publish(2, none, {nullptr, 0, 2, 0, h::Access::read_write}) &&
+        empty.checkMapInputs(3, map, Input{&consumed}, Input{&owned}).code == Code::invalid_value &&
+        empty.status().failed_frontier == 3 && empty.status().completed_effect_frontier == 2 &&
+        empty.status().publications == 1 && !empty.allocationAttemptsForTesting(),
+        "empty publication must end a read loan");
+  Session t({forced});
+  Loan rhs;
+  check(t.borrow(1, view, 1, 2, rhs) &&
+        t.publishScalar(2, 17, {&separate, 0, nullptr, 1, h::Access::read_write}) &&
+        t.checkMapInputs(3, map, Input{&owned}, Input{&rhs}).code == Code::invalid_value &&
+        separate == 17 && !t.allocationAttemptsForTesting(),
+        "even disjoint scalar publication invalidates the producer's rhs");
+  Session u({forced});
+  Loan arm;
+  Value out;
+  auto vector = snapshot({2}, data);
+  check(u.borrowRanked(1, {data, 1, dims, 2}, 1, dims, arm) &&
+        u.observeRanked(2, {data, 1, dims, 2}) &&
+        u.checkMapInputs(3, tensorSpec(Op::Mul, 1, 1), Input{&arm}, Input{&arm}) &&
+        u.publishRanked(4, vector, {data, 1, dims, 2, h::Access::read_write}) &&
+        u.strictTensorInputs(5, tensorSpec(Op::SelectCmp, 1, 1), Input{&vector}, Input{&vector},
+                             0, &out, nullptr, Input{&vector}, Input{&arm}).code ==
+            Code::invalid_value && !out.valid() && calls == before,
+        "observation keeps loan live, even identical ranked write invalidates an eager arm");
+}
+
+static void loanEmpty() {
+  const U dims[] = {INT64_MAX, 0, INT64_MAX};
+  const auto before = calls;
+  Session s({forced});
+  Loan x, matrix;
+  float scalar = -1;
+  Value out;
+  check(s.borrowRanked(1, {nullptr, 3, dims}, 3, dims, x) &&
+        s.strictTensorInputs(2, tensorSpec(Op::Sum, 3), Input{&x}, {}, 0, nullptr, &scalar) &&
+        std::bit_cast<unsigned>(scalar) == 0 && s.candidateReport().actual == I::zero_reduction &&
+        s.strictTensorInputs(3, tensorSpec(Op::Max, 3), Input{&x}, {}, 0, nullptr, &scalar) &&
+        scalar == -std::numeric_limits<float>::infinity() && !s.allocationAttemptsForTesting(),
+        "empty loan reductions use count and preserve their identities");
+  float unused = 1;
+  check(s.borrow(4, {&unused, 2, 0}, 2, 0, matrix) &&
+        s.strictTensorInputs(5, tensorSpec(Op::SumAxis, 2, 0, 1), Input{&matrix}, {}, 0,
+                             &out, nullptr) &&
+        std::bit_cast<unsigned>(out.data()[1]) == 0 && s.candidateReport().actual == I::zero_reduction,
+        "a non-null empty loan cannot enter the leaf");
+  const auto count = s.allocationAttemptsForTesting();
+  check(s.checkMapInputs(6, tensorSpec(Op::Sub, 3, 3), Input{&x}, Input{&x}) &&
+        s.strictTensorInputs(7, tensorSpec(Op::MappedSumAxis, 3, 3, 1, U(Op::Sub)),
+                             Input{&x}, Input{&x}, 0, &out, nullptr).code == Code::extent_overflow &&
+        s.status().failed_frontier == 7 && s.allocationAttemptsForTesting() == count &&
+        calls == before, "removing zero exposes unrepresentable output only at the fold");
+}
+
+static void loanFaults(float *data) {
+  const U dims[] = {1, 2};
+  const h::ResourceView view{data, 1, 2, 2};
+  const auto before = calls;
+  auto y = snapshot({1, 2}, data), out = y;
+  const auto *old = y.data();
+  constexpr U pair = tensorSpec(Op::MapPair, 2, 2, U(Op::Sub), U(Op::Mul));
+  const auto small = snapshot({2}, data), swapped = snapshot({2, 1}, data);
+  auto rejectPair = [&](U spec, const Value &rhs, Value &dst, Code code) {
+    Session s({forced});
+    Loan x;
+    check(s.borrow(1, view, 1, 2, x) &&
+          s.strictTensorInputs(2, spec, Input{&x}, Input{&rhs}, 0, &dst, nullptr).code == code &&
+          !s.allocationAttemptsForTesting() && !s.candidateReport().invocation_attempted &&
+          dst.data() == old && calls == before, "invalid mixed pair refused before work");
+  };
+  rejectPair(pair, y, y, Code::invalid_value);
+  rejectPair(pair, swapped, out, Code::shape_mismatch);
+  rejectPair(projectedFusionSpec(pair, 1, 1), small, out, Code::invalid_value);
+
+  Session stale({forced});
+  Loan rhs;
+  float sink = 0;
+  check(stale.borrow(1, view, 1, 2, rhs) &&
+        stale.checkMapInputs(2, tensorSpec(Op::Mul, 2, 2), Input{&y}, Input{&rhs}) &&
+        stale.publishScalar(3, 9, {&sink, 0, nullptr, 1, h::Access::read_write}) &&
+        stale.strictTensorInputs(4, pair, Input{&y}, Input{&rhs}, 0, &out, nullptr).code ==
+            Code::invalid_value && stale.status().failed_frontier == 4 &&
+        stale.status().completed_effect_frontier == 3 && sink == 9 && out.data() == old &&
+        !stale.allocationAttemptsForTesting() && calls == before,
+        "producer guard cannot extend the rhs loan through a publication");
+
+  Session scalar({forced});
+  Loan b;
+  float sentinel = -7;
+  check(scalar.borrow(1, view, 1, 2, b) &&
+        scalar.strictTensorInputs(2, pair, Input{&y}, Input{&b}, 0, nullptr, &sentinel).code ==
+            Code::invalid_value && sentinel == -7 && !scalar.allocationAttemptsForTesting(),
+        "a mixed tensor pair cannot issue a scalar");
+
+  Session alias({forced}), projected({forced}), missing({forced});
+  Loan a, p;
+  const auto nullLoan = static_cast<const Loan *>(nullptr);
+  check(alias.borrow(1, view, 1, 2, a) &&
+        alias.strictTensorInputs(2, tensorSpec(Op::MappedSumAxis, 2, 2, 1, U(Op::Add)),
+                                 Input{&a}, Input{&y}, 0, &y, nullptr).code == Code::invalid_value &&
+        y.data() == old && !alias.allocationAttemptsForTesting() &&
+        projected.borrow(1, view, 1, 2, p) &&
+        projected.strictTensorInputs(2, tensorSpec(Op::Div, 2, 1, 1, 128), Input{&p},
+                                     Input{&y}, 0, &out, nullptr).code == Code::invalid_value &&
+        missing.strictTensorInputs(1, tensorSpec(Op::Sqrt, 2), Input{&y}, Input{nullLoan}, 0,
+                                   &out, nullptr).code == Code::invalid_value &&
+        calls == before, "owned alias, projected combination and null loan refused");
+  const auto prior = closed_fp_fixture::snapshot();
+  const LoanProbe probe{data, old, dims};
+  auto fault = [&](U spec, unsigned mode) {
+    const auto entries = calls;
+    Session s({forced});
+    s.configureForTesting({mode == 1 ? 1u : 0u});
+    Loan x;
+    check(s.borrow(1, view, 1, 2, x) && !s.allocationAttemptsForTesting(), "allocation-free loan");
+    expected = {2, spec, nullptr, nullptr, 0};
+    expected.loan = &probe;
+    if (mode == 2) failCapture = 1;
+    auto status = s.strictTensorInputs(2, expected.spec, Input{&x}, Input{&y}, 0, &out, nullptr);
+    check(status.code == (mode == 1 ? Code::allocation_failure :
+                          mode == 2 ? Code::unsupported_fp_environment : Code::candidate_failure) &&
+          status.failed_frontier == 2 && status.completed_frontier == 1 &&
+          !s.candidateReport().value_issued && s.candidateReport().invocation_attempted == (mode == 3) &&
+          calls == entries + unsigned(mode == 3) && out.data() == old &&
+          closed_fp_fixture::snapshot() == prior, "loan failure does not issue partial result");
+  };
+  for (unsigned mode : {1u, 2u, 3u}) {
+    fault(tensorSpec(Op::Mul, 2, 2), mode);
+    fault(pair, mode);
+  }
+  expected = {};
 }
 
 static void projectedMaps(float *data) {
@@ -1341,6 +1653,7 @@ int main() {
   float data[24] = {2, -7, 4};
   const auto x = snapshot({1, 2, 3, 2}, data);
   const auto empty = snapshot({0, INT64_MAX, INT64_MAX});
+  loanGuards(data);
   refusals(x, empty, data);
   selectRefusals(x, empty, data);
   scalarRefusals(data);
@@ -1351,6 +1664,10 @@ int main() {
   fusedMapRefusals(data);
 #if defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
   nonempty(x, data);
+  loanInputs();
+  loanLifetimes();
+  loanEmpty();
+  loanFaults(data);
   projectedMaps(data);
   scalarRhsGuards(x);
   fusedMaps(data);

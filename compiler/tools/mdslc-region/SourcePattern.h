@@ -57,12 +57,12 @@ public:
   static SourcePatternInstance issue(const Installation &, SourcePatternBundle &,
       const frontend::AuthenticatedClosedRegionEvidence &, const std::string &region,
       codegen::ClosedCpuPolicy, codegen::ClosedHostOptimization, OutputTileRequest,
-      bool retire_temporaries = false,
+      codegen::TensorLifetime = codegen::TensorLifetime::Standard,
       codegen::MappedSumOrder order = codegen::MappedSumOrder::Default);
   static SourcePatternInstance issueForTesting(const Installation &, SourcePatternBundle &,
       const frontend::AuthenticatedClosedRegionEvidence &, const std::string &region,
       codegen::ClosedCpuPolicy, codegen::ClosedHostOptimization, OutputTileRequest,
-      const SourcePatternTestHooks &, bool retire_temporaries = false,
+      const SourcePatternTestHooks &, codegen::TensorLifetime = codegen::TensorLifetime::Standard,
       codegen::MappedSumOrder order = codegen::MappedSumOrder::Default);
   codegen::ExperimentalCompilerInputs compilerInputs(const fs::path &,
       const frontend::AuthenticatedClosedRegionEvidence &) const;
@@ -75,7 +75,7 @@ private:
   SourcePatternInstance(const Installation &, SourcePatternBundle &,
       const frontend::AuthenticatedClosedRegionEvidence &, const std::string &region,
       codegen::ClosedCpuPolicy, codegen::ClosedHostOptimization, OutputTileRequest,
-      const SourcePatternTestHooks &, bool retire_temporaries, codegen::MappedSumOrder);
+      const SourcePatternTestHooks &, codegen::TensorLifetime, codegen::MappedSumOrder);
   const Installation *installation_;
   const SourcePatternBundle *bundle_;
   std::shared_ptr<const frontend::closed_region_host::HostInputSnapshot> host_;

@@ -1,0 +1,45 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using M = m::tensor_view<float, 2>;
+using V = m::tensor_view<float, 1>;
+using S = m::tensor_view<float, 0>;
+using m::Shape;
+m::Result pipeline(M, M, M, M, M, V, S, float, Shape, Shape) noexcept;
+
+MATCORE_REGION m::Result pipeline(M A, M B, M Previous, M Frame, M Current, V Columns,
+                                  S Score, float gain, Shape rows, Shape k) noexcept {
+  auto x = m::read(A,rows,2);
+  auto y = m::read(B,rows,2);
+  auto old = m::read(Previous,rows,2);
+  auto base = m::read(Previous,rows,2);
+
+  // One pair body, opposite loan masks. Old survives publication; base
+  // also feeds the scalar-capturing run below. Neither can be borrowed.
+  auto dx = m::sub(x,old,m::Numerics::strict_f32);
+  auto left = m::mul(dx,old,m::Numerics::strict_f32);
+  auto dy = m::sub(base,y,m::Numerics::strict_f32);
+  auto right = m::mul(dy,y,m::Numerics::strict_f32);
+  auto both = m::add(left,right,m::Numerics::strict_f32);
+  auto shift = m::sub(both,base,m::Numerics::strict_f32);
+  auto scaled = m::mul(shift,gain,m::Numerics::strict_f32);
+  auto merged = m::add(scaled,base,m::Numerics::strict_f32);
+  m::publish(merged,Frame);
+  m::observe(Frame);
+
+  // The middle guards check old twice each. Only the first guard and
+  // the terminal use the loan, even though weighted multiplies by now.
+  auto now = m::read(Current,k,2);
+  auto change = m::sub(old,now,m::Numerics::strict_f32);
+  auto weighted = m::mul(change,now,m::Numerics::strict_f32);
+  auto residual = m::sub(old,weighted,m::Numerics::strict_f32);
+  auto columns = m::sum_axis<0>(residual,m::Numerics::strict_f32);
+  auto current = m::read(Current,k,2);
+  auto twice = m::add(current,current,m::Numerics::strict_f32);
+  auto energy = m::mul(twice,twice,m::Numerics::strict_f32);
+  auto score = m::sum(energy,m::Numerics::strict_f32);
+  m::publish(columns,Columns);
+  m::observe(Columns);
+  m::publish(score,Score);
+  m::observe(Score);
+  return m::complete();
+}
