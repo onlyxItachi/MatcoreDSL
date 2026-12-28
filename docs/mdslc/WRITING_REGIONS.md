@@ -143,6 +143,14 @@ leaves its own destination unchanged on normal return. No whole-call rollback.
 Check `snapshot.valid()`, `rank()` and `extent(i)` before accessing `data()`;
 keep the owning handle alive. See the [caller](../../compiler/examples/row_distance/client.cpp).
 
+For the straight-line [rotor ledger](../../compiler/examples/rotor_ledger/README.md),
+number checked operations from 1 in source order, even with map fusion.
+On success, `failed_frontier()` is 0 and `completed_frontier()` is 14
+(`complete()`). A short second output fails at 12: the last successful
+step is 11, but `completed_effect_frontier()` is 9, the first observation.
+Expect one publication, one snapshot at index 0 and no second write.
+These are diagnostics for this body, not stable IDs across edits.
+
 ## Link a separate caller
 
 Follow the [copyable build](../../compiler/examples/row_distance/README.md).
@@ -150,7 +158,10 @@ Add `--shared-region` to the MLIR-native command and use `-o NEW/libname.so`.
 Keep one external region definition per producer, no `main` or other definitions. Put the
 plain prototype in a shared header; annotate only the producer definition.
 Compile ordinary callers against the same installed SDK with matching
-Clang++, C++ ABI and instrumentation. Link the issued library, set its
+Clang++, C++ ABI and instrumentation. For a strict f32 host reference,
+use `-std=c++20 -O2 -ffp-model=strict -ffp-contract=off` with Clang++.
+The region's numerical permissions do not apply to separately compiled
+host arithmetic. Link the issued library, set its
 runpath and keep it loaded while any result, snapshot or source string
 is live. Use fresh output paths, keep the SDK in place after issuance
 and reissue after changes. Neither raw `-c` output, imported IR nor the
