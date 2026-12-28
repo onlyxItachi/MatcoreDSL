@@ -38,13 +38,22 @@ def inspect(lib, sdk, policy, ordered, borrow, retire):
           and m["source_authority"] == "authenticated_in_process_source_closure"
           and m["provider_sha256"] == "none" and m["accelerator_count"] == "0", "wrong producer")
     loans = {"chain": "1:5,2:5", "bridge": "1:9,2:9"}
+    fused = {"chain": "4,7,8", "bridge": "4,5,7,8"}
     check(m["optimization"] == POLICIES[policy]
+          and m.get("projected_broadcast_frontiers") == ("6" if policy != "none" else None)
+          and m.get("bridged_broadcast_frontiers") == ("6" if policy == "bridge" else None)
+          and m.get("fused_map_frontiers") == fused.get(policy)
           and m.get("borrowed_tensor_reads") == (loans[policy] if borrow else None)
           and m.get("mapped_input_frontiers") == ("9" if ordered else None), "policy not exercised")
     # Request ordinals alone cannot distinguish release right after the last
     # sum from release during function cleanup: no allocation separates them.
     resets = RELEASES[policy + ("-loan" if borrow else "")] if retire else ""
-    retirement.control_edges(lib, m, 14, resets, shared=True)
+    # 13 operations branch on success. The 14th is completion, not a 14th branch.
+    retirement.control_edges(lib, m, 13, resets, shared=True)
+    control = (bundle / "region.control.ll").read_text()
+    completions = re.findall(r"call void @__mdsl_native_complete_v1\(ptr %[\w.$-]+, i64 (\d+)\)",
+                             control)
+    check(completions == ["14"], "wrong completion frontier")
     stages = set()
     for i in range(int(m["stage_count"])):
         key = f"stage_{i}"
