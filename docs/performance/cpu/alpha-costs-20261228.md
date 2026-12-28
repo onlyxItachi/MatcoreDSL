@@ -11,7 +11,7 @@ Keep the native FMA and provider controls separate from strict generated math.
 1. **What native code costs.** The [historical replay](native-replay-20261217.md)
    did not establish overall regression *or preservation*. Even
    [direct calls](direct-native-20261228.md) were unstable on both row-like
-   cells. Avoid turning either throughput ratio into a GEMV or parity claim.
+   cells. Avoid turning these latency or throughput ratios into a GEMV or parity claim.
    [Plan copying](runner-copy-20261228.md) affected the 32³ sensitivity
    control, not a demonstrated explanation for the row result.
 2. **What the region has to keep.** [Fusing maps through the ordered
@@ -45,7 +45,20 @@ latency or justify skipping a file check.
 A ratio belongs to its exact source, binaries, environment, schedule and
 inputs. Do not multiply improvements across reports. An unsuccessful gate
 does not establish equivalence. Traces, debugger probes and replay checks are
-not fresh timings. Local ignored scripts, artifacts and raw receipts are not
+not fresh timings. In particular, the historical
+native replay's provider ratios are throughput (higher is better). Its
+cross-revision B/A ratios, direct native call study and timed region
+comparisons use latency (lower is better).
+
+Some **source** revisions are operator-local experiments, not available
+from a normal checkout at the time of review. These include
+`f706c67c` (axis traversal), `f60afef4` (packed locality),
+`f9fa7af2` (composed traversal), `b16ec394` (initialization) and
+`27b82247` (strict chains and page events). See the individual reports
+for full revisions. A later implementation of a similar option does not
+inherit those measurements.
+
+Local ignored scripts, artifacts and raw receipts are not
 distributed with this index; replay instructions require the corresponding
 preserved operator workspace. New-machine reproductions need a fresh build,
 fresh evidence and independent qualification.
