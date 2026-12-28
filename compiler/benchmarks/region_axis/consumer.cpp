@@ -17,7 +17,7 @@
 #include <sched.h>
 #include <string_view>
 #include <unistd.h>
-#include <xmmintrin.h>
+#include <immintrin.h>
 
 #pragma STDC FENV_ACCESS ON
 
@@ -381,6 +381,12 @@ int main(int argc, char **argv) {
   }
   const bool timed = SV(argv[1]) == "measure";
   resetFP();
+  // Adversarial FP controls set FTZ and DAZ. Do not set a reserved bit.
+  alignas(16) unsigned char fx[512];
+  _fxsave(fx);
+  unsigned mask;
+  std::memcpy(&mask, fx + 28, sizeof(mask)); // MXCSR_MASK
+  REQUIRE((mask & 0x8040u) == 0x8040u);
   const int before = pinned();
   owners(argv + 3);
   mappings();

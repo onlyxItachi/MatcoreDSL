@@ -26,8 +26,9 @@ a trusted [SDK](../../../docs/mdslc/REGION_SHARED_SDK_V1.md) from this
 revision with experimental regions enabled and the default `bin`, `lib`,
 `include` layout. Use Release scalar, no sanitizers or provider, coherent
 Clang/LLVM/MLIR 21.1.8 with `/usr/bin/clang++-21` and GNU bfd. Keep the
-relocated installation, compiler and host fixed. The client needs `/proc`
-and `/usr/bin/taskset` on Linux x86-64. Use Python 3.11+ and choose an
+relocated installation, compiler and host fixed. The client needs `/proc`,
+`/usr/bin/taskset` and an x86-64 CPU exposing both FTZ and DAZ in
+`MXCSR_MASK` for the hostile floating-point environment checks. Use Python 3.11+ and choose an
 allowed, otherwise idle logical CPU. Record the exact Git revision,
 SDK identity and machine separately. For example, from this directory:
 
