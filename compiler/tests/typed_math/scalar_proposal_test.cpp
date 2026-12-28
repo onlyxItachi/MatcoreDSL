@@ -142,6 +142,10 @@ void checkProjectedStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &con
   using Op = ten::abi::TensorOp;
   auto dense=ten::abi::tensorSpec(Op::MappedSumAxis,3,3,0,2);
   const ten::Recipe recipe{ten::abi::projectedFusionSpec(dense,2,0),ten::Destination::Fresh,{Op::Sub}};
+  auto left=recipe;
+  left.projectedLhs=true;
+  require(ten::name(left)!=ten::name(recipe) && left.spec==recipe.spec &&
+          (left<recipe || recipe<left),"physical ABI collapsed logical operand order");
   context.getOrLoadDialect<mlir::memref::MemRefDialect>();
   context.getOrLoadDialect<mlir::scf::SCFDialect>();
   auto loops=mlir::parseSourceString<mlir::ModuleOp>(leaf.scheduled_ir,&context);
@@ -149,6 +153,21 @@ void checkProjectedStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &con
   auto fn=loops->lookupSymbol<mlir::func::FuncOp>(ten::name(recipe));
   require(fn && ten::detail::orderedMappedLoops(fn,recipe,inputOrder),"missing projected axis fold");
   require(!ten::detail::orderedMappedLoops(fn,recipe,!inputOrder),"wrong SCF traversal accepted");
+  require(!ten::detail::orderedMappedLoops(fn,left,inputOrder),"wrong projected operand accepted");
+  // Preserve the shapes, loads and physical indexing. Only flipping the
+  // actual subtraction should make the other orientation valid.
+  auto reverseRoot=[&] {
+    fn.walk([](mlir::arith::SubFOp sub) {
+      auto lhs=sub.getLhs();
+      sub->setOperand(0,sub.getRhs());
+      sub->setOperand(1,lhs);
+    });
+  };
+  reverseRoot();
+  require(mlir::succeeded(mlir::verify(*loops)) &&
+          !ten::detail::orderedMappedLoops(fn,recipe,inputOrder) &&
+          ten::detail::orderedMappedLoops(fn,left,inputOrder),"projected subtraction order in SCF");
+  reverseRoot();
   mlir::memref::LoadOp rhs;
   fn.walk([&](mlir::memref::LoadOp load) {
     if (load.getMemRef()==fn.getArgument(1)) rhs=load;
@@ -165,6 +184,20 @@ void checkProjectedStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &con
   auto *body=module->getFunction(ten::name(recipe));
   require(body && ten::detail::mappedArithmetic(*body,recipe,inputOrder),"missing projected arithmetic");
   require(!ten::detail::mappedArithmetic(*body,recipe,!inputOrder),"wrong LLVM traversal accepted");
+  require(!ten::detail::mappedArithmetic(*body,left,inputOrder),"wrong projected LLVM orientation accepted");
+  auto reverseSub=[&] {
+    for (auto &bb:*body) for (auto &op:bb)
+      if (op.getOpcode()==llvm::Instruction::FSub) {
+        auto *lhs=op.getOperand(0);
+        op.setOperand(0,op.getOperand(1));
+        op.setOperand(1,lhs);
+      }
+  };
+  reverseSub();
+  require(!llvm::verifyModule(*module,&llvm::errs()) &&
+          !ten::detail::mappedArithmetic(*body,recipe,inputOrder) &&
+          ten::detail::mappedArithmetic(*body,left,inputOrder),"projected subtraction order in LLVM");
+  reverseSub();
   llvm::SmallVector<llvm::LoadInst *> loads;
   for (auto &bb : *body) for (auto &op : bb)
     if (auto *load=llvm::dyn_cast<llvm::LoadInst>(&op);load && load->getType()->isFloatTy())
