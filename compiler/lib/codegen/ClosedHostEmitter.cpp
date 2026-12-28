@@ -88,6 +88,7 @@ public:
       case cr::Operation::Kind::Sum:
       case cr::Operation::Kind::Gemv:
       case cr::Operation::Kind::Dot:
+      case cr::Operation::Kind::Iterate:
       case cr::Operation::Kind::ScalarMul:
       case cr::Operation::Kind::ScalarAdd:
       case cr::Operation::Kind::ReadScalar:

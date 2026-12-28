@@ -51,6 +51,11 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
     result.error = "experimental implementation requires a sealed named entry and known candidate policy";
     return result;
   }
+  if (!evidence.entryBinding()->iteration_steps.empty() &&
+      (!native || policy != ClosedCpuPolicy::GeneratedStrict || optimization != ClosedHostOptimization::None)) {
+    result.error = "iterate requires --pipeline mlir-native --candidate generated-strict --optimization none";
+    return result;
+  }
   if (!native && order != MappedSumOrder::Default) {
     result.error = "mapped sum traversal requires a source-issued MLIR-native region";
     return result;
@@ -148,6 +153,8 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
   // discovered by a pattern match in arbitrary LLVM IR.
   for (const auto &helper : binding.value_helpers)
     emission.retired_value_helpers.push_back(helper.mangled_name);
+  for (const auto &step : binding.iteration_steps)
+    emission.retired_value_helpers.push_back(step.mangled_name);
 
   std::ostringstream cpp;
   cpp << "#include <matcore/region.h>\n"
