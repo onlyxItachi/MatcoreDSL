@@ -1,5 +1,38 @@
 # MDSLC roadmap
 
+Navigation updated 2026-12-29 (Istanbul). This is a gate-driven roadmap,
+additive to the Python/JIT lineage. **Performance is the objective;
+correctness is the acceptance gate.** A proposal, inspection witness,
+successful build or passing example does not qualify execution or speed.
+
+## Current navigation and priority
+
+- [CURRENT_STATE.md](CURRENT_STATE.md) records a dated canonical engineering
+  checkpoint and its immediate next boundary. Verify later merges separately.
+  For **revision-local**, not necessarily integrated, Alpha capabilities see [dense execution](GENERAL_TENSOR_EXECUTION_V1.md) and the
+  [installed SDK](REGION_SHARED_SDK_V1.md). No release or API freeze is implied.
+- [Independent pipelines](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md) and
+  [executable mathematical expansion](MATHEMATICAL_EXPANSION_DIRECTION_V1.md)
+  govern semantics, source authority and how a derived pipeline earns execution.
+  These supersede contrary permanent limits in historical milestone notes.
+- [Three levels of intent](THREE_LEVEL_INTENT_V1.md): **Beta objective
+  `mdsl::iterate`**. Preserve the relationship between mathematical steps
+  across execution boundaries. Keep the recurrence visible to MDSLC before
+  lowering. Start by testing a pure, typed state transition with loop-carried
+  state, an invariant and literal or dynamic counts. Check zero, numerical
+  order, failure and liveness before widening. This is not current user syntax
+  or an Alpha prerequisite. Development can proceed now in parallel with
+  optimizations. Formal reprioritization remains with the core maintainer.
+- **Longer term, not a Beta gate:** record workload constraints separately
+  from objectives, negotiate backend capabilities and diagnose unsupported
+  requests. No universal scheduler, distributed implementation or device
+  support follows from this direction.
+
+## Earlier priorities and evidence — 2026-12-05
+
+The following describes the queue **at that checkpoint**. Retain it for
+provenance, not to restart an old next task.
+
 Status date: 2026-12-05. This roadmap is gate-driven and additive to the existing
 Python/JIT lineage. **Correctness is the gate; performance is the next objective
 inside the qualified envelope.** The owner's later direction explicitly enters
@@ -8,7 +41,7 @@ not require every future mathematical operation to be implemented first.
 A plan, topology carrier, emitted artifact or passing finite-value example is
 not an executed correctness qualification or performance result.
 
-## Current navigation and priority
+### Navigation and priority at that checkpoint
 
 - The [2026-12-03 owner pipeline decision](OWNER_COMPILER_PIPELINE_DIRECTION_V1.md)
   is the current architectural direction: backend-independent MDSLC semantics,
