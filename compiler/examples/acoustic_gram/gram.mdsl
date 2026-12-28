@@ -1,0 +1,15 @@
+#include "api.h"
+
+MATCORE_REGION
+m::Result acoustic_gram(Samples input, Pairs pairs, Pooled pooled,
+                        m::Shape rooms, m::Shape frames,
+                        m::Shape mics, m::Shape bands) noexcept {
+  auto x = m::read(input, rooms, frames, mics, bands);
+  auto gram = m::contract<1, 1>(x, x, m::Numerics::strict_f32);
+  m::publish(gram, pairs);
+  m::observe(pairs);
+  auto scores = m::sum_axis<4>(gram, m::Numerics::strict_f32);
+  m::publish(scores, pooled);
+  m::observe(pooled);
+  return m::complete();
+}
