@@ -67,14 +67,14 @@ static void test(float x, float c, Shape n, Shape k, bool overlap) {
 
 static void errors() {
   constexpr Shape bad=1ULL<<63;
-  for (unsigned f:{1,4,7,8,10,16}) {
+  for (unsigned f:{1,2,4,7,8,10,16}) {
     float x=2,c=3,a=91,b=92,d=93,e=94;
     auto result=checked([&] {
-      return pipeline(one(&x,f!=1),one(&c),one(&a,f!=4),one(&b,f>8),one(&d,f>10),
+      return pipeline(one(&x,f!=1),one(&c,f!=2),one(&a,f!=4),one(&b,f>8),one(&d,f>10),
                       one(&e),f<=7 ? bad : 1,f<=10 ? ~0ULL : 1,bad);
     });
     const auto code=f==7||f==10||f==16 ? m::Error::extent_overflow : m::Error::insufficient_capacity;
-    const unsigned line=f==1?17:f==4?20:f==7?23:f==8?24:f==10?26:32;
+    const unsigned line=f==1?17:f==2?18:f==4?20:f==7?23:f==8?24:f==10?26:32;
     const unsigned count=f<=4?0:f<=8?1:f==10?2:4;
     failed(result,f,code,!count?0:count==1?5:count==2?9:15,count,line);
     need(a==(count ? 2.F : 91.F) && b==(count>1 ? 7.F : 92.F) &&
