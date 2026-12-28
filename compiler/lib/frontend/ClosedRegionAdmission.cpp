@@ -85,11 +85,11 @@ public:
         selected_(selected), program_(program), error_(error),
         entry_binding_(entry_binding) {}
 
-  bool run() {
+  // Shared by region admission and ordinary --program consumers. Discovery
+  // checks the whole owned declaration set, never arbitrary host bodies.
+  bool authenticateDeclarations() {
     if (!anchor_ || policy_.owned_header.isInvalid())
       return reject({}, "inspection requires a fresh source AST with top-level declarations");
-    active_file_ = sources_.getMainFileID();
-    if (!sourceFile(active_file_)) return false;
     // Decl's out-of-line query retrieves the same complete translation unit,
     // including the injected header. ASTContext's inline TU getter would
     // instantiate lazy redeclaration allocation in the instrumented caller.
@@ -100,11 +100,18 @@ public:
         return reject(event.range.getBegin(),
                       "preprocessing altered the compiler-owned declaration buffer");
     discover(anchor_->getTranslationUnitDecl());
+    if (!error_.empty()) return false;
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
         ops_.size() != (policy_.experimental ? 40 : 6) ||
         (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ ||
                                   !orientation_type_ || !predicate_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
+    return true;
+  }
+
+  bool run() {
+    active_file_ = sources_.getMainFileID();
+    if (!sourceFile(active_file_) || !authenticateDeclarations()) return false;
     if (entries_.size() != 1 || selected_declarations_.size() != 1)
       return reject({}, "select exactly one non-overloaded region definition");
     const clang::FunctionDecl *entry = *entries_.begin();
@@ -536,7 +543,7 @@ private:
                                         name == "sub" || name == "div" || name == "sqrt" || name == "exp")))
             ops_[function->getCanonicalDecl()] = name;
         }
-        if (inMain(function->getLocation()) &&
+        if (!selected_.empty() && inMain(function->getLocation()) &&
             qualifiedName(function) == selected_) {
           selected_declarations_.insert(function->getCanonicalDecl());
           if (function->hasBody()) entries_.insert(function->getDefinition());
@@ -1461,6 +1468,32 @@ bool authenticateExperimentalRegionHeaders(
   policy.experimental = true;
   return authenticate(headers.region_path, experimental_region_source, policy.owned_header) &&
          authenticate(headers.storage_path, experimental_region_storage_source, policy.owned_storage_header);
+}
+bool authenticateProgramDeclarations(
+    clang::ASTContext &context, const clang::Decl *anchor, clang::FileManager &files,
+    const ExperimentalRegionHeaders &headers, ClosedRegionASTPolicy &policy,
+    const std::string &input, std::string &error) {
+  // Query the very same FileManager on capture and replay. Header-free TUs
+  // need no owned declarations. An issued entry still requires both actual
+  // definitions, even in a TU that supplied a shadow header instead.
+  auto file = files.getFileRef(headers.region_path);
+  if (!file) {
+    llvm::consumeError(file.takeError());
+    error = "experimental canonical header is unavailable: " + headers.region_path;
+    return false;
+  }
+  if (context.getSourceManager().translateFile(&file->getFileEntry()).isInvalid())
+    return true;
+  if (!authenticateExperimentalRegionHeaders(context, files, headers, policy, error))
+    return false;
+
+  // This entry point produces no Program, binding or executable evidence.
+  // Only the source identity is used for the shared diagnostic path.
+  cr::Program diagnostic;
+  diagnostic.source_identity = input;
+  const std::string no_selection;
+  Admission admission(context, anchor, no_selection, diagnostic, policy, error, nullptr);
+  return admission.authenticateDeclarations();
 }
 bool sameClosedRegionEntryBinding(const ClosedRegionEntryBinding &a,
                                  const ClosedRegionEntryBinding &b) {
