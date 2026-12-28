@@ -10,8 +10,8 @@ Copy this directory anywhere. From the copy, set `sdk` to the absolute
 prefix of a matching [experimental region SDK](../../../docs/mdslc/REGION_SHARED_SDK_V1.md):
 Linux x86-64, scalar CPU-only Release, Clang/LLVM/MLIR 21.1.8, libstdc++.
 Use the same [declaration](api.h) and installed headers on both sides.
-Use a trusted install with reduction carry, map/sum fusion and temporary retirement (see
-`--help`). The commands use a clean environment and check both library
+Use a trusted install with chain fusion, reduction carry, map/sum fusion and
+temporary retirement (see `--help`). The commands use a clean environment and check both library
 paths so a stale search path cannot silently substitute a different policy.
 
 ```sh
@@ -23,6 +23,7 @@ out=$(realpath -e -- "$(mktemp -d)")
 clean() { /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$out" "$@"; }
 clean "$sdk/bin/mdslc-region" --help > "$out/options"
 grep -qF -- 'fuse-map-sum' "$out/options"
+grep -qF -- 'fuse-map-chain' "$out/options"
 grep -qF -- 'carry-reductions' "$out/options"
 grep -qF -- '--retire-temporaries' "$out/options"
 clean /usr/bin/clang++-21 --no-default-config -std=c++20 -O2 -ffp-model=strict \
@@ -51,9 +52,10 @@ run_case combined project-then-reuse
 run_case fused fuse-map-sum
 run_case lifetime fuse-map-sum --retire-temporaries
 run_case carry carry-reductions
+run_case chain fuse-map-chain
 ```
 
-Expect `PASS` seven times, each followed by the requested policy and any
+Expect `PASS` eight times, each followed by the requested policy and any
 selected source sites. For a first build, run just `run_case baseline none`.
 These are alternative implementations, each in its own process. Keep the
 SDK in place and use fresh outputs if you rebuild.
@@ -62,7 +64,12 @@ Read the site numbers in source order, starting at 1 for the first read.
 The fused run reports `fused_map_frontiers=5`: the square is computed inside
 the sum. The carry run reports `carried_reduction_frontiers=6` instead:
 the ordered sum keeps its partial result in loop state but does **not**
-eliminate the square or broadcast. No policy here changes rounding.
+eliminate the square or broadcast.
+
+The chain run reports `projected_broadcast_frontiers=3` and
+`fused_map_frontiers=4,5`. The sum at site 6 now computes each difference
+and its square directly, with no separate grid, delta or square tensor.
+It does not select the carry schedule. No policy here changes rounding.
 
 The [C++ client](client.cpp) compares output bits with an ordered f32 loop
 and checks the snapshot after overwriting the output. The first case gives
