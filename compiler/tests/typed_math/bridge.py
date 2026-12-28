@@ -74,7 +74,7 @@ def inspect(output, flags, sdk):
             check(name == "read_v1", f"missing rank-two snapshot at {f}")
         if f == 9:
             pointers = re.findall(r"ptr (%[\w.$-]+)", args)
-            check(sorted(pointers[1:-1]) == sorted(handles[:3]), "terminal lost X, Y or W")
+            check(pointers[1:-1] == handles[:3], "terminal lost X, Y or W")
     if sdk:
         receipt = b1.fields(bundle / "shared-region.manifest")
         check(receipt["library_sha256"] == b1.sha(output) and
@@ -86,6 +86,37 @@ def inspect(output, flags, sdk):
     return record
 
 
+def mixed_axes(driver, root):
+    # Full fold with a pre-broadcast scalar capture. A publication into
+    # the old input separates it from a second, axis-specific bridge
+    # with no scalar capture. W omits the reduced axis of this fold.
+    root.mkdir()
+    source = reuse.comparison_source(root, "bridge_mixed.mdsl")
+    for item in (source.name, "strict_oracle.h"):
+        shutil.copyfile(scalar.HERE / item, source.parent / item)
+    original = None
+    for label, opts in (("original", scalar.FLAGS),
+                        ("bridge", [*FLAGS, LOAN, ORDER, retirement.FLAG])):
+        exe = root / label
+        b1.cmd([driver, source, *opts, "-o", exe])
+        check(b1.cmd([exe]) == "mixed bridge oracle passed\n", "mixed bridge bits")
+        record = reuse.checked_binding(exe)
+        if not original:
+            original = record
+            continue
+        check(original["source_context_sha256"] == record["source_context_sha256"] and
+              record["optimization"] == POLICY and
+              record["bridged_broadcast_frontiers"] == record["projected_broadcast_frontiers"] == "6,13" and
+              record["fused_map_frontiers"] == "4,5,7,12,14" and
+              record["mapped_input_frontiers"] == "15" and
+              record["borrowed_tensor_reads"] == "2:8,11:15", "mixed bridge ownership")
+        retirement.control_edges(exe, record, 17, "15:1,15:3,16:15")
+        sites = (Path(str(exe) + ".mdslc-private") / "tensor.ll.sites.txt").read_text()
+        check(sorted(re.findall(r"^frontier=(\d+) ", sites, re.M), key=int) == ["8", "15"],
+              "expected two actual math sites")
+        shared.check_owners(exe, None, [Path(str(exe) + ".mdslc-private") / record["candidate_soname"]])
+
+
 def main():
     driver, root, sdk = scalar.producer("bridge")
     producer = (scalar.HERE / "bridge.mdsl").read_text()
@@ -93,6 +124,7 @@ def main():
     if not sdk:
         shutil.copyfile(scalar.HERE / "bridge.h", root / "bridge.h")
         refusals(driver, root, producer)
+        mixed_axes(driver, root / "mixed-axes")
     source = reuse.comparison_source(root, "bridge.mdsl")
     for header in ("bridge.h", "strict_oracle.h"):
         shutil.copyfile(scalar.HERE / header, source.parent / header)
