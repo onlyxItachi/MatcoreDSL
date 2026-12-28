@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#172](https://github.com/onlyxItachi/MatcoreDSL/pull/172),
-normal merge `4d9645012a5f850bbd6b456e7bcb3df42ef01777`.
+Latest canonical engineering checkpoint: [#173](https://github.com/onlyxItachi/MatcoreDSL/pull/173),
+normal merge `5ca9e8c7fd0b7f4a07f6f5f6ab4389954be55ca7`.
 
 ## Architecture
 
@@ -19,14 +19,14 @@ normal merge `4d9645012a5f850bbd6b456e7bcb3df42ef01777`.
 - Selection is eager. Reshape and axis exchange are dense, not zero-copy views.
 - [Issued libraries](REGION_SHARED_SDK_V1.md) link with matching ordinary C++ callers.
 - Projection and last-use reuse work alone or together. Map/sum fusion is a
-  separate opt-in. Neither numerical permissions nor defaults changed.
+  separate opt-in. Private temporary retirement is independent of these policies.
 - Pair fusion, CPU schedules, provider and GPU candidates keep separate gates.
 
 ## Material change
 
-An eligible strict binary tensor map followed immediately by its sole-use
-ordered sum can skip the mapped tensor. [The issued fused body](agent-reports/mapped-sum-mlir-v1.md)
-retains separate arithmetic and both checked frontiers.
+[Early retirement](agent-reports/retirement-controls-v1.md) releases private
+tensor handles only after final successful use. Published data and owning
+observations keep their contracts. No new default or timing guarantee.
 
 ## Unsupported or unproven
 
@@ -37,5 +37,5 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Retire private tensor handles after their final successful use. A result that
-cannot be fused need not keep its storage alive through region completion.
+Make the full sanitizer run finish reliably without dropping any tests.
+The last installed check needed an exact-head retry after a job timeout.
