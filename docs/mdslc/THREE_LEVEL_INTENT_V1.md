@@ -96,6 +96,10 @@ result   = S(steps)
 
 ## Proposed first experiment, not the language definition
 
+For the bounded implementation and its distinct support limits, see
+[An experimental scalar recurrence](ITERATE_SCALAR_V1.md). The broader
+examples and historical audit here still describe direction.
+
 Start with one strict binary32 scalar state, an explicit invariant, and a
 small verified SSA body of ordered add/multiply operations. Use the same
 mechanism for a repeated affine update and a different nonlinear recurrence

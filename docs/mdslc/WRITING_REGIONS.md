@@ -61,8 +61,11 @@ m::Result row_distance(Matrix points, Vector reference, Vector distances,
 
 Name each intermediate once. Use direct calls, one initialized local per
 declaration and exactly that final return. Include at least one supported
-math operation. Keep loops, branches, helpers, macros, callbacks, pointer
-access, assignments and host arithmetic out of MLIR-native regions.
+math operation. Keep ordinary C++ loops, branches, helpers, macros,
+callbacks, pointer access, assignments and host arithmetic out of MLIR-native
+regions. For repeated scalar math, see the [experimental recurrence](ITERATE_SCALAR_V1.md):
+a named, statically bound step describes a closed mathematical body, **not**
+a callable host helper. It requires the single-TU route above.
 
 ## Bind shapes and values
 
