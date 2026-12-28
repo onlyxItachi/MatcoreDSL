@@ -208,8 +208,13 @@ int main() { return 0; }
             case = case.replace("float gain,float bias", "S Scale").replace(
                 "  auto p=", "  auto gain=m::read(Scale);\n  auto bias=m::read(Scale);\n  auto p=")
         source.write_text(case)
-        reason = ("supports at most one distinct scalar SSA operand per run"
-                  if label in ("distinct", "snapshots") else "requires")
+        reason = "requires"
+        if label in ("distinct", "snapshots"):
+            token = "m::div(q,bias"
+            check(case.count(token) == 1, "ambiguous second scalar use")
+            line, col = next((i, s.index(token)+1) for i, s in enumerate(case.splitlines(), 1) if token in s)
+            reason = "supports at most one distinct scalar SSA operand per run at " + re.escape(
+                f"{source}:{line}:{col}") + r"(?!\d)"
         b1.cmd([driver, source, *scalar.FLAGS, "--optimization", "fuse-map-chain", "-o", output],
                refuse="fuse-map-chain " + reason)
         check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),

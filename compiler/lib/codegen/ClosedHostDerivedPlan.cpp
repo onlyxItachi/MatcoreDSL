@@ -153,6 +153,12 @@ bool deriveTensorFrontiers(const closed_region::Program &program, const closed_r
   }
   if (fusesTensorMap(optimization)) {
     const bool chain = optimization == ClosedHostOptimization::FuseMapChain;
+    // Both callers have verified source identities and site bounds.
+    const auto location = [&](const closed_region::Operation &op) {
+      const auto &site = op.site;
+      return " at " + program.source_files.at(site.file_id - 1).path + ":" +
+             std::to_string(site.line) + ":" + std::to_string(site.column);
+    };
     // Keep the first otherwise matching edge rejected for liveness.
     // A later eligible run still wins; never turn this note into a veto.
     std::uint64_t producer = 0, laterUse = 0;
@@ -167,14 +173,15 @@ bool deriveTensorFrontiers(const closed_region::Program &program, const closed_r
         if (use.kind == closed_region::Operation::Kind::ElementwiseBinary &&
             tensor::scalarValue(types, use.rhs)) {
           if (scalar && scalar != use.rhs) {
-            error = "fuse-map-chain supports at most one distinct scalar SSA operand per run";
+            error = "fuse-map-chain supports at most one distinct scalar SSA operand per run" +
+                    location(use);
             return false;
           }
           scalar = use.rhs;
         }
         ++last;
         if (last - first + 1 > maxMapChainOperations) {
-          error = "fuse-map-chain exceeds the eight-operation issuance bound";
+          error = "fuse-map-chain exceeds the eight-operation issuance bound" + location(use);
           return false;
         }
       }
@@ -193,14 +200,11 @@ bool deriveTensorFrontiers(const closed_region::Program &program, const closed_r
                   ? "fuse-map-chain requires an adjacent strict dense binary map and compatible map or sum"
                   : "fuse-map-sum requires an adjacent sole-use tensor-tensor binary map and strict sum";
       if (producer) {
-        // Both calls are downstream of verifyProgram, including site bounds.
         const auto &use = region.body[laterUse - 1];
-        const auto &site = use.site;
         error += "; map at frontier " + std::to_string(producer) + " is still needed at frontier " +
                  std::to_string(laterUse);
         if (use.kind == closed_region::Operation::Kind::Read) error += " (read extent)";
-        error += " at " + program.source_files.at(site.file_id - 1).path + ":" +
-                 std::to_string(site.line) + ":" + std::to_string(site.column);
+        error += location(use);
       }
       return false;
     }
