@@ -10,6 +10,7 @@ import shared
 
 b1 = scalar.b1
 check = b1.require
+STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|4damp|7advance|6refine|6settle|7rescale)ff"
 
 
 def ordered_flow(module, symbol, recipe):
@@ -38,11 +39,12 @@ def ordered_flow(module, symbol, recipe):
           "wrong operands, backedge or result: " + recipe)
 
 
-def artifacts(exe, sdk, expected, sanitized, *, library=False):
+def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"):
     record = reuse.checked_binding(exe)
     bundle = Path(str(exe) + ".mdslc-private")
-    check(record["manifest_authority"] == "inspection_only_never_imported" and
-          record["optimization"] == "none", "unexpected execution authority or plan")
+    check(bytes.fromhex(record["region_name_hex"]).decode() == region and
+          record["manifest_authority"] == "inspection_only_never_imported" and
+          record["optimization"] == "none", "unexpected region, execution authority or plan")
     stages = {}
     for i in range(int(record["stage_count"])):
         key = f"stage_{i}"
@@ -100,18 +102,18 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False):
               "shared recurrence still imports a candidate DSO")
         # Inspect local symbols too: hidden C++ steps are not generated math.
         symbols = b1.cmd(["nm", "--defined-only", exe])
-        check(not re.search(r"_ZL(?:6affine|12square_shift)ff", symbols),
-              "retired step left in shared object")
+        check(not re.search(STEP_SYMBOL, symbols), "retired step left in shared object")
     else:
         check([n for n in needed if n.startswith("libmdslc-pattern-")] == [soname] and
               b1.STOCK not in needed, "wrong candidate")
     host = b1.calls(b1.objdump(exe))
-    entry = [n for n in host if n.startswith("_Z8pipeline") and "." not in n]
+    entry = [n for n in host if n.startswith(f"_Z{len(region)}{region}") and "." not in n]
+    if library:
+        check(entry == [shared_record["entry"]], "linked region differs from issued entry")
     calls = b1.reachable(host, entry)
     checked = [n.removesuffix("@plt") for n in calls if "SessionAbiV213strictIterateE" in n]
     check(len(entry) == len(checked) == 1 and
-          not any(re.match(r"_ZL(?:6affine|12square_shift|4damp|7advance|6settle|7rescale)ff", n)
-                  for n in host),
+          not any(re.match(STEP_SYMBOL, n) for n in host),
           "missing checked route or C++ step survived")
     disassembly = b1.objdump(exe if library else bundle / soname)
     linked = b1.calls(disassembly)
@@ -145,6 +147,22 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False):
             check(found and Path(found[1]).resolve(strict=True).is_relative_to(owner), "wrong " + dep)
 
 
+def shared_caller(lib, caller, sdk, expected, sanitized, *, region, stdout, fp_mode="-fno-fast-math"):
+    artifacts(lib, sdk, expected, sanitized, library=True, region=region)
+    root = lib.parent
+    obj, app = root / "caller.o", root / "separate"
+    include = sdk / "include" if sdk else scalar.HERE.parents[1] / "include"
+    clang = [os.environ["MDSLC_TEST_CXX"], "--no-default-config", "-std=c++20", "-O2",
+             fp_mode, "-ffp-contract=off", "-I", include]
+    if sanitized:
+        clang.append("-fsanitize=address,undefined")
+    b1.cmd([*clang, "-c", caller, "-o", obj])
+    b1.cmd([*clang, obj, lib, "-Xlinker", "-rpath", "-Xlinker", root, "-o", app])
+    check(lib.name in b1.needed(app), "caller did not link " + lib.name)
+    shared.check_owners(app, sdk, [lib])
+    check(b1.cmd([app]) == stdout, f"{region} separate caller oracle did not finish")
+
+
 def shared_recurrence(driver, root, sdk, expected, sanitized):
     # Keep the same source line numbers for failure_location and use the
     # same independent oracle as the executable, now in a separate TU.
@@ -163,19 +181,22 @@ m::Result pipeline(S,S,S,S,S,S,Shape,Shape,Shape) noexcept;
     source.write_text(producer)
     issue = [driver, source, *scalar.FLAGS, "--shared-region", "-o"]
     b1.cmd([*issue, lib])
-    artifacts(lib, sdk, expected, sanitized, library=True)
-    caller, obj, app = root / "caller.cpp", root / "caller.o", root / "separate"
+    caller = root / "caller.cpp"
     caller.write_text('#include "pipeline.h"\n' + (scalar.HERE / "strict_oracle.h").read_text() + oracle)
-    include = sdk / "include" if sdk else scalar.HERE.parents[1] / "include"
-    clang = [os.environ["MDSLC_TEST_CXX"], "--no-default-config", "-std=c++20", "-O2",
-             "-fno-fast-math", "-ffp-contract=off", "-I", include]
-    if sanitized:
-        clang.append("-fsanitize=address,undefined")
-    b1.cmd([*clang, "-c", caller, "-o", obj])
-    b1.cmd([*clang, obj, lib, "-Xlinker", "-rpath", "-Xlinker", root, "-o", app])
-    shared.check_owners(app, sdk, [lib])
-    check(b1.cmd([app]) == "iterate passed\n", "separate caller oracle did not finish")
+    shared_caller(lib, caller, sdk, expected, sanitized, region="pipeline", stdout="iterate passed\n")
+
     if sdk:
+        # Compile the published example unchanged, with its own declaration
+        # header and oracle. Both dynamic sites use the same Newton step.
+        example = scalar.HERE.parents[1] / "examples" / "iterate_library"
+        lib = root / "reciprocal" / "libreciprocal.so"
+        lib.parent.mkdir()
+        region = "refine_reciprocal"
+        b1.cmd([driver, example / "model.mdsl", "--region", region, *scalar.FLAGS[2:],
+                "--shared-region", "-o", lib])
+        step = "28_add1_1_mul2_1_mul4_1_add3_5"
+        shared_caller(lib, example / "caller.cpp", sdk, {3: step, 6: step}, sanitized,
+                      region=region, stdout="PASS: reciprocal refinement\n", fp_mode="-ffp-model=strict")
         return
 
     output = root / "librefused.so"
