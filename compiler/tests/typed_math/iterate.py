@@ -55,12 +55,21 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False):
     needed = b1.needed(exe)
     if library:
         shared_record = b1.fields(bundle / "shared-region.manifest")
-        public = b1.cmd(["nm", "-D", "--defined-only", exe]).splitlines()
+        def exports(path):
+            return {tuple(row.split()[1:]) for row in
+                    b1.cmd(["nm", "-D", "--defined-only", path]).splitlines()}
+
+        # Compare link-visible names and kinds; the candidate has private
+        # Session/Value symbols which the issued library must not re-export.
+        owners = {(kind, name) for kind, name in exports(bundle / soname)
+                  if re.match(r"_ZNK?7matcore4mdsl(6Result|11Observation)", name) or
+                  name == "_ZN7matcore5mdslc7runtime14closed_host_v17messageENS2_4CodeE"}
+        public = exports(exe)
         check(shared_record["soname"] == exe.name and
               shared_record["library_sha256"] == b1.sha(exe) and
               shared_record["source_candidate_sha256"] == record["dso_sha256"] and
               shared_record["authority"] == "inspection_only_never_imported" and
-              len(public) == 23 and any(x.endswith(" T " + shared_record["entry"]) for x in public),
+              len(owners) == 22 and public == owners | {("T", shared_record["entry"])},
               "wrong region library identity or public surface")
         check(not any(n.startswith("libmdslc-") for n in needed) and b1.STOCK not in needed,
               "shared recurrence still imports a candidate DSO")
