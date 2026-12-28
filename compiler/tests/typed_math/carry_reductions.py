@@ -197,14 +197,15 @@ def caller(root, lib, exe, sdk, sanitized):
     b1.cmd([*clang, SOURCE.with_suffix(".cpp"), lib, "-Xlinker", "-rpath", "-Xlinker", root, "-o", exe])
 
 
-def refusals(driver, root):
+def refusals(driver, root, sources):
     out = root / "refused"
 
     def deny(args, diagnostic="carry-reductions"):
         b1.cmd([driver, *args, *OPT, "-o", out], refuse=diagnostic)
         check(not out.exists() and not Path(str(out) + ".mdslc-private").exists(), "refusal published output")
 
-    source = root / "gemv-2.mdsl"
+    source = sources / "gemv-2.mdsl"
+    check(source.is_file(), "missing valid GEMV input for option refusals")
     flags = [source, *scalar.FLAGS]
     for extra in (["-c"], ["--native-shims", "optimized"], ["--gemm-output-tiles", "3,5"],
                   ["--gemm-output-tiles-peel-n", "3,5"], ["--candidate", "generated-strict"]):
@@ -301,7 +302,7 @@ def main():
         print(source.name, "matched", flush=True)
     if not sdk:
         mixed_kits(driver, root, sources, sanitized)
-        refusals(driver, root)
+        refusals(driver, root, sources)
 
 
 if __name__ == "__main__":
