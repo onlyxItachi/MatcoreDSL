@@ -462,10 +462,10 @@ jobs:
   clang-21-asan-ubsan-mlir:
     name: Clang 21.1.8 ASan+UBSan (Matcore MLIR enabled, OpenBLAS disabled)
     runs-on: ubuntu-24.04
-    # Run 49003625691 timed out at 90 minutes, after 46/53 in the final
-    # source-connected scope, before the added rank-generic programs.
-    # Keep all test timeouts, instrumentation and parallelism unchanged.
-    timeout-minutes: 135
+    # Run 49939404197 hit the 135-minute job limit in the last 1 of 72
+    # source-connected checks, after the instrumented build and prior scopes.
+    # Keep individual timeouts, instrumentation, scopes and workers unchanged.
+    timeout-minutes: 180
 
     steps:
       - uses: actions/checkout@v4
