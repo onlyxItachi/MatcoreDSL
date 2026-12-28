@@ -66,7 +66,8 @@ work=$(mktemp -d)
 bash controls/check.sh "$sdk" "$work/filter controls"
 ```
 
-The second argument must **not exist**. The script leaves sources, objects,
+Choose a **new** directory outside the source and SDK. Use single-line SDK
+and output paths without `:`, `;` or `$`; spaces are fine. The script leaves sources, objects,
 libraries, receipts and the runnable `app` there, including partial work on
 failure. Keep both paths fixed. Unlike the walkthrough above, it renames
 only the entry and include in each producer/header pair. One C++ caller
