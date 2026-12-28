@@ -796,6 +796,12 @@ bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
   using I=llvm::Instruction;
   Sig s(recipe.spec);
   if (!s.fusedMap()) return false;
+  // Fresh vector<float> storage guarantees float alignment, not a wider
+  // base or a wider promise on every contiguous element.
+  constexpr unsigned alignment=alignof(float);
+  for (auto &arg : kernel.args()) if (arg.getType()->isPointerTy()) {
+    if (auto a=arg.getParamAlign(); a && a->value()>alignment) return false;
+  }
   auto opcode=[](T op) -> unsigned {
     switch (op) {
     case T::Add: return I::FAdd;
@@ -814,13 +820,17 @@ bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe) {
   for (auto &block : kernel) for (auto &inst : block) {
     if (auto *load=llvm::dyn_cast<llvm::LoadInst>(&inst)) {
       if (!load->isSimple()) return false;
-      if (load->getType()->isFloatTy()) loads.push_back(load);
-      else if (!load->getType()->isIntegerTy(64) ||
+      if (load->getType()->isFloatTy()) {
+        if (load->getAlign().value()>alignment) return false;
+        loads.push_back(load);
+      } else if (!load->getType()->isIntegerTy(64) ||
                !spills.contains(llvm::getUnderlyingObject(load->getPointerOperand()))) return false;
     } else if (auto *store=llvm::dyn_cast<llvm::StoreInst>(&inst)) {
       if (!store->isSimple()) return false;
-      if (store->getValueOperand()->getType()->isFloatTy()) stores.push_back(store);
-      else {
+      if (store->getValueOperand()->getType()->isFloatTy()) {
+        if (store->getAlign().value()>alignment) return false;
+        stores.push_back(store);
+      } else {
         auto *slot=llvm::dyn_cast<llvm::AllocaInst>(store->getPointerOperand());
         auto *type=slot ? llvm::dyn_cast<llvm::ArrayType>(slot->getAllocatedType()) : nullptr;
         if (!type || !type->getElementType()->isIntegerTy(64) ||
