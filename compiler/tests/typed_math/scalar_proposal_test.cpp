@@ -46,7 +46,7 @@ void checkChainStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &context
   require(mlir::succeeded(mlir::verify(*loops)) && !ten::detail::orderedMappedLoops(chain,recipe),
           "unexpected input deallocation must be valid MLIR but fail the scheduled check");
 
-  for (unsigned trial=0;trial<6;++trial) {
+  for (unsigned trial=0;trial<9;++trial) {
     llvm::LLVMContext lc;
     llvm::SMDiagnostic diag;
     auto module=llvm::parseAssemblyString(leaf.llvm_ir,diag,lc);
@@ -78,7 +78,14 @@ void checkChainStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &context
       b.SetInsertPoint(spill->getNextNode());
       b.CreateStore(llvm::Constant::getNullValue(spill->getValueOperand()->getType()),spill->getPointerOperand());
     }
-    if (trial>=4) {
+    if (trial==6) reads.front()->setAlignment(llvm::Align(64));
+    if (trial==7) {
+      for (auto &bb : *fn) for (auto &op : bb)
+        if (auto *s=llvm::dyn_cast<llvm::StoreInst>(&op);s && s->getValueOperand()->getType()->isFloatTy())
+          s->setAlignment(llvm::Align(64));
+    }
+    if (trial==8) fn->addParamAttr(1,llvm::Attribute::getWithAlignment(lc,llvm::Align(64)));
+    if (trial==4 || trial==5) {
       llvm::GetElementPtrInst *dst=nullptr;
       for (auto &bb : *fn) for (auto &op : bb)
         if (auto *s=llvm::dyn_cast<llvm::StoreInst>(&op);s && s->getValueOperand()->getType()->isFloatTy())
@@ -89,7 +96,7 @@ void checkChainStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &context
       dst->setOperand(1,trial==4 ? b.getInt64(0) : src->getOperand(1));
     }
     require(!llvm::verifyModule(*module,&llvm::errs()) && !ten::detail::mappedArithmetic(*fn,recipe),
-            "unexpected effect, constant index or substituted stride must fail after LLVM verification");
+            "unexpected effect, alignment or index must fail after LLVM verification: "+std::to_string(trial));
   }
 }
 void checkRootStages(const cpu::GemmArtifactV1 &leaf, mlir::MLIRContext &context) {
