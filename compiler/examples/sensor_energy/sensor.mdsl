@@ -1,0 +1,21 @@
+#include "sensor.h"
+
+MATCORE_REGION
+m::Result sensor_energy(Capture left, Capture right, Offset calibration,
+                        Energy energy, Total total, Shape devices, Shape shots,
+                        Shape rows, Shape cols, Shape bands, Shape taps,
+                        Shape offset_rows, Shape offset_cols) noexcept {
+  auto x = m::read(left, devices, shots, rows, cols, bands, taps);
+  auto y = m::read(right, devices, shots, rows, cols, bands, taps);
+  auto offset = m::read(calibration, offset_rows, offset_cols);
+  auto combined = m::add(x, y, m::Numerics::strict_f32);
+  auto grid = m::broadcast<2>(offset, combined, m::Numerics::strict_f32);
+  auto residual = m::sub(combined, grid, m::Numerics::strict_f32);
+  auto square = m::mul(residual, residual, m::Numerics::strict_f32);
+  auto profile = m::sum_axis<1>(square, m::Numerics::strict_f32);
+  m::publish(profile, energy);
+  m::observe(energy);
+  auto aggregate = m::sum(profile, m::Numerics::strict_f32);
+  m::publish(aggregate, total);
+  return m::complete();
+}
