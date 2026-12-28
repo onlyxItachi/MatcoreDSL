@@ -72,7 +72,7 @@ def oriented(driver, root, sdk):
     markers = (("leftLine", "auto left="), ("planeLine", "auto plane="))
     source = (scalar.HERE / "oriented.mdsl").read_text()
     flags = [*FLAGS, mapped_input.FLAG] if sdk else FLAGS
-    _, exe, output = map_chain.build(driver, root, sdk, source, flags, "oriented.cpp", markers)
+    path, exe, output = map_chain.build(driver, root, sdk, source, flags, "oriented.cpp", markers)
     check(b1.cmd([exe]) == "oriented projections passed\n", "oriented projection oracle")
     bundle = Path(str(output) + ".mdslc-private")
     record = reuse.checked_binding(output)
@@ -104,6 +104,18 @@ def oriented(driver, root, sdk):
     retired = "7:6,12:11,17:14,17:15,18:2,20:17,20:18,21:20,26:1,26:3,27:26" if sdk else ""
     retirement.control_edges(output, record, 28, retired, shared=bool(sdk))
     map_pair.check_link(output, record, bundle, True, bool(sdk))
+    if not sdk:
+        # A separate loan survives either way. It does not license changing
+        # the left-broadcast policy elsewhere in the same request.
+        both = root / "combined"
+        b1.cmd([driver, path, *flags, "--borrow-inputs", retirement.FLAG, "-o", both])
+        check(b1.cmd([both]) == "oriented projections passed\n", "combined projection oracle")
+        borrowed = reuse.checked_binding(both)
+        check(borrowed["source_context_sha256"] == record["source_context_sha256"] and
+              borrowed["projected_broadcast_frontiers"] == "9" and
+              borrowed["borrowed_tensor_reads"] == "14:17", "independent loan changed projection")
+        retirement.control_edges(both, borrowed, 28,
+                                 "6:4,7:6,12:11,17:15,18:2,20:17,20:18,21:20,23:1,26:3,26:23,27:26")
 
 
 def boundaries(driver, root, text):
