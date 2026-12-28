@@ -6,6 +6,16 @@ in `context.md`.
 
 ## Architecture boundary
 
+- **Owner Beta direction, 2026-12-29 Istanbul:** read
+  `docs/mdslc/THREE_LEVEL_INTENT_V1.md` before planning iteration, control
+  flow, lifetime or workload policy. Mathematical, algorithmic and workload
+  intent complement WHAT/HOW/MACHINE. `mdsl::iterate` is a Beta objective:
+  preserve a typed recurrence before lowering, not an opaque callback or
+  an implied device schedule. Existing straight-line checks remain binding
+  on their routes, not permanent language exclusions. Level 3 constraints
+  vs objectives are long-term. Do not assume admission, change the roadmap
+  order or claim execution from this authorization alone.
+
 - **Owner expansion authorization, 2026-12-06:** read
   `docs/mdslc/MATHEMATICAL_EXPANSION_DIRECTION_V1.md`. Existing exactly-two-GEMM,
   rank-two and inspection-only non-GEMM limits are qualification checkpoints,
