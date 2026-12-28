@@ -318,8 +318,8 @@ static bool seedIteration(mlir::ModuleOp module, const Recipe &recipe) {
   module.push_back(fn);
   auto *entry=fn.addEntryBlock();
   b.setInsertionPointToStart(entry);
-  auto zero=mlir::arith::ConstantIntOp::create(b,loc,0,64);
-  auto one=mlir::arith::ConstantIntOp::create(b,loc,1,64);
+  auto zero=mlir::arith::ConstantOp::create(b,loc,b.getI64IntegerAttr(0));
+  auto one=mlir::arith::ConstantOp::create(b,loc,b.getI64IntegerAttr(1));
   auto loop=mlir::scf::ForOp::create(b,loc,zero,entry->getArgument(2),one,
       mlir::ValueRange{entry->getArgument(0)},
       [&](mlir::OpBuilder &body,mlir::Location at,mlir::Value,mlir::ValueRange carried) {

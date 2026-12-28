@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Strict scalar recurrence: authenticated C++ -> actual CPU loop, with a relocated replay."""
+import re
+from pathlib import Path
+
+import reuse
+import scalar
+
+b1 = scalar.b1
+check = b1.require
+
+
+def artifacts(exe, sdk, expected, sanitized):
+    record = reuse.checked_binding(exe)
+    bundle = Path(str(exe) + ".mdslc-private")
+    check(record["manifest_authority"] == "inspection_only_never_imported" and
+          record["optimization"] == "none", "unexpected execution authority or plan")
+    stages = {}
+    for i in range(int(record["stage_count"])):
+        key = f"stage_{i}"
+        name = record[key + "_name"]
+        digest = record[key + "_sha256"]
+        check(name not in stages and b1.sha(bundle / name) == digest, "changed stage: " + name)
+        stages[name] = digest
+    manifest = b1.fields(bundle / "tensor.ll.manifest")
+    check(manifest["profile"] == "strict_f32" and record["llvm_sha256"] == stages["math.ll"] and
+          record["object_sha256"] == b1.sha(bundle / "math.o") and "tensor.ll.manifest" in stages and
+          "region.executable.mlir" in stages and "region.control.ll" in stages, "wrong issued bundle")
+    for key, suffix in (("semantic", ".sites.txt"), ("structured", ".structured.mlir"),
+                        ("scheduled", ".scheduled.mlir"), ("llvm", "")):
+        check(stages["tensor.ll" + suffix] == manifest[key + "_sha256"], "unbound " + key)
+    sites = {}
+    for line in (bundle / "tensor.ll.sites.txt").read_text().splitlines():
+        pair = re.fullmatch(r"frontier=(\d+) signature=(\w+)", line)
+        check(pair and int(pair[1]) not in sites, "duplicate or malformed recipe")
+        if pair[2].startswith("28_"):
+            sites[int(pair[1])] = pair[2]
+    check(sites == expected, f"wrong scalar recurrences {sites}")
+    loops = (bundle / "tensor.ll.scheduled.mlir").read_text()
+    ir = (bundle / "tensor.ll").read_text()
+    check(not re.search(r"\b(fast|reassoc|contract|afn|arcp|nsz|nnan|ninf)\b", ir),
+          "relaxed numerical permissions")
+    for recipe in set(expected.values()):
+        symbol = "__mdsl_tensor_body_" + recipe
+        fn = re.search("func.func @" + symbol + r"\(.*?\n  \}", loops, re.S)
+        check(fn and "scf.for" in fn[0] and "iter_args" in fn[0] and "scf.yield" in fn[0] and
+              not re.search(r"(?:call|memref|alloc|fastmath)", fn[0]), "not a pure loop: " + recipe)
+        lowered = re.search("define internal float @" + symbol + r"\(.*?\n\}", ir, re.S)
+        check(lowered and "phi float " in lowered[0] and "icmp slt i64" in lowered[0] and
+              re.findall(r"\bf(add|mul) float\b", lowered[0]) == re.findall(r"_(add|mul)", recipe) and
+              not re.search(r"\b(load|store|call|alloca)\b", lowered[0]), "wrong carry body: " + recipe)
+    soname = record["candidate_soname"]
+    check([n for n in b1.needed(exe) if n.startswith("libmdslc-pattern-")] == [soname] and
+          b1.STOCK not in b1.needed(exe), "wrong candidate")
+    host = b1.calls(b1.objdump(exe))
+    entry = [n for n in host if n.startswith("_Z8pipeline") and "." not in n]
+    calls = b1.reachable(host, entry)
+    checked = [n.removesuffix("@plt") for n in calls if "SessionAbiV213strictIterateE" in n]
+    check(len(entry) == len(checked) == 1 and
+          not any(re.match(r"_ZL(?:6affine|12square_shift|4damp)ff", n) for n in host),
+          "missing checked route or C++ step survived")
+    linked = b1.calls(b1.objdump(bundle / soname))
+    leaf = "__matcore_strict_tensor_v2"
+    check(leaf in b1.reachable(linked, checked), "region cannot reach generated dispatch")
+    if sanitized:
+        targets = {s.removesuffix("@plt") for s in b1.reachable(linked, [leaf])}
+        check({"__asan_report_load4", "__asan_report_store4"} <= targets, "uninstrumented source leaf")
+    if sdk:
+        loaded = b1.cmd(["ldd", exe])
+        for dep, owner in ((soname, bundle), ("libmatcore_runtime.so.0", sdk)):
+            found = re.search(r"^\s*" + re.escape(dep) + r" => (.+?) \(0x", loaded, re.M)
+            check(found and Path(found[1]).resolve(strict=True).is_relative_to(owner), "wrong " + dep)
+
+
+def main():
+    driver, root, sdk = scalar.producer("iterate")
+    sanitized = b1.producer_sanitized(b1.cmd([driver, "--version"]))
+    sq, affine = "28_mul1_1_add3_2", "28_mul1_2_add3_2"
+    cases = {"iterate": {3: sq, 7: sq, 10: affine, 13: sq, 16: affine},
+             "iterate_unseen": {7: "28_mul1_1_mul2_1_mul3_4_add1_5"}}
+    for name, expected in cases.items():
+        src = root / (name + ".mdsl")
+        exe = root / name
+        source = (scalar.HERE / src.name).read_text()
+        check(source.count("// APPEND_ORACLE") == 1, "missing oracle")
+        src.write_text(source.replace("// APPEND_ORACLE", (scalar.HERE / "strict_oracle.h").read_text()))
+        b1.cmd([driver, src, *scalar.FLAGS, "-o", exe])
+        check(b1.cmd([exe]) == name.replace("_", " ") + " passed\n", "source oracle did not complete")
+        artifacts(exe, sdk, expected, sanitized)
+    print("strict recurrence, damping and ordered failures passed")
+
+
+if __name__ == "__main__":
+    main()
