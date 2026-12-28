@@ -29,6 +29,7 @@
 #include "llvm/Linker/Linker.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/SHA256.h"
+#include <algorithm>
 #include <map>
 #include <sstream>
 
@@ -281,7 +282,7 @@ struct RegionGraph {
   bool matrix_math = false;
   bool dense_math = false;
   tensor::Recipes recipes;
-  std::string carried;
+  std::string carried, mapped_input;
   bool carry_normal=false, carry_transpose=false, carry_tensor=false;
   cr::RegionValueTypes types;
   std::string declarations, invocation;
@@ -1302,13 +1303,33 @@ bool fuseCheckedSites(RegionGraph &graph, std::string &error) {
 
 bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedRegionEvidence &e,
                           const ClosedHostDerivedPlan &plan, RegionGraph &graph, std::string &error,
-                          bool retire) {
+                          bool retire, MappedSumOrder order) {
   if (!buildGraph(context, e, plan, graph, error)) return false;
   ReadBindings bindings;
   const auto &region = e.program().regions.front();
   const auto &permissions = plan.forwardedReads();
   if (!sourceFrontiers(*graph.module, region, graph.types, permissions, error, &bindings, nullptr,
                        plan.tensorFrontiers())) return false;
+  if (order != MappedSumOrder::Default) {
+    if (order != MappedSumOrder::Input || !fusesTensorMap(plan.optimization())) {
+      error = "--mapped-sum-input-order requires fuse-map-sum or fuse-map-chain";
+      return false;
+    }
+    // Tensor recipes are deduplicated by body, not site. Bind actual
+    // consumers and keep the original producer guards at their frontiers.
+    std::vector<std::uint64_t> sites;
+    for (const auto &[recipe, users] : graph.recipes)
+      if (tensor::inputOrderEligible(recipe)) sites.insert(sites.end(),users.begin(),users.end());
+    llvm::sort(sites);
+    if (sites.empty() || std::adjacent_find(sites.begin(),sites.end()) != sites.end()) {
+      error = "--mapped-sum-input-order requires a fused sum over a non-final axis";
+      return false;
+    }
+    for (auto site : sites) {
+      if (!graph.mapped_input.empty()) graph.mapped_input+=',';
+      graph.mapped_input+=std::to_string(site);
+    }
+  }
   if (plan.optimization() == ClosedHostOptimization::CarryReductions) {
     // Choose only source-consumed bodies, not every member of a linked kit.
     // deriveExecutionGraph also runs in paired proposal verification.
@@ -1370,7 +1391,7 @@ MlirNativeRegion::MlirNativeRegion(frontend::AuthenticatedClosedRegionEvidence e
 std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
     const frontend::AuthenticatedClosedRegionEvidence &evidence, ClosedHostOptimization optimization,
     bool sanitized, std::string &error, cpu::StrictGemmScheduleV1 schedule,
-    gemm_pattern::OutputTilePatternV1 tiles, ClosedCpuPolicy policy, bool retire) {
+    gemm_pattern::OutputTilePatternV1 tiles, ClosedCpuPolicy policy, bool retire, MappedSumOrder order) {
   error.clear();
 #if !defined(__linux__) || !defined(__x86_64__)
   error = "MLIR-native v1 requires native Linux x64"; return {};
@@ -1396,7 +1417,7 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   if (!plan) { error = plan.error; return {}; }
   mlir::MLIRContext context;
   RegionGraph graph;
-  if (!deriveExecutionGraph(context, evidence, *plan.plan, graph, error, retire)) return {};
+  if (!deriveExecutionGraph(context, evidence, *plan.plan, graph, error, retire, order)) return {};
   const auto sourceProducts = static_cast<std::size_t>(llvm::count_if(evidence.program().regions.front().body,
       [](const auto &op) { return op.kind == Kind::Gemm; }));
   if ((sourceProducts != 2 || graph.ranked || evidence.hasMatrixViewParameter()) &&
@@ -1416,6 +1437,7 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   result->dense_math_ = graph.dense_math;
   result->plan_ = plan.plan->identity();
   result->carried_reductions_ = graph.carried;
+  result->mapped_input_sites_ = graph.mapped_input;
   for (auto [after, producer] : graph.retirements) {
     if (!result->retired_handles_.empty()) result->retired_handles_ += ',';
     result->retired_handles_ += std::to_string(after) + ":" + std::to_string(producer);
@@ -1594,7 +1616,10 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
         auto fn=*transported->getOps<mlir::func::FuncOp>().begin();
         fn->moveBefore(kernels->getBody(),kernels->getBody()->end());
       }
-      result->general_leaf_=tensor::lower(*kernels,graph.recipes,sanitized,graph.carry_tensor);
+      using Schedule = tensor::FoldSchedule;
+      const auto traversal = graph.carry_tensor ? Schedule::Carry :
+          graph.mapped_input.empty() ? Schedule::Default : Schedule::Input;
+      result->general_leaf_=tensor::lower(*kernels,graph.recipes,sanitized,traversal);
       if(!result->general_leaf_) {error=result->general_leaf_.error; return {};}
     }
     // The source-private adapter imports the compiler-owned primitive slots.
@@ -1653,7 +1678,8 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
       "mdsl-native-output-schedule-v1:" + result->leaf_.manifest + ":";
   const auto lifetime = retire ? "retire-temporaries-v1:" + result->retired_handles_ + ":" : "";
   const auto carried = graph.carried.empty() ? "" : "carry-reductions-v1:" + graph.carried + ":";
-  const auto binding = domain + lifetime + carried + result->plan_ + ":" + evidence.entryBinding()->signature_sha256
+  const auto mapped = graph.mapped_input.empty() ? "" : "mapped-sum-input-order-v1:" + graph.mapped_input + ":";
+  const auto binding = domain + lifetime + carried + mapped + result->plan_ + ":" + evidence.entryBinding()->signature_sha256
       + ":" + result->structured_ + ":" + result->llvm_ + ":" + (graph.ranked ? result->math_llvm_ :
           fused ? result->fused_leaf_.llvm_ir : result->leaf_.llvm_ir);
   result->identity_ = llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(binding)), true);
@@ -1661,25 +1687,28 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
 }
 
 bool MlirNativeRegion::matches(const frontend::AuthenticatedClosedRegionEvidence &e,
-    ClosedHostOptimization optimization, bool sanitized, std::string &error, ClosedCpuPolicy policy) const {
+    ClosedHostOptimization optimization, bool sanitized, std::string &error, ClosedCpuPolicy policy,
+    MappedSumOrder order) const {
   error.clear();
   auto plan = deriveClosedHostPlan(e, optimization);
   if (!plan) { error = plan.error; return false; }
   if (&evidence_.program() != &e.program() || plan_ != plan.plan->identity() ||
-      optimization_ != optimization || sanitized_ != sanitized || policy_ != policy) {
+      optimization_ != optimization || sanitized_ != sanitized || policy_ != policy ||
+      order != (mapped_input_sites_.empty() ? MappedSumOrder::Default : MappedSumOrder::Input)) {
     error = "MLIR-native issuance differs from authenticated source/plan/controls"; return false;
   }
   return true;
 }
 
 bool verifyMlirNativeRegionProposal(const frontend::AuthenticatedClosedRegionEvidence &e,
-    ClosedHostOptimization optimization, const std::string &proposal, std::string &error, bool retire) {
+    ClosedHostOptimization optimization, const std::string &proposal, std::string &error, bool retire,
+    MappedSumOrder order) {
   error.clear();
   auto plan = deriveClosedHostPlan(e, optimization);
   if (!plan) { error = plan.error; return false; }
   mlir::MLIRContext context;
   RegionGraph expected;
-  if (!deriveExecutionGraph(context, e, *plan.plan, expected, error, retire)) return false;
+  if (!deriveExecutionGraph(context, e, *plan.plan, expected, error, retire, order)) return false;
   auto supplied = mlir::parseSourceString<mlir::ModuleOp>(proposal, &context);
   if (!supplied || mlir::failed(mlir::verify(*supplied))) {
     error = "invalid MLIR-native proposal"; return false;

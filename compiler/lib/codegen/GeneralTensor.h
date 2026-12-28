@@ -58,6 +58,8 @@ inline std::string bridge(const Recipe &recipe) { return "__mdsl_native_tensor_"
 
 bool operation(cr::Operation::Kind);
 bool carryEligible(const Recipe &);
+enum class FoldSchedule { Default, Carry, Input };
+bool inputOrderEligible(const Recipe &);
 bool required(const cr::Region &, const cr::RegionValueTypes &);
 std::uint64_t signature(const cr::Operation &, const cr::RegionValueTypes &);
 std::uint64_t projectedSignature(const cr::Operation &broadcast, const cr::Operation &map,
@@ -68,9 +70,10 @@ std::uint64_t fusedMapSignature(const cr::Operation &root, const cr::Operation &
 bool seed(mlir::ModuleOp, const Recipes &, std::string &);
 // Internal postconditions on two compiler-issued stages, not import validators.
 namespace detail {
-bool orderedMappedLoops(mlir::func::FuncOp, const Recipe &);
-bool mappedArithmetic(llvm::Function &, const Recipe &);
+bool orderedMappedLoops(mlir::func::FuncOp, const Recipe &, bool input_order = false);
+bool mappedArithmetic(llvm::Function &, const Recipe &, bool input_order = false);
 }
 std::string shim(const Recipe &recipe);
-cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp, const Recipes &, bool sanitized, bool carry = false);
+cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp, const Recipes &, bool sanitized,
+                                   FoldSchedule schedule = FoldSchedule::Default);
 } // namespace matcore::mdslc::codegen::tensor

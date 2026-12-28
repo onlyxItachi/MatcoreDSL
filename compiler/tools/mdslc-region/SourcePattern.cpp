@@ -624,21 +624,22 @@ SourcePatternBundle::~SourcePatternBundle() {
 SourcePatternInstance SourcePatternInstance::issue(const Installation &installation,
     SourcePatternBundle &bundle, const frontend::AuthenticatedClosedRegionEvidence &evidence,
     const std::string &region, codegen::ClosedCpuPolicy policy,
-    codegen::ClosedHostOptimization optimization, OutputTileRequest tiles, bool retire) {
-  return SourcePatternInstance(installation, bundle, evidence, region, policy, optimization, tiles, {}, retire);
+    codegen::ClosedHostOptimization optimization, OutputTileRequest tiles, bool retire,
+    codegen::MappedSumOrder order) {
+  return SourcePatternInstance(installation, bundle, evidence, region, policy, optimization, tiles, {}, retire, order);
 }
 SourcePatternInstance SourcePatternInstance::issueForTesting(const Installation &installation,
     SourcePatternBundle &bundle, const frontend::AuthenticatedClosedRegionEvidence &evidence,
     const std::string &region, codegen::ClosedCpuPolicy policy,
     codegen::ClosedHostOptimization optimization, OutputTileRequest tiles,
-    const SourcePatternTestHooks &hooks, bool retire) {
-  return SourcePatternInstance(installation, bundle, evidence, region, policy, optimization, tiles, hooks, retire);
+    const SourcePatternTestHooks &hooks, bool retire, codegen::MappedSumOrder order) {
+  return SourcePatternInstance(installation, bundle, evidence, region, policy, optimization, tiles, hooks, retire, order);
 }
 SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     SourcePatternBundle &bundle, const frontend::AuthenticatedClosedRegionEvidence &evidence,
     const std::string &region, codegen::ClosedCpuPolicy policy,
     codegen::ClosedHostOptimization optimization, OutputTileRequest tiles,
-    const SourcePatternTestHooks &hooks, bool retire)
+    const SourcePatternTestHooks &hooks, bool retire, codegen::MappedSumOrder order)
     : installation_(&installation), bundle_(&bundle),
       host_(frontend::detail::ClosedRegionCompilationAccess::host(evidence)),
       exports_(Artifact::capture(installation.installed.build_tree ? fs::path(REGION_BUILD_EXPORTS) :
@@ -665,6 +666,11 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   // considered in isolation may each fit an older kit. No implicit upgrade
   // for those sources without a requested and legally derived pair.
   const bool fuseMap = codegen::fusesTensorMap(optimization);
+  const bool inputOrder = order == codegen::MappedSumOrder::Input;
+  if (order != codegen::MappedSumOrder::Default && !inputOrder)
+    reject("unknown mapped sum order");
+  if (inputOrder && !fuseMap)
+    reject("--mapped-sum-input-order requires --optimization fuse-map-sum or fuse-map-chain");
   const bool general=fuseMap || codegen::tensor::required(source,facts.regions.front());
   const bool tensorOpt = codegen::isGeneralTensorOptimization(optimization);
   const bool carry = optimization == codegen::ClosedHostOptimization::CarryReductions;
@@ -730,8 +736,10 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (native) {
     std::string error;
     mlir_native_ = codegen::MlirNativeRegion::issue(evidence, optimization,
-        bool(REGION_SANITIZED), error, schedule, {tiles.m, tiles.n}, policy, retire);
+        bool(REGION_SANITIZED), error, schedule, {tiles.m, tiles.n}, policy, retire, order);
     if (!mlir_native_) reject(error);
+    if (inputOrder != !mlir_native_->mappedInputSites().empty())
+      reject("issued mapped sum sites differ from --mapped-sum-input-order request");
     if (retire != !mlir_native_->retiredHandles().empty())
       reject("issued tensor lifetimes differ from --retire-temporaries request");
     if (bool(mlir_native_->generalLeaf()) != general || mlir_native_->hasRankedMath() != math || mlir_native_->hasScalarMath() != scalarMath ||
@@ -887,8 +895,11 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     bindSites("projected_broadcast_frontiers", sites.projected);
     bindSites("reuse_lhs_frontiers", sites.consumed);
     bindSites("fused_map_frontiers", sites.mapped);
+    // Fusion lists guarded producers; this schedule applies to issued terminals.
+    if (inputOrder) add("mapped_input_frontiers", mlir_native_->mappedInputSites());
   }
-  add("pattern_parameters", carry ? "none;strict-reduction-carry-v1" : math ? "none;baseline-only" : avx2 ? "none;row-contiguous-mkn" : pair ? "none;serial-row-panel-4" : scalar ? "none;scalar-mnk" :
+  add("pattern_parameters", inputOrder ? "none;mapped-sum-input-order-v1" :
+      carry ? "none;strict-reduction-carry-v1" : math ? "none;baseline-only" : avx2 ? "none;row-contiguous-mkn" : pair ? "none;serial-row-panel-4" : scalar ? "none;scalar-mnk" :
       "M:" + std::to_string(tiles.m) + ",N:" + std::to_string(tiles.n) + ",K:untiled");
   add("toolchain", "21.1.8"); add("target", candidate::cpuTargetTripleV1(target));
   add("address_sanitizer", REGION_SANITIZED ? "function_attributes_and_object" : "off");
@@ -992,6 +1003,8 @@ codegen::ExperimentalCompilerInputs SourcePatternInstance::compilerInputs(const 
       artifact.bytes = llvm::MemoryBufferRef(candidates_.bytes, "source-issued isolated private candidates");
   inputs.source_pattern_binding = compilation_binding_;
   if (mlir_native_) inputs.pipeline = codegen::ExperimentalCompilerPipeline::MlirNative;
+  if (mlir_native_ && !mlir_native_->mappedInputSites().empty())
+    inputs.mapped_sum_order = codegen::MappedSumOrder::Input;
   inputs.retire_temporaries = mlir_native_ && !mlir_native_->retiredHandles().empty();
   std::string error;
   if (!compilation_binding_ || !compilation_binding_->matches(evidence, inputs,

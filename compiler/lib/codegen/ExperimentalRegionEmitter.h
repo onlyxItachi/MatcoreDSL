@@ -5,6 +5,8 @@
 namespace matcore::mdslc::codegen {
 class MlirNativeRegion;
 enum class ExperimentalCompilerPipeline { Hybrid, MlirNative };
+// Physical traversal of already fused single-axis folds, not a math permission.
+enum class MappedSumOrder { Default, Input };
 
 // Implementation policy belongs to compilation/dispatch, not mathematical IR
 // or source syntax. Forced unsupported candidates fail rather than fall back.
@@ -37,6 +39,7 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
     const frontend::AuthenticatedClosedRegionEvidence &evidence,
     ClosedCpuPolicy policy = ClosedCpuPolicy::Automatic,
     ClosedHostOptimization optimization = ClosedHostOptimization::None,
-    const MlirNativeRegion *native = nullptr);
+    const MlirNativeRegion *native = nullptr,
+    MappedSumOrder = MappedSumOrder::Default);
 
 } // namespace matcore::mdslc::codegen

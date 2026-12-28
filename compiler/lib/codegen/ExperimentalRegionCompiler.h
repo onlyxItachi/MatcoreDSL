@@ -77,6 +77,7 @@ struct ExperimentalCompilerInputs {
   bool optimize_native_shims = false;
   // Lifetime is independent of the selected arithmetic/storage recipe.
   bool retire_temporaries = false;
+  MappedSumOrder mapped_sum_order = MappedSumOrder::Default;
 };
 
 struct ExperimentalLLVMCompilation {

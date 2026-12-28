@@ -18,9 +18,12 @@ public:
       bool address_sanitizer, std::string &error,
       cpu_candidate::StrictGemmScheduleV1 schedule = cpu_candidate::StrictGemmScheduleV1::ScalarMNK,
       gemm_pattern::OutputTilePatternV1 tiles = {},
-      ClosedCpuPolicy policy = ClosedCpuPolicy::GeneratedStrict, bool retire_temporaries = false);
+      ClosedCpuPolicy policy = ClosedCpuPolicy::GeneratedStrict, bool retire_temporaries = false,
+      MappedSumOrder order = MappedSumOrder::Default);
   // Comma-separated one-based source sites selected for an ordered loop carry.
   const std::string &carriedReductions() const { return carried_reductions_; }
+  // Only terminal sites whose physical fold traversal actually changed.
+  const std::string &mappedInputSites() const { return mapped_input_sites_; }
   // Sorted last-success:producer pairs. Empty for ordinary scope lifetimes.
   const std::string &retiredHandles() const { return retired_handles_; }
   const cpu_candidate::StrictGemmArtifactV1 &leaf() const { return leaf_; }
@@ -49,11 +52,13 @@ public:
   const std::string &identity() const { return identity_; }
   bool matches(const frontend::AuthenticatedClosedRegionEvidence &,
                ClosedHostOptimization, bool address_sanitizer, std::string &error,
-               ClosedCpuPolicy policy = ClosedCpuPolicy::GeneratedStrict) const;
+               ClosedCpuPolicy policy = ClosedCpuPolicy::GeneratedStrict,
+               MappedSumOrder order = MappedSumOrder::Default) const;
   bool matches(const frontend::AuthenticatedClosedRegionEvidence &e,
                ClosedHostOptimization optimization, std::string &error,
-               ClosedCpuPolicy policy = ClosedCpuPolicy::GeneratedStrict) const {
-    return matches(e, optimization, sanitized_, error, policy);
+               ClosedCpuPolicy policy = ClosedCpuPolicy::GeneratedStrict,
+               MappedSumOrder order = MappedSumOrder::Default) const {
+    return matches(e, optimization, sanitized_, error, policy, order);
   }
   // Fragments of the source-bound RAII/ABI shell. No per-operation sequencing
   // appears in the shell: the only control entry is defined by controlLLVM().
@@ -78,7 +83,7 @@ private:
   std::array<cpu_candidate::GemmArtifactV1,3> scalar_leaves_;
   std::array<cpu_candidate::GemmArtifactV1,cpu_candidate::kStrictVectorPrimitiveCountV1> vector_leaves_;
   std::string structured_, llvm_, identity_, plan_, declarations_, invocation_;
-  std::string retired_handles_, carried_reductions_;
+  std::string retired_handles_, carried_reductions_, mapped_input_sites_;
   std::string math_llvm_, math_manifests_;
 };
 
@@ -86,5 +91,6 @@ private:
 // not a derivation. The proposal never reaches an artifact issuer or linker.
 bool verifyMlirNativeRegionProposal(const frontend::AuthenticatedClosedRegionEvidence &,
                                     ClosedHostOptimization, const std::string &proposal,
-                                    std::string &error, bool retire_temporaries = false);
+                                    std::string &error, bool retire_temporaries = false,
+                                    MappedSumOrder order = MappedSumOrder::Default);
 } // namespace matcore::mdslc::codegen
