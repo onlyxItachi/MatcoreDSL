@@ -1,0 +1,47 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Matrix = m::tensor_view<float,2>;
+using Vector = m::tensor_view<float,1>;
+using Cube = m::tensor_view<float,3>;
+using m::Shape;
+m::Result pipeline(Matrix, Vector, Cube, Matrix, Shape, Shape, Shape) noexcept;
+
+MATCORE_REGION m::Result pipeline(Matrix A, Vector B, Cube T, Matrix Work,
+                                  Shape k, Shape width, Shape length) noexcept {
+  auto a=m::read(A,3,4);
+  auto b=m::read(B,length);
+  auto t=m::read(T,k,3,width);
+
+  // Same physical signature, same snapshots, opposite source order.
+  auto left=m::broadcast<1>(b,a,m::Numerics::strict_f32);
+  auto p=m::sub(left,a,m::Numerics::strict_f32);
+  auto twice=m::add(p,p,m::Numerics::strict_f32);
+  m::publish(twice,Work);
+  m::observe(Work);
+  auto right=m::broadcast<1>(b,a,m::Numerics::strict_f32);
+  auto q=m::sub(a,right,m::Numerics::strict_f32);
+  auto reverse=m::add(q,q,m::Numerics::strict_f32);
+  m::publish(reverse,Work);
+  m::observe(Work);
+
+  // Neither broadcast may project: same descriptor but a different read,
+  // then a second mathematical use of the broadcast itself.
+  auto now=m::read(A,3,4);
+  auto other=m::broadcast<1>(b,a,m::Numerics::strict_f32);
+  auto diff=m::sub(other,now,m::Numerics::strict_f32);
+  auto base=m::add(diff,diff,m::Numerics::strict_f32);
+  auto held=m::broadcast<1>(b,base,m::Numerics::strict_f32);
+  auto gap=m::sub(held,base,m::Numerics::strict_f32);
+  auto ratio=m::div(gap,held,m::Numerics::strict_f32);
+  m::publish(ratio,Work);
+  m::observe(Work);
+
+  // The original A is still needed. Logical Y (T) is physical input 0.
+  auto plane=m::broadcast<1>(a,t,m::Numerics::strict_f32);
+  auto quotient=m::div(plane,t,m::Numerics::strict_f32);
+  auto residual=m::sub(t,quotient,m::Numerics::strict_f32);
+  auto sums=m::sum_axis<0>(residual,m::Numerics::strict_f32);
+  m::publish(sums,Work);
+  m::observe(Work);
+  return m::complete();
+}

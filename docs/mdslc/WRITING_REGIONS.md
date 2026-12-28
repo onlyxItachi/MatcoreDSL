@@ -235,6 +235,10 @@ oracle before measuring performance.
   map. In the example the generated loop indexes the bias directly and
   computes `delta` and `square` on the way to the ordered sum. Publishing
   a temporary or using its shape later changes which runs are legal.
+  Unlike standalone projection, a chain may also index a single-use
+  broadcast on the left. Keep the written operand order. When borrowing
+  is requested the left broadcast remains owned so a previously admitted
+  loan is not lost.
 - [`fuse-broadcast-reduction`](GENERAL_TENSOR_EXECUTION_V1.md#fuse-across-an-interior-broadcast):
   a strict map result defines a broadcast shape and immediately consumes
   that grid on the right, on its way to an ordered sum. For example, the

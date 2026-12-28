@@ -192,8 +192,14 @@ auto sums = m::sum_axis<1>(square, m::Numerics::strict_f32);
   runs. A longer run or two distinct scalar operands within one run
   rejects the request. Equal addresses do not imply the same SSA value.
 - If Y is the immediately preceding broadcast of a smaller tensor like X
-  and has no other use, index that smaller tensor directly. The broadcast
-  is not an arithmetic operation. Otherwise keep Y materialized.
+  and has no other use, index that smaller tensor directly. The same
+  applies with X broadcast like Y **only** when the region ends with
+  publication or observation before completion and input borrowing is
+  **not** requested. Otherwise X stays materialized: removing it can
+  eliminate the last qualifying temporary or displace every input loan.
+  The broadcast does not count toward the arithmetic limit. A projected
+  left operand stays on the left, including for subtraction and division;
+  [this example](../../compiler/tests/typed_math/oriented.mdsl) uses both orders.
 - Each source check remains ordered. Only the terminal computes the
   chain, into a fresh result. The mapped-sum allocation qualification
   applies. No distinct allocation is promised for a virtual value.

@@ -892,7 +892,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (tensorOpt) {
     codegen::TensorFrontiers sites;
     std::string siteError;
-    if (!codegen::deriveTensorFrontiers(evidence.program(), facts.regions.front(), optimization, sites, siteError))
+    if (!codegen::deriveTensorFrontiers(evidence.program(), facts.regions.front(), optimization, lifetime, sites, siteError))
       reject(siteError);
     const auto bindSites = [&](const char *key, const auto &selected) {
       std::string frontiers;

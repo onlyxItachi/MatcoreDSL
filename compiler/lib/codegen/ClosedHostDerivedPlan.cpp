@@ -101,15 +101,17 @@ bool mayFuseMap(const closed_region::Region &region, const closed_region::Region
 }
 
 bool mayProjectBroadcast(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
-                         std::uint64_t frontier) {
+                         std::uint64_t frontier, bool eitherSide = false) {
   using namespace closed_region;
   if (!frontier || frontier >= region.body.size()) return false;
   const auto &producer = region.body[frontier - 1];
   const auto &map = region.body[frontier];
+  const bool right = map.lhs == producer.rhs && map.rhs == producer.result;
+  const bool left = map.lhs == producer.result && map.rhs == producer.rhs;
   if (producer.kind != Operation::Kind::Broadcast || map.kind != Operation::Kind::ElementwiseBinary ||
       producer.numerical_profile != NumericalProfile::StrictF32 ||
       map.numerical_profile != NumericalProfile::StrictF32 ||
-      map.lhs != producer.rhs || map.rhs != producer.result || map.lhs == map.rhs)
+      !(right || (eitherSide && left)) || map.lhs == map.rhs)
     return false;
   switch (map.elementwise) {
   case ElementwiseKind::Add:
@@ -193,7 +195,8 @@ bool TensorFrontiers::fusesMap(std::uint64_t frontier) const {
 }
 
 bool deriveTensorFrontiers(const closed_region::Program &program, const closed_region::RegionValueTypes &types,
-                           ClosedHostOptimization optimization, TensorFrontiers &out, std::string &error) {
+                           ClosedHostOptimization optimization, TensorLifetime lifetime,
+                           TensorFrontiers &out, std::string &error) {
   if (program.regions.size() != 1) {
     error = "expected one verified region for tensor optimization";
     return false;
@@ -201,7 +204,7 @@ bool deriveTensorFrontiers(const closed_region::Program &program, const closed_r
   const auto &region = program.regions.front();
   TensorFrontiers sites;
   const auto name = closedHostOptimizationName(optimization);
-  if (!name || !isGeneralTensorOptimization(optimization)) {
+  if (!name || !isGeneralTensorOptimization(optimization) || !validLifetime(lifetime)) {
     error = "expected a tensor optimization";
     return false;
   }
@@ -216,6 +219,22 @@ bool deriveTensorFrontiers(const closed_region::Program &program, const closed_r
     }
   } else if (fusesTensorMap(optimization)) {
     const bool chain = optimization == ClosedHostOptimization::FuseMapChain;
+    // Projecting a formerly materialized left operand can remove the only
+    // early release or move the small input's last use to the final call.
+    // A final effect consumes at most one tensor. The distinct full and
+    // small inputs therefore leave a real earlier retirement opportunity,
+    // even when the run uses both until its terminal. Do not regress an
+    // existing --retire-temporaries request on a trailing math/shape use.
+    using Kind = closed_region::Operation::Kind;
+    const bool endsInEffect = !region.body.empty() &&
+                              (region.body.back().kind == Kind::Publish ||
+                               region.body.back().kind == Kind::PublishScalar ||
+                               region.body.back().kind == Kind::Observe);
+    // A left-rooted run previously materialized the broadcast, and both
+    // original inputs could borrow. A projected root cannot keep these
+    // loans. Preserve that existing schedule across the entire request:
+    // two candidates must not each rely on the other to retain a loan.
+    const bool allowLeft = endsInEffect && !borrowsInputs(lifetime);
     // Both callers have verified source identities and site bounds.
     const auto location = [&](const closed_region::Operation &op) {
       const auto &site = op.site;
@@ -252,7 +271,7 @@ bool deriveTensorFrontiers(const closed_region::Program &program, const closed_r
       if (last > first) {
         // Only a broadcast used exclusively by this root may lose its
         // storage. An unrelated projection elsewhere is not part of a run.
-        if (chain && mayProjectBroadcast(region, types, first - 1))
+        if (chain && mayProjectBroadcast(region, types, first - 1, /*eitherSide=*/allowLeft))
           sites.projected.push_back(first - 1);
         for (auto f = first; f < last; ++f) sites.mapped.push_back(f);
       }
@@ -362,7 +381,12 @@ bool legacyOptimizationBody(const std::vector<cr::Operation> &body) {
 
 bool authenticatedSnapshot(
     const frontend::AuthenticatedClosedRegionEvidence &evidence,
-    ClosedHostOptimization optimization, Snapshot &snapshot, std::string &error) {
+    ClosedHostOptimization optimization, TensorLifetime lifetime, Snapshot &snapshot,
+    std::string &error) {
+  if (!validLifetime(lifetime)) {
+    error = "unknown tensor lifetime";
+    return false;
+  }
   // This query also rejects a moved-from evidence before payload access.
   if (!evidence.hasHostContext()) {
     error = "closed host derivation requires authenticated real host context";
@@ -396,7 +420,7 @@ bool authenticatedSnapshot(
     cr::VerifiedProgramTypes facts;
     if (!cr::verifyProgram(program,error,&facts)) return false;
     if (isGeneralTensorOptimization(optimization) &&
-        !deriveTensorFrontiers(program, facts.regions.front(), optimization,
+        !deriveTensorFrontiers(program, facts.regions.front(), optimization, lifetime,
                                snapshot.tensor_frontiers, error)) return false;
   } else if (optimization != ClosedHostOptimization::None &&
       (evidence.hasMatrixViewParameter() || !region.scalar_parameters.empty() || !legacyOptimizationBody(region.body) ||
@@ -631,6 +655,7 @@ struct ClosedHostDerivedPlan::Payload {
   frontend::AuthenticatedClosedRegionEvidence evidence;
   unsigned revision;
   ClosedHostOptimization optimization;
+  TensorLifetime lifetime;
   Snapshot snapshot;
   std::vector<ClosedHostForwardedRead> reads;
   std::vector<ClosedHostStrictFusedPair> pairs;
@@ -681,14 +706,14 @@ const std::string &ClosedHostDerivedPlan::semanticIdentity() const {
 
 ClosedHostDerivedPlanResult deriveClosedHostPlan(
     const frontend::AuthenticatedClosedRegionEvidence &evidence,
-    ClosedHostOptimization optimization) {
+    ClosedHostOptimization optimization, TensorLifetime lifetime) {
   ClosedHostDerivedPlanResult result;
   if (!closedHostOptimizationName(optimization)) {
     result.error = "unknown closed host optimization";
     return result;
   }
   Snapshot snapshot;
-  if (!authenticatedSnapshot(evidence, optimization, snapshot, result.error)) return result;
+  if (!authenticatedSnapshot(evidence, optimization, lifetime, snapshot, result.error)) return result;
   auto reads = deriveReads(evidence.program(), optimization);
   auto pairs = derivePairs(evidence.program(), optimization);
   if (optimization == ClosedHostOptimization::StrictFusedPair && pairs.empty()) {
@@ -697,7 +722,7 @@ ClosedHostDerivedPlanResult deriveClosedHostPlan(
   }
   auto identity = planIdentity(snapshot, optimization, reads, pairs);
   result.plan = ClosedHostDerivedPlan(std::make_shared<const ClosedHostDerivedPlan::Payload>(
-      ClosedHostDerivedPlan::Payload{evidence, plan_revision, optimization,
+      ClosedHostDerivedPlan::Payload{evidence, plan_revision, optimization, lifetime,
                                    std::move(snapshot), std::move(reads),
                                    std::move(pairs), std::move(identity)}));
   return result;
@@ -716,7 +741,7 @@ bool verifyClosedHostPlan(const frontend::AuthenticatedClosedRegionEvidence &evi
     return false;
   }
   Snapshot snapshot;
-  if (!authenticatedSnapshot(evidence, payload.optimization, snapshot, error)) return false;
+  if (!authenticatedSnapshot(evidence, payload.optimization, payload.lifetime, snapshot, error)) return false;
   const auto reads = deriveReads(evidence.program(), payload.optimization);
   const auto pairs = derivePairs(evidence.program(), payload.optimization);
   if (!payload.evidence.hasHostContext() ||
@@ -744,7 +769,7 @@ bool verifyClosedHostForwardingProposal(
     return false;
   }
   Snapshot snapshot;
-  if (!authenticatedSnapshot(evidence, optimization, snapshot, error)) return false;
+  if (!authenticatedSnapshot(evidence, optimization, TensorLifetime::Standard, snapshot, error)) return false;
   if (deriveReads(evidence.program(), optimization) != proposal) {
     error = "forwarding proposal differs from the complete bounded source derivation";
     return false;
@@ -762,7 +787,7 @@ bool verifyClosedHostFusedPairProposal(
     return false;
   }
   Snapshot snapshot;
-  if (!authenticatedSnapshot(evidence, optimization, snapshot, error)) return false;
+  if (!authenticatedSnapshot(evidence, optimization, TensorLifetime::Standard, snapshot, error)) return false;
   const auto pairs = derivePairs(evidence.program(), optimization);
   if ((optimization == ClosedHostOptimization::StrictFusedPair && pairs.empty()) ||
       pairs != proposal) {

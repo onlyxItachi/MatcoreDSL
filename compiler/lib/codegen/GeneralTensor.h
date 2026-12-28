@@ -37,6 +37,9 @@ struct Recipe {
   // case as empty to retain one canonical name for the existing bodies.
   std::vector<MapInputs> tail{};
   std::vector<ScalarStep> steps{};
+  // Physical descriptors are always (full, small) for a projection.
+  // Root and tail operand roles still refer to mathematical positions.
+  bool projectedLhs = false;
   bool capturesScalar() const {
     return std::find(tail.begin(),tail.end(),MapInputs::PS)!=tail.end();
   }
@@ -47,6 +50,7 @@ struct Recipe {
     if (spec!=r.spec) return spec<r.spec;
     if (dst!=r.dst) return dst<r.dst;
     if (steps!=r.steps) return steps<r.steps;
+    if (projectedLhs!=r.projectedLhs) return projectedLhs<r.projectedLhs;
     return prefix!=r.prefix ? prefix<r.prefix : tail<r.tail;
   }
   std::string suffix() const {
@@ -64,6 +68,7 @@ struct Recipe {
       result+=s.kind==ScalarStep::Kind::Add ? "_add" : "_mul";
       result+=std::to_string(s.lhs)+"_"+std::to_string(s.rhs);
     }
+    if (projectedLhs) result+="_left";
     return result;
   }
 };
@@ -80,7 +85,7 @@ bool inputOrderEligible(const Recipe &);
 bool required(const cr::Region &, const cr::RegionValueTypes &);
 std::uint64_t signature(const cr::Operation &, const cr::RegionValueTypes &);
 std::uint64_t projectedSignature(const cr::Operation &broadcast, const cr::Operation &map,
-                                 const cr::RegionValueTypes &);
+                                 const cr::RegionValueTypes &, bool projectedLhs = false);
 std::uint64_t fusedMapSignature(const cr::Operation &root, const cr::Operation &map,
                                 const cr::Operation &consumer,
                                 const cr::RegionValueTypes &);
