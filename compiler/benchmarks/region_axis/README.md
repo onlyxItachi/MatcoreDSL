@@ -11,10 +11,10 @@ explicit compilation choices; the compiler gets no workload identifier.
 | T | fuse-map-chain | no |
 | U | fuse-map-chain | yes |
 | V | fuse-map-sum | yes |
-| C | checked Clang C++ without MDSLC | n/a |
+| C | checked Clang C++ with SDK types, no generated math | n/a |
 
 S/V fold the square into the sum. T/U also remove the residual tensor.
-U/T and V/S isolate traversal at fixed fusion coverage. The reduction
+U/T and V/S compare traversal at fixed requested fusion coverage. The reduction
 still walks R in order for every output. T/S and U/V compare fusion at
 fixed traversal. These are **whole call** comparisons, not timing just
 the arithmetic or proving any particular memory traffic.
@@ -68,7 +68,8 @@ observation. Final comparison, destination clobber and retained observation
 destruction are outside the batch. `measure.txt` includes the warmups (trial
 zero), raw and monotonic wall times, thread CPU time, CPUs and checksums.
 
-The printed per-arm medians exclude trial zero. They do **not** qualify a
+The printed medians summarize the current process, excluding trial zero.
+They are not an independent replay or a second Python numerical oracle. They do **not** qualify a
 speedup. Record contention, allocator, frequency and processor conditions,
 check all raw samples and use a prespecified paired analysis before drawing
 performance conclusions. No cache flushing, process isolation beyond a

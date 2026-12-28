@@ -56,6 +56,7 @@ def issue(tag, source, out, driver, hashes, run):
     m = receipt(bundle / "source-pattern.manifest",
                 schema="matcore-source-mlir-native-general-tensor-v1",
                 source_authority="authenticated_in_process_source_closure",
+                manifest_authority="inspection_only_never_imported",
                 compiler_pipeline="mlir-native-v1", candidate="generated-strict",
                 optimization=policy, fused_map_frontiers="3,4" if chain else "4",
                 pattern_parameters="none;" + ("mapped-sum-input-order-v1" if ordered else "baseline-only"),
@@ -75,6 +76,7 @@ def issue(tag, source, out, driver, hashes, run):
             "wrong candidate")
     shared = receipt(bundle / "shared-region.manifest",
                      schema="matcore-region-library-v1", soname=lib.name,
+                     authority="inspection_only_never_imported",
                      source_candidate_sha256=m["dso_sha256"], library_sha256=sha(lib))
     entry = shared["entry"]
     require(entry.startswith(f"_Z{len(name)}{name}"), "wrong entry")
@@ -219,6 +221,11 @@ def main():
                                 inputs["canonical_runtime"], mode)
         require(all(sha(p) == val for p, val in pins.items()), "post-run digest drift")
         require(report["check"]["mappings"] == report[mode]["mappings"], "mapping drift")
+    report["files"][str(out / "log.jsonl")] = sha(out / "log.jsonl")
+    for mode in ("check", "measure"):
+        if mode in report:
+            path = out / (mode + ".txt")
+            report["files"][str(path)] = sha(path)
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     if args.measure:
         print("Descriptive batch medians (ns/call), not a qualification:")
