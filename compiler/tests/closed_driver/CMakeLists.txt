@@ -127,6 +127,9 @@ if(TARGET mdslc-region)
     add_test(NAME frontend.mlir_native_borrow_inputs_proposal
       COMMAND matcore_scalar_proposal_test "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/borrow_masks.mdsl" --borrow)
     set_tests_properties(frontend.mlir_native_borrow_inputs_proposal PROPERTIES TIMEOUT 180)
+    add_test(NAME frontend.mlir_native_bridge_proposal
+      COMMAND matcore_scalar_proposal_test "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/bridge.mdsl" --bridge)
+    set_tests_properties(frontend.mlir_native_bridge_proposal PROPERTIES TIMEOUT 180)
     add_executable(matcore_mlir_native_fused_proposal_test ../mlir_native/fused_proposal_test.cpp)
     target_link_libraries(matcore_mlir_native_fused_proposal_test PRIVATE
       matcore_region_driver_support matcore_experimental_region_compiler)
@@ -366,8 +369,15 @@ if(TARGET mdslc-region)
       add_test(NAME driver.typed_math_borrow_inputs_installed_relocated
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/borrow_inputs.py"
           --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
+      add_test(NAME driver.typed_math_bridge
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/bridge.py"
+          --driver "$<TARGET_FILE:mdslc-region>")
+      add_test(NAME driver.typed_math_bridge_installed_relocated
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/bridge.py"
+          --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
       set_tests_properties(driver.typed_math_reuse driver.typed_math_reuse_installed_relocated
         driver.typed_math_borrow_inputs driver.typed_math_borrow_inputs_installed_relocated
+        driver.typed_math_bridge driver.typed_math_bridge_installed_relocated
         driver.typed_math_retirement driver.typed_math_retirement_installed_relocated
         driver.typed_math_carry_reductions driver.typed_math_carry_reductions_installed_relocated
         driver.typed_math_iterate driver.typed_math_iterate_installed_relocated

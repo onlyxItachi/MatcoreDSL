@@ -1154,13 +1154,14 @@ const float *TensorInputV1::data() const noexcept {
 struct SessionAbiV2::TensorShape {
   std::array<std::uint64_t, maxTensorRank> lhs{}, rhs{}, output{};
   std::uint64_t rank = 0;
-  Code bind(const TensorSignature &, TensorInputV1 x, TensorInputV1 y) noexcept;
+  Code bind(const TensorSignature &, TensorInputV1 x, TensorInputV1 y,
+            TensorInputV1 small = {}) noexcept;
 };
 
 // Signature validation bounds every index and the number of surviving axes.
 // Validate logical dimensions even if the element count happens to be zero.
 Code SessionAbiV2::TensorShape::bind(const TensorSignature &sig, TensorInputV1 x,
-                                     TensorInputV1 y) noexcept {
+                                     TensorInputV1 y, TensorInputV1 small) noexcept {
   auto &shape = *this;
   if (x.rank() != sig.rank || (y.present() && y.rank() != sig.rhs_rank))
     return Code::shape_mismatch;
@@ -1183,12 +1184,21 @@ Code SessionAbiV2::TensorShape::bind(const TensorSignature &sig, TensorInputV1 x
     return !y.present() || shape.lhs == shape.rhs;
   };
   if (sig.mappedSum() && !mapMatches()) return Code::shape_mismatch;
+  if (sig.bridged()) {
+    // Recheck the third operand against the *input* axes, including
+    // the disappearing axis, even if a separate broadcast guard passed.
+    if (!small.present() || small.rank() != sig.extra_rank) return Code::shape_mismatch;
+    for (std::uint64_t i = 0; i < sig.extra_rank; ++i)
+      if (small.extent(i) != shape.lhs[sig.projection_axis + i]) return Code::shape_mismatch;
+  }
   switch (sig.op) {
+  case TensorOp::BridgedMappedSum:
   case TensorOp::ProjectedMappedSum:
   case TensorOp::MappedSum:
   case TensorOp::Sum:
   case TensorOp::Max:
     break; // Scalar SSA, no rank-zero tensor allocation.
+  case TensorOp::BridgedMappedSumAxis:
   case TensorOp::ProjectedMappedSumAxis:
   case TensorOp::MappedSumAxis:
   case TensorOp::SumAxis:
@@ -1326,6 +1336,11 @@ Status SessionAbiV2::checkBroadcast(Frontier f, std::uint64_t spec,
                              ProducerGuard::Broadcast);
 }
 
+Status SessionAbiV2::checkBroadcastInputs(Frontier f, std::uint64_t spec,
+                                          TensorInputV1 small, TensorInputV1 like) noexcept {
+  return checkTensorProducer(f, spec, small, like, ProducerGuard::Broadcast);
+}
+
 Status SessionAbiV2::checkMap(Frontier f, std::uint64_t spec,
                               const Value &x, const Value &y) noexcept {
   return checkMapInputs(f, spec, TensorInputV1{&x}, TensorInputV1{&y});
@@ -1341,6 +1356,11 @@ Status SessionAbiV2::checkScalarRhsMap(Frontier f, std::uint64_t spec,
   return checkTensorProducer(f, spec, TensorInputV1{&x}, {}, ProducerGuard::ScalarRhsMap);
 }
 
+Status SessionAbiV2::checkScalarRhsMapInput(Frontier f, std::uint64_t spec,
+                                           TensorInputV1 x) noexcept {
+  return checkTensorProducer(f, spec, x, {}, ProducerGuard::ScalarRhsMap);
+}
+
 Status SessionAbiV2::checkTensorProducer(Frontier f, std::uint64_t spec,
                                          TensorInputV1 x, TensorInputV1 y, ProducerGuard guard) noexcept {
   if (!begin(f)) return status_;
@@ -1352,7 +1372,7 @@ Status SessionAbiV2::checkTensorProducer(Frontier f, std::uint64_t spec,
   };
   const TensorSignature sig(spec);
   const bool matches = guard == ProducerGuard::Broadcast
-      ? sig.op == TensorOp::Broadcast
+      ? sig.op == TensorOp::Broadcast && !x.borrowed_
       : sig.binaryMap() && !sig.projected() &&
         ((guard == ProducerGuard::Map && sig.rhs_rank != 0) ||
          (guard == ProducerGuard::ScalarRhsMap && sig.rhs_rank == 0));
@@ -1388,16 +1408,16 @@ Status SessionAbiV2::checkTensorProducer(Frontier f, std::uint64_t spec,
 
 Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x,
                                   const Value *y, float scalar_rhs, Value *out,
-                                  float *scalar_out, const Value *on_true,
-                                  const Value *on_false) noexcept {
+                                  float *scalar_out, const Value *aux0,
+                                  const Value *aux1) noexcept {
   return strictTensorInputs(f, spec, TensorInputV1{&x}, TensorInputV1{y}, scalar_rhs,
-                            out, scalar_out, TensorInputV1{on_true}, TensorInputV1{on_false});
+                            out, scalar_out, TensorInputV1{aux0}, TensorInputV1{aux1});
 }
 
 Status SessionAbiV2::strictTensorInputs(Frontier f, std::uint64_t spec, TensorInputV1 x,
                                         TensorInputV1 y, float scalar_rhs, Value *out,
-                                        float *scalar_out, TensorInputV1 on_true,
-                                        TensorInputV1 on_false) noexcept {
+                                        float *scalar_out, TensorInputV1 aux0,
+                                        TensorInputV1 aux1) noexcept {
   const TensorSignature sig(spec);
   const bool host_exp = sig.op == TensorOp::Exp;
   RestoreExpErrno restore_errno(host_exp);
@@ -1410,23 +1430,26 @@ Status SessionAbiV2::strictTensorInputs(Frontier f, std::uint64_t spec, TensorIn
     return fail(code, f);
   };
   const bool scalar = sig.op == TensorOp::Sum || sig.op == TensorOp::Max ||
-                      sig.op == TensorOp::MappedSum || sig.op == TensorOp::ProjectedMappedSum;
+                      sig.op == TensorOp::MappedSum || sig.op == TensorOp::ProjectedMappedSum ||
+                      sig.op == TensorOp::BridgedMappedSum;
   const bool select = sig.op == TensorOp::SelectCmp;
+  const bool bridge = sig.bridged();
   const auto epoch = status_.publications;
   if (!sig.valid() || y.present() != (sig.rhs_rank != 0) ||
       ((sig.projected() || sig.projectedFusion()) && (x.borrowed_ || y.borrowed_)) ||
       ((sig.projected() || sig.fusedMap()) && out && (out == x.owner() || out == y.owner())) ||
-      on_true.present() != select || on_false.present() != select ||
-      (select && (!on_true.valid(this, epoch) || !on_false.valid(this, epoch))) ||
+      aux0.present() != (select || bridge) || aux1.present() != select ||
+      (bridge && (aux0.borrowed_ || (out && out == aux0.owner()))) ||
+      (aux0.present() && !aux0.valid(this, epoch)) || (aux1.present() && !aux1.valid(this, epoch)) ||
       (scalar_out != nullptr) != scalar || (out != nullptr) == scalar ||
       !x.valid(this, epoch) || (y.present() && !y.valid(this, epoch)))
     return reject(Code::invalid_value);
   TensorShape shape;
-  auto code = shape.bind(sig, x, y);
+  auto code = shape.bind(sig, x, y, bridge ? aux0 : TensorInputV1{});
   if (code != Code::ok) return reject(code);
   // Both arms are eager operands, even for empty domains or constant masks.
   if (select) {
-    for (const auto arm : {on_true, on_false}) {
+    for (const auto arm : {aux0, aux1}) {
       if (arm.rank() != shape.rank) return reject(Code::shape_mismatch);
       for (std::uint64_t i = 0; i < shape.rank; ++i)
         if (arm.extent(i) != shape.output[i]) return reject(Code::shape_mismatch);
@@ -1473,12 +1496,12 @@ Status SessionAbiV2::strictTensorInputs(Frontier f, std::uint64_t spec, TensorIn
     candidate_report_.actual_threads = 1;
     // ReshapeLike receives the shape witness, never its element buffer.
     const auto *rhs = y.present() && sig.op != TensorOp::ReshapeLike ? y.data() : nullptr;
-    const float *const arms[] = {select ? on_true.data() : nullptr,
-                                 select ? on_false.data() : nullptr};
+    const float *const extra[] = {aux0.present() ? aux0.data() : nullptr,
+                                  aux1.present() ? aux1.data() : nullptr};
     if (__matcore_strict_tensor_v2(
             f, spec, x.data(), rhs,
             scalar ? &reduced : owned.storage_->elements.data(), shape.lhs.data(),
-            y.present() ? shape.rhs.data() : nullptr, scalar_rhs, select ? arms : nullptr) != 1)
+            y.present() ? shape.rhs.data() : nullptr, scalar_rhs, select || bridge ? extra : nullptr) != 1)
       code = Code::candidate_failure;
   }
   if (!fp.controlsUnchanged()) code = Code::candidate_failure;

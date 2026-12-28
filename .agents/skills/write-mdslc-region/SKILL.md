@@ -65,7 +65,11 @@ not imply execution support.
    For 2–8 adjacent strict operations starting with a tensor/tensor map,
    check `fuse-map-chain` in the guide. A projected input and a terminal
    sum can share a loop; a later use may force a temporary to survive.
-   For either fusion policy, try `--mapped-sum-input-order` only for
+   When an intermediate both shapes a broadcast and immediately
+   consumes it on the right before an ordered sum, consider
+   [`fuse-broadcast-reduction`](../../../docs/mdslc/GENERAL_TENSOR_EXECUTION_V1.md#fuse-across-an-interior-broadcast).
+   An extra shape or data use can keep the intermediate live.
+   For these fusion policies, try `--mapped-sum-input-order` only for
    a fused `sum_axis` dropping a non-final axis. Look for sum sites in
    `mapped_input_frontiers`, not the producer sites.
    For GEMV or [eligible general tensor folds](../../../docs/mdslc/GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction),
@@ -74,6 +78,9 @@ not imply execution support.
    Select at most one policy. On general tensor code without carry, the
    separate `--retire-temporaries` flag can shorten private storage
    lifetimes after final use. Caller buffers still have to remain live.
+   [`--borrow-inputs`](../../../docs/mdslc/GENERAL_TENSOR_EXECUTION_V1.md#borrow-inputs)
+   requires a qualifying read before the next publication. Inspect
+   `borrowed_tensor_reads`: a fused consumer can extend the last use.
    Check flags on the actual build. Don't change noncommuting operands,
    suppress effects, or invent new policies.
 7. **Confirm what ran.** In `OUTPUT.mdslc-private/source-pattern.manifest`
