@@ -1,0 +1,22 @@
+#include "ledger.h"
+
+MATCORE_REGION
+m::Result rotor_ledger(Speeds speeds, Belt belt, Ledger work, Ledger reserve,
+                       Ledger balance, m::Shape trials, m::Shape stations,
+                       m::Shape ticks, m::Shape rotors, m::Shape belt_stations,
+                       m::Shape belt_ticks, float drag_dt) noexcept {
+  auto v = m::read(speeds, trials, stations, ticks, rotors);
+  auto u = m::read(belt, belt_stations, belt_ticks);
+  auto local = m::broadcast<1>(u, v, m::Numerics::strict_f32);
+  auto slip = m::sub(v, local, m::Numerics::strict_f32);
+  auto power = m::mul(slip, v, m::Numerics::strict_f32);
+  auto increment = m::mul(power, drag_dt, m::Numerics::strict_f32);
+  auto draw = m::sum_axis<2>(increment, m::Numerics::strict_f32);
+  m::publish(draw, work);
+  m::observe(work);
+  auto opening = m::read(reserve, trials, stations, rotors);
+  auto left = m::sub(opening, draw, m::Numerics::strict_f32);
+  m::publish(left, balance);
+  m::observe(balance);
+  return m::complete();
+}
