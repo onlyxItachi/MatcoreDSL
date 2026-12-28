@@ -150,8 +150,8 @@ auto per_row = m::sum_axis<1>(products, m::Numerics::strict_f32);
 The first operation must be an equal-shape tensor/tensor add, sub, mul or
 div. The only use of its result must be the next full sum or single-axis
 sum. A later use, including as a shape or selection operand, disqualifies
-that pair. No scalar RHS, max, intervening observation or combination with
-other policies. The original Program and witness are unchanged.
+that pair. No scalar RHS, max, intervening observation or second
+`--optimization`. The original Program and witness are unchanged.
 
 The producer still checks both operands at its own frontier. The consumer
 checks its result footprint separately, including when removing a zero
@@ -248,13 +248,60 @@ permission or a change to candidate dispatch.
   tests cover the existing runtime shortcuts, not physical loop execution.
   This schedule need not be faster.
 
+## Borrow inputs
+
+Add `--borrow-inputs` once to a CPU-only scalar MLIR-native `generated-strict`
+executable or `--shared-region` build. Use baseline shims and either
+`--optimization none` (default) or `fuse-map-sum`. The latter still accepts
+[`--mapped-sum-input-order`](#traverse-a-mapped-sum-in-input-order) for a
+qualifying non-final axis. No `-c`, program mode, tiles, retirement or other
+optimization. Borrowing alone does not promote fixed recipes such as a
+standalone vector sum to general tensor math.
+
+By default general tensor reads copy their inputs. With the flag, the
+compiler considers each rank 1–8 read separately. It must have at least one
+use, and **every** use must be a read-only input to checked general tensor
+math before the next publication. Both arms of `select_cmp` count. Using the
+value in a dimension getter, publishing it directly or passing it to GEMM,
+GEMV or DOT disqualifies that read. Ineligible reads keep their snapshots;
+no eligible read means rejection. Rank-zero reads still produce scalars.
+
+```sh
+mdslc-region compiler/tests/typed_math/borrow_masks.mdsl --region pipeline \
+  --pipeline mlir-native --candidate generated-strict \
+  --optimization fuse-map-sum --borrow-inputs -o new-loan
+./new-loan
+```
+
+In `new-loan.mdslc-private/source-pattern.manifest` expect
+`borrowed_tensor_reads=1:6` (one-based `read:last-use` pairs). The
+[input](../../compiler/tests/typed_math/borrow_masks.mdsl) is needed through
+the fused sum at 6, not just the product check at 5. The scalar output at
+7 may overlap it. In contrast, [map_sum.mdsl](../../compiler/tests/typed_math/map_sum.mdsl)
+needs both reads after `publish(x, Early)`: neither can be borrowed, even
+if the caller supplies disjoint buffers.
+
+The [read-time value](FOUNDATION_RESOURCE_DECISION_V1.md#semantic-contract-selected-for-the-adapter)
+does not change. Keep the backing objects live throughout the call; no
+outside code, including allocator hooks, may modify or invalidate them.
+Only the region's publications may write them. Every publication, even
+empty or scalar, ends all current loans. Later reads see the new contents
+through any alias. Observations still own snapshots and do not end loans.
+
+The runtime checks requested shape then descriptor at the original read,
+copies dimensions and borrows the payload without allocating a snapshot.
+Consumers check the issuing session and publication count. Removing that
+allocation can change whether or where allocation fails. Required checks
+stay ordered and the first failure preserves earlier effects. No caller buffer
+becomes a scratch destination. See the [mixed-read controls](../../compiler/tests/typed_math/borrow_inputs.py).
+
 ## Early release of dead private handles
 
 `--retire-temporaries` is a separate opt-in for MLIR-native
 `generated-strict` general math with baseline shims. Keep
 `--optimization none` or select one eligible general tensor policy. Not with
-`carry-reductions`, a fixed low-rank kit, output tiling or a provider. A request with no eligible
-handle is an error.
+`--borrow-inputs`, `carry-reductions`, a fixed low-rank kit, output tiling or
+a provider. A request with no eligible handle is an error.
 
 Lifetimes come from the **realized** checked control graph, not source
 variable spelling. Shape getters, both arms of eager selection and

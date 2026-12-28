@@ -73,8 +73,9 @@ access, assignments and host arithmetic out of MLIR-native regions.
   `m::Access::read_only`; publish requires `m::Access::read_write`, even
   for empty output. The caller guarantees live initialized float objects,
   truthful capacity, lifetime and race freedom. Descriptors may overlap.
-- `m::read(view, d0, ...)` takes an immutable snapshot. Supply one requested
-  extent per axis, matching the descriptor. Use `m::Shape` parameters,
+- `m::read(view, d0, ...)` gives the immutable contents **at that read**,
+  not necessarily a private copy. Supply one requested extent per axis,
+  matching the descriptor. Use `m::Shape` parameters,
   exact nonnegative integer literals or previously bound dimensions:
   `auto n = m::extent(x, 1);` (in-range literal axis), or `m::rows(x)` and
   `m::cols(x)` on matrices. Rank two yields `m::Value`; ranks 1 and 3…8
@@ -209,9 +210,19 @@ has both: with `fuse-map-sum` the weights-times-values sum over axis 0
 qualifies, but the squared-norm sum over axis 3 does not. Check
 `mapped_input_frontiers` for the scheduled sums.
 
-Except with `carry-reductions`, optionally request [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)
-to drop eligible dead handles before completion in general tensor code.
-This does not shorten the required lifetime of your storage.
+General tensor code also offers two **alternative** lifetime options:
+
+- [`--borrow-inputs`](GENERAL_TENSOR_EXECUTION_V1.md#borrow-inputs) with
+  `none` or `fuse-map-sum` lets checked math read eligible inputs directly.
+  In `row_distance` above, `points` is last used by the subtraction and
+  `reference` by the broadcast, both before publication. Look for
+  `borrowed_tensor_reads=1:4,2:3` in `source-pattern.manifest`. If a read
+  is needed across **any** publication it keeps its copy. At least one
+  read must qualify. Keep the storage live and let only the region's
+  publications change it until the call returns.
+- [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)
+  drops eligible dead private handles before completion. Not with
+  `carry-reductions`. This does not shorten the lifetime of your storage.
 
 Legacy `Storage` GEMMs have separate options. In MLIR-native mode the
 following are limited to specific two-GEMM executables:
