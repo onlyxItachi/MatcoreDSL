@@ -281,10 +281,10 @@ jobs:
           grep -Fx "Total Tests: 2" build-mdslc/experimental-package-test-list.txt
           if [[ "${{ matrix.mlir_enable }}" == "ON" ]]; then
             expected_candidates=12
-            expected_region_tests=52
+            expected_region_tests=53
             if [[ "${{ matrix.openblas_require }}" == "ON" ]]; then
               expected_candidates=13
-              expected_region_tests=54
+              expected_region_tests=55
             fi
             ctest --test-dir build-mdslc -N -R '^closed_candidates\.' \
               | tee build-mdslc/closed-candidate-test-list.txt
@@ -576,7 +576,7 @@ jobs:
           sanitizer_tests="${sanitizer_tests}|${region_tests}|${forwarding_tests}|${fused_pair_tests}|${fused_pair_source_tests}|${gpu_fused_frontier_tests}|${source_pattern_tests}|${ranked_math_units}"
           ctest --test-dir build-mdslc-asan-ubsan -N -R "${sanitizer_tests}" \
             | tee build-mdslc-asan-ubsan/focused-test-list.txt
-          grep -Fx "Total Tests: 258" \
+          grep -Fx "Total Tests: 259" \
             build-mdslc-asan-ubsan/focused-test-list.txt
           ctest --test-dir build-mdslc-asan-ubsan --output-on-failure -j1 \
             -R "${sanitizer_tests}"

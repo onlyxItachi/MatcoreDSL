@@ -37,6 +37,7 @@ The required negative outcome is a diagnostic before cross-TU linking
 and publication. Preserve ordinary utilities (including independent
 templates and unrelated classes), pristine execution, and the independent
 [LLVM ABI controls](program-declaration-abi-controls-v1.md). Check
-`driver.program_independent`, the program driver suite, installed positive
+`driver.program_independent` and `driver.program_independent_declarations`,
+the program driver suite, installed positive
 and negative cases and `codegen.program_call_interface_v1`. These tests are
 acceptance requirements, not proof of whole-program C++ or ODR validation.
