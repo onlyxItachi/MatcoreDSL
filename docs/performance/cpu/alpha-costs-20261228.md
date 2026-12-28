@@ -27,7 +27,8 @@ Keep the native FMA and provider controls separate from strict generated math.
    recovered time against the worse policy, not a qualified win over the
    original control. [Strict mapped sums](axis-traversal-20261228.md) give
    separate timing and executed-instruction evidence for independent output
-   lanes. [Loop-carried GEMV](carry-gemv-20261228.md) helped one geometry;
+   lanes. [The five-arm comparison](chain-traversal-20261228.md) varies
+   both fusion and traversal on one squared-residual graph. [Loop-carried GEMV](carry-gemv-20261228.md) helped one geometry;
    the [transposed comparison](oriented-vectors-20261228.md) still shows
    why a checked C++ baseline matters.
 
