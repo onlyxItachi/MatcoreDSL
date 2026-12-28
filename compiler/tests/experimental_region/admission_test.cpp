@@ -124,6 +124,12 @@ int main(int argc, char **argv) {
       reject("unused escape",step+call("n")+"static void unused() { auto p=&step; (void)p; }\n");
       reject("non-type template argument",step+call("n")+
              "template<auto F> struct Keep {}; using Leak=Keep<&step>;\n");
+      // Lookup is deferred until instantiation. The host wrapper can disappear
+      // before IR emission; the C++ admission decision must still account for it.
+      reject("deferred host use through generic lambda",
+             std::string("struct Arg { operator float() const { return 1.f; } };\n")
+             + "static auto later=[](auto a){ return step(a,a); };\n"
+             + step+call("n")+"static float unused(){ return later(Arg{}); }\n");
       reject("using declaration",step+call("n")+"namespace alias { using ::step; }\n");
       reject("linker name",step+call("n")+
              "extern \"C\" float _ZL4stepff(float,float) noexcept;\n");
