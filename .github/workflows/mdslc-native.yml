@@ -24,10 +24,10 @@ jobs:
   clang-21-release:
     name: Clang 21.1.8 Release (${{ matrix.openblas_label }}, ${{ matrix.mlir_label }})
     runs-on: ubuntu-24.04
-    # Native runs 49002257880 and 49003568766 reached the 90-minute cap
-    # during the production rebuild and test 410/416 respectively. Leave
-    # room for the added tensor cases and the separate production build.
-    timeout-minutes: 135
+    # Scalar MLIR Release runs the full ranked suite. Job 161582296067
+    # reached 135 minutes mid-test (451/457), before its production build.
+    # Keep the existing job window for other schedules and non-MLIR builds.
+    timeout-minutes: ${{ matrix.full_suite_minutes || 135 }}
     strategy:
       fail-fast: false
       matrix:
@@ -36,6 +36,7 @@ jobs:
             openblas_enable: "ON"
             openblas_require: "ON"
             mlir_label: Matcore MLIR enabled
+            full_suite_minutes: 180
             mlir_enable: "ON"
             vector_readiness_enable: "OFF"
             default_semantic_pipeline: matcore-mlir
@@ -50,6 +51,7 @@ jobs:
             openblas_enable: "OFF"
             openblas_require: "OFF"
             mlir_label: Matcore MLIR enabled
+            full_suite_minutes: 180
             mlir_enable: "ON"
             vector_readiness_enable: "ON"
             spirv_issuer_enable: "ON"
