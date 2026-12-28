@@ -1,4 +1,4 @@
-"""Untimed new/delete probe for one weighted-panel program, ten separate issuances."""
+"""Untimed new/delete probe for one weighted-panel program, fourteen separate issuances."""
 import argparse
 import json
 from pathlib import Path
@@ -9,6 +9,7 @@ HERE = Path(__file__).resolve().parent
 COMPILER = HERE.parents[1]
 PANEL = COMPILER / "examples" / "weighted_panel"
 sys.path.insert(0, str(COMPILER / "tests" / "typed_math"))
+import retirement
 import reuse
 import shared
 
@@ -18,7 +19,14 @@ POLICIES = {"none": "none", "chain": "fuse-map-chain", "bridge": "fuse-broadcast
 SITES = {"none": [4, 5, 6, 7, 8, 9, 12], "chain": [5, 9, 12], "bridge": [9, 12]}
 
 
-def inspect(lib, sdk, policy, borrow, retire):
+RELEASES = {
+    "none": "4:1,4:2,5:4,6:3,7:5,7:6,8:7,9:8,12:9",
+    "chain": "5:1,5:2,9:3,9:5,12:9", "chain-loan": "9:3,9:5,12:9",
+    "bridge": "9:1,9:2,9:3,12:9", "bridge-loan": "9:3,12:9",
+}
+
+
+def inspect(lib, sdk, policy, ordered, borrow, retire):
     bundle = Path(str(lib) + ".mdslc-private")
     m = reuse.checked_binding(lib)
     link = b1.fields(bundle / "shared-region.manifest")
@@ -32,8 +40,11 @@ def inspect(lib, sdk, policy, borrow, retire):
     loans = {"chain": "1:5,2:5", "bridge": "1:9,2:9"}
     check(m["optimization"] == POLICIES[policy]
           and m.get("borrowed_tensor_reads") == (loans[policy] if borrow else None)
-          and m.get("mapped_input_frontiers") == ("9" if borrow else None)
-          and bool(m.get("retired_tensor_handles")) == retire, "policy not exercised")
+          and m.get("mapped_input_frontiers") == ("9" if ordered else None), "policy not exercised")
+    # Request ordinals alone cannot distinguish release right after the last
+    # sum from release during function cleanup: no allocation separates them.
+    resets = RELEASES[policy + ("-loan" if borrow else "")] if retire else ""
+    retirement.control_edges(lib, m, 14, resets, shared=True)
     stages = set()
     for i in range(int(m["stage_count"])):
         key = f"stage_{i}"
@@ -70,12 +81,16 @@ def main():
                           [Path(__file__), driver, PANEL / "panel.mdsl", PANEL / "panel.h",
                            HERE / "requests.cpp", obj]}, "arms": {}}
     bindings, sources = set(), set()
-    for name in ("none", "chain", "bridge", "chain-loan", "bridge-loan"):
-        policy = name.removesuffix("-loan")
-        borrow = policy != name
+    for name in ("none", "chain", "bridge", "chain-ordered", "bridge-ordered",
+                 "chain-loan", "bridge-loan"):
+        policy = name.split("-")[0]
+        ordered = policy != name
+        borrow = name.endswith("-loan")
         flags = ["--optimization", POLICIES[policy]]
+        if ordered:
+            flags.append("--mapped-sum-input-order")
         if borrow:
-            flags.extend(["--mapped-sum-input-order", "--borrow-inputs"])
+            flags.append("--borrow-inputs")
         for retire in (False, True):
             early = ["--retire-temporaries"] if retire else []
             path = out / (name + ("-early" if retire else ""))
@@ -85,7 +100,7 @@ def main():
                      "--pipeline", "mlir-native", "--candidate", "generated-strict",
                      "--native-shims", "baseline", *flags, *early, "--shared-region", "-o", lib]
             b1.cmd(issue)
-            source, binding = inspect(lib, sdk, policy, borrow, retire)
+            source, binding = inspect(lib, sdk, policy, ordered, borrow, retire)
             check(binding not in bindings, "duplicate issued identity")
             bindings.add(binding)
             sources.add(source)

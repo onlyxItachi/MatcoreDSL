@@ -138,6 +138,12 @@ struct Forecast {
         continue;
       }
       require(got.freedAfter >= i+1, "missing delete", i+1);
+      // A failed vector entry at the last request leaves an empty
+      // observation block with Result, never a retained observation.
+      if (failure && failure <= 11) {
+        const auto partial = log.inject == count && i+2 == count;
+        require(got.freedIn == (partial ? result : inside), "failure lifetime", i+1);
+      }
       if (!failure || failure == 13) {
         require(got.freedIn == (want.frontier == 11 ? retained : inside),
                 "incorrect owner lifetime", i+1);
@@ -225,11 +231,14 @@ void status(const m::Result &r, unsigned f, m::Error code) {
           r.completed_frontier() == done && r.publication_count() == Shape(done >= 10) + (done >= 13) &&
           r.observation_count() == (done >= 11) && r.completed_effect_frontier() ==
           (done >= 13 ? 13 : done >= 11 ? 11 : done >= 10 ? 10 : 0), "status/prefix", f);
-  if (f) {
-    auto loc = r.failure_location();
-    require(loc.file && std::string_view(loc.file).ends_with("panelN.mdsl") &&
-            loc.line == f+6 && loc.column, "source site", f);
-  }
+  const auto loc = r.failure_location();
+  const std::string_view file = loc.file ? loc.file : "";
+  constexpr unsigned columns[] = {0,14,14,12,16,17,15,19,17,17,3,3,14,3,10};
+  if (f)
+    require((file == "panel.mdsl" || file.ends_with("/panel.mdsl")) &&
+            loc.line == f+6 && loc.column == columns[f], "source site", f);
+  else
+    require(file.empty() && !loc.line && !loc.column, "success has a failure location");
 }
 
 void exercise(const Fixture &input, const Forecast &plan, unsigned fault = 0,
@@ -298,9 +307,10 @@ int main(int argc, char **argv) {
   using namespace std::literals;
   std::setbuf(stdout,nullptr);
   require(argc == 2 || (argc == 3 && argv[2] == "--retire-temporaries"sv),
-          "usage: probe none|chain|bridge|chain-loan|bridge-loan [--retire-temporaries]");
+          "usage: probe none|(chain|bridge)[-ordered|-loan] [--retire-temporaries]");
   std::string_view mode = argv[1];
   require(mode == "none" || mode == "chain" || mode == "bridge" ||
+          mode == "chain-ordered" || mode == "bridge-ordered" ||
           mode == "chain-loan" || mode == "bridge-loan", "unknown mode");
   require(std::fesetenv(FE_DFL_ENV) == 0, "default FP environment");
   const bool retire = argc == 3;
@@ -312,6 +322,9 @@ int main(int argc, char **argv) {
   exercise(input,plan,0,0,true);
   for (unsigned f : {1u,2u,3u,10u,13u}) exercise(input,plan,f);
   for (unsigned slot = 1; slot <= plan.count; ++slot) exercise(input,plan,0,slot);
+  exercise(input,plan,13,0,true);
+  for (unsigned slot = 1; slot <= plan.count; ++slot)
+    if (plan.items[slot-1].frontier == 11) exercise(input,plan,0,slot,true);
   for (Dims shape : {Dims{2,3,79,5,37}, Dims{2,3,0,4,7}, Dims{2,3,5,4,0}, Dims{2,3,3,4,7}})
     exercise(Fixture(shape,shape.r == 3), Forecast(shape,mode,retire),0,0,false,true);
   checkOverflow();
