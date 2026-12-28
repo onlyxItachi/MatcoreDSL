@@ -47,13 +47,13 @@ Eligible graphs can request one checked optimization:
 Both fusion policies also accept [input-order traversal](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order)
 when at least one fused sum drops a non-final axis.
 
-For general tensor code, choose at most one lifetime option at **producer**
+For general tensor code, select lifetime options at **producer**
 compilation. [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)
 can shorten private handle lifetimes except with carry.
 [`--borrow-inputs`](GENERAL_TENSOR_EXECUTION_V1.md#borrow-inputs) works only with
 `none`, `fuse-map-sum` or `fuse-map-chain` and at least one eligible read.
-The ordinary caller
-keeps the same signature and must keep the buffers live, with no changes
+Request both only if a separate private owner can still be retired.
+The caller keeps the same signature and must keep buffers live, with no changes
 except region publications, until return. No input loan escapes through
 `Result` or its owning observations.
 

@@ -210,7 +210,9 @@ has both: with `fuse-map-sum` the weights-times-values sum over axis 0
 qualifies, but the squared-norm sum over axis 3 does not. Check
 `mapped_input_frontiers` for the scheduled sums.
 
-General tensor code also offers two **alternative** lifetime options:
+General tensor code also offers two lifetime options. You may request
+both if at least one read can be borrowed and a separate owned value can
+still be retired:
 
 - [`--borrow-inputs`](GENERAL_TENSOR_EXECUTION_V1.md#borrow-inputs) with
   `none`, `fuse-map-sum` or `fuse-map-chain` lets checked math use eligible

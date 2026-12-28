@@ -72,9 +72,11 @@ Expect `borrowed_tensor_reads=1:4,2:4,3:6` then `1:5,2:5` (`read:last-use`).
 Only read-only uses in eligible math before the next publication qualify.
 The fused subtraction needs both panels through the square; the projected
 chain capturing `scale` still needs an owned weight snapshot. Keep buffers
-live and unchanged except by the region until return. Don't combine borrowing
-with `--retire-temporaries`. The shorter `fuse-map-sum` policy cannot match
-this source: the map immediately before the sum has a scalar RHS.
+live and unchanged except by the region until return. Adding
+`--retire-temporaries` to the chain loan request drops the owned weight
+and square after 9 and energy after 12. The region releases neither
+borrowed panel. The shorter `fuse-map-sum` policy cannot match this source:
+the map immediately before the sum has a scalar RHS.
 
 ## What the caller checks
 
