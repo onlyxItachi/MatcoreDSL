@@ -647,8 +647,6 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (!host_ || !evidence.entryBinding() || evidence.program().regions.size() != 1 ||
       evidence.program().regions.front().name != region)
     reject("source-pattern instance requires its authenticated named source closure");
-  if (host_->regionLibrary() && !evidence.entryBinding()->iteration_steps.empty())
-    reject("iterate currently requires a single executable translation unit, not --shared-region");
   if (host_->regionLibrary() && (tiles.pipeline!=codegen::ExperimentalCompilerPipeline::MlirNative ||
       tiles.realization!=SourcePatternRealizationV1::ScalarMNK || tiles.m || tiles.n))
     reject("shared region requires the baseline MLIR-native recipe");

@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Strict scalar recurrence: authenticated C++ -> actual CPU loop, with a relocated replay."""
+import os
 import re
 from pathlib import Path
 
 import reuse
 import scalar
+import shared
 
 b1 = scalar.b1
 check = b1.require
 
 
-def artifacts(exe, sdk, expected, sanitized):
+def artifacts(exe, sdk, expected, sanitized, *, library=False):
     record = reuse.checked_binding(exe)
     bundle = Path(str(exe) + ".mdslc-private")
     check(record["manifest_authority"] == "inspection_only_never_imported" and
@@ -50,8 +52,25 @@ def artifacts(exe, sdk, expected, sanitized):
               re.findall(r"\bf(add|mul) float\b", lowered[0]) == re.findall(r"_(add|mul)", recipe) and
               not re.search(r"\b(load|store|call|alloca)\b", lowered[0]), "wrong carry body: " + recipe)
     soname = record["candidate_soname"]
-    check([n for n in b1.needed(exe) if n.startswith("libmdslc-pattern-")] == [soname] and
-          b1.STOCK not in b1.needed(exe), "wrong candidate")
+    needed = b1.needed(exe)
+    if library:
+        shared_record = b1.fields(bundle / "shared-region.manifest")
+        public = b1.cmd(["nm", "-D", "--defined-only", exe]).splitlines()
+        check(shared_record["soname"] == exe.name and
+              shared_record["library_sha256"] == b1.sha(exe) and
+              shared_record["source_candidate_sha256"] == record["dso_sha256"] and
+              shared_record["authority"] == "inspection_only_never_imported" and
+              len(public) == 23 and any(x.endswith(" T " + shared_record["entry"]) for x in public),
+              "wrong region library identity or public surface")
+        check(not any(n.startswith("libmdslc-") for n in needed) and b1.STOCK not in needed,
+              "shared recurrence still imports a candidate DSO")
+        # Inspect local symbols too: hidden C++ steps are not generated math.
+        symbols = b1.cmd(["nm", "--defined-only", exe])
+        check(not re.search(r"_ZL(?:6affine|12square_shift)ff", symbols),
+              "retired step left in shared object")
+    else:
+        check([n for n in needed if n.startswith("libmdslc-pattern-")] == [soname] and
+              b1.STOCK not in needed, "wrong candidate")
     host = b1.calls(b1.objdump(exe))
     entry = [n for n in host if n.startswith("_Z8pipeline") and "." not in n]
     calls = b1.reachable(host, entry)
@@ -59,7 +78,7 @@ def artifacts(exe, sdk, expected, sanitized):
     check(len(entry) == len(checked) == 1 and
           not any(re.match(r"_ZL(?:6affine|12square_shift|4damp|7advance)ff", n) for n in host),
           "missing checked route or C++ step survived")
-    disassembly = b1.objdump(bundle / soname)
+    disassembly = b1.objdump(exe if library else bundle / soname)
     linked = b1.calls(disassembly)
     leaf = "__matcore_strict_tensor_v2"
     check(leaf in b1.reachable(linked, checked), "region cannot reach generated dispatch")
@@ -78,11 +97,65 @@ def artifacts(exe, sdk, expected, sanitized):
     if sanitized:
         targets = {s.removesuffix("@plt") for s in selected}
         check({"__asan_report_load4", "__asan_report_store4"} <= targets, "uninstrumented source leaf")
-    if sdk:
+    if sdk and not library:
         loaded = b1.cmd(["ldd", exe])
         for dep, owner in ((soname, bundle), ("libmatcore_runtime.so.0", sdk)):
             found = re.search(r"^\s*" + re.escape(dep) + r" => (.+?) \(0x", loaded, re.M)
             check(found and Path(found[1]).resolve(strict=True).is_relative_to(owner), "wrong " + dep)
+
+
+def shared_recurrence(driver, root, sdk, expected, sanitized):
+    # Keep the same source line numbers for failure_location and use the
+    # same independent oracle as the executable, now in a separate TU.
+    example = (scalar.HERE / "iterate.mdsl").read_text()
+    producer, oracle = example.split("// APPEND_ORACLE")
+    header = root / "pipeline.h"
+    header.write_text("""#pragma once
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using S = m::tensor_view<float,0>;
+using m::Shape;
+m::Result pipeline(S,S,S,S,S,S,Shape,Shape,Shape) noexcept;
+""")
+    producer = producer.replace("#include <matcore/region.h>", '#include "pipeline.h"', 1)
+    source, lib = root / "library.mdsl", root / "librecurrence.so"
+    source.write_text(producer)
+    issue = [driver, source, *scalar.FLAGS, "--shared-region", "-o"]
+    b1.cmd([*issue, lib])
+    artifacts(lib, sdk, expected, sanitized, library=True)
+    caller, obj, app = root / "caller.cpp", root / "caller.o", root / "separate"
+    caller.write_text('#include "pipeline.h"\n' + (scalar.HERE / "strict_oracle.h").read_text() + oracle)
+    include = sdk / "include" if sdk else scalar.HERE.parents[1] / "include"
+    clang = [os.environ["MDSLC_TEST_CXX"], "--no-default-config", "-std=c++20", "-O2",
+             "-fno-fast-math", "-ffp-contract=off", "-I", include]
+    if sanitized:
+        clang.append("-fsanitize=address,undefined")
+    b1.cmd([*clang, "-c", caller, "-o", obj])
+    b1.cmd([*clang, obj, lib, "-Xlinker", "-rpath", "-Xlinker", root, "-o", app])
+    shared.check_owners(app, sdk, [lib])
+    check(b1.cmd([app]) == "iterate passed\n", "separate caller oracle did not finish")
+    if sdk:
+        return
+
+    output = root / "librefused.so"
+    # The used attribute prevents Clang from dropping an unrelated internal
+    # function before the shared-producer check can see it.
+    for extra, why in (
+            ("[[gnu::used]] static float unrelated(float x,float) noexcept {return x;}", "other functions"),
+            ("[[gnu::weak]] int other() {return 1;}", "other functions"),
+            ("int external_data = 42;", "additional globals"),
+            ("int load(); int value = load();", "other functions"),
+            ("auto escaped = &affine;", "iterate step reference escapes"),
+            ('asm(".text");', "one ordinary external source definition")):
+        source.write_text(producer + "\n" + extra + "\n")
+        b1.cmd([*issue, output], refuse=why)
+        check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),
+              "invalid library producer published an artifact")
+    source.write_text(producer)
+    header.write_text(header.read_text().replace("m::Result pipeline", "int pipeline"))
+    b1.cmd([*issue, output], refuse="(?i)(return type|overload|conflict|source|declaration)")
+    check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),
+          "conflicting declaration published a library")
 
 
 def refusals(driver, root):
@@ -92,8 +165,7 @@ def refusals(driver, root):
             ("default", ["--region", "pipeline"], "iterate requires --pipeline mlir-native"),
             ("optimized", [*scalar.FLAGS, "--native-shims", "optimized"], "baseline private shims"),
             ("carry", [*scalar.FLAGS, "--optimization", "carry-reductions"], "iterate currently requires"),
-            ("retire", [*scalar.FLAGS, "--retire-temporaries"], "iterate does not admit"),
-            ("shared.so", [*scalar.FLAGS, "--shared-region"], "iterate currently requires a single executable translation unit")):
+            ("retire", [*scalar.FLAGS, "--retire-temporaries"], "iterate does not admit")):
         output = root / ("librefuse" + suffix)
         b1.cmd([driver, source, *flags, "-o", output], refuse=diagnostic)
         check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),
@@ -120,6 +192,7 @@ def main():
     b1.cmd([driver, total, *scalar.FLAGS, "-o", exe])
     check(b1.cmd([exe]) == "total = 2\n", "rank-four sum and recurrence failed")
     artifacts(exe, sdk, {3: "28_mul1_2_add1_3"}, sanitized)
+    shared_recurrence(driver, root, sdk, cases["iterate"], sanitized)
     if not sdk:
         refusals(driver, root)
         # A real rank-four read feeding sum would otherwise be loanable.
