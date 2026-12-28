@@ -1142,6 +1142,7 @@ Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
   case TensorOp::ScalarSub:
   case TensorOp::ScalarDiv:
   case TensorOp::ScalarSqrt:
+  case TensorOp::ScalarIterate:
   case TensorOp::ScalarExp:
     return Code::invalid_value;
   case TensorOp::ReshapeLike: {
@@ -2000,6 +2001,7 @@ const char *implementationName(Implementation implementation) noexcept {
   case Implementation::rank3_mul_vs: return "closed.generated.strict_rank3_mul_vs_f32.mlir21.v1";
   case Implementation::generated_strict_tensor: return "closed.generated.strict_tensor_f32.mlir21.v1";
   case Implementation::generated_host_libm_exp: return "closed.generated.host_libm_exp_f32.mlir21.v1";
+  case Implementation::generated_strict_scalar_iterate: return "closed.generated.strict_scalar_iterate_f32.mlir21.v1";
   case Implementation::generated_strict_scalar_map: return "closed.generated.strict_scalar_map_f32.mlir21.v1";
   case Implementation::generated_host_libm_scalar_exp: return "closed.generated.host_libm_scalar_exp_f32.mlir21.v1";
   case Implementation::empty_maximum: return "closed.semantic.empty_maximum.v1";
