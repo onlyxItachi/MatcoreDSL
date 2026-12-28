@@ -59,17 +59,45 @@ def artifacts(exe, sdk, expected, sanitized):
     check(len(entry) == len(checked) == 1 and
           not any(re.match(r"_ZL(?:6affine|12square_shift|4damp)ff", n) for n in host),
           "missing checked route or C++ step survived")
-    linked = b1.calls(b1.objdump(bundle / soname))
+    disassembly = b1.objdump(bundle / soname)
+    linked = b1.calls(disassembly)
     leaf = "__matcore_strict_tensor_v2"
     check(leaf in b1.reachable(linked, checked), "region cannot reach generated dispatch")
+    # Limit machine evidence to the issued leaf and its direct-call closure:
+    # other kernels in the private candidate have separate contracts.
+    selected = b1.reachable(linked, [leaf])
+    owner, arithmetic = "", set()
+    for line in disassembly.splitlines():
+        header = re.fullmatch(r"[0-9a-f]+ <(.*)>:", line)
+        if header:
+            owner = header[1]
+        elif owner in selected:
+            check(not re.search(r"\bv?fn?m(?:add|sub)", line), "unexpected contraction: " + line)
+            arithmetic.update(re.findall(r"\bv?(add|mul)ss\b", line))
+    check(arithmetic == {"add", "mul"}, "missing linked scalar multiply or add")
     if sanitized:
-        targets = {s.removesuffix("@plt") for s in b1.reachable(linked, [leaf])}
+        targets = {s.removesuffix("@plt") for s in selected}
         check({"__asan_report_load4", "__asan_report_store4"} <= targets, "uninstrumented source leaf")
     if sdk:
         loaded = b1.cmd(["ldd", exe])
         for dep, owner in ((soname, bundle), ("libmatcore_runtime.so.0", sdk)):
             found = re.search(r"^\s*" + re.escape(dep) + r" => (.+?) \(0x", loaded, re.M)
             check(found and Path(found[1]).resolve(strict=True).is_relative_to(owner), "wrong " + dep)
+
+
+def refusals(driver, root):
+    source = root / "producer.mdsl"
+    source.write_text((scalar.HERE / "iterate.mdsl").read_text().split("// APPEND_ORACLE")[0])
+    for suffix, flags, diagnostic in (
+            ("default", ["--region", "pipeline"], "iterate requires --pipeline mlir-native"),
+            ("optimized", [*scalar.FLAGS, "--native-shims", "optimized"], "baseline private shims"),
+            ("carry", [*scalar.FLAGS, "--optimization", "carry-reductions"], "iterate currently requires"),
+            ("retire", [*scalar.FLAGS, "--retire-temporaries"], "iterate does not admit"),
+            ("shared.so", [*scalar.FLAGS, "--shared-region"], "cannot define other functions")):
+        output = root / ("librefuse" + suffix)
+        b1.cmd([driver, source, *flags, "-o", output], refuse=diagnostic)
+        check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),
+              "refused iteration published an artifact")
 
 
 def main():
@@ -87,6 +115,8 @@ def main():
         b1.cmd([driver, src, *scalar.FLAGS, "-o", exe])
         check(b1.cmd([exe]) == name.replace("_", " ") + " passed\n", "source oracle did not complete")
         artifacts(exe, sdk, expected, sanitized)
+    if not sdk:
+        refusals(driver, root)
     print("strict recurrence, damping and ordered failures passed")
 
 
