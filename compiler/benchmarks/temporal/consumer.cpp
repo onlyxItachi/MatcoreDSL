@@ -343,7 +343,29 @@ void run(Cell &cell, char arm, Case mode = regular, int count = 1,
   }
 }
 
+// The timed cells cannot detect an R hardwired to four or an L using
+// its unused caller count. Probe those source bindings outside all batches.
+void countSource() {
+  float seed = 2.F, output = sentinel;
+  Grid x{&seed, {1, 1, 1, 1}, 1, m::Access::read_only};
+  Grid y{&output, {1, 1, 1, 1}, 1, write};
+  constexpr Shape bad = 1ULL << 63;
+  auto fixed = advanceL(x, y, 1, 1, 1, 1, 0.F, bad);
+  REQUIRE(fixed && output == 65536.F);
+  auto one = advanceR(x, y, 1, 1, 1, 1, 0.F, 1);
+  REQUIRE(one && output == 4.F);
+  auto invalid = advanceR(x, y, 1, 1, 1, 1, 0.F, bad);
+  REQUIRE(!invalid && invalid.error() == m::Error::extent_overflow &&
+          invalid.failed_frontier() == 2 && invalid.completed_frontier() == 1 &&
+          !invalid.completed_effect_frontier() && !invalid.publication_count() &&
+          !invalid.observation_count() && output == 4.F);
+  seed = -0.F;
+  auto zero = advanceR(x, y, 1, 1, 1, 1, -0.F, 0);
+  REQUIRE(zero && std::bit_cast<unsigned>(output) == 0x80000000U);
+}
+
 void controls() {
+  countSource();
   Cell empty({2, 0, 3, 5}), emptyOuter({0, 3, 2, 5});
   Cell zero({1, 1, 1, 1}, {-0.F}, -0.F);
   Cell tiny({1, 1, 1, 1}, {0.F}, 0x1p-149F);
