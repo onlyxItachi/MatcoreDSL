@@ -153,8 +153,29 @@ These are diagnostics for this body, not stable IDs across edits.
 
 ## Link a separate caller
 
-Follow the [copyable build](../../compiler/examples/row_distance/README.md).
-Add `--shared-region` to the MLIR-native command and use `-o NEW/libname.so`.
+From [`compiler/examples/row_distance`](../../compiler/examples/row_distance/),
+set `sdk` to the absolute prefix of a matching scalar CPU Release install.
+Build the region above with the default optimization policy
+and [its ordinary C++ caller](../../compiler/examples/row_distance/client.cpp):
+
+```sh
+set -eu
+out=$(realpath -e -- "$(mktemp -d)")
+clean() { env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$out" "$@"; }
+clean "$sdk/bin/mdslc-region" region.mdsl --region row_distance \
+  --pipeline mlir-native --candidate generated-strict --shared-region \
+  -o "$out/librow_distance.so"
+clean /usr/bin/clang++-21 --no-default-config -std=c++20 -O2 -ffp-model=strict \
+  -ffp-contract=off -I"$sdk/include" client.cpp "$out/librow_distance.so" \
+  -Xlinker -rpath -Xlinker "$out" -o "$out/client"
+clean "$out/client"
+```
+
+Expect `PASS`. The library contains the compiled region. The caller uses
+the same declaration, links to the library and finds it at run time via
+the embedded search path. See [the full example](../../compiler/examples/row_distance/README.md)
+for loader checks and alternative policies.
+
 Keep one external region definition per producer, no `main` or other definitions. Put the
 plain prototype in a shared header; annotate only the producer definition.
 Compile ordinary callers against the same installed SDK with matching
