@@ -122,6 +122,13 @@ def main():
     artifacts(exe, sdk, {3: "28_mul1_2_add1_3"}, sanitized)
     if not sdk:
         refusals(driver, root)
+        # A real rank-four read feeding sum would otherwise be loanable.
+        # Reject the mixed plan before issuing any private bundle.
+        output = root / "refuse-borrow"
+        b1.cmd([driver, total, *scalar.FLAGS, "--borrow-inputs", "-o", output],
+               refuse="iterate does not admit")
+        check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),
+              "borrowed recurrence published an artifact")
     print("strict recurrence, damping and ordered failures passed")
 
 
