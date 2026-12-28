@@ -56,8 +56,12 @@ and use `/usr/bin/python3 -IB replay.py PREPARED LAUNCH RESULT` with
 the three digests below. New measurements require fresh roots, new
 pins and separate qualification. Do not overwrite this trial. The
 earlier `write-study` refused preparation because build histories
-differed. No timing transferred; the admitted pair instead used one
-incrementally reconfigured production tree and captured both states.
+differed. The rejected `write-base` receipt was
+`28f707d82af542660663ecf569dabee28511ae94d2e820d8fb378637e5569fac`. No timing
+transferred. The admitted pair instead used one incrementally reconfigured
+production tree. Arm B was installed first; a fresh OFF build supplied
+arm A. The two SDK receipts below follow `prepared.json`'s
+`provenance.receipts` order, not build order.
 
 The replay checked the installed inventories, per-policy stage parity,
 reconstructed caller/bridge and math evidence, actual loader maps, clock
@@ -78,6 +82,6 @@ prepare.jsonl | `bff5b5000d19d0cfc97843d9dda03901a52e050fe5dde97400d93acec4b0596
 prepared.json | `b5442c3b967bfeacdd2a6e286ce4c0bdb67ae51d6d6a1bd5f5a7ae833d284fe9`
 launch.json | `bd3b99cf4fa8610e49d295e6c0599f9fd152e8db14492599c570d03a62d38677`
 result.jsonl | `31aea192bb7269b8e25303572db80204d68aedc31958f92239efa45b6454e19d`
-SDK A receipt | `28f707d82af542660663ecf569dabee28511ae94d2e820d8fb378637e5569fac`
-SDK B receipt | `61b466900f83e13e025afb46112b4ad8241c15ef40181e0850c9e95f2ed98dad`
+SDK A (`write-repeat`, OFF) receipt | `5e8205de864c3c15cfeaefeaff9ebc6d265c92e34d0c070255e270437e433885`
+SDK B (`write-direct`, ON) receipt | `61b466900f83e13e025afb46112b4ad8241c15ef40181e0850c9e95f2ed98dad`
 replay envelope | `4654994d90f0f2a6d0402c60ef71c028a41b1f5be70d3747be09f9b7664df7fa`
