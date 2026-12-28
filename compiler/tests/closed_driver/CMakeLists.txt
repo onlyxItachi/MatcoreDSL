@@ -352,8 +352,15 @@ if(TARGET mdslc-region)
       add_test(NAME driver.typed_math_borrow_inputs_installed_relocated
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/borrow_inputs.py"
           --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
+      add_test(NAME driver.typed_math_bridge
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/bridge.py"
+          --driver "$<TARGET_FILE:mdslc-region>")
+      add_test(NAME driver.typed_math_bridge_installed_relocated
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/bridge.py"
+          --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
       set_tests_properties(driver.typed_math_reuse driver.typed_math_reuse_installed_relocated
         driver.typed_math_borrow_inputs driver.typed_math_borrow_inputs_installed_relocated
+        driver.typed_math_bridge driver.typed_math_bridge_installed_relocated
         driver.typed_math_retirement driver.typed_math_retirement_installed_relocated
         driver.typed_math_carry_reductions driver.typed_math_carry_reductions_installed_relocated
         driver.typed_math_map_sum driver.typed_math_map_sum_installed_relocated
