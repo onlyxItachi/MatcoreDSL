@@ -163,18 +163,18 @@ def shared_caller(lib, caller, sdk, expected, sanitized, *, region, stdout, fp_m
     check(b1.cmd([app]) == stdout, f"{region} separate caller oracle did not finish")
 
 
-def shared_recurrence(driver, root, sdk, expected, sanitized):
+def issue_fixture(driver, root, sdk, expected, sanitized, name, parameters):
     # Keep the same source line numbers for failure_location and use the
     # same independent oracle as the executable, now in a separate TU.
-    example = (scalar.HERE / "iterate.mdsl").read_text()
+    example = (scalar.HERE / (name + ".mdsl")).read_text()
     producer, oracle = example.split("// APPEND_ORACLE")
     header = root / "pipeline.h"
-    header.write_text("""#pragma once
+    header.write_text(f"""#pragma once
 #include <matcore/region.h>
 namespace m = matcore::mdsl;
 using S = m::tensor_view<float,0>;
 using m::Shape;
-m::Result pipeline(S,S,S,S,S,S,Shape,Shape,Shape) noexcept;
+m::Result pipeline({parameters}) noexcept;
 """)
     producer = producer.replace("#include <matcore/region.h>", '#include "pipeline.h"', 1)
     source, lib = root / "library.mdsl", root / "librecurrence.so"
@@ -183,9 +183,20 @@ m::Result pipeline(S,S,S,S,S,S,Shape,Shape,Shape) noexcept;
     b1.cmd([*issue, lib])
     caller = root / "caller.cpp"
     caller.write_text('#include "pipeline.h"\n' + (scalar.HERE / "strict_oracle.h").read_text() + oracle)
-    shared_caller(lib, caller, sdk, expected, sanitized, region="pipeline", stdout="iterate passed\n")
+    shared_caller(lib, caller, sdk, expected, sanitized, region="pipeline",
+                  stdout=name.replace("_", " ") + " passed\n")
+    return source, producer, issue, header
+
+
+def shared_recurrence(driver, root, sdk, cases, sanitized):
+    source, producer, issue, header = issue_fixture(
+        driver, root, sdk, cases["iterate"], sanitized, "iterate", "S,S,S,S,S,S,Shape,Shape,Shape")
 
     if sdk:
+        division = root / "division"
+        division.mkdir()
+        issue_fixture(driver, division, sdk, cases["iterate_division"], sanitized,
+                      "iterate_division", "S,S,Shape,Shape,Shape")
         # Compile the published example unchanged, with its own declaration
         # header and oracle. Both dynamic sites use the same Newton step.
         example = scalar.HERE.parents[1] / "examples" / "iterate_library"
@@ -255,7 +266,7 @@ def main():
     b1.cmd([driver, total, *scalar.FLAGS, "-o", exe])
     check(b1.cmd([exe]) == "total = 2\n", "rank-four sum and recurrence failed")
     artifacts(exe, sdk, {3: "28_mul1_2_add1_3"}, sanitized)
-    shared_recurrence(driver, root, sdk, cases["iterate"], sanitized)
+    shared_recurrence(driver, root, sdk, cases, sanitized)
     if not sdk:
         refusals(driver, root)
         # A real rank-four read feeding sum would otherwise be loanable.
