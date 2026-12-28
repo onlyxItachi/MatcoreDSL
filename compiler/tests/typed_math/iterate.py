@@ -7,10 +7,11 @@ from pathlib import Path
 import reuse
 import scalar
 import shared
+from iterate_ranks import rank_sweep
 
 b1 = scalar.b1
 check = b1.require
-STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay)ff"
+STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay|8increase|8decrease)ff"
 
 
 def verify_carry(body, recipe, seed, invariant, outputs, tag):
@@ -320,6 +321,7 @@ def main():
     b1.cmd([driver, total, *scalar.FLAGS, "-o", exe])
     check(b1.cmd([exe]) == "total = 2\n", "rank-four sum and recurrence failed")
     artifacts(exe, sdk, {3: "28_mul1_2_add1_3"}, sanitized)
+    rank_sweep(driver, root, sdk, sanitized, artifacts)
     shared_recurrence(driver, root, sdk, cases, sanitized)
     if not sdk:
         refusals(driver, root)
