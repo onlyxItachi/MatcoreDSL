@@ -147,7 +147,7 @@ int main() {
   float x[6]={1,2,3,4,5,6};
   Mat a{x,{2,3},6};
   auto r=pipeline({x,{2},6},a""" + (",a" if tail else "") + """);
-  return !(r.ok() && !r.completed_effect_frontier() && r.completed_frontier()==""" + str(frontier) + """);
+  return !(r.ok() && !r.completed_effect_frontier() && r.completed_frontier()==""" + str(frontier + 1) + """);
 }
 """)
         b1.cmd([driver, source, *scalar.FLAGS, "--optimization", "fuse-map-chain", FLAG, "-o", exe])

@@ -112,7 +112,7 @@ def boundaries(driver, root, text):
   auto p=m::sub(x,grid,m::Numerics::strict_f32);
 """
 
-    def issue(label, body, expected=None):
+    def issue(label, body, expected=None, *, start=prefix):
         source, out = root / (label + ".mdsl"), root / label
         caller = """int main() {
   float x=5, gain=3, early=-1, total=-1;
@@ -122,7 +122,7 @@ def boundaries(driver, root, text):
   return !r || r.completed_frontier()!=%d || early!=%d || total!=%s;
 }
 """ % expected if expected else "int main() { return 0; }\n"
-        source.write_text(prefix + body + "  return m::complete();\n}\n" + caller)
+        source.write_text(start + body + "  return m::complete();\n}\n" + caller)
         args = [driver, source, *FLAGS, "-o", out]
         if expected:
             b1.cmd(args)
@@ -145,6 +145,21 @@ def boundaries(driver, root, text):
                       fresh={3: grid, 4: map_pair.signature(3, 3)})
     late = issue("late", fold + "  m::publish(grid,Early);\n", (9, 3, 4))
     map_chain.inspect(late, 3, {6: "32S"}, 8, {6: (0, 2)}, fresh={3: grid})
+
+    # Snapshot the old output (-1). Even with physical inputs (x,gain)
+    # the logical Y of the left-projected root is x: (3-5)/(-1)-5 == -3.
+    left = prefix.replace("  auto gain=", "  auto s=m::read(Total);\n  auto gain=").replace(
+        "sub(x,grid", "sub(grid,x")
+    out = issue("scalar-full", """  auto q=m::div(p,s,m::Numerics::strict_f32);
+  auto r=m::sub(q,x,m::Numerics::strict_f32);
+  auto total=m::sum(r,m::Numerics::strict_f32);
+  m::publish(total,Total);
+""", (10, -1, -3), start=left)
+    record = reuse.checked_binding(out)
+    rows = (out.with_suffix(".mdslc-private") / "tensor.ll.sites.txt").read_text().splitlines()
+    check(record["projected_broadcast_frontiers"] == "4" and record["fused_map_frontiers"] == "5,6,7"
+          and len(rows) == 1 and re.fullmatch(r"frontier=8 signature=\d+_pre34_args52_left", rows[0]),
+          "left projection lost the scalar or full tensor role")
 
     # The projection is not an arithmetic operation at either bound.
     issue("single", "  m::publish(p,Early);\n")
