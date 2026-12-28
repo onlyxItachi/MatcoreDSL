@@ -163,7 +163,7 @@ region in order without rolling back earlier publications or observations.
 The issuer transports two tensor-SSA Linalg operations per distinct pair
 recipe. Upstream Linalg fuses the checked SSA edge; One-Shot Bufferize must
 yield the supplied fresh destination without extra allocation or copying.
-The lowered fold keeps the original axis order, positive-zero seed and
+The lowered fold keeps the reduction order, positive-zero seed and
 separately rounded map and add. The source binding covers the map frontiers
 and both the original structured and fused stages. No arbitrary imported
 MLIR executes. For some low ranks this explicit request changes the whole
@@ -201,6 +201,25 @@ Look for `fused_map_frontiers` and, if projected, `projected_broadcast_frontiers
 in the binding. Check the actual structured, fused and scheduled tensor IR
 beside the issued object. This is not reassociation, FMA, or a speed claim.
 See [mixed operands and effects](../../compiler/tests/typed_math/mixed_run.mdsl).
+
+## Traverse a mapped sum in input order
+
+With `--optimization fuse-map-sum` or `fuse-map-chain`, add
+`--mapped-sum-input-order` to traverse each eligible fused fold in dense
+input order. For example, a product of two [B,R,D] inputs reduced over R
+visits B,R,D instead of B,D,R. Consecutive D elements can contribute to
+independent outputs; each output still accumulates from +0 in increasing R
+order with separate f32 arithmetic. The schedule may revisit output storage
+more often. It does not guarantee SIMD or lower latency.
+
+Only sums over a **non-final** axis at the end of a fused run qualify.
+Other operations, including full sums, stay on their existing schedules.
+No eligible consumer means rejection. Private handle retirement remains
+independent. In `source-pattern.manifest`, `mapped_input_frontiers` lists
+the sum sites, not the guarded producers in `fused_map_frontiers`.
+The compiler uses Linalg interchange after bufferization, rechecks maps,
+loop coordinates and arithmetic, and binds the schedule and lowered bytes.
+See the [execution checks](../../compiler/tests/typed_math/mapped_input.py).
 
 ## Carry one strict reduction
 

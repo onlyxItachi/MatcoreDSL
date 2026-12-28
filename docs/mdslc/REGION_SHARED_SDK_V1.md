@@ -44,6 +44,8 @@ Eligible graphs can request one checked optimization:
 [`fuse-map-sum`](GENERAL_TENSOR_EXECUTION_V1.md#strict-mapped-sums),
 [`fuse-map-chain`](GENERAL_TENSOR_EXECUTION_V1.md#strict-adjacent-map-chains), or
 [`carry-reductions`](GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction).
+Both fusion policies also accept [input-order traversal](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order)
+when at least one fused sum drops a non-final axis.
 Except with carry, [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)
 can shorten private handle lifetimes. It never releases caller storage.
 Raw MLIR-native -c, GEMM scheduling requests, accelerator kits and extra
