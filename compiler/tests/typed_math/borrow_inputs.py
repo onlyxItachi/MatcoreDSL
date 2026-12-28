@@ -9,6 +9,7 @@ import map_chain
 import map_pair
 import map_sum
 import mapped_input
+import retirement
 import reuse
 import scalar
 import shared
@@ -20,26 +21,28 @@ KEY = "borrowed_tensor_reads"
 RANKS = {1: 3, 2: 3, 8: 2, 9: 2, 10: 2, 13: 1}
 
 
-def inspect(output, fused, baseline=None):
+def inspect(output, fused, baseline=None, *, retire=False):
     # f5 spans a MAY-alias publication; it must keep its original snapshot.
     # A fused sum still consumes the inputs after its producer's guard.
     expected = "1:4,2:4,8:12,9:12,10:12,13:16" if fused else "1:3,2:3,8:12,9:12,10:12,13:15"
     masks = {3: 3, 11: 1, 12: 13, 15: 2}
     if fused:
         masks.update({4: 3, 16: 2})
-    record, calls = check_loans(output, baseline, expected, RANKS, masks, 20, library=fused)
+    # Integrated frame, pre-publication snapshot, delta, column totals
+    # (used through the fused fold), tags. No borrowed handle is an owner.
+    releases = "6:4,12:5,14:11,16:14,18:12" if retire else ""
+    record, calls = check_loans(output, baseline, expected, RANKS, masks, 20, library=fused, releases=releases)
     check(record["optimization"] == ("fuse-map-sum" if fused else "none") and
           record.get("fused_map_frontiers") == ("3,15" if fused else None) and
           calls[4][0] == "read_v1", "unexpected policy or missing snapshot")
     return record, calls
 
 
-def check_loans(output, baseline, expected, ranks, masks, count, *, library):
+def check_loans(output, baseline, expected, ranks, masks, count, *, library, releases=""):
     bundle = Path(str(output) + ".mdslc-private")
     record = reuse.checked_binding(output)
     prefix = (bundle / "source-pattern.manifest").read_text().partition("\nbinding_sha256=")[0]
-    check("retired_tensor_handles" not in record and
-          record["manifest_authority"] == "inspection_only_never_imported", "unexpected policy")
+    check(record["manifest_authority"] == "inspection_only_never_imported", "unexpected authority")
     if baseline:
         check(record.get(KEY) == expected and f"{KEY}={expected}" in prefix.splitlines(),
               "unbound or wrong read:final-use schedule: " + str(record.get(KEY)))
@@ -49,6 +52,8 @@ def check_loans(output, baseline, expected, ranks, masks, count, *, library):
               for i in range(int(record["stage_count"]))}
     for name in ("region.control.ll", "region.executable.mlir", "tensor.ll.sites.txt", "tensor.ll", "math.ll"):
         check(stages[name] == b1.sha(bundle / name), "incorrect stage: " + name)
+    check(record["region_control_llvm_sha256"] == stages["region.control.ll"] and
+          record["region_structured_sha256"] == stages["region.executable.mlir"], "stale control")
     check(record["object_sha256"] == b1.sha(bundle / "math.o"), "stale object")
     tensor = (bundle / "tensor.ll").read_text()
     check(not re.search(r"\b(?:fmuladd|fma|fast|reassoc|afn|contract|nnan|nsz|ninf|arcp)\b", tensor),
@@ -60,6 +65,16 @@ def check_loans(output, baseline, expected, ranks, masks, count, *, library):
     ir = (bundle / "region.control.ll").read_text()
     calls = re.findall(r"\bcall (?:ptr|i32|void) @__mdsl_native_(\w+)\(([^)]*)\)", ir)
     typed = re.findall(r"\bcall @__mdsl_native_(\w+)\(", graph)
+    if releases:
+        # Verify each reset's success block and PHI operand, then strip
+        # exactly those calls before comparing the source frontiers.
+        retirement.control_edges(output, record, count-1, releases, shared=library)
+        for release in releases.split(","):
+            after = int(release.split(":")[0])
+            check(typed[after] == calls[after][0] == "retire_v1", "misplaced reset: " + release)
+            del typed[after], calls[after]
+    else:
+        check("retired_tensor_handles" not in record, "unrequested retirement")
     check(len(typed) == len(calls) == count and graph.count("cf.cond_br ") == ir.count("br i1 ") == count-1 and
           calls[-1][0] == "complete_v1", "missing guards or exit")
     if baseline:
@@ -105,20 +120,38 @@ def check_loans(output, baseline, expected, ranks, masks, count, *, library):
 
 
 def refusals(driver, root, source):
-    def deny(path, flags, reason="borrow-inputs"):
+    def deny(path, flags, reason="borrow-inputs", *, last=FLAG):
         out = root / ("librefused.so" if "--shared-region" in flags else "refused")
-        b1.cmd([driver, path, *flags, FLAG, "-o", out], refuse=reason)
+        b1.cmd([driver, path, *flags, last, "-o", out], refuse=reason)
         check(not out.exists() and not Path(str(out) + ".mdslc-private").exists(),
               "published output for a refused loan request")
 
     for flags in (["--region", "pipeline", "--pipeline", "hybrid", "--candidate", "generated-strict"],
                   scalar.FLAGS[:-2], [*scalar.FLAGS[:-1], "generated-strict-avx2"],
-                  [*scalar.FLAGS, "-c"], [*scalar.FLAGS, FLAG], [*scalar.FLAGS, "--retire-temporaries"],
+                  [*scalar.FLAGS, "-c"], [*scalar.FLAGS, FLAG],
                   [*scalar.FLAGS, "--native-shims", "optimized"], [*scalar.FLAGS, "--gemm-output-tiles", "2,3"],
                   [*scalar.FLAGS, "--optimization", "carry-reductions"],
                   [*scalar.FLAGS, "--optimization", "reuse-last-use"],
                   [*scalar.FLAGS, "--optimization", "project-broadcast"]):
         deny(source, flags)
+    for first, second in ((FLAG, retirement.FLAG), (retirement.FLAG, FLAG)):
+        deny(source, [*scalar.FLAGS, first, second], "duplicate " + first, last=first)
+    deny(source, [*reuse.FLAGS, retirement.FLAG], "--borrow-inputs requires")
+
+    # The only tensor dies before publication, but now borrows caller storage.
+    # A scalar result must not substitute for a private tensor.
+    loan_only = root / "loan-only.mdsl"
+    loan_only.write_text(scalar.PRE + """
+MATCORE_REGION m::Result pipeline(m::tensor_view<float,4> X,S Out) noexcept {
+  auto x=m::read(X,1,2,3,4);
+  auto a=m::sum(x,m::Numerics::strict_f32);
+  m::publish(a,Out);
+  return m::complete();
+}
+int main() { return 0; }
+""")
+    deny(loan_only, [*scalar.FLAGS, FLAG], "--retire-temporaries requires a private tensor",
+         last=retirement.FLAG)
     # Each chain is legal, but neither root may be borrowed. The first
     # captures a scalar, the second consumes a projected broadcast. Make
     # sure we reached loan selection, not an earlier flag or grammar denial.
@@ -170,6 +203,7 @@ int main() {
     b1.cmd([driver, old, *scalar.FLAGS, "-o", exe])
     b1.cmd([exe])
     deny(old, scalar.FLAGS)
+    deny(old, [*scalar.FLAGS, retirement.FLAG], "--borrow-inputs requires a read-only general tensor input")
 
     # X also feeds a dimension getter, not a loan-aware tensor adapter.
     # Y has a single checked arithmetic use before the overlapping write.
@@ -357,8 +391,11 @@ def main():
     obj = root / "caller.o"
     b1.cmd([*clang, "-c", caller, "-o", obj])
     controls = {}
+    # Cover both flag orders across build-tree and relocated installations.
+    dual = [retirement.FLAG, FLAG] if sdk else [FLAG, retirement.FLAG]
     for label, flags in (("fused", []), ("combined", [FLAG]),
-                         ("input", [mapped_input.FLAG]), ("both", [mapped_input.FLAG, FLAG])):
+                         ("input", [mapped_input.FLAG]), ("both", [mapped_input.FLAG, FLAG]),
+                         ("retired", [mapped_input.FLAG, *dual])):
         folder = root / label
         folder.mkdir()
         lib = folder / "libframe.so"
@@ -369,9 +406,19 @@ def main():
         shared.check_owners(app, sdk, [lib])
         check(b1.cmd([app]) == expected, label + " shared oracle")
         ordered, loan = mapped_input.FLAG in flags, FLAG in flags
-        result = inspect(lib, True, controls.get((ordered, False)))
+        retire = retirement.FLAG in flags
+        result = inspect(lib, True, controls.get((ordered, False)), retire=retire)
         record = result[0]
         mapped_input.inspect(lib, record, {4: (1, range(3))}, enabled=ordered)
+        if retire:
+            prior, calls = controls[ordered, loan]
+            check(result[1] == calls, "retirement changed a loan adapter or its operands")
+            for key in ("source_context_sha256", "llvm_sha256", "issuer_manifest_sha256", KEY):
+                check(prior[key] == record[key], "retirement changed " + key)
+            for key in ("binding_sha256", "region_derivation_sha256", "region_control_llvm_sha256",
+                        "region_structured_sha256"):
+                check(prior[key] != record[key], "unbound retirement: " + key)
+            continue
         if ordered:
             prior = controls[False, loan][0]
             for key in ("source_context_sha256", "region_structured_sha256",
