@@ -31,6 +31,14 @@ Keep the native FMA and provider controls separate from strict generated math.
    the [transposed comparison](oriented-vectors-20261228.md) still shows
    why a checked C++ baseline matters.
 
+## Before execution
+
+The [tool-input study](driver-input-component-20261217.md) measured a
+separate source-issuance question. Keeping an initial byte image made
+rechecks cheaper in that model, with slower first-pass validation and
+about 58 MiB more retained memory. It does not measure whole compiler
+latency or justify skipping a file check.
+
 ## Evidence boundary
 
 A ratio belongs to its exact source, binaries, environment, schedule and
