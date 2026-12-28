@@ -119,6 +119,9 @@ if(TARGET mdslc-region)
     add_test(NAME frontend.mlir_native_borrow_inputs_proposal
       COMMAND matcore_scalar_proposal_test "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/borrow_masks.mdsl" --borrow)
     set_tests_properties(frontend.mlir_native_borrow_inputs_proposal PROPERTIES TIMEOUT 180)
+    add_test(NAME frontend.mlir_native_bridge_proposal
+      COMMAND matcore_scalar_proposal_test "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/bridge.mdsl" --bridge)
+    set_tests_properties(frontend.mlir_native_bridge_proposal PROPERTIES TIMEOUT 180)
     add_executable(matcore_mlir_native_fused_proposal_test ../mlir_native/fused_proposal_test.cpp)
     target_link_libraries(matcore_mlir_native_fused_proposal_test PRIVATE
       matcore_region_driver_support matcore_experimental_region_compiler)
