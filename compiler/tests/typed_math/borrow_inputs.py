@@ -54,7 +54,8 @@ def inspect(output, fused, baseline=None):
           calls[4][0] == "read_v1" and calls[-1][0] == "complete_v1", "missing guards, snapshot or exit")
     if baseline:
         base, original = baseline
-        check(all(base[k] != record[k] for k in ("binding_sha256", "region_derivation_sha256")) and
+        check(base["source_context_sha256"] == record["source_context_sha256"] and
+              all(base[k] != record[k] for k in ("binding_sha256", "region_derivation_sha256")) and
               base["llvm_sha256"] == record["llvm_sha256"] == stages["math.ll"],
               "loan policy missing from binding or changed arithmetic")
         expected_calls = []
@@ -189,9 +190,9 @@ def main():
     masks(driver, root, sdk)
     producer = scalar.HERE / "borrow_inputs.mdsl"
     caller = producer.with_suffix(".cpp")
+    source = reuse.comparison_source(root, "frame.mdsl")
     for header in ("borrow_inputs.h", "strict_oracle.h"):
-        shutil.copyfile(scalar.HERE / header, root / header)
-    source = root / "frame.mdsl"
+        shutil.copyfile(scalar.HERE / header, source.parent / header)
     source.write_text(producer.read_text() + "\n" + caller.read_text())
     refusals(driver, root, source)
     expected = "borrow input oracle passed\n"

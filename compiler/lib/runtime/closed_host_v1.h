@@ -329,8 +329,9 @@ private:
   struct TensorShape;
   Status issueLoan(Frontier, const float *, std::size_t count, std::uint64_t rank,
                    const std::uint64_t *dims, ReadLoanV1 &) noexcept;
+  enum class ProducerGuard { Broadcast, Map, ScalarRhsMap };
   Status checkTensorProducer(Frontier, std::uint64_t spec, TensorInputV1,
-                             TensorInputV1, bool broadcast) noexcept;
+                             TensorInputV1, ProducerGuard) noexcept;
   template<Implementation P>
   Status checkedScalar(Frontier, Numeric, float &, float, float, const Value *, const Value *) noexcept;
   template<Implementation P, class Right>

@@ -1305,7 +1305,7 @@ Status SessionAbiV2::strictScalarMap(Frontier f, std::uint64_t spec, float x,
 Status SessionAbiV2::checkBroadcast(Frontier f, std::uint64_t spec,
                                     const Value &small, const Value &like) noexcept {
   return checkTensorProducer(f, spec, TensorInputV1{&small}, TensorInputV1{&like},
-                             /*broadcast=*/true);
+                             ProducerGuard::Broadcast);
 }
 
 Status SessionAbiV2::checkMap(Frontier f, std::uint64_t spec,
@@ -1315,16 +1315,16 @@ Status SessionAbiV2::checkMap(Frontier f, std::uint64_t spec,
 
 Status SessionAbiV2::checkMapInputs(Frontier f, std::uint64_t spec,
                                     TensorInputV1 x, TensorInputV1 y) noexcept {
-  return checkTensorProducer(f, spec, x, y, /*broadcast=*/false);
+  return checkTensorProducer(f, spec, x, y, ProducerGuard::Map);
 }
 
 Status SessionAbiV2::checkScalarRhsMap(Frontier f, std::uint64_t spec,
                                        const Value &x) noexcept {
-  return checkTensorProducer(f, spec, TensorInputV1{&x}, {}, /*broadcast=*/false);
+  return checkTensorProducer(f, spec, TensorInputV1{&x}, {}, ProducerGuard::ScalarRhsMap);
 }
 
 Status SessionAbiV2::checkTensorProducer(Frontier f, std::uint64_t spec,
-                                         TensorInputV1 x, TensorInputV1 y, bool broadcast) noexcept {
+                                         TensorInputV1 x, TensorInputV1 y, ProducerGuard guard) noexcept {
   if (!begin(f)) return status_;
   ActiveCall active(*this);
   candidate_report_ = {f, options_.candidate, Implementation::none, Numeric::strict_f32};
@@ -1333,8 +1333,11 @@ Status SessionAbiV2::checkTensorProducer(Frontier f, std::uint64_t spec,
     return fail(code, f);
   };
   const TensorSignature sig(spec);
-  const bool matches = broadcast ? sig.op == TensorOp::Broadcast
-                                 : sig.binaryMap() && !sig.projected();
+  const bool matches = guard == ProducerGuard::Broadcast
+      ? sig.op == TensorOp::Broadcast
+      : sig.binaryMap() && !sig.projected() &&
+        ((guard == ProducerGuard::Map && sig.rhs_rank != 0) ||
+         (guard == ProducerGuard::ScalarRhsMap && sig.rhs_rank == 0));
   if (!matches || !sig.valid() || y.present() != (sig.rhs_rank != 0) ||
       !x.valid(this, status_.publications) ||
       (y.present() && !y.valid(this, status_.publications)))

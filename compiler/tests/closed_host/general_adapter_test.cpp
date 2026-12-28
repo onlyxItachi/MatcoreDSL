@@ -750,6 +750,16 @@ static void loanLifetimes() {
   const h::ResourceView view{data, 1, 2, 2};
   const U map = tensorSpec(Op::Add, 2, 2), sum = tensorSpec(Op::Sum, 2);
   const auto before = calls;
+  Session missing({forced});
+  Loan input;
+  const auto scalarMap = tensorSpec(Op::Add, 2, 0);
+  check(missing.borrow(1, view, 1, 2, input) &&
+        missing.checkMapInputs(2, scalarMap, Input{&input}, {}).code == Code::invalid_value &&
+        missing.status().failed_frontier == 2 && !missing.allocationAttemptsForTesting(),
+        "tensor map guard cannot impersonate the scalar-RHS guard");
+  Session scalarRhs({forced});
+  check(scalarRhs.checkScalarRhsMap(1, scalarMap, owned).code == Code::ok,
+        "the same signature is legal only at the scalar-RHS guard");
   Session s({forced}), other({forced}), clash({forced});
   Loan loan;
   float scalar = 19;
