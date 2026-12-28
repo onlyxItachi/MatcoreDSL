@@ -74,7 +74,7 @@ struct TensorFrontiers {
   bool operator==(const TensorFrontiers &) const = default;
 };
 bool deriveTensorFrontiers(const closed_region::Program &, const closed_region::RegionValueTypes &,
-                           ClosedHostOptimization, TensorFrontiers &, std::string &error);
+                           ClosedHostOptimization, TensorLifetime, TensorFrontiers &, std::string &error);
 
 struct ClosedHostForwardedRead {
   std::uint64_t read_frontier = 0;
@@ -118,7 +118,7 @@ private:
   explicit ClosedHostDerivedPlan(std::shared_ptr<const Payload>);
   std::shared_ptr<const Payload> payload_;
   friend ClosedHostDerivedPlanResult deriveClosedHostPlan(
-      const frontend::AuthenticatedClosedRegionEvidence &, ClosedHostOptimization);
+      const frontend::AuthenticatedClosedRegionEvidence &, ClosedHostOptimization, TensorLifetime);
   friend bool verifyClosedHostPlan(
       const frontend::AuthenticatedClosedRegionEvidence &,
       const ClosedHostDerivedPlan &, std::string &);
@@ -132,7 +132,8 @@ struct ClosedHostDerivedPlanResult {
 
 ClosedHostDerivedPlanResult deriveClosedHostPlan(
     const frontend::AuthenticatedClosedRegionEvidence &,
-    ClosedHostOptimization = ClosedHostOptimization::None);
+    ClosedHostOptimization = ClosedHostOptimization::None,
+    TensorLifetime = TensorLifetime::Standard);
 bool verifyClosedHostPlan(const frontend::AuthenticatedClosedRegionEvidence &,
                           const ClosedHostDerivedPlan &, std::string &error);
 

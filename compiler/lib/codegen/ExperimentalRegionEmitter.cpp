@@ -87,7 +87,8 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
   }
   // This replays the complete original host/semantic witness. No caller-provided
   // mutable graph, source range, symbol binding or certificate is accepted.
-  auto derived = deriveClosedHostPlan(evidence, optimization);
+  auto derived = deriveClosedHostPlan(evidence, optimization,
+                                      native ? native->tensorLifetime() : TensorLifetime::Standard);
   if (!derived) { result.error = derived.error; return result; }
   auto closed = native ? collectClosedHostFrontiers(evidence, *derived.plan)
                        : emitClosedHostV1(evidence, *derived.plan);

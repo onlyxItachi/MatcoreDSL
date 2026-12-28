@@ -179,6 +179,76 @@ def mapped(driver, root, sdk):
     control_edges(lib, reuse.checked_binding(lib), 9, "8:1,8:2", shared=True)
 
 
+def left_projection_loans(driver, root):
+    # On a left-rooted run, materialization lets W and X borrow and lets the
+    # grid die at the fold. Eliminating that grid must not silently revoke
+    # either pre-existing request, even if the result is later published.
+    source = root / "left-loans.mdsl"
+    source.write_text(scalar.PRE + """using Mat=m::tensor_view<float,2>;
+MATCORE_REGION m::Result pipeline(V W,Mat X,S Out) noexcept {
+  auto w=m::read(W,2);
+  auto x=m::read(X,2,3);
+  auto grid=m::broadcast<0>(w,x,m::Numerics::strict_f32);
+  auto diff=m::sub(grid,x,m::Numerics::strict_f32);
+  auto total=m::sum(diff,m::Numerics::strict_f32);
+  m::publish(total,Out);
+  return m::complete();
+}
+int main() {
+  float x[6]={1,2,3,4,5,6};
+  auto r=pipeline({x,{2},2},{x,{2,3},6},{x+1,1,m::Access::read_write});
+  return !(r.ok() && r.completed_frontier()==7 && r.completed_effect_frontier()==6 &&
+           r.publication_count()==1 && x[0]==1 && x[1]==-12 && x[2]==3 && x[5]==6);
+}
+""")
+    for name, borrow, early in (("owned", False, False), ("early", False, True),
+                                ("loan", True, False), ("both", True, True)):
+        exe = root / ("left-" + name)
+        flags = (["--borrow-inputs"] if borrow else []) + ([FLAG] if early else [])
+        b1.cmd([driver, source, *scalar.FLAGS, "--optimization", "fuse-map-chain",
+                *flags, "-o", exe])
+        b1.cmd([exe])
+        record = reuse.checked_binding(exe)
+        check(record.get("borrowed_tensor_reads") == ("1:3,2:5" if borrow else None) and
+              record.get("projected_broadcast_frontiers") == (None if borrow else "3"),
+              "left broadcast displaced a loan or lost its projection")
+        releases = "5:3" if borrow else "5:1,5:2"
+        control_edges(exe, record, 6, releases if early else "")
+
+
+def left_projection_liveness(driver, root):
+    # The old chain request has a real handle to retire in each case.
+    # Losing the left broadcast here would leave *no* early retirement:
+    # first the small input, then the grid itself is the sole early death.
+    for tail, frontier, early in ((False, 5, "3:1"), (True, 6, "5:3")):
+        name = f"left{frontier}"
+        source, exe = root / (name + ".mdsl"), root / name
+        source.write_text(scalar.PRE + """using Mat=m::tensor_view<float,2>;
+MATCORE_REGION m::Result pipeline(V W,Mat Y""" + (",Mat Tail" if tail else "") + """) noexcept {
+  auto s=m::read(W,2);
+  auto y=m::read(Y,2,3);
+  auto grid=m::broadcast<0>(s,y,m::Numerics::strict_f32);
+  auto p=m::sub(grid,y,m::Numerics::strict_f32);
+  auto q=m::sum(p,m::Numerics::strict_f32);
+""" + ("""  auto n=m::extent(s,0);
+  auto k=m::cols(y);
+  auto last=m::read(Tail,n,k);
+""" if tail else "") + """  return m::complete();
+}
+int main() {
+  float x[6]={1,2,3,4,5,6};
+  Mat a{x,{2,3},6};
+  auto r=pipeline({x,{2},6},a""" + (",a" if tail else "") + """);
+  return !(r.ok() && !r.completed_effect_frontier() && r.completed_frontier()==""" + str(frontier + 1) + """);
+}
+""")
+        b1.cmd([driver, source, *scalar.FLAGS, "--optimization", "fuse-map-chain", FLAG, "-o", exe])
+        b1.cmd([exe])
+        record = reuse.checked_binding(exe)
+        check("projected_broadcast_frontiers" not in record, "lost sole early retirement")
+        control_edges(exe, record, frontier, early)
+
+
 def main():
     driver, root, sdk = scalar.producer("retirement")
     out = root / "refused"
@@ -209,6 +279,8 @@ int main() {{ float x=1; return !pipeline({{&x,{{{dims}}},1}}); }}
         b1.cmd([driver, source, *scalar.FLAGS, FLAG, "-o", out], refuse="--retire-temporaries " + why)
         check(not out.exists() and not Path(str(out) + ".mdslc-private").exists(),
               "published an unsupported policy")
+    left_projection_liveness(driver, root)
+    left_projection_loans(driver, root)
     payloads(driver, root)
     mixed_payload(driver, root)
     mapped(driver, root, sdk)

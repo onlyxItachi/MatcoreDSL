@@ -115,14 +115,15 @@ std::uint64_t signature(const cr::Operation &op, const cr::RegionValueTypes &typ
 static bool binary(Sig s) {
   return s.op == T::Add || s.op == T::Sub || s.op == T::Mul || s.op == T::Div;
 }
-// Compose the producer's projection into the RHS indexing map. This is
-// a private realization: both source operations keep their original types.
+// Project the second physical descriptor: the source operand position
+// is a separate recipe property, not a permission to commute arithmetic.
 std::uint64_t projectedSignature(const cr::Operation &broadcast, const cr::Operation &map,
-                                 const cr::RegionValueTypes &types) {
+                                 const cr::RegionValueTypes &types, bool projectedLhs) {
   Sig base(signature(map,types)), producer(signature(broadcast,types));
   if (!base.valid() || !binary(base) || !producer.valid() || producer.op!=T::Broadcast ||
       base.rank!=producer.rhs_rank || base.rhs_rank!=base.rank ||
-      map.lhs!=broadcast.rhs || map.rhs!=broadcast.result) return 0;
+      (projectedLhs ? map.rhs : map.lhs)!=broadcast.rhs ||
+      (projectedLhs ? map.lhs : map.rhs)!=broadcast.result) return 0;
   return abi::tensorSpec(base.op,base.rank,producer.rank,producer.axis,128);
 }
 
@@ -249,6 +250,7 @@ static mlir::Value mapElement(T op, mlir::OpBuilder &b, mlir::Location l,
 // No ambiguous all-self suffix, missing operands or non-map recipes.
 static bool validOperands(const Recipe &r) {
   Sig s(r.spec);
+  if (r.projectedLhs && (!s.projectedFusion() || r.dst!=Destination::Fresh)) return false;
   if (s.bridged())
     return s.mappedSum() && r.dst==Destination::Fresh && r.tail.size()==r.prefix.size() &&
            llvm::count(r.tail,MapInputs::PW)==1 &&
@@ -257,8 +259,11 @@ static bool validOperands(const Recipe &r) {
            });
   if (r.tail.empty()) return true;
   return s.fusedMap() && r.dst==Destination::Fresh &&
-         (!s.projectedFusion() || llvm::none_of(r.tail,[](auto v){
-           return v==MapInputs::PY || v==MapInputs::YP;
+         (!s.projectedFusion() || llvm::none_of(r.tail,[&](auto v){
+           // The projected value has one use, by the root. Further maps
+           // may refer to the full input, never another projection.
+           return r.projectedLhs ? v==MapInputs::PX || v==MapInputs::XP
+                                 : v==MapInputs::PY || v==MapInputs::YP;
          })) &&
          r.tail.size()==r.prefix.size()+s.mapPair() &&
          llvm::all_of(r.tail,[](auto v){return v<=MapInputs::PS;}) &&
@@ -287,6 +292,7 @@ unsigned loanableInputs(const Recipe &recipe) {
 // Read the source positions back against real SSA at each postcondition.
 template<typename V>
 static std::pair<V,V> sourceOperands(const Recipe &r, unsigned i, V x, V y, V prev, V acc, V scalar, V w) {
+  if (r.projectedLhs) std::swap(x,y);
   if (!i) return {x,y};
   if (acc) return {acc,prev};
   switch (r.operands(i-1)) {
@@ -350,7 +356,7 @@ static mlir::Value mapProducer(mlir::OpBuilder &b, mlir::Location loc, Sig s, bo
 // Only compiler-issued, pure step arithmetic lives inside the loop. No
 // session call, allocation, hidden initial value or effect token per trip.
 static bool seedIteration(mlir::ModuleOp module, const Recipe &recipe) {
-  if (recipe.dst!=Destination::Fresh || !recipe.prefix.empty() || !recipe.tail.empty() ||
+  if (recipe.projectedLhs || recipe.dst!=Destination::Fresh || !recipe.prefix.empty() || !recipe.tail.empty() ||
       recipe.steps.empty() || recipe.steps.size()>cr::maxIterationBodyOps) return false;
   std::array<bool,cr::maxIterationBodyOps+3> live{};
   unsigned result=recipe.steps.size()+2;
@@ -499,7 +505,7 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
     }
     const auto args=paramsIn.drop_back();
     llvm::SmallVector<mlir::Value> inputs(args.begin(),args.end());
-    bool reverse=false;
+    bool reverse=spec.projectedLhs;
     mlir::Value gain;
     if (pair) {
       if (s.bridged()) inputs.pop_back(); // W is first used inside the run.
@@ -517,8 +523,10 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
         gain=order==MapInputs::PS ? parameter : mlir::Value{};
         if (order==MapInputs::PW)
           inputs.push_back(args[2]);
-        else if (!gain && order!=MapInputs::PP)
-          inputs.push_back(args[order==MapInputs::PY || order==MapInputs::YP ? 1 : 0]);
+        else if (!gain && order!=MapInputs::PP) {
+          const bool rhs=order==MapInputs::PY || order==MapInputs::YP;
+          inputs.push_back(args[rhs!=spec.projectedLhs ? 1 : 0]);
+        }
       }
     }
     if (reduction(s)) {
