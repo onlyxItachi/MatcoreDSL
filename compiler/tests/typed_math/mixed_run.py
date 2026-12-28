@@ -27,6 +27,23 @@ def mixed_run(driver, root, sdk):
         base = reuse.checked_binding(normal)
         check(base["optimization"] == "none" and base["source_context_sha256"] == record["source_context_sha256"]
               and base["binding_sha256"] != record["binding_sha256"], "source or policy drift")
+        carried = root / "carry"
+        b1.cmd([driver, src, *scalar.FLAGS, "--optimization", "carry-reductions", "-o", carried])
+        check(b1.cmd([carried]) == "mixed runs passed\n", "carry oracle")
+        loops = reuse.checked_binding(carried)
+        check(loops["optimization"] == "carry-reductions" and loops["carried_reduction_frontiers"] == "10"
+              and not loops.keys() & {"projected_broadcast_frontiers", "reuse_lhs_frontiers",
+                                      "fused_map_frontiers", "retired_tensor_handles"}
+              and loops["source_context_sha256"] == record["source_context_sha256"]
+              and loops["binding_sha256"] not in (base["binding_sha256"], record["binding_sha256"]),
+              "wrong carry binding for mixed program")
+        denied = root / "duplicate"
+        for a, b in (("fuse-map-chain", "carry-reductions"), ("carry-reductions", "fuse-map-chain")):
+            b1.cmd([driver, src, *scalar.FLAGS, "--optimization", a, "--optimization", b, "-o", denied],
+                   refuse="duplicate --optimization")
+            check(not denied.exists() and not Path(str(denied) + ".mdslc-private").exists(),
+                  "duplicate schedules issued an artifact")
+    check("carried_reduction_frontiers" not in record, "chain silently selected carry")
     library = bool(sdk)
     bundle = Path(str(output) + ".mdslc-private")
     check(record["optimization"] == "fuse-map-chain" and record["projected_broadcast_frontiers"] == "6,13"
