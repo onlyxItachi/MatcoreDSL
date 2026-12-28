@@ -164,3 +164,29 @@ comparisons are inconclusive; O/O is not a comparison.
 |8×4096×4096|O|—|29.47 → 30.74|0.837 · 1.019 · 1.322|—|1/1|1.20/1.39|1.92/2.09|
 |8×4096×4096|2|0.743|19.53 → 18.69|0.708 · 1.009 · 1.733|0.641 → 0.597|1/1|1.70/1.50|1.87/1.79|
 |8×4096×4096|5|0.700|20.58 → 17.58|0.768 · 0.996 · 1.623|0.663 → 0.633|1/1|1.82/1.67|1.63/1.61|
+
+## Later executable identity check (28 December UTC)
+
+This is a static control, **not** a rerun of A/B. Compare B above with the
+retained OpenBLAS-enabled Release build at the head of #169
+(`87333df71fb387720ec2408c93920175c2d97b96`,
+`matcore-bench` SHA-256 `a1fceb9c3a6037cbe3ecf42e1910aa9492c2500ebf9d72e96bccb62fc675e4a4`).
+Their recorded Ninja link commands agree. The backend, v3 planner and
+platform archives are byte-identical. The enclosing benchmark archive
+is **not**. In the two executables, `cmp -l` found precisely 57 differing
+bytes, all inside the GNU build ID and the embedded 40-byte source commit
+(one-based offsets 921–940 and 387575–387614). Both `.text` sections hash
+to `74faa686610dd894ac49d798b124216e4b7a9452b7a6e36cb65e82798e35e5ee`.
+
+Recheck the retained pair with `readelf -SW`, `strings -td` and `cmp -l`.
+Extract each text section using the recorded file offset 0x4650 and length
+0x58756 (`dd if=bin/matcore-bench bs=1 skip=18000 count=362326 status=none | sha256sum`).
+The union of repository paths from B's Ninja dependency log and
+`ninja -t inputs matcore-bench` (41 files, including headers) also has
+identical Git blobs between B, #169's head and the #172 merge
+`4d9645012a5f850bbd6b456e7bcb3df42ef01777`. This does not include
+all build configuration or system inputs. It does not establish binary
+identity on later merges, unchanged timings, OpenBLAS parity, or anything
+about the generated-strict path. Local audit receipt
+`native-identities-28.json` SHA-256
+`4cebec142550657f4793e08750fad04e4454fd3113ee077bc79aace7150017ea`.
