@@ -271,7 +271,38 @@ extern "C" void *__mdsl_native_fused_pair_v1(mch::Session *s, std::uint64_t f1, 
 
 // (last successful use, materializing producer), one-based source frontiers.
 using Retirement = std::pair<std::size_t, std::size_t>;
+// One-based source frontiers. These are realization facts, not permissions
+// to change the source reads or to assume that any two views are disjoint.
+struct LoanPlan {
+  std::map<std::size_t, std::size_t> reads; // read -> last realized use
+  std::map<std::size_t, unsigned> operands; // x, y, true, false in low bits
+  unsigned mask(std::size_t frontier) const {
+    auto it = operands.find(frontier);
+    return it == operands.end() ? 0U : it->second;
+  }
+  bool operator==(const LoanPlan &) const = default;
+};
+std::string loanRead(unsigned rank) {
+  return "__mdsl_native_borrow_rank" + std::to_string(rank) + "_v1";
+}
+std::string loanVariant(llvm::StringRef name, unsigned mask) {
+  return mask ? name.str() + "_borrow_" + std::to_string(mask) : name.str();
+}
+
+// Opaque MLIR handles cross the private entry as typed stack slots. Delay
+// rendering the C++ signature until the actual controlled uses are known.
+struct EntryTemplate {
+  std::ostringstream proto, setup, args;
+  struct Slot {
+    cr::Id id;
+    std::size_t frontier;
+    bool scalar;
+  };
+  std::vector<Slot> slots;
+};
+
 struct RegionGraph {
+  LoanPlan loans;
   std::vector<Retirement> retirements;
   mlir::OwningOpRef<mlir::ModuleOp> module;
   cpu::StrictGemmStagesV1 math;
@@ -338,8 +369,50 @@ tensor::Recipe siteRecipe(const cr::Region &region, const cr::RegionValueTypes &
   return {tensor::signature(op,types),dst};
 }
 
+void renderEntry(RegionGraph &graph, EntryTemplate &entry) {
+  for (const auto &slot : entry.slots) {
+    const char *type = slot.scalar ? "float" :
+        graph.loans.reads.contains(slot.frontier) ? "mch::ReadLoanV1" : "mch::Value";
+    entry.proto << ", " << type << "*";
+    entry.setup << "  " << type << " slot_" << slot.id << ";\n";
+    entry.args << ", &slot_" << slot.id;
+  }
+  graph.declarations = entry.proto.str() + ") noexcept;\n" + graph.declarations;
+  graph.invocation = "  {\n" + entry.setup.str() + "  " + entry.args.str() +
+                     ");\n  }\n  const auto status = session.status();\n";
+}
+
+std::string loanReaderShim(unsigned rank) {
+  std::ostringstream shim;
+  shim << "extern \"C\" void *" << loanRead(rank)
+       << "(mch::Session *s, std::uint64_t f, const mch::"
+       << (rank == 2 ? "ResourceView" : "RankedResourceView") << " *r";
+  for (unsigned i = 0; i != rank; ++i) shim << ",std::uint64_t d" << i;
+  shim << ",mch::ReadLoanV1 *out) noexcept {";
+  if (rank == 2)
+    shim << "return s->borrow(f,*r,d0,d1,*out)";
+  else {
+    shim << "const std::uint64_t dims[]{";
+    for (unsigned i = 0; i != rank; ++i) shim << (i ? ",d" : "d") << i;
+    shim << "};return s->borrowRanked(f,*r," << rank << ",dims,*out)";
+  }
+  shim << " ? out : nullptr;}\n";
+  return shim.str();
+}
+
+std::string loanMapShim(llvm::StringRef callee, unsigned mask) {
+  std::ostringstream shim;
+  shim << "extern \"C\" int " << callee.str()
+       << "(mch::Session *s,std::uint64_t f,std::uint64_t spec,const mch::"
+       << (mask & 1 ? "ReadLoanV1" : "Value") << " *x,const mch::"
+       << (mask & 2 ? "ReadLoanV1" : "Value") << " *y) noexcept {"
+          "return s->checkMapInputs(f,spec,mch::TensorInputV1{x},mch::TensorInputV1{y}) ? 1 : 0;}\n";
+  return shim.str();
+}
+
 bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedRegionEvidence &e,
-                const ClosedHostDerivedPlan &plan, RegionGraph &out, std::string &error) {
+                const ClosedHostDerivedPlan &plan, RegionGraph &out, EntryTemplate &signature,
+                std::string &error) {
   const auto optimization = plan.optimization();
   const auto &tensorSites = plan.tensorFrontiers();
   const bool generalPlan = isGeneralTensorOptimization(optimization);
@@ -449,7 +522,9 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   auto ptr = mlir::LLVM::LLVMPointerType::get(&context);
   auto i64 = b.getI64Type(), i32 = b.getI32Type();
   llvm::SmallVector<Type> argTypes{ptr};
-  std::ostringstream proto, setup, args;
+  auto &proto = signature.proto;
+  auto &setup = signature.setup;
+  auto &args = signature.args;
   proto << shims;
   if (out.ranked) proto << rankedShims;
   if (out.scalar) proto << scalarShims;
@@ -535,12 +610,8 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
     // The initial checked graph still has C; the derived pair removes its
     // private slot. Only the final control ABI is declared in the C++ shell.
     if (fused && op.result == plan.strictFusedPairs().front().intermediate) continue;
-    proto << (scalarResult(op,out.types) ? ", float*" : ", mch::Value*");
-    setup << (scalarResult(op,out.types) ? "  float slot_" : "  mch::Value slot_") << op.result << ";\n";
-    args << ", &slot_" << op.result;
+    signature.slots.push_back({op.result, i+1, scalarResult(op,out.types)});
   }
-  out.declarations = proto.str() + ") noexcept;\n";
-  out.invocation = "  {\n" + setup.str() + "  " + args.str() + ");\n  }\n  const auto status = session.status();\n";
   auto control = mlir::func::FuncOp::create(loc, entryName, b.getFunctionType(argTypes, {}));
   out.module->push_back(control);
   auto *entry = control.addEntryBlock();
@@ -732,6 +803,107 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
   return true;
 }
 
+// Input snapshots can be elided only while the contents cannot change.
+// Called on a source-checked, straight-line control graph, both before and
+// after rewriting. Neither the order nor the uniqueness of descriptors
+// implies anything about the backing ranges.
+LoanPlan findLoans(mlir::func::FuncOp control, const cr::Region &region,
+                   const TensorFrontiers &sites) {
+  LoanPlan plan;
+  llvm::SmallVector<mlir::Block *> blocks;
+  llvm::DenseMap<mlir::Block *, std::size_t> index;
+  std::vector<std::size_t> epoch{0};
+  for (auto &block : control.getBody()) {
+    index[&block] = blocks.size();
+    blocks.push_back(&block);
+  }
+  for (const auto &op : region.body)
+    epoch.push_back(epoch.back() + (op.kind == Kind::Publish || op.kind == Kind::PublishScalar));
+
+  const auto count = region.body.size();
+  for (std::size_t p = 1; p <= count; ++p) {
+    if (region.body[p-1].kind != Kind::Read) continue;
+    auto handle = blocks[p]->getArgument(0);
+    if (handle.use_empty()) continue;
+    std::size_t last = p;
+    llvm::SmallVector<std::pair<std::size_t, unsigned>> uses;
+    bool eligible = true;
+    for (auto &use : handle.getUses()) {
+      auto call = mlir::dyn_cast<mlir::func::CallOp>(use.getOwner());
+      if (!call) { eligible = false; break; }
+      const std::size_t f = index.lookup(call->getBlock()) + 1;
+      if (f <= p || f > count || epoch[f] != epoch[p]) { eligible = false; break; }
+      // Both checks and checked math place the tensor arguments at 3.
+      // Reject dimension getters, destinations, storage effects, legacy
+      // candidates and everything outside these read-only positions.
+      const auto &op = region.body[f-1];
+      const bool guard = sites.fusesMap(f);
+      const auto i = use.getOperandNumber();
+      if (!tensor::operation(op.kind) || sites.projects(f) || sites.consumes(f) ||
+          i < 3 || i >= 7 || i >= call.getNumOperands() - unsigned(!guard)) {
+        eligible = false; break;
+      }
+      uses.emplace_back(f, 1U << (i - 3));
+      last = std::max(last, f);
+    }
+    if (!eligible) continue;
+    plan.reads.emplace(p, last);
+    for (auto [frontier, bit] : uses) plan.operands[frontier] |= bit;
+  }
+  return plan;
+}
+
+// Only specialize the read/operand adapters for this physical realization.
+// No mathematical function, checked-call operand or CFG edge is replaced.
+bool applyLoans(RegionGraph &graph, const cr::Region &region,
+                const TensorFrontiers &sites, std::string &error) {
+  auto control = graph.module->lookupSymbol<mlir::func::FuncOp>(entryName);
+  graph.loans = findLoans(control, region, sites);
+  if (graph.loans.reads.empty()) {
+    error = "--borrow-inputs requires a read-only general tensor input with no intervening publication";
+    return false;
+  }
+  std::map<std::string, mlir::func::FuncOp> original;
+  std::size_t f = 0;
+  for (auto &block : control.getBody()) {
+    ++f;
+    const bool read = graph.loans.reads.contains(f);
+    const auto mask = graph.loans.mask(f);
+    if (!read && !mask) continue;
+    const auto &op = region.body[f-1];
+    const auto rank = read ? resourceRank(region, op.resource) : 0;
+    const bool guard = sites.fusesMap(f);
+    const auto spec = read || guard ? tensor::Recipe{} : siteRecipe(region, graph.types, f, sites);
+    const std::string from = read ? readName(rank) : guard ? mapCheck : tensor::checked(spec);
+    const std::string to = read ? loanRead(rank) : loanVariant(from, mask);
+    auto target = graph.module->lookupSymbol<mlir::func::FuncOp>(from);
+    if (!target || !target.isDeclaration() || (read && (!rank || rank > cr::maxDenseRank))) {
+      error = "missing private input adapter"; return false;
+    }
+    if (!graph.module->lookupSymbol(to)) {
+      auto fn = mlir::func::FuncOp::create(target.getLoc(), to, target.getFunctionType());
+      fn.setPrivate();
+      graph.module->push_back(fn);
+      if (read) graph.declarations += loanReaderShim(rank);
+      else if (guard) graph.declarations += loanMapShim(to, mask);
+      else {
+        auto shim = tensor::shim(spec, mask);
+        if (shim.empty()) { error = "unsupported borrowed tensor operand"; return false; }
+        graph.declarations += "extern \"C\" " + shim;
+      }
+    }
+    original.emplace(from, target);
+    for (auto call : block.getOps<mlir::func::CallOp>())
+      if (call.getCallee() == from) call.setCallee(to);
+  }
+  for (auto &[name, fn] : original)
+    if (mlir::SymbolTable::symbolKnownUseEmpty(fn, *graph.module)) fn.erase();
+  if (mlir::failed(mlir::verify(*graph.module))) {
+    error = "invalid borrowed tensor execution graph"; return false;
+  }
+  return true;
+}
+
 // On the checked success chain, block 0 performs the first operation.
 // Block p receives a private Value* only if operation p materialized one.
 // A checked shim never retains this pointer. A snapshot owns its own bytes;
@@ -804,7 +976,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
                      std::string &error, ReadBindings *collectForRewrite = nullptr,
                      const ClosedHostStrictFusedPair *pair = nullptr,
                      const TensorFrontiers &tensorSites = {},
-                     llvm::ArrayRef<Retirement> retirements = {}) {
+                     llvm::ArrayRef<Retirement> retirements = {}, const LoanPlan &loans = {}) {
   const bool general=!tensorSites.mapped.empty() || tensor::required(region,types);
   auto reject = [&](llvm::StringRef reason) {
     error = "MLIR-native source frontier verification failed: " + reason.str();
@@ -936,7 +1108,9 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
     } else if (op.kind == Kind::Read) {
       const bool selected = !permissions.empty() && permissions.front().read_frontier == frontier;
       const bool rewritten = selected && !collectForRewrite;
-      const auto callee = rewritten ? forwardedName : readName(resourceRank(region,op.resource));
+      const auto rank = resourceRank(region, op.resource);
+      const auto callee = rewritten ? forwardedName :
+          loans.reads.contains(frontier) ? loanRead(rank) : readName(rank);
       if (operation.getCallee() != callee || args.size() != op.read_extents.size()+2+unsigned(rewritten) ||
           args[0] != resources.at(op.resource))
         return reject("ordered read identity/dimensions");
@@ -1001,7 +1175,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
       }
       auto *expected=tensor::scalarValue(types,rhs) ? scalarMapCheck :
                      tensorSites.projects(frontier) ? projectionCheck : mapCheck;
-      if (operation.getCallee()!=expected ||
+      if (operation.getCallee()!=loanVariant(expected, loans.mask(frontier)) ||
           args.size()!=3 ||
           !literal(args[0],tensor::signature(op,types)) ||
           args[1]!=issued.at(lhs) || args[2]!=issued.at(rhs))
@@ -1066,7 +1240,7 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
         pendingMaps.clear();
       }
       auto ref=operation.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
-      if (operation.getCallee()!=tensor::checked(spec) || spec.capturesScalar()!=bool(parameter) ||
+      if (operation.getCallee()!=loanVariant(tensor::checked(spec), loans.mask(frontier)) || spec.capturesScalar()!=bool(parameter) ||
           args.size()!=(op.kind==Kind::SelectCmp ? 5u : parameter ? 4u : rhs ? 3u : 2u) ||
           (parameter && args[2]!=issued.at(parameter)) ||
           !ref || !ref->hasOneUse() || ref.getValue()!=tensor::name(spec) ||
@@ -1180,6 +1354,8 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
   if (complete.getCallee() != "__mdsl_native_complete_v1" || complete.getNumOperands() != 2 ||
       complete.getOperand(0) != entry->getArgument(0) || !literal(complete.getOperand(1), frontier+1))
     return reject("checked completion invocation");
+  if (!loans.reads.empty() && findLoans(control, region, tensorSites) != loans)
+    return reject("borrowed tensor use, destination, or publication epoch");
   return true;
 }
 
@@ -1303,8 +1479,9 @@ bool fuseCheckedSites(RegionGraph &graph, std::string &error) {
 
 bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedRegionEvidence &e,
                           const ClosedHostDerivedPlan &plan, RegionGraph &graph, std::string &error,
-                          bool retire, MappedSumOrder order) {
-  if (!buildGraph(context, e, plan, graph, error)) return false;
+                          TensorLifetime mode, MappedSumOrder order) {
+  EntryTemplate entry;
+  if (!buildGraph(context, e, plan, graph, entry, error)) return false;
   ReadBindings bindings;
   const auto &region = e.program().regions.front();
   const auto &permissions = plan.forwardedReads();
@@ -1346,12 +1523,25 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
       if (!graph.carried.empty()) graph.carried+=',';
       graph.carried+=std::to_string(site);
     }
-    if (retire || graph.carried.empty()) {
+    if (mode != TensorLifetime::Standard || graph.carried.empty()) {
       error = "carry-reductions requires GEMV or eligible general tensor reductions without retirement";
       return false;
     }
   }
-  if (retire) {
+  if (mode == TensorLifetime::Borrow) {
+    if (order != MappedSumOrder::Default || graph.recipes.empty() || !bindings.empty() || !permissions.empty() ||
+        (plan.optimization() != ClosedHostOptimization::None &&
+         plan.optimization() != ClosedHostOptimization::FuseMapSum)) {
+      error = "--borrow-inputs requires general math with none or fuse-map-sum"; return false;
+    }
+    if (!applyLoans(graph, region, plan.tensorFrontiers(), error) ||
+        !sourceFrontiers(*graph.module, region, graph.types, {}, error, nullptr, nullptr,
+                         plan.tensorFrontiers(), {}, graph.loans)) return false;
+    renderEntry(graph, entry);
+    return true;
+  }
+  renderEntry(graph, entry);
+  if (mode == TensorLifetime::Retire) {
     if (graph.recipes.empty() || !bindings.empty() || !permissions.empty() ||
         (plan.optimization() != ClosedHostOptimization::None &&
          !isGeneralTensorOptimization(plan.optimization()))) {
@@ -1361,6 +1551,7 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
            sourceFrontiers(*graph.module, region, graph.types, {}, error, nullptr, nullptr,
                            plan.tensorFrontiers(), graph.retirements);
   }
+  if (mode != TensorLifetime::Standard) { error = "unknown tensor lifetime"; return false; }
   if (plan.optimization() == ClosedHostOptimization::StrictFusedPair) {
     if (!fuseCheckedSites(graph, error)) return false;
     if (mlir::failed(mlir::verify(*graph.module))) { error = "invalid fused execution graph"; return false; }
@@ -1391,7 +1582,7 @@ MlirNativeRegion::MlirNativeRegion(frontend::AuthenticatedClosedRegionEvidence e
 std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
     const frontend::AuthenticatedClosedRegionEvidence &evidence, ClosedHostOptimization optimization,
     bool sanitized, std::string &error, cpu::StrictGemmScheduleV1 schedule,
-    gemm_pattern::OutputTilePatternV1 tiles, ClosedCpuPolicy policy, bool retire, MappedSumOrder order) {
+    gemm_pattern::OutputTilePatternV1 tiles, ClosedCpuPolicy policy, TensorLifetime mode, MappedSumOrder order) {
   error.clear();
 #if !defined(__linux__) || !defined(__x86_64__)
   error = "MLIR-native v1 requires native Linux x64"; return {};
@@ -1417,7 +1608,7 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   if (!plan) { error = plan.error; return {}; }
   mlir::MLIRContext context;
   RegionGraph graph;
-  if (!deriveExecutionGraph(context, evidence, *plan.plan, graph, error, retire, order)) return {};
+  if (!deriveExecutionGraph(context, evidence, *plan.plan, graph, error, mode, order)) return {};
   const auto sourceProducts = static_cast<std::size_t>(llvm::count_if(evidence.program().regions.front().body,
       [](const auto &op) { return op.kind == Kind::Gemm; }));
   if ((sourceProducts != 2 || graph.ranked || evidence.hasMatrixViewParameter()) &&
@@ -1441,6 +1632,10 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
   for (auto [after, producer] : graph.retirements) {
     if (!result->retired_handles_.empty()) result->retired_handles_ += ',';
     result->retired_handles_ += std::to_string(after) + ":" + std::to_string(producer);
+  }
+  for (auto [read, last] : graph.loans.reads) {
+    if (!result->borrowed_reads_.empty()) result->borrowed_reads_ += ',';
+    result->borrowed_reads_ += std::to_string(read) + ":" + std::to_string(last);
   }
   result->structured_ = cr::printModule(*graph.module);
   result->declarations_ = std::move(graph.declarations);
@@ -1538,44 +1733,54 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
                            llvm::ArrayRef<std::uint64_t> frontiers = {})
         -> mlir::OwningOpRef<mlir::ModuleOp> {
       auto fn = graph.module->lookupSymbol<mlir::func::FuncOp>(symbol);
-      auto checkedMath = graph.module->lookupSymbol<mlir::func::FuncOp>(checkedSymbol);
-      llvm::SmallVector<mlir::func::CallOp> mathSites;
+      // A single outline may be called with different storage bindings.
+      // Specialize only the checked-to-private C++ bridge, not the math.
+      std::map<unsigned, mlir::func::FuncOp> declarations;
+      if (frontiers.empty()) declarations.try_emplace(0);
+      for (auto f : frontiers) declarations.try_emplace(graph.loans.mask(f));
+      llvm::SmallVector<std::pair<mlir::func::CallOp, unsigned>> mathSites;
+      for (auto &[mask, decl] : declarations) {
+        decl = graph.module->lookupSymbol<mlir::func::FuncOp>(loanVariant(checkedSymbol, mask));
+        if (expected ? (!decl || !decl.isDeclaration()) : bool(decl)) {
+          error="source mathematical declaration mismatch"; return {};
+        }
+      }
       graph.module->walk([&](mlir::func::CallOp call) {
-        if (call.getCallee()==checkedSymbol) mathSites.push_back(call);
+        for (auto &[mask, decl] : declarations)
+          if (decl && call.getCallee() == decl.getName()) mathSites.emplace_back(call, mask);
       });
       if (!fn || mathSites.size()!=expected ||
-          (!mathSites.empty() && (!checkedMath || !checkedMath.isDeclaration())) ||
-          (mathSites.empty() && checkedMath)) {
+          (!frontiers.empty() && frontiers.size()!=mathSites.size())) {
         error="source mathematical applications missing"; return {};
       }
-      if (!frontiers.empty()) {
-        if (frontiers.size()!=mathSites.size()) {
-          error="source tensor frontier count mismatch"; return {};
-        }
-        std::uint64_t previous=0;
-        for (auto [index,site]:llvm::enumerate(mathSites)) {
+      std::map<unsigned, mlir::func::FuncOp> bridges;
+      for (auto [index,item] : llvm::enumerate(mathSites)) {
+        auto [site, mask] = item;
+        if (!frontiers.empty()) {
+          const auto f = frontiers[index];
           auto c=site.getOperand(2).getDefiningOp<mlir::arith::ConstantIntOp>();
-          if (!c || frontiers[index]<=previous || c.value()!=static_cast<int64_t>(frontiers[index])) {
+          if (!c || !f || (index && f <= frontiers[index-1]) ||
+              c.value()!=static_cast<int64_t>(f) || graph.loans.mask(f)!=mask) {
             error="source tensor application frontier mismatch"; return {};
           }
-          previous=frontiers[index];
         }
-      }
-      if (checkedMath) {
-        auto shim = mlir::func::FuncOp::create(checkedMath.getLoc(),bridgeSymbol,
-            b.getFunctionType(checkedMath.getArgumentTypes().drop_front(),checkedMath.getResultTypes()));
-        shim.setPrivate(); graph.module->push_back(shim);
-        for (auto site : mathSites) {
-          auto ref = site.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
-          if (!ref || !ref->hasOneUse() || ref.getValue()!=fn.getName() || ref.getResult().getType()!=fn.getFunctionType()) {
-            error="mathematical application did not consume its source-issued body"; return {};
-          }
-          b.setInsertionPoint(site);
-          auto lowered=mlir::func::CallOp::create(b,site.getLoc(),shim,site.getOperands().drop_front());
-          site->replaceAllUsesWith(lowered.getResults()); site.erase(); ref.erase();
+        auto ref = site.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+        if (!ref || !ref->hasOneUse() || ref.getValue()!=fn.getName() || ref.getResult().getType()!=fn.getFunctionType()) {
+          error="mathematical application did not consume its source-issued body"; return {};
         }
-        checkedMath.erase();
+        auto &shim = bridges[mask];
+        if (!shim) {
+          auto checked = declarations.at(mask);
+          shim = mlir::func::FuncOp::create(checked.getLoc(),loanVariant(bridgeSymbol,mask),
+              b.getFunctionType(checked.getArgumentTypes().drop_front(),checked.getResultTypes()));
+          shim.setPrivate(); graph.module->push_back(shim);
+        }
+        b.setInsertionPoint(site);
+        auto lowered=mlir::func::CallOp::create(b,site.getLoc(),shim,site.getOperands().drop_front());
+        site->replaceAllUsesWith(lowered.getResults()); site.erase(); ref.erase();
       }
+      for (auto &[mask, decl] : declarations)
+        if (decl) decl.erase();
       if (!mlir::SymbolTable::symbolKnownUseEmpty(fn,*graph.module)) {
         error="unconsumed mathematical reference"; return {};
       }
@@ -1676,7 +1881,8 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
       avx2 ? "mdsl-native-generated-strict-avx2-v1:" + result->leaf_.manifest + ":" :
       schedule == cpu::StrictGemmScheduleV1::ScalarMNK ? std::string("mdsl-native-scalar-v1:") :
       "mdsl-native-output-schedule-v1:" + result->leaf_.manifest + ":";
-  const auto lifetime = retire ? "retire-temporaries-v1:" + result->retired_handles_ + ":" : "";
+  const auto lifetime = mode == TensorLifetime::Borrow ? "borrow-inputs-v1:" + result->borrowed_reads_ + ":" :
+      mode == TensorLifetime::Retire ? "retire-temporaries-v1:" + result->retired_handles_ + ":" : "";
   const auto carried = graph.carried.empty() ? "" : "carry-reductions-v1:" + graph.carried + ":";
   const auto mapped = graph.mapped_input.empty() ? "" : "mapped-sum-input-order-v1:" + graph.mapped_input + ":";
   const auto binding = domain + lifetime + carried + mapped + result->plan_ + ":" + evidence.entryBinding()->signature_sha256
@@ -1701,14 +1907,14 @@ bool MlirNativeRegion::matches(const frontend::AuthenticatedClosedRegionEvidence
 }
 
 bool verifyMlirNativeRegionProposal(const frontend::AuthenticatedClosedRegionEvidence &e,
-    ClosedHostOptimization optimization, const std::string &proposal, std::string &error, bool retire,
+    ClosedHostOptimization optimization, const std::string &proposal, std::string &error, TensorLifetime mode,
     MappedSumOrder order) {
   error.clear();
   auto plan = deriveClosedHostPlan(e, optimization);
   if (!plan) { error = plan.error; return false; }
   mlir::MLIRContext context;
   RegionGraph expected;
-  if (!deriveExecutionGraph(context, e, *plan.plan, expected, error, retire, order)) return false;
+  if (!deriveExecutionGraph(context, e, *plan.plan, expected, error, mode, order)) return false;
   auto supplied = mlir::parseSourceString<mlir::ModuleOp>(proposal, &context);
   if (!supplied || mlir::failed(mlir::verify(*supplied))) {
     error = "invalid MLIR-native proposal"; return false;
@@ -1716,7 +1922,7 @@ bool verifyMlirNativeRegionProposal(const frontend::AuthenticatedClosedRegionEvi
   const auto &pairs = plan.plan->strictFusedPairs();
   if (!sourceFrontiers(*supplied, e.program().regions.front(), expected.types, plan.plan->forwardedReads(), error,
                        nullptr, pairs.empty() ? nullptr : &pairs.front(), plan.plan->tensorFrontiers(),
-                       expected.retirements)) return false;
+                       expected.retirements, expected.loans)) return false;
   if (cr::printModule(*supplied) != cr::printModule(*expected.module)) {
     error = "proposal differs from source-bound checked operations, branches, operands or strict payload";
     return false;

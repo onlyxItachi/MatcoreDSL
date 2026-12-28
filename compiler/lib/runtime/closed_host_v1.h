@@ -77,6 +77,49 @@ private:
   RankedValueStorageV1 *storage_ = nullptr;
 };
 
+// Private, single-assignment compiler stack slot. The issuing Session and
+// external payload must outlive every use; the compiler proves no intervening
+// publication or escape. Extent arrays need only survive the read itself.
+// This is not a Value: no ownership, external getters, publication or take.
+class ReadLoanV1 {
+public:
+  ReadLoanV1() noexcept = default;
+  ReadLoanV1(const ReadLoanV1 &) = delete;
+  ReadLoanV1 &operator=(const ReadLoanV1 &) = delete;
+private:
+  friend Session;
+  friend class TensorInputV1;
+  const Session *issuer_ = nullptr;
+  std::uint64_t publications_ = 0;
+  std::uint64_t rank_ = 0;
+  std::uint64_t dims_[8]{};
+  std::size_t count_ = 0;
+  const float *data_ = nullptr;
+};
+
+// Passed by value to synchronous fresh-destination general tensor shims.
+// Only a null Value pointer denotes absence. A null loan is always invalid.
+class TensorInputV1 {
+public:
+  constexpr TensorInputV1() noexcept = default;
+  explicit constexpr TensorInputV1(const Value *v) noexcept : owned_(v) {}
+  explicit constexpr TensorInputV1(const ReadLoanV1 *loan) noexcept
+      : loan_(loan), borrowed_(true) {}
+private:
+  friend Session;
+  union {
+    const Value *owned_ = nullptr;
+    const ReadLoanV1 *loan_;
+  };
+  bool borrowed_ = false;
+  bool present() const noexcept { return borrowed_ || owned_; }
+  const Value *owner() const noexcept { return borrowed_ ? nullptr : owned_; }
+  bool valid(const Session *, std::uint64_t publications) const noexcept;
+  std::uint64_t rank() const noexcept;
+  std::uint64_t extent(std::uint64_t axis) const noexcept;
+  const float *data() const noexcept;
+};
+
 // Private execution adapter, not a public source API or frozen ABI. This adapter
 // does not authenticate source, accept serialized authority, or interpret an AST.
 // These shapes are the internal synchronous leaf inputs/outputs and private
@@ -151,6 +194,12 @@ public:
               std::uint64_t requested_columns, Value &) noexcept;
   Status readRanked(Frontier, RankedResourceView, std::uint64_t requested_rank,
                     const std::uint64_t *requested_extents, Value &) noexcept;
+  // Same read predicates, no snapshot. Only for a compiler-derived loan
+  // through the source general kit; all external resources still MAY alias.
+  Status borrow(Frontier, ResourceView, std::uint64_t requested_rows,
+                std::uint64_t requested_columns, ReadLoanV1 &) noexcept;
+  Status borrowRanked(Frontier, RankedResourceView, std::uint64_t requested_rank,
+                      const std::uint64_t *requested_extents, ReadLoanV1 &) noexcept;
   // Snapshot a rank-zero tensor into a private scalar SSA slot at this read
   // frontier. No ownership allocation or arithmetic; failure leaves it intact.
   Status readScalar(Frontier, RankedResourceView, float &) noexcept;
@@ -201,6 +250,8 @@ public:
   // Guard-only dense tensor/scalar map. The compiler binds the scalar SSA
   // operand at the terminal leaf; no rank-zero tensor or arithmetic here.
   Status checkScalarRhsMap(Frontier, std::uint64_t spec, const Value &x) noexcept;
+  Status checkMapInputs(Frontier, std::uint64_t spec, TensorInputV1 x,
+                        TensorInputV1 y) noexcept;
   // Source-issued strict f32 tensor operations and the separately authorized
   // host-libm f32 exp. The signature fixes the operation, profile, ranks and
   // axes or predicate; dynamic extents come from owned values.
@@ -215,6 +266,10 @@ public:
                       const Value *y, float scalar_rhs, Value *out,
                       float *scalar_out, const Value *on_true = nullptr,
                       const Value *on_false = nullptr) noexcept;
+  Status strictTensorInputs(Frontier, std::uint64_t spec, TensorInputV1 x,
+                            TensorInputV1 y, float scalar_rhs, Value *out,
+                            float *scalar_out, TensorInputV1 on_true = {},
+                            TensorInputV1 on_false = {}) noexcept;
   // Only for a compiler-proved last use of x by a pointwise binary map.
   // No outstanding borrows or subsequent reads of x are permitted; runtime
   // additionally requires sole ownership and a distinct empty result slot.
@@ -271,8 +326,11 @@ public:
 
 private:
   struct ActiveCall;
-  Status checkTensorProducer(Frontier, std::uint64_t spec, const Value &,
-                             const Value *, bool broadcast) noexcept;
+  struct TensorShape;
+  Status issueLoan(Frontier, const float *, std::size_t count, std::uint64_t rank,
+                   const std::uint64_t *dims, ReadLoanV1 &) noexcept;
+  Status checkTensorProducer(Frontier, std::uint64_t spec, TensorInputV1,
+                             TensorInputV1, bool broadcast) noexcept;
   template<Implementation P>
   Status checkedScalar(Frontier, Numeric, float &, float, float, const Value *, const Value *) noexcept;
   template<Implementation P, class Right>

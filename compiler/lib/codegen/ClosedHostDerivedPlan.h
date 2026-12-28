@@ -8,8 +8,11 @@
 
 namespace matcore::mdslc::codegen {
 
-// Private compilation choice, orthogonal to candidate/target selection. None
-// retains the original read-at-frontier snapshot realization.
+// A private lifetime realization, independent of mathematical recipes and
+// hardware. Standard keeps ordinary snapshots. Do not silently combine choices.
+enum class TensorLifetime { Standard, Retire, Borrow };
+
+// Private compilation choice, orthogonal to candidate/target selection.
 enum class ClosedHostOptimization {
   None, PublicationReadForwarding, StrictFusedPair, ReuseLastUse, ProjectBroadcast,
   ProjectThenReuse, FuseMapSum, CarryReductions, FuseMapChain

@@ -624,22 +624,22 @@ SourcePatternBundle::~SourcePatternBundle() {
 SourcePatternInstance SourcePatternInstance::issue(const Installation &installation,
     SourcePatternBundle &bundle, const frontend::AuthenticatedClosedRegionEvidence &evidence,
     const std::string &region, codegen::ClosedCpuPolicy policy,
-    codegen::ClosedHostOptimization optimization, OutputTileRequest tiles, bool retire,
+    codegen::ClosedHostOptimization optimization, OutputTileRequest tiles, codegen::TensorLifetime lifetime,
     codegen::MappedSumOrder order) {
-  return SourcePatternInstance(installation, bundle, evidence, region, policy, optimization, tiles, {}, retire, order);
+  return SourcePatternInstance(installation, bundle, evidence, region, policy, optimization, tiles, {}, lifetime, order);
 }
 SourcePatternInstance SourcePatternInstance::issueForTesting(const Installation &installation,
     SourcePatternBundle &bundle, const frontend::AuthenticatedClosedRegionEvidence &evidence,
     const std::string &region, codegen::ClosedCpuPolicy policy,
     codegen::ClosedHostOptimization optimization, OutputTileRequest tiles,
-    const SourcePatternTestHooks &hooks, bool retire, codegen::MappedSumOrder order) {
-  return SourcePatternInstance(installation, bundle, evidence, region, policy, optimization, tiles, hooks, retire, order);
+    const SourcePatternTestHooks &hooks, codegen::TensorLifetime lifetime, codegen::MappedSumOrder order) {
+  return SourcePatternInstance(installation, bundle, evidence, region, policy, optimization, tiles, hooks, lifetime, order);
 }
 SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     SourcePatternBundle &bundle, const frontend::AuthenticatedClosedRegionEvidence &evidence,
     const std::string &region, codegen::ClosedCpuPolicy policy,
     codegen::ClosedHostOptimization optimization, OutputTileRequest tiles,
-    const SourcePatternTestHooks &hooks, bool retire, codegen::MappedSumOrder order)
+    const SourcePatternTestHooks &hooks, codegen::TensorLifetime lifetime, codegen::MappedSumOrder order)
     : installation_(&installation), bundle_(&bundle),
       host_(frontend::detail::ClosedRegionCompilationAccess::host(evidence)),
       exports_(Artifact::capture(installation.installed.build_tree ? fs::path(REGION_BUILD_EXPORTS) :
@@ -674,9 +674,17 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   const bool general=fuseMap || codegen::tensor::required(source,facts.regions.front());
   const bool tensorOpt = codegen::isGeneralTensorOptimization(optimization);
   const bool carry = optimization == codegen::ClosedHostOptimization::CarryReductions;
-  if (carry && (retire || !installation.accelerators.empty()))
+  if (carry && (lifetime != codegen::TensorLifetime::Standard || !installation.accelerators.empty()))
     reject("carry-reductions requires CPU-only math without retirement");
-  if (retire && (!general || !installation.accelerators.empty() ||
+  if (lifetime == codegen::TensorLifetime::Borrow &&
+      (inputOrder || !general || !installation.accelerators.empty() ||
+       tiles.pipeline != codegen::ExperimentalCompilerPipeline::MlirNative ||
+       policy != codegen::ClosedCpuPolicy::GeneratedStrict ||
+       (optimization != codegen::ClosedHostOptimization::FuseMapSum && optimization != codegen::ClosedHostOptimization::None)))
+    reject("--borrow-inputs requires CPU-only MLIR-native generated-strict general math with none or fuse-map-sum");
+  if (lifetime != codegen::TensorLifetime::Standard && lifetime != codegen::TensorLifetime::Retire &&
+      lifetime != codegen::TensorLifetime::Borrow) reject("unknown tensor lifetime request");
+  if (lifetime == codegen::TensorLifetime::Retire && (!general || !installation.accelerators.empty() ||
       tiles.pipeline != codegen::ExperimentalCompilerPipeline::MlirNative))
     reject("--retire-temporaries requires general tensor math on a CPU-only MLIR-native installation");
   if (tensorOpt && (!general || !installation.accelerators.empty()))
@@ -736,12 +744,12 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   if (native) {
     std::string error;
     mlir_native_ = codegen::MlirNativeRegion::issue(evidence, optimization,
-        bool(REGION_SANITIZED), error, schedule, {tiles.m, tiles.n}, policy, retire, order);
+        bool(REGION_SANITIZED), error, schedule, {tiles.m, tiles.n}, policy, lifetime, order);
     if (!mlir_native_) reject(error);
     if (inputOrder != !mlir_native_->mappedInputSites().empty())
       reject("issued mapped sum sites differ from --mapped-sum-input-order request");
-    if (retire != !mlir_native_->retiredHandles().empty())
-      reject("issued tensor lifetimes differ from --retire-temporaries request");
+    if (lifetime != mlir_native_->tensorLifetime())
+      reject("issued tensor lifetimes differ from the requested policy");
     if (bool(mlir_native_->generalLeaf()) != general || mlir_native_->hasRankedMath() != math || mlir_native_->hasScalarMath() != scalarMath ||
         mlir_native_->hasVectorMath() != vectorMath || mlir_native_->hasRank3Math()!=rank3Math ||
         mlir_native_->hasMatrixMath()!=matrixMath || mlir_native_->hasDenseMath()!=denseMath)
@@ -880,7 +888,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
       reject("carry-reductions requires at least one scheduled source reduction");
     add("carried_reduction_frontiers", mlir_native_->carriedReductions());
   }
-  if (retire) add("retired_tensor_handles", mlir_native_->retiredHandles());
+  if (lifetime == codegen::TensorLifetime::Retire) add("retired_tensor_handles", mlir_native_->retiredHandles());
+  if (lifetime == codegen::TensorLifetime::Borrow) add("borrowed_tensor_reads", mlir_native_->borrowedReads());
   if (tensorOpt) {
     codegen::TensorFrontiers sites;
     std::string siteError;
@@ -1005,7 +1014,7 @@ codegen::ExperimentalCompilerInputs SourcePatternInstance::compilerInputs(const 
   if (mlir_native_) inputs.pipeline = codegen::ExperimentalCompilerPipeline::MlirNative;
   if (mlir_native_ && !mlir_native_->mappedInputSites().empty())
     inputs.mapped_sum_order = codegen::MappedSumOrder::Input;
-  inputs.retire_temporaries = mlir_native_ && !mlir_native_->retiredHandles().empty();
+  if (mlir_native_) inputs.tensor_lifetime = mlir_native_->tensorLifetime();
   std::string error;
   if (!compilation_binding_ || !compilation_binding_->matches(evidence, inputs,
           compilation_binding_->policy_,

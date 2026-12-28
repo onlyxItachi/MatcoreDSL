@@ -183,29 +183,43 @@ static unsigned outputRank(Sig s) {
 
 // The shim knows only its private calling convention. No data pointer,
 // indirect callee, mutable shape or operation program crosses from the host.
-std::string shim(const Recipe &recipe) {
+std::string shim(const Recipe &recipe, unsigned mask) {
   const auto spec=recipe.spec;
   const bool take=recipe.dst!=Destination::Fresh;
   Sig s(spec);
   if (s.scalarValid()) {
+    if (mask) return {};
     const bool pair=scalarBinary(s);
     return "int "+bridge(recipe)+"(mch::Session *session,std::uint64_t f,float x,"+
            (pair ? "float y," : "")+"float *out) noexcept {return session->strictScalarMap(f,"+
            std::to_string(spec)+"ULL,x,"+(pair ? "y" : "0.0F")+",*out)?1:0;}\n";
   }
-  bool scalar = full(s);
+  const bool scalar = full(s), select = s.op==T::SelectCmp;
+  const unsigned allowed = select ? 15U : s.rhs_rank ? 3U : 1U;
+  if (mask && (take || s.projected() || s.projectedFusion() || s.mapPair() ||
+               !recipe.prefix.empty() || !recipe.tail.empty() || (mask & ~allowed))) return {};
+  auto param = [&](unsigned bit, const char *v) {
+    return std::string(mask & bit ? "const mch::ReadLoanV1 *" : "const mch::Value *") + v + ",";
+  };
+  auto input = [&](const char *v) {
+    return mask ? std::string("mch::TensorInputV1{") + v + "}" : std::string(v);
+  };
   std::string text = scalar ? "int " : "void *";
-  text += bridge(recipe) + "(mch::Session *session,std::uint64_t f,";
-  text += take ? "mch::Value *x," : "const mch::Value *x,";
-  if (s.rhs_rank) text += "const mch::Value *y,";
+  text += bridge(recipe);
+  if (mask) text += "_borrow_" + std::to_string(mask);
+  text += "(mch::Session *session,std::uint64_t f,";
+  text += take ? "mch::Value *x," : param(1,"x");
+  if (s.rhs_rank) text += param(2,"y");
   else if (binary(s)) text += "float y,";
   if (recipe.capturesScalar()) text += "float parameter,";
-  if (s.op==T::SelectCmp) text += "const mch::Value *t,const mch::Value *n,";
+  if (select) text += param(4,"t")+param(8,"n");
   text += scalar ? "float *out)" : "mch::Value *out)";
-  text += take ? " noexcept {return session->consumeTensor(f," : " noexcept {return session->strictTensor(f,";
-  text += std::to_string(spec) + "ULL,*x,";
-  text += recipe.capturesScalar() ? "y,parameter," : s.rhs_rank ? "y,0.0F," : binary(s) ? "nullptr,y," : "nullptr,0.0F,";
-  if (s.op==T::SelectCmp) return text+"out,nullptr,t,n)?out:nullptr;}\n";
+  text += " noexcept {return session->";
+  text += mask ? "strictTensorInputs(" : take ? "consumeTensor(" : "strictTensor(";
+  text += "f," + std::to_string(spec) + "ULL," + (mask ? input("x") : "*x") + ",";
+  text += s.rhs_rank ? input("y") : mask ? "{}" : "nullptr";
+  text += recipe.capturesScalar() ? ",parameter," : !s.rhs_rank && binary(s) ? ",y," : ",0.0F,";
+  if (select) return text+"out,nullptr,"+input("t")+","+input("n")+")?out:nullptr;}\n";
   text += take ? "*out)?out:nullptr;}\n" : scalar ? "nullptr,out)?1:0;}\n" : "out,nullptr)?out:nullptr;}\n";
   return text;
 }
