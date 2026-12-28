@@ -285,7 +285,7 @@ def main():
                                       (3, [GENERAL], CARRIED)):
         shared = mode == 3
         source = SOURCE if shared else gemv.fixture(mode, sources)
-        expected = "carry oracle passed\n" if shared else f"GEMV mode={mode} cases={4 if mode==2 else 8} passed\n"
+        expected = "carry oracle passed\n" if shared else gemv.expected(mode)
         cases = []
         for label, extra in (("default", []), ("active", OPT)):
             exe = root / f"case-{mode}-{label}"

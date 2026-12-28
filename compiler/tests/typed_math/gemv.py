@@ -148,12 +148,17 @@ def check_artifacts(exe, mode, sanitized, sdk=None):
             b1.require(m and Path(m[1]).resolve(strict=True).is_relative_to(root),"loaded wrong "+dep)
 
 
+def expected(mode):
+    # Modes 0 and 1 also sweep 8- and 11-term order/contraction traps.
+    n = 4 if mode == 2 else 8 + 8 + 11
+    return f"GEMV mode={mode} cases={n} passed\n"
+
+
 def run_case(driver, root, mode, sdk=None):
     source=fixture(mode,root)
     exe=root/f"case-{mode}"
     b1.cmd([driver, source,*FLAGS,"-o",exe])
-    n=4 if mode==2 else 8
-    b1.require(b1.cmd([exe]) == f"GEMV mode={mode} cases={n} passed\n","source oracle did not finish")
+    b1.require(b1.cmd([exe]) == expected(mode),"source oracle did not finish")
     check_artifacts(exe,mode,b1.producer_sanitized(b1.cmd([driver,"--version"])),sdk)
     return source
 
