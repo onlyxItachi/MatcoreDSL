@@ -34,7 +34,8 @@ enum class Implementation : std::uint8_t {
   rank3_mul_vv = 35, rank3_mul_vs = 36, generated_strict_tensor = 37,
   generated_host_libm_exp = 38, empty_maximum = 39,
   generated_strict_scalar_map = 40, generated_host_libm_scalar_exp = 41,
-  generated_strict_scalar_iterate = 42
+  generated_strict_scalar_iterate = 42, generated_strict_tensor_iterate = 43,
+  zero_iterations = 44
 };
 enum class MatrixOrientation : std::uint8_t { Normal, Transpose };
 struct Options { Candidate candidate = Candidate::native_strict; };
@@ -242,6 +243,11 @@ public:
   // scalar operands, never a source callback, body bytecode or mutable state.
   Status strictIterate(Frontier, float initial, float invariant, std::uint64_t steps,
                        float &out) noexcept;
+  // Pointwise lift over an owned dense value. A distinct result slot retains
+  // the seed for zero trips or an empty domain, otherwise receives fresh
+  // storage. Neither case consumes the seed or exposes a partial result.
+  Status strictIterateTensor(Frontier, std::uint64_t spec, const Value &initial,
+                             float invariant, std::uint64_t count, Value &out) noexcept;
   // Guard-only broadcast for an authenticated adjacent, sole RHS use. The
   // compiler keeps both operands live and binds that same like as the next
   // map's lhs. No Value, allocation, candidate invocation or borrowed pointer.

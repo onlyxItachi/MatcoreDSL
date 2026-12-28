@@ -15,7 +15,7 @@ enum class TensorOp : std::uint8_t {
   MappedSum = 20, MappedSumAxis = 21, MapPair = 22,
   ProjectedMapPair = 23, ProjectedMappedSum = 24, ProjectedMappedSumAxis = 25,
   BridgedMappedSum = 26, BridgedMappedSumAxis = 27,
-  ScalarIterate = 28
+  ScalarIterate = 28, TensorIterate = 29
 };
 inline constexpr std::uint64_t maxTensorRank = 8;
 
@@ -55,6 +55,12 @@ struct TensorSignature {
   // through the ordinary (count-less) scalar-map or dense tensor interfaces.
   constexpr bool iterationValid() const noexcept {
     return op == TensorOp::ScalarIterate && !rank && !rhs_rank && !axis && !axis2;
+  }
+  // Dense lift retains the seed's rank. Only its dedicated adapter can
+  // supply both the checked shape and the separate u64 trip count.
+  constexpr bool tensorIterationValid() const noexcept {
+    return op == TensorOp::TensorIterate && rank && rank <= maxTensorRank &&
+           !rhs_rank && !axis && !axis2;
   }
   constexpr bool scalarValid() const noexcept {
     return !rank && !rhs_rank && !axis && !axis2 &&
@@ -158,6 +164,7 @@ struct TensorSignature {
     case TensorOp::ScalarDiv:
     case TensorOp::ScalarSqrt:
     case TensorOp::ScalarIterate:
+    case TensorOp::TensorIterate:
     case TensorOp::ScalarExp:
       return false;
     }
