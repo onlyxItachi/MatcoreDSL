@@ -189,7 +189,7 @@ public:
       return reject(result_type_ ? result_type_->getLocation() : clang::SourceLocation{},
                     "canonical storage declaration set is incomplete");
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
-        ops_.size() != (policy_.experimental ? 41 : 6) ||
+        ops_.size() != (policy_.experimental ? 42 : 6) ||
         (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ ||
                                   !orientation_type_ || !predicate_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
