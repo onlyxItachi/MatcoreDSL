@@ -193,19 +193,23 @@ public:
   // map's lhs. No Value, allocation, candidate invocation or borrowed pointer.
   Status checkBroadcast(Frontier, std::uint64_t spec, const Value &small,
                         const Value &like) noexcept;
-  // Guard-only dense tensor/tensor map. The compiler binds the original
-  // opcode and the same two live inputs (possibly x twice) to the adjacent
-  // sole sum consumer. As for checkBroadcast, no value or pending state.
+  // Guard-only dense tensor/tensor map. A checked broadcast or preceding
+  // self-map may supply its shape through x twice. The compiler keeps the
+  // original operands live for the terminal leaf. No value or pending state.
   Status checkMap(Frontier, std::uint64_t spec, const Value &x,
                   const Value &y) noexcept;
+  // Guard-only dense tensor/scalar map. The compiler binds the scalar SSA
+  // operand at the terminal leaf; no rank-zero tensor or arithmetic here.
+  Status checkScalarRhsMap(Frontier, std::uint64_t spec, const Value &x) noexcept;
   // Source-issued strict f32 tensor operations and the separately authorized
   // host-libm f32 exp. The signature fixes the operation, profile, ranks and
   // axes or predicate; dynamic extents come from owned values.
   // SelectCmp alone requires both arms, with the exact same shape as x and y.
   // A projected map rechecks the small y against x and writes fresh storage
   // through an output handle distinct from both inputs. It cannot consume x.
-  // A mapped sum rechecks the full shapes of x and y before removing any
-  // axis. Its tensor destination must likewise be distinct from both.
+  // A mapped sum or map pair rechecks equal shapes (or every aligned
+  // dimension of the smaller y for projected fusion) before removing any
+  // reduction axis. Any tensor destination must be distinct from both inputs.
   // Exactly one out-slot is required (scalar only for a full reduction).
   Status strictTensor(Frontier, std::uint64_t spec, const Value &x,
                       const Value *y, float scalar_rhs, Value *out,
@@ -268,7 +272,7 @@ public:
 private:
   struct ActiveCall;
   Status checkTensorProducer(Frontier, std::uint64_t spec, const Value &,
-                             const Value &, bool broadcast) noexcept;
+                             const Value *, bool broadcast) noexcept;
   template<Implementation P>
   Status checkedScalar(Frontier, Numeric, float &, float, float, const Value *, const Value *) noexcept;
   template<Implementation P, class Right>
