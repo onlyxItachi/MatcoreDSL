@@ -93,7 +93,7 @@ def refusals(driver, root):
             ("optimized", [*scalar.FLAGS, "--native-shims", "optimized"], "baseline private shims"),
             ("carry", [*scalar.FLAGS, "--optimization", "carry-reductions"], "iterate currently requires"),
             ("retire", [*scalar.FLAGS, "--retire-temporaries"], "iterate does not admit"),
-            ("shared.so", [*scalar.FLAGS, "--shared-region"], "cannot define other functions")):
+            ("shared.so", [*scalar.FLAGS, "--shared-region"], "iterate currently requires a single executable translation unit")):
         output = root / ("librefuse" + suffix)
         b1.cmd([driver, source, *flags, "-o", output], refuse=diagnostic)
         check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),
