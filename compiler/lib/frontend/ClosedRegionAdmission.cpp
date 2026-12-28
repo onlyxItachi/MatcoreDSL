@@ -83,7 +83,12 @@ public:
   std::set<const clang::DeclRefExpr *> operands;
   std::set<std::string> symbols;
   clang::SourceLocation escape;
-  StepUses() { ShouldVisitTemplateInstantiations = true; }
+  StepUses() {
+    ShouldVisitTemplateInstantiations = true;
+    // An ordinary host lambda may resolve a dependent call only in the
+    // instantiated operator() of its implicit closure class.
+    ShouldVisitImplicitCode = true;
+  }
 
   // A source alias need not survive CodeGen as an LLVM use (e.g. weakref).
   bool VisitDecl(const clang::Decl *decl) override {
@@ -91,6 +96,30 @@ public:
       symbol.consume_front("\1");
       return symbols.contains(symbol.split('@').first.str());
     };
+    // Source-level imports and direct C-linkage redeclarations can be
+    // observable to lookup without ever becoming LLVM references.
+    if (const auto *usingDecl = llvm::dyn_cast<clang::UsingDecl>(decl)) {
+      for (const auto *shadow : usingDecl->shadows()) {
+        const auto *function =
+            llvm::dyn_cast<clang::FunctionDecl>(shadow->getTargetDecl()->getUnderlyingDecl());
+        if (function && definitions.contains(function->getCanonicalDecl())) {
+          escape = usingDecl->getLocation();
+          return false;
+        }
+      }
+    }
+    if (const auto *name = llvm::dyn_cast<clang::NamedDecl>(decl);
+        name && name->getIdentifier() && symbols.contains(name->getName().str())) {
+      const auto *function = llvm::dyn_cast<clang::FunctionDecl>(name);
+      const auto *variable = llvm::dyn_cast<clang::VarDecl>(name);
+      if ((function && function->isExternC()) ||
+          (variable && (variable->isExternC() ||
+                        (variable->hasExternalFormalLinkage() &&
+                         variable->getDeclContext()->getRedeclContext()->isTranslationUnit())))) {
+        escape = name->getLocation();
+        return false;
+      }
+    }
     for (const auto *attr : decl->attrs()) {
       const auto *alias = llvm::dyn_cast<clang::AliasAttr>(attr);
       const auto *weak = llvm::dyn_cast<clang::WeakRefAttr>(attr);

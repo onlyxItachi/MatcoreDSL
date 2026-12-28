@@ -133,6 +133,16 @@ int main(int argc, char **argv) {
       reject("using declaration",step+call("n")+"namespace alias { using ::step; }\n");
       reject("linker name",step+call("n")+
              "extern \"C\" float _ZL4stepff(float,float) noexcept;\n");
+      reject("C variable linker name",step+call("n")+"extern \"C\" int _ZL4stepff;\n");
+      reject("global linker name",step+call("n")+"extern int _ZL4stepff;\n");
+      {
+        Fixture f(argv[1],argv[2],include,header+step+call("n")+
+            "extern \"C\" float other(float,float);\nnamespace imported { using ::other; }\n"
+            "static auto twice=[](auto x){ return imported::other(x,x); };\n"
+            "float unrelated(float a){return twice(a);}\n");
+        auto accepted=f.admit();
+        check(bool(accepted),"unrelated host function and lambda: "+accepted.error);
+      }
       reject("overload",step+"float step(int,int);\n"+call("n"));
       reject("redeclared step","static float step(float,float) noexcept;\n"+step+call("n"));
       reject("public helper",step.substr(7)+call("n"));
