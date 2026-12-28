@@ -17,7 +17,7 @@ FLAG = "--mapped-sum-input-order"
 SCHEDULE = "mapped-sum-input-order-v1"
 
 
-def inspect(output, record, folds, *, enabled=True):
+def inspect(output, record, folds, *, enabled=True, rank=3):
     bundle = Path(str(output) + ".mdslc-private")
     prefix = (bundle / "source-pattern.manifest").read_text().partition("\nbinding_sha256=")[0].splitlines()
     leaf = b1.fields(bundle / "tensor.ll.manifest")
@@ -36,13 +36,13 @@ def inspect(output, record, folds, *, enabled=True):
     bodies = {int(site): body(loops, "__mdsl_tensor_body_" + spec)
               for site, spec in re.findall(r"frontier=(\d+) signature=(\w+)", sites)}
 
-    # These fixtures have rank-three inputs. Recover the IVs from the
-    # arithmetic nest following the separate rank-two initialization.
+    # Recover the IVs from the arithmetic nest following the separate
+    # initialization of the destination (one fewer dimension).
     for site, (axis, rhs_axes) in folds.items():
         fn = bodies[site]
         ivs = re.findall(r"scf\.for (%\w+) =", fn)
-        check(len(ivs) == 5, f"missing fill or fold at {site}")
-        x = ivs[-3:]
+        check(len(ivs) == 2*rank-1, f"missing fill or fold at {site}")
+        x = ivs[-rank:]
         if not enabled:  # Baseline: the reduction IV is innermost.
             x.insert(axis, x.pop())
         y = [x[i] for i in rhs_axes]
@@ -50,7 +50,7 @@ def inspect(output, record, folds, *, enabled=True):
         loads = re.findall(r"memref\.load %arg(\d+)\[([^\]]*)\]", fn)
         stores = re.findall(r"memref\.store %\w+, %arg2\[([^\]]*)\]", fn)
         check(loads == [("0", ", ".join(x)), ("1", ", ".join(y)), ("2", ", ".join(out))]
-              and stores == [", ".join(ivs[:2]), ", ".join(out)], f"wrong loop coordinates at {site}: {fn}")
+              and stores == [", ".join(ivs[:rank-1]), ", ".join(out)], f"wrong loop coordinates at {site}: {fn}")
     return bodies
 
 
@@ -162,6 +162,12 @@ def main():
     check(FLAG in b1.cmd([driver, "--help"]), "missing mapped order option")
     source = ordinary(driver, root, sdk)
     chains(driver, root, sdk)
+    # Only the middle-axis fold can change in this mixed rank-eight
+    # region. Require the complete output oracle and exact bound site.
+    high = root / "rank-eight"
+    high.mkdir()
+    _, output, record = map_chain.rank_eight(driver, high, sdk, [*map_chain.FLAGS, FLAG])
+    inspect(output, record, {34: (4, range(8))}, rank=8)
     refusals(driver, root, source)
     print("Mapped sum input-order tests passed")
 

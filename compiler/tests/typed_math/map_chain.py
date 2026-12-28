@@ -277,8 +277,7 @@ def build(driver, root, sdk, text, flags, oracle_name, lines):
     return source, exe, output
 
 
-def main():
-    driver, root, sdk = scalar.producer("map-chain")
+def rank_eight(driver, root, sdk, flags):
     text = (scalar.HERE / "map_chain.mdsl").read_text()
     # Keep the frontend substitution fixture at four terminals. Exercise
     # the fifth in all three driver variants without another compilation.
@@ -291,10 +290,16 @@ def main():
     markers = (("readYLine", "auto y ="), ("mapLine", "auto delta ="),
                ("totalLine", "m::publish(total,"), ("middleLine", "m::sum_axis<4>("),
                ("publishLine", "m::publish(middle,"))
-    source, exe, output = build(driver, root, sdk, text, FLAGS, "map_chain.cpp", markers)
+    source, exe, output = build(driver, root, sdk, text, flags, "map_chain.cpp", markers)
     check(b1.cmd([exe]) == "map chains passed\n", "map chain oracle")
     fused = inspect(output, 8, CHAINS, 36, {7: (0, 1), 12: (1, 0), 18: (0, 1), 28: (0, 1), 34: (0, 1)},
                     library=bool(sdk), retired=RETIRED if sdk else "")
+    return source, output, fused
+
+
+def main():
+    driver, root, sdk = scalar.producer("map-chain")
+    source, _, fused = rank_eight(driver, root, sdk, FLAGS)
     if not sdk:
         baseline = root / "baseline"
         b1.cmd([driver, source, *scalar.FLAGS, "-o", baseline])
