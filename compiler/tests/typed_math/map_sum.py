@@ -244,7 +244,8 @@ int main() {
                "incorrect source-derived packed aggregation pairs")
 
     for label, old, new in (
-        ("late", "  return", "  auto later=m::sum(p,m::Numerics::strict_f32);\n  return"),
+        ("late", "  return", "  auto later=m::sum(p,m::Numerics::strict_f32);\n"
+                             "  auto last=m::sum(p,m::Numerics::strict_f32);\n  return"),
         ("shape", "  return", "  auto later=m::reshape_like(x,p,m::Numerics::strict_f32);\n  return"),
         ("mask", "  return", "  auto later=m::select_cmp<m::Predicate::equal>(x,y,x,p,m::Numerics::strict_f32);\n  return"),
         ("effect", "  auto q=", "  m::observe(Y);\n  auto q="),
@@ -252,9 +253,17 @@ int main() {
         ("other", "m::sum(p", "m::sum(x"),
     ):
         rejected = root / (label + ".mdsl")
-        rejected.write_text(matrix.replace(old, new))
+        case = matrix.replace(old, new)
+        rejected.write_text(case)
         exe = root / label
-        b1.cmd([driver, rejected, *FLAGS, "-o", exe], refuse="requires an adjacent sole-use")
+        reason = "requires an adjacent sole-use"
+        if label == "late":
+            # Two uses survive the first sum. Report the first, not the last.
+            line, col = next((i, s.index("m::sum") + 1) for i, s in enumerate(case.splitlines(), 1)
+                             if "auto later=" in s)
+            site = f"map at frontier 3 is still needed at frontier 6 at {rejected}:{line}:{col}"
+            reason += ".*" + re.escape(site) + r"(?!\d)"
+        b1.cmd([driver, rejected, *FLAGS, "-o", exe], refuse=reason)
         b1.require(not exe.exists() and not Path(str(exe) + ".mdslc-private").exists(),
                    "refused graph published output")
     for args in (["--region", "pipeline", *OPT], [*FLAGS, "-c"],

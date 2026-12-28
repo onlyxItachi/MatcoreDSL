@@ -187,7 +187,7 @@ int main() {
             line, column = next((i, s.index(token) + 1) for i, s in enumerate(case.splitlines(), 1) if token in s)
             kind = " (read extent)" if label == "extent" else ""
             reason = f"map at frontier 3 is still needed at frontier 6{kind} at {bad}:{line}:{column}"
-            deny(bad, FLAGS, "fuse-map-chain requires.*" + re.escape(reason))
+            deny(bad, FLAGS, "fuse-map-chain requires.*" + re.escape(reason) + r"(?!\d)")
         else:
             deny(bad, FLAGS)
         if label == "escape":
