@@ -170,6 +170,30 @@ MLIR executes. For some low ranks this explicit request changes the whole
 graph from a fixed kit to the general kit; a timing difference would not
 isolate fusion alone. See the [end-to-end test](../../compiler/tests/typed_math/map_sum.py).
 
+## Early release of dead private handles
+
+`--retire-temporaries` is a separate opt-in for MLIR-native
+`generated-strict` general math with baseline shims. Keep
+`--optimization none` or select one eligible general tensor policy. Not for a fixed
+low-rank kit, output tiling or a provider. A request with no eligible
+handle is an error.
+
+Lifetimes come from the **realized** checked control graph, not source
+variable spelling. Shape getters, both arms of eager selection and
+operands redirected by projection or fusion are uses. A take moves a
+handle; it is not also a retirement. Scalar SSA, unmaterialized results
+and handles needed at the final operation have no extra reset.
+
+On success, after any scalar result load, reset the dead owning handle.
+Check the ordered schedule against SSA uses and MLIR liveness. The
+manifest binds `retired_tensor_handles` as `after:producer` pairs (one-based
+frontiers). On failure, leave through the usual sticky exit. No arithmetic,
+check, read, publication or observation is removed. Resetting a reference
+does not release a still-owned payload. This can change private allocation
+pressure and does not guarantee a reduction in RSS or latency.
+
+[Counterexamples and memory oracle](agent-reports/retirement-controls-v1.md).
+
 ## Runnable compositions
 
 For an independent host application see the [filter bank](../../compiler/examples/filter_bank/README.md):
@@ -196,7 +220,7 @@ Replace the source path in the command above with any of:
 
 [Admission review](agent-reports/general-tensor-admission-v1.md) ·
 [Runtime review](agent-reports/general-tensor-runtime-v1.md).
-CTest: `general_(unavailable|strong_slot)|native_(general|map_sum)_proposal|typed_math_(axis|closure|general|reuse|shared|map_sum)`.
+CTest: `general_(unavailable|strong_slot)|native_(general|map_sum|retirement)_proposal|typed_math_(axis|closure|general|reuse|shared|map_sum|retirement)`.
 Independent programs exercise ranks 4, 5, 6 and 8, not all signatures. Tests
 check source and installed paths, sealed recipe substitutions, executable
 edges, numerical oracles, aliases and failure prefixes. No new accelerator,

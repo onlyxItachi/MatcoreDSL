@@ -56,11 +56,12 @@ class SourcePatternInstance {
 public:
   static SourcePatternInstance issue(const Installation &, SourcePatternBundle &,
       const frontend::AuthenticatedClosedRegionEvidence &, const std::string &region,
-      codegen::ClosedCpuPolicy, codegen::ClosedHostOptimization, OutputTileRequest);
+      codegen::ClosedCpuPolicy, codegen::ClosedHostOptimization, OutputTileRequest,
+      bool retire_temporaries = false);
   static SourcePatternInstance issueForTesting(const Installation &, SourcePatternBundle &,
       const frontend::AuthenticatedClosedRegionEvidence &, const std::string &region,
       codegen::ClosedCpuPolicy, codegen::ClosedHostOptimization, OutputTileRequest,
-      const SourcePatternTestHooks &);
+      const SourcePatternTestHooks &, bool retire_temporaries = false);
   codegen::ExperimentalCompilerInputs compilerInputs(const fs::path &,
       const frontend::AuthenticatedClosedRegionEvidence &) const;
   const fs::path &candidatePath() const { return candidates_.path; }
@@ -72,7 +73,7 @@ private:
   SourcePatternInstance(const Installation &, SourcePatternBundle &,
       const frontend::AuthenticatedClosedRegionEvidence &, const std::string &region,
       codegen::ClosedCpuPolicy, codegen::ClosedHostOptimization, OutputTileRequest,
-      const SourcePatternTestHooks &);
+      const SourcePatternTestHooks &, bool retire_temporaries);
   const Installation *installation_;
   const SourcePatternBundle *bundle_;
   std::shared_ptr<const frontend::closed_region_host::HostInputSnapshot> host_;
