@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#174](https://github.com/onlyxItachi/MatcoreDSL/pull/174),
-normal merge `03bea7135cdb323087e81e0a8e8e7e3eeac8f7ed`.
+Latest canonical engineering checkpoint: [#175](https://github.com/onlyxItachi/MatcoreDSL/pull/175),
+normal merge `287710e5093a78ec9fdba78124691e5c8ee84c50`.
 
 ## Architecture
 
@@ -24,9 +24,10 @@ normal merge `03bea7135cdb323087e81e0a8e8e7e3eeac8f7ed`.
 
 ## Material change
 
-The sanitizer job now has 180 minutes instead of 135. Its test scope and
-per-test gates are unchanged. The full run passed on the refreshed head;
-[private retirement](agent-reports/retirement-controls-v1.md) remains opt-in.
+[Installed controls](agent-reports/installed-controls-v1.md) reproduce six
+row policies, a filter-bank comparison and seven packed-storage variants.
+These are external consumers. They do not alter dispatch or authorize
+inspection IR.
 
 ## Unsupported or unproven
 
@@ -37,6 +38,6 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Exercise these materialization policies from independent installed-SDK
-clients so their costs and observable behavior are reproducible outside
-compiler-owned tests.
+Separate the cost of reduction feedback from that of allocating tensors.
+The installed controls make the memory behavior independently inspectable;
+strict ordered accumulation must be preserved.
