@@ -142,6 +142,19 @@ void run(const std::filesystem::path &source) {
     require(!denied && denied.error.find("carry-reductions")!=std::string::npos,
             "vacuous or combined private schedule accepted: "+denied.error);
   }
+
+  // A fused binary pair is neither a mapped reduction nor an input
+  // projection. An independently eligible contraction must not let it
+  // pass a carry-only plan, even when the pair uses fresh storage.
+  const auto pair=abi::tensorSpec(abi::TensorOp::MapPair,3,3,1,2);
+  for (auto spec : {pair,abi::projectedFusionSpec(pair,2,1)}) {
+    cg::tensor::Recipes recipes{{contract,{2}},{cg::tensor::Recipe{spec},{3}}};
+    OwningOpRef<ModuleOp> body=ModuleOp::create(UnknownLoc::get(&ctx));
+    require(cg::tensor::seed(*body,recipes,error),error);
+    auto denied=cg::tensor::lower(*body,recipes,false,true);
+    require(!denied && denied.error.find("fresh standalone recipes")!=std::string::npos,
+            "cross-schedule map pair accepted or failed elsewhere: "+denied.error);
+  }
 }
 } // namespace
 

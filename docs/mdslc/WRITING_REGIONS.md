@@ -191,6 +191,11 @@ oracle before measuring performance.
   a tensor/tensor binary map feeds only the immediately following sum.
   In the example `square` feeds the row sum; `delta` can still be
   read twice. The check on the map remains. No faster math is implied.
+- [`fuse-map-chain`](GENERAL_TENSOR_EXECUTION_V1.md#strict-adjacent-map-chains):
+  combine 2–8 adjacent strict operations starting with a tensor/tensor
+  map. In the example the generated loop indexes the bias directly and
+  computes `delta` and `square` on the way to the ordered sum. Publishing
+  a temporary or using its shape later changes which runs are legal.
 - [`carry-reductions`](GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction):
   use a loop accumulator for GEMV or an eligible one-axis dense reduction.
   A fixed vector sum or DOT alone is not eligible. Check

@@ -1,0 +1,34 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using T = m::tensor_view<float,8>;
+using m::Shape;
+m::Result pipeline(T, T, T, T, T, T, T, Shape, Shape, Shape) noexcept;
+
+MATCORE_REGION m::Result pipeline(T X, T Y, T Early, T Ratio, T Cancel, T Unit, T Late,
+                                  Shape n, Shape rows, Shape k) noexcept {
+  auto x = m::read(X,1,2,1,1,1,1,1,n);
+  auto y = m::read(Y,1,rows,1,1,1,1,1,k);
+  m::publish(x,Early);
+  m::observe(Early);
+  // The late use at 13 requires a real square; only 5->6 may fuse.
+  auto delta = m::sub(x,y,m::Numerics::strict_f32);
+  auto square = m::mul(delta,delta,m::Numerics::strict_f32);
+  auto twice = m::add(square,square,m::Numerics::strict_f32);
+  m::publish(twice,Early);
+  m::observe(Early);
+  auto ratio = m::div(y,x,m::Numerics::strict_f32);
+  auto scaled = m::add(ratio,ratio,m::Numerics::strict_f32);
+  m::publish(scaled,Ratio);
+  // Both earlier results are still needed by the next pair.
+  auto pair = m::add(square,scaled,m::Numerics::strict_f32);
+  auto zero = m::sub(pair,pair,m::Numerics::strict_f32);
+  m::publish(zero,Cancel);
+  auto product = m::mul(x,x,m::Numerics::strict_f32);
+  auto unit = m::div(product,product,m::Numerics::strict_f32);
+  m::publish(unit,Unit);
+  auto diff = m::sub(y,x,m::Numerics::strict_f32);
+  auto signedDiff = m::add(diff,diff,m::Numerics::strict_f32);
+  m::publish(signedDiff,Late);
+  m::observe(Late);
+  return m::complete();
+}
