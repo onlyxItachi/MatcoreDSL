@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#178](https://github.com/onlyxItachi/MatcoreDSL/pull/178),
-normal merge `a2786a56d58149aea6d7369381564abb461df78f`.
+Latest canonical engineering checkpoint: [#179](https://github.com/onlyxItachi/MatcoreDSL/pull/179),
+normal merge `a4ebf0a52cc21a8a1ec57c269a4159effc742d5b`.
 
 ## Architecture
 
@@ -24,7 +24,7 @@ normal merge `a2786a56d58149aea6d7369381564abb461df78f`.
 
 ## Material change
 
-[Strict map chains](GENERAL_TENSOR_EXECUTION_V1.md) can keep a bounded run of elementwise results inside a consuming map or ordered sum. The derived loop preserves operand and rounding order. Shape checks still happen at their original sites.
+[Mapped sums](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order) can opt into dense input traversal on a non-final axis. Each destination still receives the same ordered terms. The schedule is distinct from combining maps or permitting reassociation.
 
 ## Unsupported or unproven
 
@@ -35,4 +35,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Qualify input-order traversal for mapped reductions on a non-final axis. Fusion removes temporaries but can leave strided inner loops. Preserve the order of contributions to each output.
+Verify every owning declaration in ordinary multi-source program units. An unissued consumer can still disagree with the generated producer about an object passed across their boundary.
