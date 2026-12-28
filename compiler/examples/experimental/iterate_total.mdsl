@@ -1,0 +1,39 @@
+// Experimental: --region pipeline --pipeline mlir-native --candidate generated-strict
+#include <matcore/region.h>
+#include <cstdio>
+
+namespace m = matcore::mdsl;
+using Grid = m::tensor_view<float, 4>;
+using Scalar = m::tensor_view<float, 0>;
+
+// Each step rounds the increment, then the new total. Replacing this
+// recurrence by multiplication by a precomputed power would change the rule.
+static float advance(float total, float rate) noexcept {
+  auto increment = m::mul(total, rate, m::Numerics::strict_f32);
+  return m::add(total, increment, m::Numerics::strict_f32);
+}
+
+MATCORE_REGION
+m::Result pipeline(Grid X, Scalar Out, float rate, m::Shape steps,
+                   m::Shape n, m::Shape c, m::Shape h, m::Shape w) noexcept {
+  auto x = m::read(X, n, c, h, w);
+  auto initial = m::sum(x, m::Numerics::strict_f32);
+  auto total = m::iterate(steps, initial, advance, rate);
+  m::publish(total, Out);
+  m::observe(Out);
+  return m::complete();
+}
+
+int main() {
+  float cells[]{1, 3, 4, 8};
+  auto result = pipeline({cells, {2, 1, 1, 2}, 4, m::Access::read_only},
+                         {cells + 1, 1, m::Access::read_write},
+                         -0.5F, 3, 2, 1, 1, 2);
+  // 16 -> 8 -> 4 -> 2. Only the final value replaces the second cell.
+  if (!result.ok() || result.completed_frontier() != 6 ||
+      result.publication_count() != 1 || result.observation_count() != 1 ||
+      cells[0] != 1 || cells[1] != 2 || cells[2] != 4 || cells[3] != 8) return 1;
+  const auto saved = result.observation(0);
+  if (!saved.valid() || saved.rank() != 0 || !saved.data() || saved.data()[0] != 2) return 2;
+  std::puts("total = 2");
+}

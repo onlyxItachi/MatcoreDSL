@@ -57,7 +57,7 @@ def artifacts(exe, sdk, expected, sanitized):
     calls = b1.reachable(host, entry)
     checked = [n.removesuffix("@plt") for n in calls if "SessionAbiV213strictIterateE" in n]
     check(len(entry) == len(checked) == 1 and
-          not any(re.match(r"_ZL(?:6affine|12square_shift|4damp)ff", n) for n in host),
+          not any(re.match(r"_ZL(?:6affine|12square_shift|4damp|7advance)ff", n) for n in host),
           "missing checked route or C++ step survived")
     disassembly = b1.objdump(bundle / soname)
     linked = b1.calls(disassembly)
@@ -115,6 +115,11 @@ def main():
         b1.cmd([driver, src, *scalar.FLAGS, "-o", exe])
         check(b1.cmd([exe]) == name.replace("_", " ") + " passed\n", "source oracle did not complete")
         artifacts(exe, sdk, expected, sanitized)
+    total = scalar.HERE.parents[1] / "examples" / "experimental" / "iterate_total.mdsl"
+    exe = root / "iterate_total"
+    b1.cmd([driver, total, *scalar.FLAGS, "-o", exe])
+    check(b1.cmd([exe]) == "total = 2\n", "rank-four sum and recurrence failed")
+    artifacts(exe, sdk, {3: "28_mul1_2_add1_3"}, sanitized)
     if not sdk:
         refusals(driver, root)
     print("strict recurrence, damping and ordered failures passed")
