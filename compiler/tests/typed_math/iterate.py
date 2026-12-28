@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Strict scalar recurrence: authenticated C++ -> actual CPU loop, with a relocated replay."""
+"""Strict scalar and lifted recurrence: authenticated C++ -> actual CPU loop, with a relocated replay."""
 import os
 import re
 from pathlib import Path
@@ -10,7 +10,27 @@ import shared
 
 b1 = scalar.b1
 check = b1.require
-STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|4damp|7advance|6refine|6settle|7rescale)ff"
+STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|4damp|7advance|6refine|6settle|7rescale|6newton)ff"
+
+
+def verify_carry(body, recipe, seed, invariant, outputs, tag):
+    phis = re.findall(r"(%[\w.-]+) = phi float (.*)", body)
+    ops = re.findall(r"(%[\w.-]+) = f(\w+) float (%[\w.-]+), (%[\w.-]+)", body)
+    check(len(phis) == 1 and "icmp slt i64" in body and
+          re.findall(r"\bf(\w+) float\b", body) == [op[1] for op in ops] and
+          not re.search(r"\b(?:fast|reassoc|contract|afn|arcp|nsz|nnan|ninf|call|alloca)\b", body),
+          "wrong carry body: " + recipe)
+    state, incoming = phis[0]
+    roles = {state: 1, invariant: 2}
+    actual = tag
+    for result, op, left, right in ops:
+        check(left in roles and right in roles, "unexpected step input: " + recipe)
+        actual += f"_{op}{roles[left]}_{roles[right]}"
+        roles[result] = len(roles) + 1
+    check(ops and actual == recipe and
+          sorted(re.findall(r"\[ (%[\w.-]+),", incoming)) == sorted([seed, ops[-1][0]]) and
+          outputs == [state],
+          "wrong operands, backedge or result: " + recipe)
 
 
 def ordered_flow(module, symbol, recipe):
@@ -19,24 +39,41 @@ def ordered_flow(module, symbol, recipe):
     fn = re.search(r"^define internal float @" + symbol + r"\(.*?\n\}", module, re.M | re.S)
     check(fn and module.count("call float @" + symbol + "(") == 1, "disconnected loop: " + recipe)
     params = re.findall(r"float (%[\w.-]+)", fn[0].splitlines()[0])
-    phis = re.findall(r"(%[\w.-]+) = phi float (.*)", fn[0])
-    ops = re.findall(r"(%[\w.-]+) = f(\w+) float (%[\w.-]+), (%[\w.-]+)", fn[0])
-    check(len(params) == 2 and len(phis) == 1 and "icmp slt i64" in fn[0] and
-          re.findall(r"\bf(\w+) float\b", fn[0]) == [op[1] for op in ops] and
-          not re.search(r"\b(?:fast|reassoc|contract|afn|arcp|nsz|nnan|ninf|load|store|call|alloca)\b", fn[0]),
-          "wrong carry body: " + recipe)
-    seed, invariant = params
-    state, incoming = phis[0]
-    roles = {state: 1, invariant: 2}
-    actual = "28"
-    for result, op, left, right in ops:
-        check(left in roles and right in roles, "unexpected step input: " + recipe)
-        actual += f"_{op}{roles[left]}_{roles[right]}"
-        roles[result] = len(roles) + 1
-    check(ops and actual == recipe and
-          sorted(re.findall(r"\[ (%[\w.-]+),", incoming)) == sorted([seed, ops[-1][0]]) and
-          re.findall(r"ret float (%[\w.-]+)", fn[0]) == [state],
-          "wrong operands, backedge or result: " + recipe)
+    check(len(params) == 2 and not re.search(r"\b(?:load|store)\b", fn[0]), "wrong scalar domain")
+    verify_carry(fn[0], recipe, *params, re.findall(r"ret float (%[\w.-]+)", fn[0]), "28")
+
+
+def tensor_flow(fn, bundle, recipe, symbol, ir, linked_ir):
+    # Independent spatial coordinates outside, a single strict logical time
+    # recurrence inside. No tensor state allocation or write per step.
+    spec = int(recipe.split("_")[0])
+    rank = spec >> 8
+    structured = (bundle / "tensor.ll.structured.mlir").read_text()
+    high = re.search("func.func @" + symbol + r"\(.*?\n  \}", structured, re.S)
+    check(high and high[0].count("linalg.generic") == 1 and high[0].count('"parallel"') == rank and
+          high[0].count("scf.for") == 1 and "iter_args" in high[0], "not a spatial lift")
+    check(fn and fn[0].count("scf.for") == rank + 1 and fn[0].count("iter_args") == 1 and
+          not re.search(r"alloc|call|fastmath", fn[0]), "unexpected dense realization")
+    prefix, time = fn[0].rsplit("scf.for", 1)
+    step, tail = time.split("scf.yield")
+    coords = re.findall(r"scf\.for (%\w+) =", prefix)
+    indices = "[" + ", ".join(coords) + "]"
+    check(len(coords) == rank and "memref.load %arg0" + indices in prefix and
+          "to %arg3 " in step and "memref." not in step and "scf.for" not in step and
+          fn[0].count("memref.store") == 1 and ", %arg1" + indices in tail,
+          "wrong indices, trip source or loop storage")
+    for module in (ir, linked_ir):
+        body = re.search(r"^define internal void @" + symbol + r"\(.*?\n\}", module, re.M | re.S)
+        check(body and module.count("call void @" + symbol + "(") == 1, "unreachable dense recipe")
+        params = re.search(r"float (%[\w.-]+), i64 (%[\w.-]+)\)", body[0].splitlines()[0])
+        check(params, "missing lifted invariant or count")
+        invariant, count = params.groups()
+        seeds = re.findall(r"(%[\w.-]+) = load float,", body[0])
+        stores = re.findall(r"store float (%[\w.-]+),", body[0])
+        check(len(seeds) == len(stores) == 1 and
+              re.search(r"icmp slt i64 %[\w.-]+, " + re.escape(count) + r"\b", body[0]),
+              "unexpected dense seed, result or count")
+        verify_carry(body[0], recipe, seeds[0], invariant, stores, str(spec))
 
 
 def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"):
@@ -63,9 +100,10 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
     for line in (bundle / "tensor.ll.sites.txt").read_text().splitlines():
         pair = re.fullmatch(r"frontier=(\d+) signature=(\w+)", line)
         check(pair and int(pair[1]) not in sites, "duplicate or malformed recipe")
-        if pair[2].startswith("28_"):
+        if (int(pair[2].split("_")[0]) & 255) in (28, 29):
             sites[int(pair[1])] = pair[2]
-    check(sites == expected, f"wrong scalar recurrences {sites}")
+    check(sites == expected, f"wrong recurrences {sites}")
+    dense = any(int(recipe.split("_")[0]) & 255 == 29 for recipe in sites.values())
     loops = (bundle / "tensor.ll.scheduled.mlir").read_text()
     ir = (bundle / "tensor.ll").read_text()
     linked_ir = (bundle / "math.ll").read_text()
@@ -74,6 +112,9 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
     for recipe in set(expected.values()):
         symbol = "__mdsl_tensor_body_" + recipe
         fn = re.search("func.func @" + symbol + r"\(.*?\n  \}", loops, re.S)
+        if int(recipe.split("_")[0]) & 255 == 29:
+            tensor_flow(fn, bundle, recipe, symbol, ir, linked_ir)
+            continue
         check(fn and "scf.for" in fn[0] and "iter_args" in fn[0] and "scf.yield" in fn[0] and
               not re.search(r"(?:call|memref|alloc|fastmath)", fn[0]), "not a pure loop: " + recipe)
         for module in (ir, linked_ir):
@@ -111,7 +152,8 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
     if library:
         check(entry == [shared_record["entry"]], "linked region differs from issued entry")
     calls = b1.reachable(host, entry)
-    checked = [n.removesuffix("@plt") for n in calls if "SessionAbiV213strictIterateE" in n]
+    adapter = "19strictIterateTensor" if dense else "13strictIterate"
+    checked = [n.removesuffix("@plt") for n in calls if "SessionAbiV2" + adapter + "E" in n]
     check(len(entry) == len(checked) == 1 and
           not any(re.match(STEP_SYMBOL, n) for n in host),
           "missing checked route or C++ step survived")
@@ -193,6 +235,11 @@ def shared_recurrence(driver, root, sdk, cases, sanitized):
         driver, root, sdk, cases["iterate"], sanitized, "iterate", "S,S,S,S,S,S,Shape,Shape,Shape")
 
     if sdk:
+        grid = root / "tensor"
+        grid.mkdir()
+        issue_fixture(driver, grid, sdk, cases["iterate_tensor"], sanitized, "iterate_tensor",
+                      "m::tensor_view<float,3>,S,m::tensor_view<float,3>,m::tensor_view<float,3>,"
+                      "Shape,Shape,Shape,Shape,Shape,Shape")
         division = root / "division"
         division.mkdir()
         issue_fixture(driver, division, sdk, cases["iterate_division"], sanitized,
@@ -249,7 +296,9 @@ def main():
     driver, root, sdk = scalar.producer("iterate")
     sanitized = b1.producer_sanitized(b1.cmd([driver, "--version"]))
     sq, affine = "28_mul1_1_add3_2", "28_mul1_2_add3_2"
-    cases = {"iterate": {3: sq, 7: sq, 10: affine, 13: sq, 16: affine},
+    newton = "797_mul1_1_sub3_2_add1_1_div4_5_sub1_6"
+    cases = {"iterate_tensor": {3: newton, 7: newton, 10: newton},
+             "iterate": {3: sq, 7: sq, 10: affine, 13: sq, 16: affine},
              "iterate_unseen": {7: "28_mul1_1_mul2_1_mul3_4_add1_5"},
              "iterate_division": {3: "28_div2_1_sub1_3", 6: "28_div1_2_sub3_2", 9: "28_div2_1_sub1_3"}}
     for name, expected in cases.items():
@@ -269,6 +318,13 @@ def main():
     shared_recurrence(driver, root, sdk, cases, sanitized)
     if not sdk:
         refusals(driver, root)
+        # Zero-step results can retain another owner of the same storage.
+        # Last syntactic use does not prove unique ownership.
+        consume = root / "bad-consume"
+        b1.cmd([driver, root / "iterate_tensor.mdsl", *scalar.FLAGS, *reuse.OPT, "-o", consume],
+               refuse="iterate currently requires")
+        check(not consume.exists() and not Path(str(consume) + ".mdslc-private").exists(),
+              "consuming recurrence published an artifact")
         # A real rank-four read feeding sum would otherwise be loanable.
         # Reject the mixed plan before issuing any private bundle.
         for suffix, extra in (("borrow", []), ("both", ["--retire-temporaries"])):
