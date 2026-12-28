@@ -133,6 +133,46 @@ def chains(driver, root, sdk):
     inspect(output, record, {10: (1, (1, 2))})
 
 
+def shared_recipe(driver, root):
+    # Both terminal sites must be bound even when they share a body.
+    # Publishing the first answer must not change the second fold's x.
+    dest = root / "dedup"
+    dest.mkdir()
+    src = reuse.comparison_source(dest, "twice.mdsl")
+    src.write_text("""#include <matcore/region.h>
+namespace m=matcore::mdsl;
+using M=m::tensor_view<float,2>;
+using V=m::tensor_view<float,1>;
+MATCORE_REGION m::Result pipeline(M X,M Y,V A,V B,m::Shape k) noexcept {
+  auto x=m::read(X,k,2);
+  auto y=m::read(Y,k,2);
+  auto p=m::mul(x,x,m::Numerics::strict_f32);
+  auto a=m::sum_axis<0>(p,m::Numerics::strict_f32);
+  m::publish(a,A);
+  auto q=m::mul(y,x,m::Numerics::strict_f32);
+  auto b=m::sum_axis<0>(q,m::Numerics::strict_f32);
+  m::publish(b,B);
+  return m::complete();
+}
+int main() {
+  for (m::Shape k=0;k<=3;k+=3) {
+    float x[]={1,2,-2,3,4,-1}, y[]={2,-4,3,5,2,1}, b[]={-1,-1};
+    const auto rw=m::Access::read_write;
+    auto result=pipeline({x,{k,2},6},{y,{k,2},6},{x+1,{2},2,rw},{b,{2},2,rw},k);
+    if (!result || x[1]!=(k?21.F:0.F) || x[2]!=(k?14.F:0.F) ||
+        b[0]!=(k?4.F:0.F) || b[1]!=(k?6.F:0.F)) return 1;
+  }
+}
+""")
+    exe = dest / "twice"
+    b1.cmd([driver, src, *map_sum.FLAGS, FLAG, "-o", exe])
+    b1.cmd([exe])
+    record = reuse.checked_binding(exe)
+    bodies = inspect(exe, record, {4: (0, range(2)), 7: (0, range(2))}, rank=2)
+    check(bodies[4] == bodies[7] and record["fused_map_frontiers"] == "3,6",
+          "lost the common body or one of its source checks")
+
+
 def refusals(driver, root, source):
     out = root / "librefused.so"
 
@@ -168,6 +208,7 @@ def main():
     high.mkdir()
     _, output, record = map_chain.rank_eight(driver, high, sdk, [*map_chain.FLAGS, FLAG])
     inspect(output, record, {34: (4, range(8))}, rank=8)
+    shared_recipe(driver, root)
     refusals(driver, root, source)
     print("Mapped sum input-order tests passed")
 
