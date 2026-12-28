@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#175](https://github.com/onlyxItachi/MatcoreDSL/pull/175),
-normal merge `287710e5093a78ec9fdba78124691e5c8ee84c50`.
+Latest canonical engineering checkpoint: [#177](https://github.com/onlyxItachi/MatcoreDSL/pull/177),
+normal merge `cb952adb7106412256907500b41addcd09a24873`.
 
 ## Architecture
 
@@ -24,10 +24,10 @@ normal merge `287710e5093a78ec9fdba78124691e5c8ee84c50`.
 
 ## Material change
 
-[Installed controls](agent-reports/installed-controls-v1.md) reproduce six
-row policies, a filter-bank comparison and seven packed-storage variants.
-These are external consumers. They do not alter dispatch or authorize
-inspection IR.
+The opt-in [ordered reduction schedule](GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction)
+carries the strict accumulator in the loop for qualified GEMV, contraction
+and sum bodies. It preserves separate rounding, checks and publications.
+It neither removes logical snapshots nor guarantees lower latency.
 
 ## Unsupported or unproven
 
@@ -38,6 +38,6 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Separate the cost of reduction feedback from that of allocating tensors.
-The installed controls make the memory behavior independently inspectable;
-strict ordered accumulation must be preserved.
+Qualify chains of strictly ordered maps before their consumers. A carried
+sum can still receive an unnecessarily materialized input; distinguish the
+cost of that tensor from the cost of the recurrence.
