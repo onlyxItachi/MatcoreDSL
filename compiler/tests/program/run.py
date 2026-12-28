@@ -69,7 +69,8 @@ def main():
         return result
     cases = [
       ("positive", "main.cpp", None),
-      ("packed", "main_packed.cpp", "ABI: foreign region declaration differs from sealed producer"),
+      # Owned declarations now reject ambient packing before LLVM ABI comparison.
+      ("packed", "main_packed.cpp", "ambient attributes cannot alter canonical record contract"),
       ("pure", "main_pure.cpp", "foreign region declaration carries unadmitted function attributes"),
       ("const", "main_const.cpp", "foreign region declaration carries unadmitted function attributes"),
       ("asm_pure", "main_asm_pure.cpp", "foreign region source spelling differs from its issued symbol"),
