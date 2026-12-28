@@ -10,6 +10,7 @@
 #include <clang/AST/Attr.h>
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/DeclTemplate.h>
+#include <clang/AST/DynamicRecursiveASTVisitor.h>
 #include <clang/AST/ExprCXX.h>
 #include <clang/AST/Mangle.h>
 #include <clang/AST/StmtCXX.h>
@@ -72,9 +73,61 @@ struct Binding {
 };
 using Environment = std::map<const clang::ValueDecl *, Binding>;
 
+// A named step is not a reusable host function. Check the entire translation
+// unit, including unused definitions and instantiated templates, before the
+// independent LLVM retirement check. The only allowed references are the
+// exact AST nodes that bound admitted iterate operands.
+class StepUses final : public clang::ConstDynamicRecursiveASTVisitor {
+public:
+  std::set<const clang::FunctionDecl *> definitions;
+  std::set<const clang::DeclRefExpr *> operands;
+  std::set<std::string> symbols;
+  clang::SourceLocation escape;
+  StepUses() { ShouldVisitTemplateInstantiations = true; }
+
+  // A source alias need not survive CodeGen as an LLVM use (e.g. weakref).
+  bool VisitDecl(const clang::Decl *decl) override {
+    const auto targets = [&](llvm::StringRef symbol) {
+      symbol.consume_front("\1");
+      return symbols.contains(symbol.split('@').first.str());
+    };
+    for (const auto *attr : decl->attrs()) {
+      const auto *alias = llvm::dyn_cast<clang::AliasAttr>(attr);
+      const auto *weak = llvm::dyn_cast<clang::WeakRefAttr>(attr);
+      const auto *resolver = llvm::dyn_cast<clang::IFuncAttr>(attr);
+      const auto *label = llvm::dyn_cast<clang::AsmLabelAttr>(attr);
+      if ((alias && targets(alias->getAliasee())) || (weak && targets(weak->getAliasee())) ||
+          (resolver && targets(resolver->getResolver())) || (label && targets(label->getLabel()))) {
+        escape = attr->getLocation();
+        return false;
+      }
+    }
+    return true;
+  }
+  bool VisitDeclRefExpr(const clang::DeclRefExpr *ref) override {
+    const auto *function = llvm::dyn_cast<clang::FunctionDecl>(ref->getDecl());
+    if (!function || !definitions.contains(function->getCanonicalDecl()) ||
+        operands.contains(ref)) return true;
+    escape = ref->getExprLoc();
+    return false;
+  }
+  bool VisitUnresolvedLookupExpr(const clang::UnresolvedLookupExpr *lookup) override {
+    for (const auto *decl : lookup->decls()) {
+      const auto *function = llvm::dyn_cast<clang::FunctionDecl>(decl->getUnderlyingDecl());
+      if (function && definitions.contains(function->getCanonicalDecl())) {
+        escape = lookup->getExprLoc();
+        return false;
+      }
+    }
+    return true;
+  }
+};
+
 // This is AST-to-semantics lowering, not an evaluator. It never runs a body,
 // constructs a user object, substitutes a template, or chooses a shape-if arm.
 class Admission {
+  enum class Scope { Entry, Nested, Helper, IterationStep };
+
 public:
   Admission(clang::ASTContext &context, const clang::Decl *anchor,
             const std::string &selected, cr::Program &program,
@@ -107,7 +160,7 @@ public:
       return reject(result_type_ ? result_type_->getLocation() : clang::SourceLocation{},
                     "canonical storage declaration set is incomplete");
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
-        ops_.size() != (policy_.experimental ? 40 : 6) ||
+        ops_.size() != (policy_.experimental ? 41 : 6) ||
         (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ ||
                                   !orientation_type_ || !predicate_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
@@ -120,7 +173,7 @@ public:
     if (entries_.size() != 1 || selected_declarations_.size() != 1)
       return reject({}, "select exactly one non-overloaded region definition");
     const clang::FunctionDecl *entry = *entries_.begin();
-    if (!validateFunction(entry, true)) return false;
+    if (!validateFunction(entry, Scope::Entry)) return false;
     if (policy_.experimental && !bindEntry(entry)) return false;
     cr::Region region;
     region.name = selected_;
@@ -156,6 +209,8 @@ public:
     Binding ignored;
     if (!body(entry, environment, region.body, false, ignored) || !error_.empty())
       return false;
+    if (!steps_.definitions.empty() && !steps_.TraverseDecl(anchor_->getTranslationUnitDecl()))
+      return reject(steps_.escape, "iterate step reference escapes the admitted iterate operands");
     program_.regions.push_back(std::move(region));
     return normalizeSourceFiles();
   }
@@ -247,6 +302,9 @@ private:
       for (auto &op : body) {
         if (!remap_site(op.site)) return false;
         for (auto &call : op.helper_calls) if (!remap_site(call)) return false;
+        if (auto &step = op.iteration)
+          if (!remap_site(step->site) || !remap_site(step->yield_site) ||
+              !remap_body(step->body)) return false;
         if (!remap_body(op.then_body) || !remap_body(op.else_body)) return false;
       }
       return true;
@@ -257,6 +315,8 @@ private:
       if (!remap_site(entry_binding_->body) || !remap_site(entry_binding_->completion)) return false;
       for (auto &helper : entry_binding_->value_helpers)
         if (!remap_site(helper.body)) return false;
+      for (auto &step : entry_binding_->iteration_steps)
+        if (!remap_site(step.body)) return false;
     }
     return true;
   }
@@ -553,6 +613,7 @@ private:
               name == "observe" || name == "rows" || name == "cols" ||
               (policy_.experimental && (name == "complete" || name == "gemv" || name == "extent" ||
                                         name == "dot" || name == "mul" || name == "add" || name == "sum" ||
+                                        name == "iterate" ||
                                         name == "sub" || name == "div" || name == "sqrt" || name == "exp")))
             ops_[function->getCanonicalDecl()] = name;
         }
@@ -685,7 +746,8 @@ private:
         return true;
     return false;
   }
-  bool validateFunction(const clang::FunctionDecl *function, bool entry) {
+  bool validateFunction(const clang::FunctionDecl *function, Scope scope) {
+    const bool entry = scope == Scope::Entry;
     if ((entry && !inMain(function->getLocation())) || !function->hasBody() ||
         llvm::isa<clang::CXXMethodDecl>(function) || function->isVariadic() ||
         function->isDeleted() ||
@@ -706,6 +768,8 @@ private:
       const auto *declaration = llvm::dyn_cast<clang::FunctionDecl>(raw_declaration);
       if (!declaration)
         return reject(function->getLocation(), "unexpected non-function redeclaration");
+      if (scope == Scope::IterationStep && declaration != function)
+        return reject(declaration->getLocation(), "iterate step redeclarations are not admitted");
       const bool header_prototype = policy_.experimental && entry &&
           !inMain(declaration->getLocation()) && !declaration->doesThisDeclarationHaveABody();
       if (entry && !inMain(declaration->getLocation()) && !header_prototype)
@@ -726,10 +790,32 @@ private:
           return reject(declaration->getLocation(), "unadmitted function attribute");
         }
       }
-      for (const clang::ParmVarDecl *parameter : declaration->parameters())
-        if (!validateParameter(parameter, declaration == function, declaration_owner)) return false;
+      for (const clang::ParmVarDecl *parameter : declaration->parameters()) {
+        const bool invariant = scope == Scope::IterationStep && declaration->getNumParams() == 2 &&
+                               parameter == declaration->getParamDecl(1);
+        if (!validateParameter(parameter, declaration == function && !invariant, declaration_owner))
+          return false;
+      }
     }
     const auto *entry_prototype = function->getType()->getAs<clang::FunctionProtoType>();
+    if (scope == Scope::IterationStep) {
+      if (!inMain(function->getLocation()) || !function->getIdentifier() ||
+          function->getDeclContext() != function->getLexicalDeclContext() ||
+          !function->getDeclContext()->isFileContext() || !function->isStatic() ||
+          function->getTemplatedKind() != clang::FunctionDecl::TK_NonTemplate ||
+          function->isConstexpr() || function->isInlineSpecified() ||
+          entry_prototype->getExceptionSpecType() != clang::EST_BasicNoexcept ||
+          !context_.hasSameType(function->getReturnType(), context_.FloatTy) ||
+          function->getNumParams() != 2 ||
+          !scalarType(function->getParamDecl(0)->getType()) ||
+          !scalarType(function->getParamDecl(1)->getType()))
+        return reject(function->getLocation(),
+                      "iterate requires a main-file static float step(float, float) noexcept definition");
+      for (const auto *candidate : function->getDeclContext()->lookup(function->getDeclName()))
+        if (candidate != function)
+          return reject(function->getLocation(), "iterate step must not be overloaded");
+      return true;
+    }
     if ((entry && markers != 1) ||
         (entry && (policy_.experimental
           ? !isRecord(function->getReturnType(), result_type_) ||
@@ -967,8 +1053,92 @@ private:
     else return reject(written.getLocation(), "unsupported select_cmp predicate");
     return true;
   }
+  bool iterationBody(const clang::FunctionDecl *function, cr::Iteration &step) {
+    const auto *body = llvm::dyn_cast<clang::CompoundStmt>(function->getBody());
+    if (!body || !sourceNode(body))
+      return reject(function->getLocation(), "iterate step requires an ordinary compound body");
+    step.site = site(function->getSourceRange());
+    Environment local;
+    local[function->getParamDecl(0)] = {BindingKind::Value, 1, {}};
+    local[function->getParamDecl(1)] = {BindingKind::Value, 2, {}};
+    for (const auto *stmt : body->body()) {
+      if (const auto *yield = llvm::dyn_cast<clang::ReturnStmt>(stmt)) {
+        if (!sourceNode(yield) || stmt != body->body_back() || !yield->getRetValue())
+          return reject(yield->getReturnLoc(), "iterate step requires a single terminal return");
+        Binding next;
+        if (!expression(yield->getRetValue(), local, step.body, Scope::IterationStep, next))
+          return false;
+        if (next.kind != BindingKind::Value || next.id < 3)
+          return reject(yield->getReturnLoc(), "iterate step must yield a local arithmetic result");
+        // Source-specific diagnostics in addition to the neutral graph check.
+        // All operands already dominate their uses in this closed local scope.
+        std::set<cr::Id> used{next.id};
+        for (const auto &op : step.body) {
+          used.insert(op.lhs);
+          used.insert(op.rhs);
+        }
+        for (const auto &op : step.body)
+          if (!used.contains(op.result))
+            return reject(yield->getReturnLoc(), "iterate step cannot contain dead operations");
+        if (!used.contains(1))
+          return reject(yield->getReturnLoc(), "iterate step must consume the carried state");
+        step.yield_site = site(yield->getSourceRange());
+        step.yield = next.id;
+        return error_.empty();
+      }
+      // No general statements or ignored calls. Each declaration must issue
+      // one local arithmetic operation; verifyProgram independently checks
+      // reachability from yield, state use and the closed operand namespace.
+      if (!llvm::isa<clang::DeclStmt>(stmt))
+        return reject(stmt->getBeginLoc(), "iterate step admits only f32 definitions and return");
+      const auto before = step.body.size();
+      if (!statement(stmt, local, step.body, Scope::IterationStep)) return false;
+      if (step.body.size() != before + 1)
+        return reject(stmt->getBeginLoc(), "iterate local requires one strict f32 mul/add");
+    }
+    return reject(function->getLocation(), "iterate step requires a terminal return");
+  }
+  bool iteration(const clang::CallExpr *call, const Environment &environment,
+                 cr::Operation &operation) {
+    const auto *count = unwrap(call->getArg(0));
+    const auto *parameter = llvm::dyn_cast_or_null<clang::DeclRefExpr>(count);
+    Binding trips, initial, invariant;
+    if (!count || (!llvm::isa<clang::IntegerLiteral>(count) &&
+                   !(parameter && llvm::isa<clang::ParmVarDecl>(parameter->getDecl()))) ||
+        !argument(call, 0, BindingKind::Shape, environment, trips))
+      return reject(call->getArg(0)->getExprLoc(),
+                    "iterate count requires an exact nonnegative literal or by-value Shape parameter");
+    if (!argument(call, 1, BindingKind::Value, environment, initial) ||
+        !argument(call, 3, BindingKind::Value, environment, invariant)) return false;
+    // Function-reference binding requires no decay or cast. Inspect the exact
+    // expression; do not strip a user-supplied conversion or discarded effect.
+    const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(call->getArg(2));
+    const auto *function = ref ? llvm::dyn_cast<clang::FunctionDecl>(ref->getDecl()) : nullptr;
+    if (!function || !sourceNode(ref) || ref->getFoundDecl() != function ||
+        ref->hadMultipleCandidates() || ref->hasExplicitTemplateArgs() ||
+        !inMain(function->getLocation()) || !function->doesThisDeclarationHaveABody())
+      return reject(call->getArg(2)->getExprLoc(),
+                    "iterate requires a direct unambiguous main-file step definition");
+    if (!validateFunction(function, Scope::IterationStep)) return false;
+    operation.lhs = initial.id;
+    operation.rhs = invariant.id;
+    auto &step = operation.iteration.emplace();
+    step.count = trips.dimension;
+    if (!iterationBody(function, step)) return false;
+    if (steps_.definitions.insert(function).second) {
+      const auto symbol = mangle(function);
+      if (!steps_.symbols.insert(symbol).second)
+        return reject(function->getLocation(), "iterate step symbol binding collision");
+      entry_binding_->iteration_steps.push_back(
+          {qualifiedName(function), symbol, site(function->getBody()->getSourceRange())});
+    }
+    steps_.operands.insert(ref);
+    return error_.empty();
+  }
   bool call(const clang::CallExpr *call, Environment &environment,
-            std::vector<cr::Operation> &operations, bool helper, Binding &result) {
+            std::vector<cr::Operation> &operations, Scope scope, Binding &result) {
+    const bool helper = scope == Scope::Helper;
+    const bool step = scope == Scope::IterationStep;
     if (!sourceNode(call) || llvm::isa<clang::CXXMemberCallExpr>(call) ||
         llvm::isa<clang::CXXOperatorCallExpr>(call))
       return reject(call->getExprLoc(), "member, virtual and operator calls are not admitted");
@@ -989,9 +1159,17 @@ private:
     const auto *primary = callee->getPrimaryTemplate();
     const auto *pattern = primary ? primary->getTemplatedDecl() : callee;
     const auto found = ops_.find(pattern->getCanonicalDecl());
+    // This gate precedes helper expansion. Reuse the authenticated scalar
+    // overload and strict-profile checks, never the region's value allocator.
+    if (step && (found == ops_.end() || primary ||
+                 (found->second != "mul" && found->second != "add") ||
+                 operations.size() >= cr::maxIterationBodyOps))
+      return reject(call->getExprLoc(), "iterate step admits only bounded strict f32 mul/add calls");
     if (found == ops_.end()) return helperCall(call, callee, environment, operations, result);
     const std::string &name = found->second;
     if (!authenticateOperation(callee, name)) return false;
+    if ((step || name == "iterate") && (!reference->hasQualifier() || call->usesADL()))
+      return reject(call->getExprLoc(), "iteration primitives require qualified direct calls");
     const bool reduceAxis = name == "sum_axis" || name == "max_axis";
     const unsigned axes = (name == "contract" || name == "swap_axes") ? 2 :
                           (reduceAxis || name == "broadcast") ? 1 : 0;
@@ -1019,7 +1197,15 @@ private:
       }
     }
     Binding first, second;
-    if (name == "read") {
+    if (name == "iterate") {
+      if (scope != Scope::Entry || !entry_binding_ || primary || call->getNumArgs() != 4 ||
+          !scalarType(callee->getReturnType()))
+        return reject(call->getExprLoc(), "iterate requires a top-level experimental region site");
+      operation.kind = cr::Operation::Kind::Iterate;
+      if (!iteration(call, environment, operation)) return false;
+      operation.result = next_value_++;
+      result = {BindingKind::Value, operation.result, {}};
+    } else if (name == "read") {
       if (!call->getNumArgs()) return reject(call->getExprLoc(), "read requires a storage argument");
       const auto rank = storageRank(call->getArg(0)->getType());
       if (!rank || call->getNumArgs() != *rank + 1 ||
@@ -1141,7 +1327,7 @@ private:
       }
       operation.lhs = first.id;
       operation.rhs = second.id;
-      operation.result = next_value_++;
+      operation.result = step ? operations.size() + 3 : next_value_++;
       result = {BindingKind::Value, operation.result, {}};
     } else if (name == "publish") {
       if (call->getNumArgs() != 2 ||
@@ -1179,7 +1365,7 @@ private:
                   Environment &environment, std::vector<cr::Operation> &operations,
                   Binding &result) {
     const clang::FunctionDecl *definition = callee->getDefinition();
-    if (!definition || !validateFunction(definition, false))
+    if (!definition || !validateFunction(definition, Scope::Helper))
       return reject(call->getExprLoc(), "unknown host call or unadmitted helper");
     if (policy_.experimental && entry_binding_) {
       bool source_value = isRecord(definition->getReturnType(), value_type_);
@@ -1225,11 +1411,11 @@ private:
     return okay;
   }
   bool expression(const clang::Expr *expression, Environment &environment,
-                  std::vector<cr::Operation> &operations, bool helper, Binding &result) {
+                  std::vector<cr::Operation> &operations, Scope scope, Binding &result) {
     expression = unwrap(expression);
     if (!expression) return false;
     if (const auto *invocation = llvm::dyn_cast<clang::CallExpr>(expression))
-      return call(invocation, environment, operations, helper, result);
+      return call(invocation, environment, operations, scope, result);
     return bound(expression, environment, result, true);
   }
   bool condition(const clang::Expr *expression, Environment &environment,
@@ -1258,12 +1444,13 @@ private:
     return true;
   }
   bool statement(const clang::Stmt *statement, Environment &environment,
-                 std::vector<cr::Operation> &operations, bool helper) {
+                 std::vector<cr::Operation> &operations, Scope scope) {
     if (!sourceNode(statement)) return false;
     if (const auto *compound = llvm::dyn_cast<clang::CompoundStmt>(statement)) {
       Environment nested = environment;
+      if (scope == Scope::Entry) scope = Scope::Nested;
       for (const clang::Stmt *child : compound->body())
-        if (!this->statement(child, nested, operations, helper)) return false;
+        if (!this->statement(child, nested, operations, scope)) return false;
       return true;
     }
     if (const auto *declarations = llvm::dyn_cast<clang::DeclStmt>(statement)) {
@@ -1277,7 +1464,7 @@ private:
                       "local binding has unsupported type, storage, attributes or initialization");
       if (!validateTypeLocation(variable->getTypeSourceInfo())) return false;
       Binding binding;
-      if (!expression(variable->getInit(), environment, operations, helper, binding)) return false;
+      if (!expression(variable->getInit(), environment, operations, scope, binding)) return false;
       const bool compatible =
           (binding.kind == BindingKind::Value && (valueType(variable->getType()) || scalarType(variable->getType()))) ||
           (binding.kind == BindingKind::Storage && storageType(variable->getType())) ||
@@ -1287,7 +1474,7 @@ private:
       return true;
     }
     if (const auto *branch = llvm::dyn_cast<clang::IfStmt>(statement)) {
-      if (helper || branch->getInit() || branch->getConditionVariable() ||
+      if (scope == Scope::Helper || branch->getInit() || branch->getConditionVariable() ||
           branch->isConstexpr() || branch->isConsteval() || !branch->getElse())
         return reject(branch->getIfLoc(),
                       "shape-if requires an explicit else, no init/constexpr, and a region body");
@@ -1297,15 +1484,15 @@ private:
       operation.helper_calls = helper_sites_;
       if (!condition(branch->getCond(), environment, operation)) return false;
       Environment then_environment = environment, else_environment = environment;
-      if (!this->statement(branch->getThen(), then_environment, operation.then_body, helper) ||
-          !this->statement(branch->getElse(), else_environment, operation.else_body, helper))
+      if (!this->statement(branch->getThen(), then_environment, operation.then_body, Scope::Nested) ||
+          !this->statement(branch->getElse(), else_environment, operation.else_body, Scope::Nested))
         return false;
       operations.push_back(std::move(operation));
       return true;
     }
     if (const auto *invocation = llvm::dyn_cast<clang::CallExpr>(statement)) {
       Binding ignored;
-      return call(invocation, environment, operations, helper, ignored);
+      return call(invocation, environment, operations, scope, ignored);
     }
     return reject(statement->getBeginLoc(),
                   std::string("AST statement is outside the closed vocabulary: ") +
@@ -1369,14 +1556,14 @@ private:
           return !returned->getRetValue() ||
                  reject(returned->getReturnLoc(), "region must not return a host value");
         if (!returned->getRetValue() ||
-            !expression(returned->getRetValue(), environment, operations, true, result))
+            !expression(returned->getRetValue(), environment, operations, Scope::Helper, result))
           return false;
         if ((result.kind == BindingKind::Value && isRecord(function->getReturnType(), value_type_)) ||
             (result.kind == BindingKind::Shape && isShape(function->getReturnType())))
           return true;
         return reject(returned->getReturnLoc(), "helper return semantic type mismatch");
       }
-      if (!statement(*iterator, environment, operations, helper)) return false;
+      if (!statement(*iterator, environment, operations, helper ? Scope::Helper : Scope::Entry)) return false;
     }
     return (!helper && !policy_.experimental) ||
            reject(function->getLocation(), "function requires one terminal semantic return");
@@ -1400,6 +1587,7 @@ private:
   std::set<const clang::FunctionDecl *> entries_;
   std::set<const clang::FunctionDecl *> selected_declarations_;
   std::set<const clang::FunctionDecl *> active_helpers_;
+  StepUses steps_;
   std::vector<cr::SourceSite> helper_sites_;
   clang::FileID active_file_;
   std::map<unsigned, cr::Id> source_files_;
@@ -1518,14 +1706,17 @@ bool sameClosedRegionEntryBinding(const ClosedRegionEntryBinding &a,
   if (a.qualified_name != b.qualified_name || a.mangled_name != b.mangled_name ||
       a.signature_sha256 != b.signature_sha256 || !same_site(a.body, b.body) ||
       !same_site(a.completion, b.completion) || a.namespaces != b.namespaces ||
-      a.parameters != b.parameters || a.value_helpers.size() != b.value_helpers.size())
+      a.parameters != b.parameters)
     return false;
-  for (std::size_t i = 0; i < a.value_helpers.size(); ++i) {
-    const auto &x = a.value_helpers[i], &y = b.value_helpers[i];
-    if (x.qualified_name != y.qualified_name || x.mangled_name != y.mangled_name ||
-        !same_site(x.body, y.body)) return false;
-  }
-  return true;
+  const auto same_helpers = [&](const auto &left, const auto &right) {
+    return std::equal(left.begin(), left.end(), right.begin(), right.end(),
+        [&](const auto &x, const auto &y) {
+          return x.qualified_name == y.qualified_name && x.mangled_name == y.mangled_name &&
+                 same_site(x.body, y.body);
+        });
+  };
+  return same_helpers(a.value_helpers, b.value_helpers) &&
+         same_helpers(a.iteration_steps, b.iteration_steps);
 }
 clang::FileID authenticateClosedRegionHeader(clang::ASTContext &context,
                                              clang::FileManager &files,
