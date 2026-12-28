@@ -190,9 +190,37 @@ def masks(driver, root, sdk):
     shared.check_owners(exe, sdk, [dso])
 
 
+def scalar_parameter(driver, root):
+    # A rank-four loan supplies the tensor, not the scalar-RHS position.
+    # Its results must not become writes to X prior to publication.
+    source = root / "centered.mdsl"
+    source.write_text(scalar.PRE + """
+using T=m::tensor_view<float,4>;
+MATCORE_REGION m::Result pipeline(T X,float center,S Out,m::Shape k) noexcept {
+  auto x=m::read(X,1,2,2,k);
+  auto y=m::sub(x,center,m::Numerics::strict_f32);
+  auto total=m::sum(y,m::Numerics::strict_f32);
+  m::publish(total,Out);
+  return m::complete();
+}
+int main() {
+  float v[]={1,3,5,7,9,11,13,15};
+  auto r=pipeline({v,{1,2,2,2},8},2.5f,{v+2,1,m::Access::read_write},2);
+  if(!r || r.completed_frontier()!=5 || r.completed_effect_frontier()!=4) return 1;
+  for(int i=0;i<8;++i) if(v[i]!=(i==2 ? 44 : 2*i+1)) return 2;
+  return 0;
+}
+""")
+    exe = root / "centered"
+    b1.cmd([driver, source, *scalar.FLAGS, FLAG, "-o", exe])
+    check(reuse.checked_binding(exe).get(KEY) == "1:2", "rank-four scalar map loan")
+    b1.cmd([exe])
+
+
 def main():
     driver, root, sdk = scalar.producer("borrow-inputs")
     masks(driver, root, sdk)
+    scalar_parameter(driver, root)
     producer = scalar.HERE / "borrow_inputs.mdsl"
     caller = producer.with_suffix(".cpp")
     source = reuse.comparison_source(root, "frame.mdsl")
