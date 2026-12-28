@@ -251,12 +251,20 @@ permission or a change to candidate dispatch.
 ## Borrow inputs
 
 Add `--borrow-inputs` once to a CPU-only scalar MLIR-native `generated-strict`
-executable or `--shared-region` build. Use baseline shims and either
-`--optimization none` (default) or `fuse-map-sum`. The latter still accepts
+executable or `--shared-region` build. Use baseline shims and
+`--optimization none` (default), `fuse-map-sum` or `fuse-map-chain`. Both
+fusion options still accept
 [`--mapped-sum-input-order`](#traverse-a-mapped-sum-in-input-order) for a
 qualifying non-final axis. No `-c`, program mode, tiles, retirement or other
 optimization. Borrowing alone does not promote fixed recipes such as a
 standalone vector sum to general tensor math.
+
+A chain may borrow the two original inputs of an unprojected tensor-only
+run, independently of one another. For example, in `d = x - y; q = d * d`
+both reads must remain valid through the square, even though their last
+explicit occurrence is the subtraction. An input to a projected run or a
+run capturing a scalar stays owned. This does not prevent another eligible
+read in the same region from borrowing.
 
 By default general tensor reads copy their inputs. With the flag, the
 compiler considers each rank 1–8 read separately. It must have at least one

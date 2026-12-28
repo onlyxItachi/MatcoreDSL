@@ -213,7 +213,8 @@ qualifies, but the squared-norm sum over axis 3 does not. Check
 General tensor code also offers two **alternative** lifetime options:
 
 - [`--borrow-inputs`](GENERAL_TENSOR_EXECUTION_V1.md#borrow-inputs) with
-  `none` or `fuse-map-sum` lets checked math read eligible inputs directly.
+  `none`, `fuse-map-sum` or `fuse-map-chain` lets checked math use eligible
+  inputs directly. A fused run must be unprojected and capture no scalar.
   In `row_distance` above, `points` is last used by the subtraction and
   `reference` by the broadcast, both before publication. Look for
   `borrowed_tensor_reads=1:4,2:3` in `source-pattern.manifest`. If a read
