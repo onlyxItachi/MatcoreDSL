@@ -65,6 +65,9 @@ not imply execution support.
    For 2–8 adjacent strict operations starting with a tensor/tensor map,
    check `fuse-map-chain` in the guide. A projected input and a terminal
    sum can share a loop; a later use may force a temporary to survive.
+   For either fusion policy, try `--mapped-sum-input-order` only for
+   a fused `sum_axis` dropping a non-final axis. Look for sum sites in
+   `mapped_input_frontiers`, not the producer sites.
    For GEMV or [eligible general tensor folds](../../../docs/mdslc/GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction),
    try `carry-reductions` alone. DOT alone is not eligible. Check
    `carried_reduction_frontiers`; empty inputs can bypass the leaf.

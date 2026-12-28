@@ -295,6 +295,12 @@ if(TARGET mdslc-region)
       add_test(NAME driver.typed_math_map_sum_installed_relocated
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/map_sum.py"
           --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
+      add_test(NAME driver.typed_math_mapped_input
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/mapped_input.py"
+          --driver "$<TARGET_FILE:mdslc-region>")
+      add_test(NAME driver.typed_math_mapped_input_installed_relocated
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/mapped_input.py"
+          --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
       add_test(NAME driver.typed_math_map_pair
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/map_pair.py"
           --driver "$<TARGET_FILE:mdslc-region>")
@@ -341,6 +347,7 @@ if(TARGET mdslc-region)
         driver.typed_math_retirement driver.typed_math_retirement_installed_relocated
         driver.typed_math_carry_reductions driver.typed_math_carry_reductions_installed_relocated
         driver.typed_math_map_sum driver.typed_math_map_sum_installed_relocated
+        driver.typed_math_mapped_input driver.typed_math_mapped_input_installed_relocated
         driver.typed_math_map_pair driver.typed_math_map_pair_installed_relocated
         driver.typed_math_map_chain driver.typed_math_map_chain_installed_relocated
         driver.typed_math_root_maps driver.typed_math_root_maps_installed_relocated

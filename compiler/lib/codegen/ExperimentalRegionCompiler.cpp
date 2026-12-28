@@ -52,7 +52,12 @@ bool SourcePatternCompilationBinding::matches(
     error = "source-issued private candidate does not match the selected compiler pipeline";
     return false;
   }
-  if (native_ && !native_->matches(evidence, optimization, inputs.address_undefined_sanitizers, error, policy)) {
+  if (!native_ && inputs.mapped_sum_order != MappedSumOrder::Default) {
+    error = "mapped sum traversal requires an issued MLIR-native candidate";
+    return false;
+  }
+  if (native_ && !native_->matches(evidence, optimization, inputs.address_undefined_sanitizers,
+                                    error, policy, inputs.mapped_sum_order)) {
     return false;
   }
   if (inputs.retire_temporaries != (native_ && !native_->retiredHandles().empty())) {
@@ -168,7 +173,7 @@ static ExperimentalLLVMCompilationResult compileRegion(
     result.error = "expanded native graph requires baseline private shims";
     return result;
   }
-  auto emitted = emitExperimentalRegion(evidence, policy, optimization, native);
+  auto emitted = emitExperimentalRegion(evidence, policy, optimization, native, inputs.mapped_sum_order);
   if (!emitted) { result.error = emitted.error; return result; }
   auto original = frontend::detail::ClosedRegionCompilationAccess::host(evidence);
   if (!original || !original->unchanged(result.error)) return result;
