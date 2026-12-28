@@ -676,15 +676,14 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
   const bool carry = optimization == codegen::ClosedHostOptimization::CarryReductions;
   if (carry && (lifetime != codegen::TensorLifetime::Standard || !installation.accelerators.empty()))
     reject("carry-reductions requires CPU-only math without retirement");
-  if (lifetime == codegen::TensorLifetime::Borrow &&
+  if (codegen::borrowsInputs(lifetime) &&
       (!general || !installation.accelerators.empty() ||
        tiles.pipeline != codegen::ExperimentalCompilerPipeline::MlirNative ||
        policy != codegen::ClosedCpuPolicy::GeneratedStrict ||
        !codegen::supportsReadLoans(optimization)))
     reject("--borrow-inputs requires CPU-only MLIR-native generated-strict general math with none, fuse-map-sum or fuse-map-chain");
-  if (lifetime != codegen::TensorLifetime::Standard && lifetime != codegen::TensorLifetime::Retire &&
-      lifetime != codegen::TensorLifetime::Borrow) reject("unknown tensor lifetime request");
-  if (lifetime == codegen::TensorLifetime::Retire && (!general || !installation.accelerators.empty() ||
+  if (!codegen::validLifetime(lifetime)) reject("unknown tensor lifetime request");
+  if (codegen::retiresTemporaries(lifetime) && (!general || !installation.accelerators.empty() ||
       tiles.pipeline != codegen::ExperimentalCompilerPipeline::MlirNative))
     reject("--retire-temporaries requires general tensor math on a CPU-only MLIR-native installation");
   if (tensorOpt && (!general || !installation.accelerators.empty()))
@@ -888,8 +887,8 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
       reject("carry-reductions requires at least one scheduled source reduction");
     add("carried_reduction_frontiers", mlir_native_->carriedReductions());
   }
-  if (lifetime == codegen::TensorLifetime::Retire) add("retired_tensor_handles", mlir_native_->retiredHandles());
-  if (lifetime == codegen::TensorLifetime::Borrow) add("borrowed_tensor_reads", mlir_native_->borrowedReads());
+  if (codegen::retiresTemporaries(lifetime)) add("retired_tensor_handles", mlir_native_->retiredHandles());
+  if (codegen::borrowsInputs(lifetime)) add("borrowed_tensor_reads", mlir_native_->borrowedReads());
   if (tensorOpt) {
     codegen::TensorFrontiers sites;
     std::string siteError;

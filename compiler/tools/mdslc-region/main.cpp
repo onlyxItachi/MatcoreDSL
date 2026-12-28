@@ -36,12 +36,11 @@ Invocation parse(int argc, char **argv) {
     else if (argument == "--region") { if (!args.region.empty()) reject("duplicate --region"); args.region = value(); }
     else if (argument == "-c") args.compile_only = true;
     else if (argument == "--retire-temporaries" || argument == "--borrow-inputs") {
-      const auto choice = argument == "--retire-temporaries" ? codegen::TensorLifetime::Retire
-                                                            : codegen::TensorLifetime::Borrow;
-      if (args.lifetime == choice) reject("duplicate " + std::string(argument));
-      if (args.lifetime != codegen::TensorLifetime::Standard)
-        reject("--borrow-inputs does not combine with --retire-temporaries");
-      args.lifetime = choice;
+      const bool borrow = argument == "--borrow-inputs";
+      const bool hasLoan = codegen::borrowsInputs(args.lifetime);
+      const bool hasRetirement = codegen::retiresTemporaries(args.lifetime);
+      if (borrow ? hasLoan : hasRetirement) reject("duplicate " + argument);
+      args.lifetime = codegen::lifetimeFor(hasLoan || borrow, hasRetirement || !borrow);
     }
     else if (argument == "--mapped-sum-input-order") {
       if (args.mapped_sum_order != codegen::MappedSumOrder::Default)
@@ -106,10 +105,10 @@ Invocation parse(int argc, char **argv) {
     reject("--mapped-sum-input-order requires --optimization fuse-map-sum or fuse-map-chain "
            "with baseline MLIR-native generated-strict, no tiles and no -c");
   const bool tensorOpt = codegen::isGeneralTensorOptimization(args.optimization);
-  if (args.lifetime == codegen::TensorLifetime::Borrow &&
+  if (codegen::borrowsInputs(args.lifetime) &&
       (!baselineMath || !codegen::supportsReadLoans(args.optimization)))
     reject("--borrow-inputs requires baseline MLIR-native generated-strict with none, fuse-map-sum or fuse-map-chain");
-  if (args.lifetime == codegen::TensorLifetime::Retire && (!baselineMath ||
+  if (codegen::retiresTemporaries(args.lifetime) && (!baselineMath ||
       (!tensorOpt && args.optimization != codegen::ClosedHostOptimization::None)))
     reject("--retire-temporaries requires baseline MLIR-native generated-strict general tensor math");
   const bool sourceMathOpt = codegen::isSourceMathOptimization(args.optimization);
@@ -160,6 +159,7 @@ int run(int argc, char **argv) {
            "requires fuse-map-sum or fuse-map-chain)\n"
         << "  --borrow-inputs  (general MLIR-native; checked reads ending before any write)\n"
         << "  --retire-temporaries  (general tensor MLIR-native; release dead private handles)\n"
+        << "    Both may be requested together; each must apply.\n"
         << "  --native-shims baseline|optimized  (MLIR-native only)\n"
         << "  --gemm-output-tiles M,N | --gemm-output-tiles-peel-n M,N  (eligible GEMMs only)\n"
         << "  -c  (hybrid object without source tiling) | --shared-region  (MLIR-native library)\n"

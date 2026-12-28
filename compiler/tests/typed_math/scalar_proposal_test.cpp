@@ -298,16 +298,46 @@ void run(const std::filesystem::path &source, const std::string &mode) {
       require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error,Life::Borrow) &&
               error.find("source frontier")!=std::string::npos,"borrowed binding accepted: "+error);
     }
-    if (sdk.accelerators.empty()) {
+    // f1 is still needed by the reduction at f6. It is never an owner,
+    // even once dead. Retire only the three private subtraction results.
+    const auto both = Life::BorrowAndRetire;
+    auto mixed = cg::MlirNativeRegion::issue(e,opt,false,error,cpu::StrictGemmScheduleV1::ScalarMNK,
+                                             {},policy,both);
+    require(bool(mixed),error);
+    require(mixed->tensorLifetime()==both && mixed->borrowedReads()=="1:6" &&
+            mixed->retiredHandles()=="4:2,4:3,6:4" &&
+            mixed->identity()!=issued->identity() && mixed->mathLLVM()==issued->mathLLVM(),
+            "combined controls changed an input lifetime, math, or ownership");
+    require(cg::verifyMlirNativeRegionProposal(e,opt,mixed->structuredRegion(),error,both),error);
+    for (auto single : {Life::Standard,Life::Borrow,Life::Retire})
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,mixed->structuredRegion(),error,single),
+              "a partial request accepted a combined plan");
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,issued->structuredRegion(),error,both),
+            "accepted an absent retirement action");
+    auto swapped=mlir::parseSourceString<mlir::ModuleOp>(mixed->structuredRegion(),&context);
+    require(bool(swapped),"cannot parse mixed graph");
+    llvm::SmallVector<mlir::func::CallOp> mixedCalls;
+    swapped->walk([&](mlir::func::CallOp call) { mixedCalls.push_back(call); });
+    require(mixedCalls.size()==11 && mixedCalls[1].getCallee().ends_with("_borrow_3") &&
+            mixedCalls[8].getCallee()=="__mdsl_native_retire_v1","missing final reset");
+    // Both are opaque, dead pointers here. Liveness alone cannot tell
+    // whether the callee is permitted to destroy the handle.
+    mixedCalls[8]->setOperand(0,mixedCalls[1].getOperand(3));
+    require(mlir::succeeded(mlir::verify(*swapped)),"invalid mixed mutation");
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*swapped),error,both) &&
+            error.find("source frontier")!=std::string::npos,"accepted retirement of a loan: "+error);
+    if (!sdk.accelerators.empty()) return;
+    for (auto requested : {Life::Borrow,both}) {
       dr::Staging fixture(std::filesystem::temp_directory_path());
       dr::SourcePatternBundle bundle(fixture.path/"program");
       const auto stage=fixture.path/"helper";
       std::filesystem::create_directory(stage);
       auto instance=dr::SourcePatternInstance::issue(sdk,bundle,e,"pipeline",policy,opt,
-          {0,0,dr::SourcePatternRealizationV1::ScalarMNK,cg::ExperimentalCompilerPipeline::MlirNative},Life::Borrow);
+          {0,0,dr::SourcePatternRealizationV1::ScalarMNK,cg::ExperimentalCompilerPipeline::MlirNative},requested);
       auto inputs=instance.compilerInputs(stage,e);
-      require(inputs.tensor_lifetime==Life::Borrow,"issuer lost borrowed read");
-      for (auto other : {Life::Retire,Life::Standard}) {
+      require(inputs.tensor_lifetime==requested,"issuer lost lifetime actions");
+      for (auto other : {Life::Retire,Life::Standard,Life::Borrow,both}) {
+        if (other==requested) continue;
         inputs.tensor_lifetime=other;
         auto rejected=cg::compileExperimentalRegionToLLVM(e,inputs,policy,opt);
         require(!rejected && rejected.error=="source-pattern private tensor lifetimes differ from the requested controls" &&

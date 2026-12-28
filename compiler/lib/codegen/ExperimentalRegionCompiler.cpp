@@ -158,17 +158,15 @@ static ExperimentalLLVMCompilationResult compileRegion(
     return result;
   }
   const auto *native = inputs.source_pattern_binding ? inputs.source_pattern_binding->nativeRegion().get() : nullptr;
-  if (inputs.tensor_lifetime != TensorLifetime::Standard &&
-      inputs.tensor_lifetime != TensorLifetime::Borrow &&
-      inputs.tensor_lifetime != TensorLifetime::Retire) {
+  if (!validLifetime(inputs.tensor_lifetime)) {
     result.error = "unknown tensor lifetime";
     return result;
   }
-  if (inputs.tensor_lifetime == TensorLifetime::Borrow && !native) {
+  if (borrowsInputs(inputs.tensor_lifetime) && !native) {
     result.error = "borrow-inputs requires the source-issued MLIR-native pipeline";
     return result;
   }
-  if (inputs.tensor_lifetime == TensorLifetime::Retire && !native) {
+  if (retiresTemporaries(inputs.tensor_lifetime) && !native) {
     result.error = "retire-temporaries requires the source-issued MLIR-native pipeline";
     return result;
   }

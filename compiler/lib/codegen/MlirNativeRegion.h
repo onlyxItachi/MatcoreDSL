@@ -29,8 +29,7 @@ public:
   const std::string &retiredHandles() const { return retired_handles_; }
   const std::string &borrowedReads() const { return borrowed_reads_; }
   TensorLifetime tensorLifetime() const {
-    if (!borrowed_reads_.empty()) return TensorLifetime::Borrow;
-    return retired_handles_.empty() ? TensorLifetime::Standard : TensorLifetime::Retire;
+    return lifetimeFor(!borrowed_reads_.empty(), !retired_handles_.empty());
   }
   const cpu_candidate::StrictGemmArtifactV1 &leaf() const { return leaf_; }
   const cpu_candidate::GemmArtifactV1 &generalLeaf() const { return general_leaf_; }

@@ -929,7 +929,9 @@ bool retireDeadHandles(RegionGraph &graph, const cr::Region &region,
   }
   const auto count = region.body.size();
   for (std::size_t p = 1; p < count; ++p) {
-    if (blocks[p]->getNumArguments() == 0) continue;
+    // Both representations use opaque pointers. Only a Value slot owns a
+    // handle the retirement shim may release; a ReadLoanV1 never does.
+    if (graph.loans.reads.contains(p) || blocks[p]->getNumArguments() == 0) continue;
     auto handle = blocks[p]->getArgument(0);
     std::size_t last = p;
     // This is the actual issued graph, after operand redirection. Shape
@@ -1340,7 +1342,8 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
       auto id = region.body.at(producer-1).result;
       auto retire = next == block->end() ? mlir::func::CallOp{} : mlir::dyn_cast<mlir::func::CallOp>(*next++);
       if (!retire || retire.getCallee()!=retireName || retire.getNumOperands()!=1 ||
-          retire.getNumResults() || !issued.contains(id) || retire.getOperand(0)!=issued.at(id) ||
+          retire.getNumResults() || loans.reads.contains(producer) ||
+          !issued.contains(id) || retire.getOperand(0)!=issued.at(id) ||
           (tensorSites.consumes(frontier) && op.lhs==id) ||
           !liveness->isDeadAfter(issued.at(id), retire.getOperation()))
         return reject("private tensor retirement is missing, misplaced, moved or still live");
@@ -1537,7 +1540,9 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
       return false;
     }
   }
-  if (mode == TensorLifetime::Borrow) {
+  // First settle every read on the original checked graph. Releasing
+  // owned handles cannot turn an ineligible reader into a loan.
+  if (borrowsInputs(mode)) {
     if (graph.recipes.empty() || !bindings.empty() || !permissions.empty() ||
         !supportsReadLoans(plan.optimization())) {
       error = "--borrow-inputs requires general math with none, fuse-map-sum or fuse-map-chain"; return false;
@@ -1545,11 +1550,9 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
     if (!applyLoans(graph, region, plan.tensorFrontiers(), error) ||
         !sourceFrontiers(*graph.module, region, graph.types, {}, error, nullptr, nullptr,
                          plan.tensorFrontiers(), {}, graph.loans)) return false;
-    renderEntry(graph, entry);
-    return true;
   }
   renderEntry(graph, entry);
-  if (mode == TensorLifetime::Retire) {
+  if (retiresTemporaries(mode)) {
     if (graph.recipes.empty() || !bindings.empty() || !permissions.empty() ||
         (plan.optimization() != ClosedHostOptimization::None &&
          !isGeneralTensorOptimization(plan.optimization()))) {
@@ -1557,9 +1560,10 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
     }
     return retireDeadHandles(graph, region, plan.tensorFrontiers(), error) &&
            sourceFrontiers(*graph.module, region, graph.types, {}, error, nullptr, nullptr,
-                           plan.tensorFrontiers(), graph.retirements);
+                           plan.tensorFrontiers(), graph.retirements, graph.loans);
   }
-  if (mode != TensorLifetime::Standard) { error = "unknown tensor lifetime"; return false; }
+  if (borrowsInputs(mode)) return true;
+  if (!validLifetime(mode)) { error = "unknown tensor lifetime"; return false; }
   if (plan.optimization() == ClosedHostOptimization::StrictFusedPair) {
     if (!fuseCheckedSites(graph, error)) return false;
     if (mlir::failed(mlir::verify(*graph.module))) { error = "invalid fused execution graph"; return false; }
@@ -1889,8 +1893,9 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
       avx2 ? "mdsl-native-generated-strict-avx2-v1:" + result->leaf_.manifest + ":" :
       schedule == cpu::StrictGemmScheduleV1::ScalarMNK ? std::string("mdsl-native-scalar-v1:") :
       "mdsl-native-output-schedule-v1:" + result->leaf_.manifest + ":";
-  const auto lifetime = mode == TensorLifetime::Borrow ? "borrow-inputs-v1:" + result->borrowed_reads_ + ":" :
-      mode == TensorLifetime::Retire ? "retire-temporaries-v1:" + result->retired_handles_ + ":" : "";
+  std::string lifetime;
+  if (borrowsInputs(mode)) lifetime += "borrow-inputs-v1:" + result->borrowed_reads_ + ":";
+  if (retiresTemporaries(mode)) lifetime += "retire-temporaries-v1:" + result->retired_handles_ + ":";
   const auto carried = graph.carried.empty() ? "" : "carry-reductions-v1:" + graph.carried + ":";
   const auto mapped = graph.mapped_input.empty() ? "" : "mapped-sum-input-order-v1:" + graph.mapped_input + ":";
   const auto binding = domain + lifetime + carried + mapped + result->plan_ + ":" + evidence.entryBinding()->signature_sha256
