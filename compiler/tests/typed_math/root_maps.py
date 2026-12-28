@@ -94,11 +94,11 @@ int main() {
 
 def main():
     driver, root, sdk = scalar.producer("root-maps")
-    source = root / "root_maps.mdsl"
+    source = reuse.comparison_source(root, "root_maps.mdsl")
     text = (scalar.HERE / source.name).read_text()
     if sdk:
         declarations, region = text.split("MATCORE_REGION ")
-        (root / "roots.h").write_text(declarations)
+        (source.parent / "roots.h").write_text(declarations)
         text = '#include "roots.h"\nMATCORE_REGION ' + region
     caller = ""
     for key, token in (("mapLine", "auto total ="), ("lossLine", "m::publish(sum,")):
@@ -107,7 +107,7 @@ def main():
     caller += (scalar.HERE / "strict_oracle.h").read_text() + (scalar.HERE / "root_maps.cpp").read_text()
     source.write_text(text if sdk else text + caller)
     if sdk:
-        cpp = root / "caller.cpp"
+        cpp = source.parent / "caller.cpp"
         cpp.write_text('#include "roots.h"\n' + caller)
         clang = [os.environ["MDSLC_TEST_CXX"], "--no-default-config", "-std=c++20",
                  "-O2", "-fno-fast-math", "-ffp-contract=off", "-I", sdk / "include"]

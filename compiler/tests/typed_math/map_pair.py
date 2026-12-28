@@ -297,11 +297,11 @@ int main() {
 
 def main():
     driver, root, sdk = scalar.producer("map-pair")
-    source = root / "pairs.mdsl"
+    source = reuse.comparison_source(root, "pairs.mdsl")
     text = (scalar.HERE / "map_pair.mdsl").read_text()
     if sdk:
         declarations, region = text.split("MATCORE_REGION ")
-        (root / "pairs.h").write_text(declarations)
+        (source.parent / "pairs.h").write_text(declarations)
         text = '#include "pairs.h"\nMATCORE_REGION ' + region
     oracle = ""
     for key, token in (("readYLine", "auto y ="), ("mapLine", "auto delta ="),
@@ -311,7 +311,7 @@ def main():
     oracle += (scalar.HERE / "strict_oracle.h").read_text() + (scalar.HERE / "map_pair.cpp").read_text()
     source.write_text(text if sdk else text + oracle)
     if sdk:
-        caller = root / "caller.cpp"
+        caller = source.parent / "caller.cpp"
         caller.write_text('#include "pairs.h"\n' + oracle)
         clang = [os.environ["MDSLC_TEST_CXX"], "--no-default-config", "-std=c++20",
                  "-O2", "-ffp-contract=off", "-fno-fast-math", "-I", sdk / "include"]

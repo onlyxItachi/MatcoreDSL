@@ -243,10 +243,10 @@ int main() { return 0; }
 
 
 def build(driver, root, sdk, text, flags, oracle_name, lines):
-    source, exe = root / "chains.mdsl", root / "chains"
+    source, exe = reuse.comparison_source(root, "chains.mdsl"), root / "chains"
     if sdk:
         declarations, region = text.split("MATCORE_REGION ")
-        (root / "chains.h").write_text(declarations)
+        (source.parent / "chains.h").write_text(declarations)
         text = '#include "chains.h"\nMATCORE_REGION ' + region
     oracle = ""
     for key, token in lines:
@@ -256,9 +256,9 @@ def build(driver, root, sdk, text, flags, oracle_name, lines):
     source.write_text(text if sdk else text + oracle)
     if sdk:
         output = root / "libchains.so"
-        b1.cmd([driver, source, *flags, "--retire-temporaries", "--shared-region", "-o", output])
-        caller = root / "caller.cpp"
+        caller = source.parent / "caller.cpp"
         caller.write_text('#include "chains.h"\n' + oracle)
+        b1.cmd([driver, source, *flags, "--retire-temporaries", "--shared-region", "-o", output])
         clang = [os.environ["MDSLC_TEST_CXX"], "--no-default-config", "-std=c++20",
                  "-O2", "-ffp-contract=off", "-fno-fast-math", "-I", sdk / "include"]
         if b1.producer_sanitized(b1.cmd([driver, "--version"])):

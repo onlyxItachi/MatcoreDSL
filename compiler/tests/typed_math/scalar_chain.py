@@ -277,11 +277,11 @@ int main() {
 
 def main():
     driver, root, sdk = scalar.producer("scalar-chain")
-    source = root / "scalar_chain.mdsl"
+    source = reuse.comparison_source(root, "scalar_chain.mdsl")
     text = (scalar.HERE / source.name).read_text()
     if sdk:
         declarations, region = text.split("MATCORE_REGION ")
-        (root / "scalar_chain.h").write_text(declarations)
+        (source.parent / "scalar_chain.h").write_text(declarations)
         text = '#include "scalar_chain.h"\nMATCORE_REGION ' + region
     caller = ""
     for key, token in (("changeLine", "auto change ="), ("nominalLine", "auto nominal ="),
@@ -291,7 +291,7 @@ def main():
     caller += (scalar.HERE / "strict_oracle.h").read_text() + (scalar.HERE / "scalar_chain.cpp").read_text()
     source.write_text(text if sdk else text + caller)
     if sdk:
-        cpp = root / "caller.cpp"
+        cpp = source.parent / "caller.cpp"
         cpp.write_text('#include "scalar_chain.h"\n' + caller)
         clang = [os.environ["MDSLC_TEST_CXX"], "--no-default-config", "-std=c++20",
                  "-O2", "-fno-fast-math", "-ffp-contract=off", "-I", sdk / "include"]
