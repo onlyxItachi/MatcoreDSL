@@ -1120,9 +1120,18 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     for (auto site:sites) a.semantic_ir += "frontier="+std::to_string(site)+" signature="+spec.suffix()+"\n";
   a.structured_ir=cr::printModule(actual);
   const bool paired=llvm::any_of(recipes,[](const auto &r){return Sig(r.first.spec).fusedMap();});
-  if (carry && (paired || llvm::any_of(recipes,[](const auto &r) {
-        return r.first.dst!=Destination::Fresh || Sig(r.first.spec).projected() || r.second.empty();
-      }))) return fail("carry-reductions requires fresh standalone recipes with source sites");
+  // Neither alternate traversal grants a last-use destination or a
+  // standalone broadcast projection. A projection folded into a map
+  // chain has its own checked fused signature and a fresh destination.
+  if (carry || inputOrder) {
+    const bool incompatible=llvm::any_of(recipes,[](const auto &r) {
+      return r.first.dst!=Destination::Fresh || Sig(r.first.spec).projected() || r.second.empty();
+    });
+    if (carry && (paired || incompatible))
+      return fail("carry-reductions requires fresh standalone recipes with source sites");
+    if (inputOrder && incompatible)
+      return fail("mapped sum input order requires fresh recipes without standalone projections");
+  }
   if (paired) {
     mlir_bridge::registerBufferizedGemmHandoffDialectsV1(*ctx);
     for (const auto &r : recipes)
