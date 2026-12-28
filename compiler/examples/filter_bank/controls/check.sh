@@ -3,8 +3,17 @@
 set -euo pipefail
 die() { echo "$*" >&2; exit 1; }
 [[ $# == 2 ]] || die "usage: bash $0 SDK_PREFIX NEW_WORK_DIRECTORY"
-src=$(realpath -e -- "$(dirname -- "$0")/..")
-sdk=$(realpath -e -- "$1")
+# Command substitution would strip trailing newlines, possibly selecting
+# an existing sibling rather than the new directory supplied by the caller.
+IFS= read -r -d '' script < <(realpath -ze -- "$0") || die "cannot locate example"
+IFS= read -r -d '' sdk < <(realpath -ze -- "$1") || die "cannot locate SDK"
+IFS= read -r -d '' out < <(realpath -zm -- "$2") || die "cannot resolve output"
+src=${script%/*/*}
+for path in "$sdk" "$out"; do
+  [[ $path != *[$'\r\n:;$']* ]] || die "SDK and output must be single-line paths without ':', ';' or '$'"
+done
+[[ $out != "$src/"* && $out != "$sdk/"* && ! -e $out && ! -L $out ]] ||
+  die "choose a new directory outside source and SDK"
 driver="$sdk/bin/mdslc-region"
 clang=$(command -v clang++-21) || die "need clang++-21 on PATH"
 linker=$(command -v x86_64-linux-gnu-ld.bfd) || die "need x86_64-linux-gnu-ld.bfd on PATH"
@@ -13,7 +22,7 @@ linker=$(command -v x86_64-linux-gnu-ld.bfd) || die "need x86_64-linux-gnu-ld.bf
   die "need a matching 21.1.8 uninstrumented SDK"
 
 mkdir -m 700 -- "$2"
-out=$(realpath -e -- "$2")
+[[ "$2" -ef "$out" ]] || die "output directory identity changed"
 cd -- "$out"
 run=(env -i PATH="$PATH" LC_ALL=C TMPDIR="$out" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1)
 sha() { sha256sum < "$1" | cut -d' ' -f1; }
