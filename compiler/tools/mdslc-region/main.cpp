@@ -90,14 +90,15 @@ Invocation parse(int argc, char **argv) {
       args.output_tiles || args.optimize_native_shims ||
       (!tensorOpt && args.optimization != codegen::ClosedHostOptimization::None)))
     reject("--retire-temporaries requires baseline MLIR-native generated-strict general tensor math");
-  if (tensorOpt && (!args.mlir_native || args.candidate_count != 1 ||
+  const bool sourceMathOpt = codegen::isSourceMathOptimization(args.optimization);
+  if (sourceMathOpt && (!args.mlir_native || args.candidate_count != 1 ||
       args.policy != codegen::ClosedCpuPolicy::GeneratedStrict || args.compile_only ||
       args.output_tiles || args.optimize_native_shims))
     reject(std::string(codegen::closedHostOptimizationName(args.optimization)) +
            " requires --pipeline mlir-native --candidate generated-strict with baseline shims, no tiles and no -c");
   if (args.shared_region && (!args.mlir_native || args.compile_only || args.output_tiles ||
       args.policy!=codegen::ClosedCpuPolicy::GeneratedStrict || args.optimize_native_shims ||
-      (args.optimization!=codegen::ClosedHostOptimization::None && !tensorOpt)))
+      (args.optimization!=codegen::ClosedHostOptimization::None && !sourceMathOpt)))
     reject("--shared-region requires the baseline MLIR-native generated-strict profile without -c");
   if (args.native_shims_seen && !args.mlir_native)
     reject("--native-shims requires --pipeline mlir-native");

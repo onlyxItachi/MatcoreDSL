@@ -2,6 +2,7 @@
 #include "MatcoreBufferizedGemmHandoff.h"
 #include "MatcoreClosedRegion.h"
 #include "MatcoreContractionModel.h"
+#include "StrictReductionCarry.h"
 
 #include "mlir/Conversion/Passes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -162,7 +163,7 @@ bool checkedLLVM(llvm::Module &m, O o, bool asan, std::string &error) {
       fail(error,"strict arithmetic footprint or final LLVM verification failed");
 }
 
-GemmArtifactV1 lowerOwned(mlir::MLIRContext &ctx, Module actual, O o, bool asan) {
+GemmArtifactV1 lowerOwned(mlir::MLIRContext &ctx, Module actual, O o, bool asan, bool carry) {
   GemmArtifactV1 a;
   if (llvm::StringRef(LLVM_VERSION_STRING) != "21.1.8" || !actual || actual->getContext() != &ctx ||
       !strictGemvSymbolV1(o)) { fail(a.error,"requires coherent 21.1.8 and one valid oriented mathematical island"); return a; }
@@ -191,7 +192,16 @@ GemmArtifactV1 lowerOwned(mlir::MLIRContext &ctx, Module actual, O o, bool asan)
   (*actual)->setAttr("llvm.target_triple",b.getStringAttr(kCpuTargetV1));
   mlir::PassManager pm(&ctx);
   pm.addNestedPass<mlir::func::FuncOp>(mlir::createConvertLinalgToLoopsPass());
-  pm.addPass(mlir::createLowerAffinePass()); pm.addPass(mlir::createSCFToControlFlowPass());
+  pm.addPass(mlir::createLowerAffinePass());
+  if (carry) {
+    if (mlir::failed(pm.run(*actual))) { fail(a.error,"GEMV loop lowering failed"); return a; }
+    pm.clear();
+    const unsigned normal[] = {0,1}, transposed[] = {1,0};
+    if (!carryStrictReduction(fn, o == O::Normal ? llvm::ArrayRef(normal) : llvm::ArrayRef(transposed),
+                              {1}, a.error)) return a;
+    a.scheduled_ir = cr::printModule(*actual);
+  }
+  pm.addPass(mlir::createSCFToControlFlowPass());
   pm.addPass(mlir::createArithToLLVMConversionPass()); pm.addPass(mlir::createFinalizeMemRefToLLVMConversionPass());
   pm.addPass(mlir::createConvertFuncToLLVMPass()); pm.addPass(mlir::createConvertControlFlowToLLVMPass());
   pm.addPass(mlir::createReconcileUnrealizedCastsPass());
@@ -207,7 +217,8 @@ GemmArtifactV1 lowerOwned(mlir::MLIRContext &ctx, Module actual, O o, bool asan)
   a.manifest = "schema=matcore-builtin-strict-cpu-gemv-v1\nsource_authority=none_builtin_primitive_only\n"
       "toolchain=21.1.8\ntarget=" + std::string(kCpuTargetV1) + "\nprofile=strict_f32\norientation=" +
       (o == O::Normal ? "normal" : "transpose") + "\nleaf_symbol=" + strictGemvSymbolV1(o) +
-      "\nschedule=scalar-output-k\ncaller_guards=retained_not_discharged\ntensor_allocations=0\ncopies=0\n"
+      "\nschedule=scalar-output-k" + (carry ? "-carry-v1" : "") +
+      "\ncaller_guards=retained_not_discharged\ntensor_allocations=0\ncopies=0\n"
       "input_input_alias=permitted\npublication=none\naddress_sanitizer=" + (asan ? "function_attributes" : "off") +
       "\nsemantic_sha256=" + digest(a.semantic_ir) + "\nstructured_sha256=" + digest(a.structured_ir) +
       "\nbufferized_sha256=" + digest(a.bufferized_ir) + "\nscheduled_sha256=" + digest(a.scheduled_ir) +
@@ -221,9 +232,9 @@ bool verifyStrictGemvStructuredV1(mlir::ModuleOp m, O o, std::string &error) {
   error.clear(); return exact(m,o,false,error);
 }
 GemmArtifactV1 issueStrictGemvArtifactV1(mlir::MLIRContext &ctx, O o, bool asan) {
-  return lowerOwned(ctx,RegionStrictGemvOutlineV1::seed(ctx,o),o,asan);
+  return lowerOwned(ctx,RegionStrictGemvOutlineV1::seed(ctx,o),o,asan,false);
 }
-GemmArtifactV1 RegionStrictGemvOutlineV1::lower(mlir::MLIRContext &ctx, Module actual, O o, bool asan) {
-  return lowerOwned(ctx,std::move(actual),o,asan);
+GemmArtifactV1 RegionStrictGemvOutlineV1::lower(mlir::MLIRContext &ctx, Module actual, O o, bool asan, bool carry) {
+  return lowerOwned(ctx,std::move(actual),o,asan,carry);
 }
 } // namespace matcore::mdslc::cpu_candidate
