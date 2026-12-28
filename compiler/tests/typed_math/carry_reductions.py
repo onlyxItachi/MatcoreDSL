@@ -63,6 +63,24 @@ def body(text, name, llvm=False):
     return match[0]
 
 
+def carried_values(ir, product):
+    # Read the pinned leaf and linked LLVM spellings, not just opcode counts.
+    # A dead fadd and a backedge carrying its product also pass llvm-as.
+    values = re.findall(r"(%[\w.-]+) = load float,", ir)
+    mul = re.findall(r"(%[\w.-]+) = fmul float (%[\w.-]+), (%[\w.-]+)", ir)
+    add = re.findall(r"(%[\w.-]+) = fadd float (%[\w.-]+), (%[\w.-]+)", ir)
+    stores = re.findall(r"store float (%[\w.-]+),", ir)
+    if len(values) != 1 + product or len(mul) != product or len(add) != 1:
+        return False
+    if product and list(mul[0][1:]) != values:
+        return False
+    result, acc, term = add[0]
+    phi = re.findall(r"(%[\w.-]+) = phi float (.*)", ir)
+    return (len(phi) == 1 and phi[0][0] == acc and stores == [acc] and
+            term == (mul[0][0] if product else values[0]) and
+            sorted(re.findall(r"\[ ([^,]+), %[\w.-]+ \]", phi[0][1])) == [result, "0.000000e+00"])
+
+
 def arithmetic(bundle, stem, name, carried, product):
     scheduled = body((bundle / (stem + ".scheduled.mlir")).read_text(), name)
     if carried:
@@ -83,7 +101,8 @@ def arithmetic(bundle, stem, name, carried, product):
               f"{path}: wrong recurrence or permissions: {name}")
         if carried:
             check(ir.count("fadd float ") == 1 and ir.count("fmul float ") == product and
-                  ir.count("store float ") == 1, "wrong linked arithmetic " + name)
+                  ir.count("store float ") == 1 and carried_values(ir, product),
+                  f"{path}: wrong carried value flow: {name}")
     return scheduled
 
 
