@@ -41,8 +41,12 @@ interposition, mixed SDKs, ABI stability, arbitrary plugin loading, automatic
 cross-module optimization or post-install tamper resistance is claimed.
 Eligible graphs can request one checked optimization:
 [`project-broadcast`, `reuse-last-use` or `project-then-reuse`](GENERAL_TENSOR_EXECUTION_V1.md#project-first-then-reuse-elsewhere),
-or [`fuse-map-sum`](GENERAL_TENSOR_EXECUTION_V1.md#strict-mapped-sums).
-Separately, [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)
+[`fuse-map-sum`](GENERAL_TENSOR_EXECUTION_V1.md#strict-mapped-sums),
+[`fuse-map-chain`](GENERAL_TENSOR_EXECUTION_V1.md#strict-adjacent-map-chains), or
+[`carry-reductions`](GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction).
+Both fusion policies also accept [input-order traversal](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order)
+when at least one fused sum drops a non-final axis.
+Except with carry, [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)
 can shorten private handle lifetimes. It never releases caller storage.
 Raw MLIR-native -c, GEMM scheduling requests, accelerator kits and extra
 producer definitions are outside this profile. Other modes retain their gates.

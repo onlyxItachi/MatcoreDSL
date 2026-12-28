@@ -34,6 +34,28 @@ public:
       const ExperimentalRegionHeaders &headers, ProgramHostInterface &proof, std::string &error)
       : context_(context), entries_(entries), unit_(unit), policy_(policy),
         proof_(proof), error_(error), files_(files), headers_(headers) {}
+  bool VisitCXXRecordDecl(clang::CXXRecordDecl *record) override {
+    // A header copy in a utility may define the owning types without naming
+    // any issued function. Their names demand evidence; they never supply it.
+    if (policy_.owned_header.isValid() || !record->isThisDeclarationADefinition() ||
+        !record->getIdentifier()) return true;
+    if (record->getName() != "Result" && record->getName() != "Observation") return true;
+    const auto name = record->getQualifiedNameAsString();
+    if (name != "matcore::mdsl::Result" && name != "matcore::mdsl::Observation") return true;
+    if (authenticateExperimentalRegionHeaders(context_, files_, headers_, policy_, error_))
+      return true;
+    // The missing owner may be in a utility with no calls. Point at the
+    // physical definition that required it, not just the configured header.
+    const auto &sm = context_.getSourceManager();
+    const auto location = sm.getSpellingLoc(record->getLocation());
+    if (location.isValid())
+      error_ = sm.getFilename(location).str() + ":" +
+          std::to_string(sm.getSpellingLineNumber(location)) + ":" +
+          std::to_string(sm.getSpellingColumnNumber(location)) +
+          ": closed-region admission rejected: definition of " + name +
+          " requires <matcore/region.h>: " + error_;
+    return false;
+  }
   bool VisitFunctionDecl(clang::FunctionDecl *function) override {
     // Weak references may disappear into their target during Clang CodeGen:
     // effects on the alias can survive only at call sites while the target's
@@ -141,6 +163,8 @@ bool scan(const std::vector<std::string> &arguments, const std::string &cwd,
   return inspectClosedHost(arguments, cwd, filesystem, source, input,
     [&](clang::ASTContext &context, const clang::Decl *anchor, clang::FileManager &files,
         ClosedRegionASTPolicy &policy, std::string &diagnostic) {
+      if (!authenticateProgramDeclarations(context, anchor, files, headers, policy,
+                                           input, diagnostic)) return false;
       InterfaceVisitor visitor(context, entries, index, policy, files, headers, proof, diagnostic);
       // Use the out-of-line owner query: ASTContext's inline getter can emit
       // incompatible weak lazy-allocator instantiations with prebuilt Clang.

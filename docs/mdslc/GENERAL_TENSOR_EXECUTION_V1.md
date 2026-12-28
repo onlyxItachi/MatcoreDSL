@@ -62,8 +62,8 @@ The session checks shapes, result footprint (including disappearing zero axes),
 FP state and private destination before invocation. No noalias from descriptor
 identity. Most dense recipes start directly at memory-DPS Linalg generic with affine
 maps and explicit reduction iterators; upstream loop, SCF, Arith/Math, MemRef
-and LLVM conversions lower the actual transported bodies. Only the mapped
-sums below run One-Shot Bufferize. None require a Transform script here.
+and LLVM conversions lower the actual transported bodies. Only the two map
+fusion policies below run One-Shot Bufferize. None require a Transform script here.
 Contiguous descriptors are expanded
 at the private boundary. Scalar bodies return f32 directly. There is no
 imported execution, dynamic callback or fallback. The private v2 slot adds
@@ -163,19 +163,97 @@ region in order without rolling back earlier publications or observations.
 The issuer transports two tensor-SSA Linalg operations per distinct pair
 recipe. Upstream Linalg fuses the checked SSA edge; One-Shot Bufferize must
 yield the supplied fresh destination without extra allocation or copying.
-The lowered fold keeps the original axis order, positive-zero seed and
+The lowered fold keeps the reduction order, positive-zero seed and
 separately rounded map and add. The source binding covers the map frontiers
 and both the original structured and fused stages. No arbitrary imported
 MLIR executes. For some low ranks this explicit request changes the whole
 graph from a fixed kit to the general kit; a timing difference would not
 isolate fusion alone. See the [end-to-end test](../../compiler/tests/typed_math/map_sum.py).
 
+## Strict adjacent map chains
+
+On the same CPU route, `--optimization fuse-map-chain` asks for at least
+one run of **two to eight arithmetic operations**. For example:
+
+```cpp
+auto grid = m::broadcast<1>(bias, x, m::Numerics::strict_f32);
+auto delta = m::sub(x, grid, m::Numerics::strict_f32);
+auto square = m::mul(delta, delta, m::Numerics::strict_f32);
+auto sums = m::sum_axis<1>(square, m::Numerics::strict_f32);
+```
+
+- Start with a dense f32 tensor/tensor add, sub, mul or div (`X op Y`).
+  A following binary map uses the previous rounded value twice, combines
+  it with X or Y in either order, or uses a scalar f32 SSA value on the
+  right. A final full or single-axis sum counts toward the limit.
+- Each intermediate may feed only the very next operation. A later use,
+  even for shape, ends the run. Scan left to right, taking maximal legal
+  runs. A longer run or two distinct scalar operands within one run
+  rejects the request. Equal addresses do not imply the same SSA value.
+- If Y is the immediately preceding broadcast of a smaller tensor like X
+  and has no other use, index that smaller tensor directly. The broadcast
+  is not an arithmetic operation. Otherwise keep Y materialized.
+- Each source check remains ordered. Only the terminal computes the
+  chain, into a fresh result. The mapped-sum allocation qualification
+  applies. No distinct allocation is promised for a virtual value.
+
+Look for `fused_map_frontiers` and, if projected, `projected_broadcast_frontiers`
+in the binding. Check the actual structured, fused and scheduled tensor IR
+beside the issued object. This is not reassociation, FMA, or a speed claim.
+See [mixed operands and effects](../../compiler/tests/typed_math/mixed_run.mdsl).
+
+## Traverse a mapped sum in input order
+
+With `--optimization fuse-map-sum` or `fuse-map-chain`, add
+`--mapped-sum-input-order` to traverse each eligible fused fold in dense
+input order. For example, a product of two [B,R,D] inputs reduced over R
+visits B,R,D instead of B,D,R. Consecutive D elements can contribute to
+independent outputs; each output still accumulates from +0 in increasing R
+order with separate f32 arithmetic. The schedule may revisit output storage
+more often. It does not guarantee SIMD or lower latency.
+
+Only sums over a **non-final** axis at the end of a fused run qualify.
+Other operations, including full sums, stay on their existing schedules.
+No eligible consumer means rejection. Private handle retirement remains
+independent. In `source-pattern.manifest`, `mapped_input_frontiers` lists
+the sum sites, not the guarded producers in `fused_map_frontiers`.
+The compiler uses Linalg interchange after bufferization, rechecks maps,
+loop coordinates and arithmetic, and binds the schedule and lowered bytes.
+See the [execution checks](../../compiler/tests/typed_math/mapped_input.py).
+
+## Carry one strict reduction
+
+Use `--optimization carry-reductions` with MLIR-native, generated-strict,
+baseline shims, a scalar CPU installation and a fresh executable or
+`--shared-region` output. No `-c`, program mode, tiling, retirement or
+second optimization. This is an explicit schedule request, not a numerical
+permission or a change to candidate dispatch.
+
+- Carry the used normal or transposed GEMV body. In general tensor lowering,
+  carry each dense contraction, single-axis sum and full **rank-one** sum.
+  Deduplicated bodies keep all one-based source sites. The request must
+  select at least one eligible operation. A standalone vector sum in the
+  fixed vector kit is not promoted. DOT, maxima, higher-rank full sums and
+  GEMM are not rewritten.
+- After conversion to loops, [match the complete fill and fold](../../compiler/lib/mlir/StrictReductionCarry.cpp).
+  Use an SCF loop argument for the exact f32 accumulator starting at +0,
+  yield the original add result in ascending order and store once per
+  free coordinate. Multiplication, where present, still rounds separately.
+  Recheck the result before lowering. The destination is private and fresh;
+  there is no assertion that external inputs are disjoint. No snapshot,
+  allocation, failure check, publication or observation is moved or removed.
+- Check `carried_reduction_frontiers` in the source manifest and inspect
+  the corresponding scheduled body. The [example](../../compiler/tests/typed_math/carry_reductions.mdsl)
+  carries sites 3,6,7,8,12,13. Empty output and zero-length reduction
+  tests cover the existing runtime shortcuts, not physical loop execution.
+  This schedule need not be faster.
+
 ## Early release of dead private handles
 
 `--retire-temporaries` is a separate opt-in for MLIR-native
 `generated-strict` general math with baseline shims. Keep
-`--optimization none` or select one eligible general tensor policy. Not for a fixed
-low-rank kit, output tiling or a provider. A request with no eligible
+`--optimization none` or select one eligible general tensor policy. Not with
+`carry-reductions`, a fixed low-rank kit, output tiling or a provider. A request with no eligible
 handle is an error.
 
 Lifetimes come from the **realized** checked control graph, not source
@@ -220,7 +298,7 @@ Replace the source path in the command above with any of:
 
 [Admission review](agent-reports/general-tensor-admission-v1.md) ·
 [Runtime review](agent-reports/general-tensor-runtime-v1.md).
-CTest: `general_(unavailable|strong_slot)|native_(general|map_sum|retirement)_proposal|typed_math_(axis|closure|general|reuse|shared|map_sum|retirement)`.
+CTest: `general_(unavailable|strong_slot)|native_(general|map_sum|map_pair|map_chain|root_maps|scalar_chain|project_chain|retirement|carry_reductions)_proposal|typed_math_(axis|closure|general|reuse|shared|map_sum|map_pair|map_chain|root_maps|scalar_chain|project_chain|retirement|carry_reductions)`.
 Independent programs exercise ranks 4, 5, 6 and 8, not all signatures. Tests
 check source and installed paths, sealed recipe substitutions, executable
 edges, numerical oracles, aliases and failure prefixes. No new accelerator,

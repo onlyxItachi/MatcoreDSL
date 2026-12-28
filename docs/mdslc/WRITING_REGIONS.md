@@ -191,8 +191,25 @@ oracle before measuring performance.
   a tensor/tensor binary map feeds only the immediately following sum.
   In the example `square` feeds the row sum; `delta` can still be
   read twice. The check on the map remains. No faster math is implied.
+- [`fuse-map-chain`](GENERAL_TENSOR_EXECUTION_V1.md#strict-adjacent-map-chains):
+  combine 2–8 adjacent strict operations starting with a tensor/tensor
+  map. In the example the generated loop indexes the bias directly and
+  computes `delta` and `square` on the way to the ordered sum. Publishing
+  a temporary or using its shape later changes which runs are legal.
+- [`carry-reductions`](GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction):
+  use a loop accumulator for GEMV or an eligible one-axis dense reduction.
+  A fixed vector sum or DOT alone is not eligible. Check
+  `carried_reduction_frontiers`. Do not combine with retirement.
 
-Optionally request [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)
+For `fuse-map-sum` or `fuse-map-chain`, try
+[`--mapped-sum-input-order`](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order)
+only if a fused sum drops a non-final axis. The row example above drops
+the **last** axis, so this request would fail. The [packed aggregation](../../compiler/examples/experimental/attention_residuals.mdsl)
+has both: with `fuse-map-sum` the weights-times-values sum over axis 0
+qualifies, but the squared-norm sum over axis 3 does not. Check
+`mapped_input_frontiers` for the scheduled sums.
+
+Except with `carry-reductions`, optionally request [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)
 to drop eligible dead handles before completion in general tensor code.
 This does not shorten the required lifetime of your storage.
 

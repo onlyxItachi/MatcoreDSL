@@ -51,7 +51,7 @@ ProgramInvocation parseProgram(int argc, char **argv) {
       if (result.optimization_seen) reject("duplicate --optimization");
       result.optimization_seen = true;
       result.optimization = parseOptimization(next());
-      if (codegen::isGeneralTensorOptimization(result.optimization))
+      if (codegen::isSourceMathOptimization(result.optimization))
         reject(std::string(codegen::closedHostOptimizationName(result.optimization)) +
                " is unavailable for --program; use one MLIR-native source");
     }

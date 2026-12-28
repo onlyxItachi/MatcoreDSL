@@ -2,6 +2,7 @@
 #include "DriverSupport.h"
 #include "SourcePattern.h"
 #include "../../lib/codegen/MlirNativeRegion.h"
+#include "../../lib/codegen/GeneralTensor.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -12,6 +13,11 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "llvm/AsmParser/Parser.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Verifier.h"
+#include "llvm/Support/SourceMgr.h"
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -23,6 +29,181 @@ namespace fe = matcore::mdslc::frontend;
 namespace cpu = matcore::mdslc::cpu_candidate;
 namespace {
 void require(bool ok, const std::string &why) { if (!ok) throw std::runtime_error(why); }
+// These are mutations of *issued* stages, never inputs to execution.
+// They are well-formed under the corresponding upstream verifier.
+void checkChainStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &context) {
+  namespace ten = cg::tensor;
+  using Op = ten::abi::TensorOp;
+  const ten::Recipe recipe{ten::abi::tensorSpec(Op::MapPair,8,8,1,2),ten::Destination::Fresh,{Op::Sub}};
+  context.getOrLoadDialect<mlir::memref::MemRefDialect>();
+  context.getOrLoadDialect<mlir::scf::SCFDialect>();
+  auto loops=mlir::parseSourceString<mlir::ModuleOp>(leaf.scheduled_ir,&context);
+  require(bool(loops),"missing scheduled module");
+  auto chain=loops->lookupSymbol<mlir::func::FuncOp>(ten::name(recipe));
+  require(chain && ten::detail::orderedMappedLoops(chain,recipe),"expected scheduled pointwise chain");
+  mlir::OpBuilder at(chain.getBody().front().getTerminator());
+  mlir::memref::DeallocOp::create(at,chain.getLoc(),chain.getArgument(0));
+  require(mlir::succeeded(mlir::verify(*loops)) && !ten::detail::orderedMappedLoops(chain,recipe),
+          "unexpected input deallocation must be valid MLIR but fail the scheduled check");
+
+  for (unsigned trial=0;trial<9;++trial) {
+    llvm::LLVMContext lc;
+    llvm::SMDiagnostic diag;
+    auto module=llvm::parseAssemblyString(leaf.llvm_ir,diag,lc);
+    require(bool(module),"missing tensor LLVM module");
+    auto *fn=module->getFunction(ten::name(recipe));
+    require(fn && ten::detail::mappedArithmetic(*fn,recipe),"expected translated pointwise chain");
+    llvm::SmallVector<llvm::LoadInst *> reads;
+    for (auto &bb : *fn) for (auto &op : bb) {
+      if (auto *load=llvm::dyn_cast<llvm::LoadInst>(&op);load && load->getType()->isFloatTy())
+        reads.push_back(load);
+    }
+    require(reads.size()==2,"expected two dense operands");
+    llvm::IRBuilder<> b(reads.front());
+    auto *x=reads.front()->getPointerOperand();
+    if (!trial) b.CreateStore(b.getInt32(0),x);
+    if (trial==1) b.CreateAtomicRMW(llvm::AtomicRMWInst::FAdd,x,
+        llvm::ConstantFP::get(b.getFloatTy(),1.0),llvm::Align(4),llvm::AtomicOrdering::Monotonic);
+    if (trial==2) {
+      auto *y=llvm::dyn_cast<llvm::GetElementPtrInst>(reads.back()->getPointerOperand());
+      require(y && y->getNumIndices()==1,"expected indexed RHS");
+      y->setOperand(1,b.getInt64(0));
+    }
+    if (trial==3) {
+      llvm::StoreInst *spill=nullptr;
+      for (auto &bb : *fn) for (auto &op : bb)
+        if (auto *s=llvm::dyn_cast<llvm::StoreInst>(&op);s && s->getValueOperand()->getType()->isArrayTy())
+          spill=s;
+      require(spill,"expected extent spill for dynamic rank-eight input");
+      b.SetInsertPoint(spill->getNextNode());
+      b.CreateStore(llvm::Constant::getNullValue(spill->getValueOperand()->getType()),spill->getPointerOperand());
+    }
+    if (trial==6) reads.front()->setAlignment(llvm::Align(64));
+    if (trial==7) {
+      for (auto &bb : *fn) for (auto &op : bb)
+        if (auto *s=llvm::dyn_cast<llvm::StoreInst>(&op);s && s->getValueOperand()->getType()->isFloatTy())
+          s->setAlignment(llvm::Align(64));
+    }
+    if (trial==8) fn->addParamAttr(1,llvm::Attribute::getWithAlignment(lc,llvm::Align(64)));
+    if (trial==4 || trial==5) {
+      llvm::GetElementPtrInst *dst=nullptr;
+      for (auto &bb : *fn) for (auto &op : bb)
+        if (auto *s=llvm::dyn_cast<llvm::StoreInst>(&op);s && s->getValueOperand()->getType()->isFloatTy())
+          dst=llvm::dyn_cast<llvm::GetElementPtrInst>(s->getPointerOperand());
+      auto *src=llvm::dyn_cast<llvm::GetElementPtrInst>(x);
+      require(dst && src && dst->getNumIndices()==1,"expected ranked source and destination");
+      // A valid LLVM address expression is not necessarily dst's offset.
+      dst->setOperand(1,trial==4 ? b.getInt64(0) : src->getOperand(1));
+    }
+    require(!llvm::verifyModule(*module,&llvm::errs()) && !ten::detail::mappedArithmetic(*fn,recipe),
+            "unexpected effect, alignment or index must fail after LLVM verification: "+std::to_string(trial));
+  }
+}
+void checkRootStages(const cpu::GemmArtifactV1 &leaf, mlir::MLIRContext &context) {
+  namespace ten=cg::tensor;
+  using Op=ten::abi::TensorOp;
+  using I=ten::MapInputs;
+  // (x / (x+y)) * y. Independent sites use the other operand order
+  // with identical ABI, prefix opcodes, ranks and terminal math.
+  const ten::Recipe recipe{ten::abi::tensorSpec(Op::MapPair,3,3,2,4),
+                           ten::Destination::Fresh,{Op::Add},{I::XP,I::PY}};
+  auto flipped=recipe;
+  flipped.tail.front()=I::YP;
+  context.getOrLoadDialect<mlir::memref::MemRefDialect>();
+  context.getOrLoadDialect<mlir::scf::SCFDialect>();
+  auto loops=mlir::parseSourceString<mlir::ModuleOp>(leaf.scheduled_ir,&context);
+  require(bool(loops),"missing scheduled root maps");
+  auto fn=loops->lookupSymbol<mlir::func::FuncOp>(ten::name(recipe));
+  require(fn && ten::detail::orderedMappedLoops(fn,recipe) &&
+          !ten::detail::orderedMappedLoops(fn,flipped),"schedule must bind both operand roles");
+  fn.walk([](mlir::arith::DivFOp div) {
+    auto left=div.getLhs();
+    div->setOperand(0,div.getRhs());
+    div->setOperand(1,left);
+  });
+  require(mlir::succeeded(mlir::verify(*loops)) && !ten::detail::orderedMappedLoops(fn,recipe),
+          "schedule allowed reversal of the root division");
+
+  llvm::LLVMContext lc;
+  llvm::SMDiagnostic diag;
+  auto ir=llvm::parseAssemblyString(leaf.llvm_ir,diag,lc);
+  require(bool(ir),"missing LLVM root maps");
+  auto *kernel=ir->getFunction(ten::name(recipe));
+  require(kernel && ten::detail::mappedArithmetic(*kernel,recipe) &&
+          !ten::detail::mappedArithmetic(*kernel,flipped),"LLVM allowed a different root");
+  for (auto &bb:*kernel) for (auto &op:bb)
+    if (op.getOpcode()==llvm::Instruction::FMul) op.setOperand(1,op.getOperand(0));
+  require(!llvm::verifyModule(*ir,&llvm::errs()) && !ten::detail::mappedArithmetic(*kernel,recipe),
+          "LLVM allowed a terminal self-map instead of Y");
+}
+
+void checkProjectedStages(const cpu::GemmArtifactV1 &leaf,mlir::MLIRContext &context,bool inputOrder) {
+  namespace ten = cg::tensor;
+  using Op = ten::abi::TensorOp;
+  auto dense=ten::abi::tensorSpec(Op::MappedSumAxis,3,3,0,2);
+  const ten::Recipe recipe{ten::abi::projectedFusionSpec(dense,2,0),ten::Destination::Fresh,{Op::Sub}};
+  context.getOrLoadDialect<mlir::memref::MemRefDialect>();
+  context.getOrLoadDialect<mlir::scf::SCFDialect>();
+  auto loops=mlir::parseSourceString<mlir::ModuleOp>(leaf.scheduled_ir,&context);
+  require(bool(loops),"missing projected loops");
+  auto fn=loops->lookupSymbol<mlir::func::FuncOp>(ten::name(recipe));
+  require(fn && ten::detail::orderedMappedLoops(fn,recipe,inputOrder),"missing projected axis fold");
+  require(!ten::detail::orderedMappedLoops(fn,recipe,!inputOrder),"wrong SCF traversal accepted");
+  mlir::memref::LoadOp rhs;
+  fn.walk([&](mlir::memref::LoadOp load) {
+    if (load.getMemRef()==fn.getArgument(1)) rhs=load;
+  });
+  require(rhs && rhs.getIndices().size()==2,"missing projected matrix");
+  rhs->setOperand(1,rhs.getIndices()[1]);
+  require(mlir::succeeded(mlir::verify(*loops)) && !ten::detail::orderedMappedLoops(fn,recipe,inputOrder),
+          "wrong projected IV must fail after MLIR verification");
+
+  llvm::LLVMContext lc;
+  llvm::SMDiagnostic diag;
+  auto module=llvm::parseAssemblyString(leaf.llvm_ir,diag,lc);
+  require(bool(module),"missing projected LLVM");
+  auto *body=module->getFunction(ten::name(recipe));
+  require(body && ten::detail::mappedArithmetic(*body,recipe,inputOrder),"missing projected arithmetic");
+  require(!ten::detail::mappedArithmetic(*body,recipe,!inputOrder),"wrong LLVM traversal accepted");
+  llvm::SmallVector<llvm::LoadInst *> loads;
+  for (auto &bb : *body) for (auto &op : bb)
+    if (auto *load=llvm::dyn_cast<llvm::LoadInst>(&op);load && load->getType()->isFloatTy())
+      loads.push_back(load);
+  require(loads.size()==3,"expected projection and reduction");
+  // Misindex each access separately, even if the accumulator load and
+  // update share a GEP. The pinned translation must reject every one.
+  unsigned probed=0;
+  for (auto &bb : *body) for (auto &op : bb) {
+    unsigned index;
+    if (llvm::isa<llvm::LoadInst>(op) && op.getType()->isFloatTy()) index=0;
+    else if (auto *store=llvm::dyn_cast<llvm::StoreInst>(&op);
+             store && store->getValueOperand()->getType()->isFloatTy()) index=1;
+    else continue;
+    auto *original=llvm::dyn_cast<llvm::GetElementPtrInst>(op.getOperand(index));
+    require(original && original->getNumIndices()==1,"expected indexed access");
+    auto *wrong=original->clone();
+    wrong->setOperand(1,llvm::ConstantInt::get(original->getOperand(1)->getType(),0));
+    wrong->insertBefore(op.getIterator());
+    op.setOperand(index,wrong);
+    require(!llvm::verifyModule(*module,&llvm::errs()) && !ten::detail::mappedArithmetic(*body,recipe,inputOrder),
+            "constant offset accepted in projected reduction");
+    op.setOperand(index,original);
+    wrong->eraseFromParent();
+    ++probed;
+  }
+  require(probed==5 && ten::detail::mappedArithmetic(*body,recipe,inputOrder),
+          "expected X, projected Y, fill, accumulator and update");
+
+  auto *gep=llvm::dyn_cast<llvm::GetElementPtrInst>(loads[1]->getPointerOperand());
+  require(gep && gep->getNumIndices()==1,"expected RHS GEP");
+  auto *offset=llvm::dyn_cast<llvm::BinaryOperator>(gep->getOperand(1));
+  require(offset && offset->getOpcode()==llvm::Instruction::Add,"expected rank-two offset");
+  auto *scaled=llvm::dyn_cast<llvm::BinaryOperator>(offset->getOperand(0));
+  require(scaled && scaled->getOpcode()==llvm::Instruction::Mul,"expected scaled leading index");
+  scaled->setOperand(1,llvm::ConstantInt::get(scaled->getType(),0));
+  require(!llvm::verifyModule(*module,&llvm::errs()) && !ten::detail::mappedArithmetic(*body,recipe,inputOrder),
+          "wrong projected stride must fail after LLVM verification");
+}
 void run(const std::filesystem::path &source, const std::string &mode) {
   const auto sdk = dr::Installation::pinnedBuildTreeForTesting();
   auto input = fe::admitExperimentalRegionHost(sdk.options(source, {}), source.parent_path().string(),
@@ -30,7 +211,9 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   require(bool(input), input.error);
   const auto &e = *input.evidence;
   std::string error;
-  const auto opt = mode=="--reuse" ? cg::ClosedHostOptimization::ReuseLastUse :
+  const auto opt = (mode=="--map-chain" || mode=="--root-maps" || mode=="--scalar-chain" ||
+                    mode=="--map-pair" || mode=="--project-chain") ? cg::ClosedHostOptimization::FuseMapChain :
+                   mode=="--reuse" ? cg::ClosedHostOptimization::ReuseLastUse :
                    (mode=="--map-sum" || mode=="--retire") ? cg::ClosedHostOptimization::FuseMapSum :
                    mode=="--project" ? cg::ClosedHostOptimization::ProjectBroadcast :
                                        cg::ClosedHostOptimization::None;
@@ -107,27 +290,204 @@ void run(const std::filesystem::path &source, const std::string &mode) {
     }
     return;
   }
-  if (mode=="--map-sum") {
+  if (mode=="--scalar-chain") {
+    // Earlier gain is still live and dominates the read. Substituting it
+    // for the late snapshot is type-correct on the guard and the body.
+    for (unsigned trial=1; trial<=3; ++trial) {
+      mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone();
+      llvm::SmallVector<mlir::func::CallOp> guards, terminals;
+      copy->walk([&](mlir::func::CallOp call) {
+        if (call.getCallee()=="__mdsl_native_check_scalar_rhs_map_v1") guards.push_back(call);
+        if (call.getCallee().starts_with("__mdsl_native_checked_tensor_")) terminals.push_back(call);
+      });
+      require(guards.size()==4 && terminals.size()==3,"unexpected scalar graph");
+      auto gain=guards[0].getOperand(4);
+      auto late=guards[1].getOperand(4);
+      require(gain!=late && late.getDefiningOp<mlir::LLVM::LoadOp>() &&
+              terminals[0].getOperand(5)==gain && terminals[1].getOperand(5)==late &&
+              terminals[2].getOperand(5)==late,"snapshot identity or dominance");
+      if (trial&1) guards[1]->setOperand(4,gain);
+      if (trial&2) terminals[1]->setOperand(5,gain);
+      require(mlir::succeeded(mlir::verify(*copy)) &&
+              !cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:"),
+              "valid scalar substitution must fail at its source frontier: "+error);
+    }
+    return;
+  }
+  if (mode=="--root-maps") {
+    checkRootStages(native->generalLeaf(),context);
+    llvm::SmallVector<mlir::func::CallOp> calls;
+    graph->walk([&](mlir::func::CallOp call) {
+      if (call.getCallee().starts_with("__mdsl_native_checked_tensor_")) calls.push_back(call);
+    });
+    require(calls.size()==4,"wrong number of materialized root-map endpoints");
+    auto x=calls[0].getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+    auto y=calls[1].getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+    require(x && y && x.getValue()!=y.getValue(),"recipe collision across operand orders");
+    auto ref=x.getValueAttr(), callee=calls[0].getCalleeAttr();
+    x.setValueAttr(y.getValueAttr()); y.setValueAttr(ref);
+    calls[0].setCalleeAttr(calls[1].getCalleeAttr()); calls[1].setCalleeAttr(callee);
+    require(mlir::succeeded(mlir::verify(*graph)) &&
+            !cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*graph),error) &&
+            error.starts_with("MLIR-native source frontier verification failed:"),
+            "valid mixed-root callee exchange must fail at its source site: "+error);
+    return;
+  }
+  if (mode=="--project-chain") {
+    using Order=cg::MappedSumOrder;
+    constexpr auto policy=cg::ClosedCpuPolicy::GeneratedStrict;
+    auto issue=[&](Order order) {
+      return cg::MlirNativeRegion::issue(e,opt,false,error,cpu::StrictGemmScheduleV1::ScalarMNK,
+          {},policy,false,order);
+    };
+    require(!issue(static_cast<Order>(7)),"unknown traversal accepted");
+    auto ordered=issue(Order::Input);
+    require(bool(ordered),error);
+    // The pre-schedule control graph intentionally does not distinguish
+    // traversal. Only the separately issued math and its binding do.
+    require(native->mappedInputSites().empty() && ordered->mappedInputSites()=="9,15" &&
+            ordered->structuredRegion()==native->structuredRegion() &&
+            ordered->controlLLVM()==native->controlLLVM() &&
+            ordered->generalLeaf().bufferized_ir==native->generalLeaf().bufferized_ir &&
+            ordered->mathLLVM()!=native->mathLLVM() && ordered->identity()!=native->identity(),
+            "mapped input order did not isolate the eligible folds");
+    require(cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error,false,Order::Input),error);
+    checkProjectedStages(native->generalLeaf(),context,false);
+    checkProjectedStages(ordered->generalLeaf(),context,true);
+    require(!cg::emitExperimentalRegion(e,policy,opt,ordered.get()) &&
+            !cg::emitExperimentalRegion(e,policy,opt,native.get(),Order::Input) &&
+            !cg::emitExperimentalRegion(e,policy,opt,nullptr,Order::Input),
+            "cross-schedule request accepted by shell emitter");
+    if (sdk.accelerators.empty()) {
+      for (auto expected : {Order::Default,Order::Input}) {
+        dr::Staging fixture(std::filesystem::temp_directory_path());
+        dr::SourcePatternBundle bundle(fixture.path/"program");
+        const auto stage=fixture.path/"helper";
+        std::filesystem::create_directory(stage);
+        auto instance=dr::SourcePatternInstance::issue(sdk,bundle,e,"pipeline",policy,opt,
+            {0,0,dr::SourcePatternRealizationV1::ScalarMNK,cg::ExperimentalCompilerPipeline::MlirNative},
+            false,expected);
+        auto inputs=instance.compilerInputs(stage,e);
+        require(inputs.mapped_sum_order==expected,"issuer lost mapped traversal");
+        inputs.mapped_sum_order=expected==Order::Default ? Order::Input : Order::Default;
+        auto denied=cg::compileExperimentalRegionToLLVM(e,inputs,policy,opt);
+        require(!denied && denied.error=="MLIR-native issuance differs from authenticated source/plan/controls" &&
+                !std::filesystem::exists(stage/"region-helper.cpp"),
+                "missing schedule binding before helper construction: "+denied.error);
+      }
+    }
+    const auto dense=cg::ClosedHostOptimization::None;
+    auto expanded=cg::MlirNativeRegion::issue(e,dense,false,error);
+    require(bool(expanded),error);
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,expanded->structuredRegion(),error) &&
+            !cg::verifyMlirNativeRegionProposal(e,dense,native->structuredRegion(),error),
+            "projected and materialized chains were interchangeable");
+    for (unsigned trial=0;trial<4;++trial) {
+      mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone();
+      llvm::SmallVector<mlir::func::CallOp> projections, guards, terminals;
+      copy->walk([&](mlir::func::CallOp call) {
+        if (call.getCallee()=="__mdsl_native_check_broadcast_v1") projections.push_back(call);
+        if (call.getCallee()=="__mdsl_native_check_map_v1") guards.push_back(call);
+        if (call.getCallee().starts_with("__mdsl_native_checked_tensor_")) terminals.push_back(call);
+      });
+      require(projections.size()==4 && guards.size()==6 && terminals.size()==4 &&
+              guards[0].getOperand(3)==guards[0].getOperand(4),"missing projected stages");
+      auto smaller=projections[0].getOperand(3);
+      if (!trial) guards[0]->setOperand(4,smaller);
+      if (trial==1) projections[1]->setOperand(3,projections[1].getOperand(4));
+      if (trial==2) terminals[2]->setOperand(4,smaller);
+      if (trial==3) {
+        // Same ranks and arithmetic. Even exchanging both the checked
+        // callee and the body is not allowed to change the projected axes.
+        auto a=terminals[0].getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+        auto b=terminals[1].getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+        require(a && b && a.getValue()!=b.getValue(),"aliased projection recipes");
+        auto ref=a.getValueAttr(),callee=terminals[0].getCalleeAttr();
+        a.setValueAttr(b.getValueAttr()); b.setValueAttr(ref);
+        terminals[0].setCalleeAttr(terminals[1].getCalleeAttr()); terminals[1].setCalleeAttr(callee);
+      }
+      require(mlir::succeeded(mlir::verify(*copy)),"projection probe must be valid MLIR");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:"),
+              "projected chain substitution accepted or wrong gate: "+error);
+    }
+    return;
+  }
+  if (mode=="--map-chain") {
+    checkChainStages(native->generalLeaf(),context);
+    for (unsigned trial=0;trial<6;++trial) {
+      mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone();
+      llvm::SmallVector<mlir::func::CallOp> guards, terminals;
+      copy->walk([&](mlir::func::CallOp call) {
+        if (call.getCallee()=="__mdsl_native_check_map_v1") guards.push_back(call);
+        if (call.getCallee().starts_with("__mdsl_native_checked_tensor_")) terminals.push_back(call);
+      });
+      require(guards.size()==14 && terminals.size()==4 && guards[0].getOperand(3)!=guards[0].getOperand(4) &&
+              guards[1].getOperand(3)==guards[1].getOperand(4),"incorrect map-chain frontier structure");
+      if (trial==0) {
+        // Same rank and last two opcodes. Exchanging both the symbols and
+        // checked callees still assigns the wrong prefix to each source.
+        auto a=terminals[0].getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+        auto b=terminals[1].getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
+        require(a && b && a.getValue()!=b.getValue(),"aliased arithmetic recipes");
+        auto ref=a.getValueAttr(),callee=terminals[0].getCalleeAttr();
+        a.setValueAttr(b.getValueAttr()); b.setValueAttr(ref);
+        terminals[0].setCalleeAttr(terminals[1].getCalleeAttr()); terminals[1].setCalleeAttr(callee);
+      }
+      if (trial==1) guards[1]->setOperand(4,guards[0].getOperand(4));
+      if (trial==2) terminals[3]->setOperand(4,terminals[3].getOperand(3));
+      if (trial==3) guards[12]->setOperand(2,guards[12].getOperand(1));
+      if (trial==4) {
+        unsigned changed=0;
+        copy->walk([&](mlir::arith::MulFOp mul) {
+          if (changed || mul.getLhs()!=mul.getRhs()) return;
+          auto *bb=mul->getBlock();
+          require(bb->getNumArguments()==2,"missing single tensor edge");
+          mul->setOperand(1,bb->getArgument(1));
+          ++changed;
+        });
+        require(changed==1,"no intermediate self map");
+      }
+      if (trial==5) {
+        unsigned changed=0;
+        copy->walk([&](mlir::arith::DivFOp div) {
+          auto lhs=div.getLhs();
+          div->setOperand(0,div.getRhs());
+          div->setOperand(1,lhs);
+          ++changed;
+        });
+        require(changed==1,"missing prefix division");
+      }
+      require(mlir::succeeded(mlir::verify(*copy)),"map-chain probe must be valid MLIR");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:")==(trial<4),
+              "chain substitution accepted or wrong gate: "+error);
+    }
+    return;
+  }
+  if (mode=="--map-sum" || mode=="--map-pair") {
+    const bool pointwise=mode=="--map-pair";
     auto fresh=cg::MlirNativeRegion::issue(e,cg::ClosedHostOptimization::None,false,error);
     require(bool(fresh),error);
     require(!cg::verifyMlirNativeRegionProposal(e,opt,fresh->structuredRegion(),error),
-            "mapped-sum plan accepted an unfused payload");
+            "fusion plan accepted an unfused payload");
     require(!cg::verifyMlirNativeRegionProposal(e,cg::ClosedHostOptimization::None,
                                                 native->structuredRegion(),error),
-            "fresh plan accepted a mapped sum");
-    for (unsigned trial=0;trial<6;++trial) {
+            "fresh plan accepted a fused map");
+    for (unsigned trial=0;trial<(pointwise ? 7u : 6u);++trial) {
       mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone();
-      llvm::SmallVector<mlir::func::CallOp> guards, sums;
+      llvm::SmallVector<mlir::func::CallOp> guards, consumers;
       copy->walk([&](mlir::func::CallOp call) {
         if (call.getCallee()=="__mdsl_native_check_map_v1") guards.push_back(call);
-        if (call.getCallee().starts_with("__mdsl_native_checked_tensor_")) sums.push_back(call);
+        if (call.getCallee().starts_with("__mdsl_native_checked_tensor_")) consumers.push_back(call);
       });
-      require(guards.size()==5 && sums.size()==5 && guards[0].getOperand(3)!=guards[0].getOperand(4),
-              "wrong map/sum structure");
+      require(guards.size()==5 && consumers.size()==(pointwise ? 6u : 5u) && guards[0].getOperand(3)!=guards[0].getOperand(4),
+              "wrong map fusion structure");
       // The sub is not commutative. A consistent substitution even on
       // both sides of a success edge must disagree with the source.
-      for (auto call : {guards[0],sums[0]}) {
-        if (trial==2 || (trial==0 && call==guards[0]) || (trial==1 && call==sums[0])) {
+      for (auto call : {guards[0],consumers[0]}) {
+        if (trial==2 || (trial==0 && call==guards[0]) || (trial==1 && call==consumers[0])) {
           auto lhs=call.getOperand(3);
           call->setOperand(3,call.getOperand(4));
           call->setOperand(4,lhs);
@@ -149,12 +509,25 @@ void run(const std::filesystem::path &source, const std::string &mode) {
           sub->setOperand(1,lhs);
           ++changed;
         });
-        require(changed==1,"missing single subtraction in transported map");
+        require(changed==(pointwise ? 3u : 1u),"wrong subtraction count in transported maps");
       }
-      require(mlir::succeeded(mlir::verify(*copy)),"map-sum probe must remain valid MLIR");
+      if (trial==6) {
+        // Still well typed, but reads the fresh destination in place of
+        // the second use of the first map's rounded element. Never execute.
+        unsigned changed=0;
+        copy->walk([&](mlir::arith::MulFOp mul) {
+          if (mul.getLhs()!=mul.getRhs()) return;
+          auto *block=mul->getBlock();
+          require(block->getNumArguments()==2,"self-map must have a single tensor input");
+          mul->setOperand(1,block->getArgument(1));
+          ++changed;
+        });
+        require(changed==1,"missing shared scalar in transported map");
+      }
+      require(mlir::succeeded(mlir::verify(*copy)),"fusion probe must remain valid MLIR");
       require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
-              error.starts_with("MLIR-native source frontier verification failed:")==(trial!=5),
-              "substituted mapped sum accepted or refused at wrong gate: "+error);
+              error.starts_with("MLIR-native source frontier verification failed:")==(trial<5),
+              "substituted fused map accepted or refused at wrong gate: "+error);
     }
     return;
   }
@@ -611,8 +984,9 @@ int main(int argc, char **argv) {
                                  std::string(argv[2])=="--matrix" || std::string(argv[2])=="--dense" ||
                                  std::string(argv[2])=="--snapshot" || std::string(argv[2])=="--view2" ||
                                  std::string(argv[2])=="--reuse" || std::string(argv[2])=="--project" ||
-                                 std::string(argv[2])=="--retire" ||
-                                 std::string(argv[2])=="--map-sum" || std::string(argv[2])=="--general"))) return 2;
+                                 std::string(argv[2])=="--retire" || std::string(argv[2])=="--project-chain" ||
+                                 std::string(argv[2])=="--map-sum" || std::string(argv[2])=="--map-pair" ||
+                                 std::string(argv[2])=="--scalar-chain" || std::string(argv[2])=="--root-maps" || std::string(argv[2])=="--map-chain" || std::string(argv[2])=="--general"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
     if (argc==3 && std::string(argv[2])=="--general")

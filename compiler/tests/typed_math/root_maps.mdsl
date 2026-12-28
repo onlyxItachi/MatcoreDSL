@@ -1,0 +1,52 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using m::Shape;
+using T = m::tensor_view<float, 3>;
+using M = m::tensor_view<float, 2>;
+using S = m::tensor_view<float, 0>;
+m::Result pipeline(T, T, T, T, M, S, Shape, Shape, Shape, Shape) noexcept;
+
+MATCORE_REGION m::Result pipeline(T X, T Y, T Forward, T Reverse, M Drift, S Loss,
+                                  Shape rows, Shape cols, Shape n, Shape k) noexcept {
+  auto x = m::read(X, 2, rows, cols);
+  auto y = m::read(Y, 2, n, k);
+  m::publish(x, Forward);
+  m::observe(Forward);
+
+  // Combine two variance estimates. Same real formula, different rounded weights.
+  auto total = m::add(x, y, m::Numerics::strict_f32);
+  auto weightX = m::div(x, total, m::Numerics::strict_f32);
+  auto forward = m::mul(weightX, y, m::Numerics::strict_f32);
+  m::publish(forward, Forward);
+  m::observe(Forward);
+  auto both = m::add(x, y, m::Numerics::strict_f32);
+  auto weightY = m::div(y, both, m::Numerics::strict_f32);
+  auto reverse = m::mul(x, weightY, m::Numerics::strict_f32);
+  m::publish(reverse, Reverse);
+  m::observe(Reverse);
+
+  // An overlapping publication changes storage, never the original estimates.
+  auto late = m::read(Y, 2, n, k);
+  m::publish(late, Reverse);
+  m::observe(Reverse);
+
+  auto difference = m::sub(x, y, m::Numerics::strict_f32);
+  auto relative = m::div(difference, x, m::Numerics::strict_f32);
+  auto square = m::mul(relative, relative, m::Numerics::strict_f32);
+  auto columns = m::sum_axis<1>(square, m::Numerics::strict_f32);
+  m::publish(columns, Drift);
+  m::observe(Drift);
+
+  // Diagnose round-trip loss when encoding the gap relative to Y.
+  auto gap = m::sub(x, y, m::Numerics::strict_f32);
+  auto code = m::div(gap, y, m::Numerics::strict_f32);
+  auto decoded = m::mul(code, y, m::Numerics::strict_f32);
+  auto restored = m::sub(x, decoded, m::Numerics::strict_f32);
+  auto residual = m::sub(y, restored, m::Numerics::strict_f32);
+  auto normalized = m::div(residual, x, m::Numerics::strict_f32);
+  auto loss = m::mul(normalized, normalized, m::Numerics::strict_f32);
+  auto sum = m::sum(loss, m::Numerics::strict_f32);
+  m::publish(sum, Loss);
+  m::observe(Loss);
+  return m::complete();
+}

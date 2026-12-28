@@ -110,13 +110,7 @@ def payloads(driver, root):
 
 
 def mapped(driver, root, sdk):
-    text = (scalar.HERE / "map_sum.mdsl").read_text()
-    for name, token in (("mapLine", "m::sub("), ("dotLine", "m::publish(p, Dot)")):
-        line = next(i for i, t in enumerate(text.splitlines(), 1) if token in t)
-        text += f"constexpr unsigned {name} = {line};\n"
-    source = root / "mapped.mdsl"
-    source.write_text(text + (scalar.HERE / "strict_oracle.h").read_text() +
-                      (scalar.HERE / "map_sum_oracle.h").read_text())
+    source = map_sum.oracle_source(root)
     exe = root / "mapped"
     b1.cmd([driver, source, FLAG, *map_sum.FLAGS, "-o", exe])
     check(b1.cmd([exe]) == "map sums passed\n", "fused reduction oracle")

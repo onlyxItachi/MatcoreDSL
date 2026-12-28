@@ -281,10 +281,10 @@ jobs:
           grep -Fx "Total Tests: 2" build-mdslc/experimental-package-test-list.txt
           if [[ "${{ matrix.mlir_enable }}" == "ON" ]]; then
             expected_candidates=12
-            expected_region_tests=52
+            expected_region_tests=53
             if [[ "${{ matrix.openblas_require }}" == "ON" ]]; then
               expected_candidates=13
-              expected_region_tests=54
+              expected_region_tests=55
             fi
             ctest --test-dir build-mdslc -N -R '^closed_candidates\.' \
               | tee build-mdslc/closed-candidate-test-list.txt
@@ -576,7 +576,7 @@ jobs:
           sanitizer_tests="${sanitizer_tests}|${region_tests}|${forwarding_tests}|${fused_pair_tests}|${fused_pair_source_tests}|${gpu_fused_frontier_tests}|${source_pattern_tests}|${ranked_math_units}"
           ctest --test-dir build-mdslc-asan-ubsan -N -R "${sanitizer_tests}" \
             | tee build-mdslc-asan-ubsan/focused-test-list.txt
-          grep -Fx "Total Tests: 258" \
+          grep -Fx "Total Tests: 259" \
             build-mdslc-asan-ubsan/focused-test-list.txt
           ctest --test-dir build-mdslc-asan-ubsan --output-on-failure -j1 \
             -R "${sanitizer_tests}"
@@ -617,10 +617,10 @@ jobs:
           cmake --build build-mdslc-asan-ubsan -- -j2
           grep -Fx 'schedule=scalar-mnk' \
             build-mdslc-asan-ubsan/lib/regions/strict-normal.ll.manifest
-          native_region_tests='^(frontend\.mlir_native_(proposal|faults|fused_proposal|fused_faults|avx2_report|(scalar|vector|rank3|matrix|dense|snapshot|view2|general|reuse|map_sum|retirement)_proposal)|driver\.mlir_native_(execution|installed_relocated|schedules|shims|fused|avx2|graph)|driver\.typed_math_(gemv|scalar|vector|rank3|matrix|dense|snapshot|view2|axis|closure|general|shared|reuse|map_sum|retirement)(_installed_relocated)?|generated_cpu\.strict_(gemv|scalar|vector|rank3|matrix|dense)_candidate|runtime\.closed_host\.(ranked_resources_v1|gemv_strong_slot_test_doubles_v1|(scalar|vector|rank3|matrix|dense|general)_(unavailable|strong_slot_test_doubles)_v1))$'
+          native_region_tests='^(frontend\.mlir_native_(proposal|faults|fused_proposal|fused_faults|avx2_report|(scalar|vector|rank3|matrix|dense|snapshot|view2|general|reuse|map_sum|map_pair|map_chain|root_maps|scalar_chain|project_chain|retirement|carry_reductions)_proposal)|driver\.mlir_native_(execution|installed_relocated|schedules|shims|fused|avx2|graph)|driver\.typed_math_(gemv|scalar|vector|rank3|matrix|dense|snapshot|view2|axis|closure|general|shared|reuse|map_sum|mapped_input|map_pair|map_chain|root_maps|scalar_chain|project_chain|retirement|carry_reductions)(_installed_relocated)?|generated_cpu\.strict_(gemv|scalar|vector|rank3|matrix|dense)_candidate|runtime\.closed_host\.(ranked_resources_v1|gemv_strong_slot_test_doubles_v1|(scalar|vector|rank3|matrix|dense|general)_(unavailable|strong_slot_test_doubles)_v1))$'
           ctest --test-dir build-mdslc-asan-ubsan -N -R "${native_region_tests}" \
             | tee build-mdslc-asan-ubsan/mlir-native-test-list.txt
-          grep -Fx 'Total Tests: 72' build-mdslc-asan-ubsan/mlir-native-test-list.txt
+          grep -Fx 'Total Tests: 92' build-mdslc-asan-ubsan/mlir-native-test-list.txt
           ctest --test-dir build-mdslc-asan-ubsan --output-on-failure -j1 \
             --no-tests=error -R "${native_region_tests}"
 

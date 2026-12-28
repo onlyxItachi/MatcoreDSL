@@ -40,8 +40,13 @@ set_tests_properties(driver.program_installed PROPERTIES TIMEOUT 180)
 add_test(NAME driver.program_independent
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../program_independent/run.py"
     --driver "$<TARGET_FILE:mdslc-region>" --clang "${MDSLC_CLANGXX_EXECUTABLE}"
-    --compiler-source "${CMAKE_CURRENT_SOURCE_DIR}/../..")
-set_tests_properties(driver.program_independent PROPERTIES TIMEOUT 300)
+    --compiler-source "${CMAKE_CURRENT_SOURCE_DIR}/../.." --suite aliases)
+add_test(NAME driver.program_independent_declarations
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../program_independent/run.py"
+    --driver "$<TARGET_FILE:mdslc-region>" --clang "${MDSLC_CLANGXX_EXECUTABLE}"
+    --compiler-source "${CMAKE_CURRENT_SOURCE_DIR}/../.." --suite declarations)
+set_tests_properties(driver.program_independent driver.program_independent_declarations
+  PROPERTIES TIMEOUT 300)
 add_executable(matcore_program_call_interface_test ../program_independent/call_interface_test.cpp)
 target_link_libraries(matcore_program_call_interface_test PRIVATE matcore_authenticated_host_thunk LLVM)
 mdslc_target_enable_warnings(matcore_program_call_interface_test WERROR)

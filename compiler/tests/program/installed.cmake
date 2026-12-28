@@ -15,13 +15,27 @@ execute_process(COMMAND "${CMAKE_COMMAND}" --install "${BINARY_DIR}" --prefix "$
 if(NOT status STREQUAL "0")
   message(FATAL_ERROR "Installed program package creation failed: ${status}\n${output}\n${error}")
 endif()
-set(fixtures api.h first.mdsl second.mdsl main.cpp main_body.h value_helper.h)
+set(fixtures api.h first.mdsl second.mdsl main.cpp main_member.cpp main_body.h value_helper.h)
 foreach(name IN LISTS fixtures)
   file(COPY "${COMPILER_SOURCE}/tests/program/fixtures/${name}" DESTINATION "${source}")
   file(SHA256 "${source}/${name}" "source_hash_${name}")
 endforeach()
 set(driver "${prefix}/${INSTALL_BINDIR}/mdslc-region")
 file(SHA256 "${driver}" driver_before)
+# Reject an ambient member-only mutation before any cross-TU link or output,
+# even though the driver and both headers have the correct installed bytes.
+set(rejected "${run}/member")
+execute_process(COMMAND "${driver}" --program --host "${source}/main_member.cpp"
+  --region "${source}/first.mdsl" first --region "${source}/second.mdsl" second
+  --candidate generated-strict -o "${rejected}"
+  WORKING_DIRECTORY "${run}"
+  RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
+if(NOT status STREQUAL "1" OR EXISTS "${rejected}" OR IS_SYMLINK "${rejected}" OR
+   NOT output STREQUAL "" OR
+   NOT error MATCHES "INTERFACE: [^\n]*/(detail/region_storage|region)[.]h:[1-9][0-9]*:[1-9][0-9]*: closed-region admission rejected: ambient attributes cannot alter canonical member contract" OR
+   error MATCHES "Sanitizer|runtime error:|CROSS_TU_LINK|PUBLISHED")
+  message(FATAL_ERROR "Installed mutation did not fail closed: ${status}\n${output}\n${error}")
+endif()
 set(executable "${run}/program")
 execute_process(COMMAND "${driver}" --program --host "${source}/main.cpp"
   --region "${source}/first.mdsl" first --region "${source}/second.mdsl" second

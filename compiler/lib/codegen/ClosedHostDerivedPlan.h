@@ -12,7 +12,7 @@ namespace matcore::mdslc::codegen {
 // retains the original read-at-frontier snapshot realization.
 enum class ClosedHostOptimization {
   None, PublicationReadForwarding, StrictFusedPair, ReuseLastUse, ProjectBroadcast,
-  ProjectThenReuse, FuseMapSum
+  ProjectThenReuse, FuseMapSum, CarryReductions, FuseMapChain
 };
 const char *closedHostOptimizationName(ClosedHostOptimization) noexcept;
 constexpr bool projectsBroadcast(ClosedHostOptimization opt) noexcept {
@@ -21,24 +21,37 @@ constexpr bool projectsBroadcast(ClosedHostOptimization opt) noexcept {
 constexpr bool reusesLastUse(ClosedHostOptimization opt) noexcept {
   return opt == ClosedHostOptimization::ReuseLastUse || opt == ClosedHostOptimization::ProjectThenReuse;
 }
+constexpr bool fusesTensorMap(ClosedHostOptimization opt) noexcept {
+  return opt == ClosedHostOptimization::FuseMapSum || opt == ClosedHostOptimization::FuseMapChain;
+}
 constexpr bool isGeneralTensorOptimization(ClosedHostOptimization optimization) noexcept {
   return reusesLastUse(optimization) || projectsBroadcast(optimization) ||
-         optimization == ClosedHostOptimization::FuseMapSum;
+         fusesTensorMap(optimization);
 }
+
+// A schedule over strict GEMV bodies does not require a general tensor kit.
+constexpr bool isSourceMathOptimization(ClosedHostOptimization opt) noexcept {
+  return isGeneralTensorOptimization(opt) || opt == ClosedHostOptimization::CarryReductions;
+}
+
+// Delimit physical work, not the length of a mathematical Program. The
+// last edge supplies the private runtime shape signature; earlier opcodes
+// remain part of the issuer's recipe, not an extension of the ABI.
+inline constexpr unsigned maxMapChainOperations = 8;
 
 // Ordered one-based sites of an already verified straight-line Program.
 // Projection and fusion record the guarded producer; reuse the consuming map.
 struct TensorFrontiers {
   std::vector<std::uint64_t> projected, consumed, mapped;
   bool projects(std::uint64_t frontier) const;
-  bool mapsToSum(std::uint64_t frontier) const;
+  bool fusesMap(std::uint64_t frontier) const;
   bool guardOnly(std::uint64_t frontier) const {
-    return projects(frontier) || mapsToSum(frontier);
+    return projects(frontier) || fusesMap(frontier);
   }
   bool consumes(std::uint64_t frontier) const;
   bool operator==(const TensorFrontiers &) const = default;
 };
-bool deriveTensorFrontiers(const closed_region::Region &, const closed_region::RegionValueTypes &,
+bool deriveTensorFrontiers(const closed_region::Program &, const closed_region::RegionValueTypes &,
                            ClosedHostOptimization, TensorFrontiers &, std::string &error);
 
 struct ClosedHostForwardedRead {

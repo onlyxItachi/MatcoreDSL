@@ -15,11 +15,22 @@ FLAGS = [*scalar.FLAGS, *OPT]
 COMPOSE = [*scalar.FLAGS, "--optimization", "project-then-reuse"]
 
 
+def comparison_source(root, name):
+    # Admission binds directory status, including mtime. Keep generated
+    # outputs and their staging directories outside the sealed input tree.
+    inputs = root / "inputs"
+    inputs.mkdir()
+    return inputs / name
+
+
 def checked_binding(output):
     bundle = Path(str(output) + ".mdslc-private")
     path = bundle / "source-pattern.manifest"
     record = b1.fields(path)
     prefix = path.read_text().partition("\nbinding_sha256=")[0]
+    context = record["source_context_sha256"]
+    b1.require(re.fullmatch(r"sha256:[0-9a-f]{64}", context) and
+               "source_context_sha256=" + context in prefix.splitlines(), "unbound source context")
     parts = (b"matcore-source-mlir-native-general-tensor-binding-v1", (prefix + "\n").encode())
     identity = hashlib.sha256(b"".join(str(len(s)).encode() + b":" + s for s in parts)).hexdigest()
     b1.require(record["binding_sha256"] == identity and

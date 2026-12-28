@@ -45,13 +45,22 @@ const char *candidate(ClosedCpuPolicy policy) {
 ExperimentalRegionEmissionResult emitExperimentalRegion(
     const frontend::AuthenticatedClosedRegionEvidence &evidence,
     ClosedCpuPolicy policy, ClosedHostOptimization optimization,
-    const MlirNativeRegion *native) {
+    const MlirNativeRegion *native, MappedSumOrder order) {
   ExperimentalRegionEmissionResult result;
   if (!evidence.hasHostContext() || !evidence.entryBinding() || !candidate(policy)) {
     result.error = "experimental implementation requires a sealed named entry and known candidate policy";
     return result;
   }
-  if (native && !native->matches(evidence, optimization, result.error, policy)) {
+  if (!native && order != MappedSumOrder::Default) {
+    result.error = "mapped sum traversal requires a source-issued MLIR-native region";
+    return result;
+  }
+  if (native && !native->matches(evidence, optimization, result.error, policy, order)) {
+    return result;
+  }
+  if (optimization == ClosedHostOptimization::CarryReductions &&
+      (!native || native->carriedReductions().empty() || policy != ClosedCpuPolicy::GeneratedStrict)) {
+    result.error = "carry-reductions requires source-issued MLIR-native generated-strict math";
     return result;
   }
   if (isGeneralTensorOptimization(optimization) &&

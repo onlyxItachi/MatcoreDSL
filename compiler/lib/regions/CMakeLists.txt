@@ -69,6 +69,7 @@ endif()
 set(MDSLC_CLOSED_CPU_X86 "${MDSLC_CLOSED_CPU_X86}" PARENT_SCOPE)
 add_library(matcore_cpu_gemm_candidate STATIC ../mlir/MatcoreCpuGemmCandidate.cpp
   ../mlir/MatcoreCpuGemvCandidate.cpp
+  ../mlir/StrictReductionCarry.cpp
   ../mlir/MatcoreCpuScalarCandidate.cpp
   ../mlir/MatcoreGemmOutputPattern.cpp
   ../mlir/MatcoreCpuReassociateGemmCandidate.cpp)
@@ -77,7 +78,7 @@ target_include_directories(matcore_cpu_gemm_candidate SYSTEM PRIVATE
   ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
 target_link_libraries(matcore_cpu_gemm_candidate PUBLIC matcore_closed_region_semantics
   PRIVATE matcore_mlir_bufferized_handoff MLIRLinalgTransforms MLIRArithToLLVM
-    MLIRAffineToStandard MLIRSCFToControlFlow MLIRMemRefToLLVM MLIRFuncToLLVM
+    MLIRAffineToStandard MLIRSCFDialect MLIRSCFToControlFlow MLIRMemRefToLLVM MLIRFuncToLLVM
     MLIRControlFlowToLLVM MLIRReconcileUnrealizedCasts MLIRBuiltinToLLVMIRTranslation
     MLIRLLVMToLLVMIRTranslation MLIRTargetLLVMIRExport MLIRLinalgTransformOps
     MLIRTransformDialect MLIRTransformDialectTransforms MLIRParser
