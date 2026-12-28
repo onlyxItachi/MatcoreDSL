@@ -237,7 +237,13 @@ int main() { return 0; }
     ):
         source, out = root / (label + ".mdsl"), root / label
         source.write_text(text)
-        reason = "exceeds" if label.startswith("nine") else "requires"
+        reason = "requires"
+        if label.startswith("nine"):
+            token = "m::sum(h," if label == "nine" else "m::sub(h,h,"
+            check(text.count(token) == 1, "ambiguous ninth op")
+            line, col = next((i, s.index(token)+1) for i, s in enumerate(text.splitlines(), 1) if token in s)
+            reason = "exceeds the eight-operation issuance bound at " + re.escape(
+                f"{source}:{line}:{col}") + r"(?!\d)"
         b1.cmd([driver, source, *FLAGS, "-o", out], refuse="fuse-map-chain " + reason)
         check(not out.exists() and not Path(str(out) + ".mdslc-private").exists(), "published " + label)
 
