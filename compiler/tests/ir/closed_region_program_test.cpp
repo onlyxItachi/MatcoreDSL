@@ -2,6 +2,117 @@
 #include <initializer_list>
 
 namespace cr = matcore::mdslc::closed_region;
+
+static bool checkIteration(cr::Program p) {
+  using K = cr::Operation::Kind;
+  using D = cr::Dimension::Kind;
+  auto &r = p.regions.front();
+  r.resources = {{1, "input", 0}, {2, "out", 1, cr::ValueType::tensor(cr::ElementType::F32, 0)}};
+  r.shape_parameters = {{1, "count", 2}};
+  r.scalar_parameters = {{11, "seed", 3}, {12, "invariant", 4}};
+  cr::Operation tensor, loop, mul, add, publish;
+  tensor.site = loop.site = publish.site = r.site;
+  tensor.resource = 1; tensor.result = 13;
+  tensor.read_extents.resize(2);
+  loop.kind = K::Iterate;
+  loop.lhs = 11; loop.rhs = 12; loop.result = 14;
+  auto &step = loop.iteration.emplace();
+  step.site = {1, 10, 1, 2, 1};
+  step.yield_site = {9, 1, 1, 10, 1};
+  mul.kind = K::ScalarMul;
+  mul.site = {2, 1, 1, 3, 1};
+  mul.lhs = mul.rhs = 1; mul.result = 3;
+  add.kind = K::ScalarAdd;
+  add.site = {6, 1, 1, 7, 1};
+  add.lhs = 3; add.rhs = 2; add.result = 4;
+  step.body = {mul, add}; step.yield = 4;
+  publish.kind = K::PublishScalar; publish.resource = 2; publish.lhs = 14;
+  r.body = {tensor, loop, publish};
+  std::string error;
+  cr::VerifiedProgramTypes types;
+  const auto valid = [&] {
+    return cr::verifyProgram(p, error, &types) && types.regions.size() == 1 &&
+           types.regions[0].size() == 4 && types.regions[0].at(14) == cr::ValueType::scalar(cr::ElementType::F32);
+  };
+  const auto reject = [&](auto mutate) {
+    auto bad = p;
+    auto &ops = bad.regions[0].body;
+    mutate(ops);
+    return !cr::verifyProgram(bad, error, &types) && !error.empty() && types.regions.empty();
+  };
+  const auto rejectStep = [&](auto mutate) {
+    return reject([&](auto &ops) { mutate(*ops[1].iteration); });
+  };
+  if (!valid()) return false; // zero count, still verify both operands and entire body
+  for (auto count : {cr::Dimension{D::Literal, 0x8000000000000000ULL},
+                     cr::Dimension{D::Literal, 2, 1}, cr::Dimension{D::Literal, 1, 0, 1},
+                     cr::Dimension{D::ShapeParameter, 0, 2}, cr::Dimension{D::ShapeParameter, 1, 1},
+                     cr::Dimension{D::ValueAxis, 0, 13}, cr::Dimension{D::ValueRows, 0, 13},
+                     cr::Dimension{D::ValueColumns, 0, 13}})
+    if (!rejectStep([&](auto &s) { s.count = count; })) return false;
+  for (auto edge : {&cr::Operation::lhs, &cr::Operation::rhs}) {
+    for (cr::Id id : {0, 13, 14, 99}) // absent, tensor, self, undefined
+      if (!reject([&](auto &ops) { ops[1].*edge = id; })) return false;
+    for (cr::Id id : {0, 3, 4, 11, 12}) // no outer lookup, self-use or forward reference
+      if (!rejectStep([&](auto &s) { s.body.front().*edge = id; })) return false;
+  }
+  for (auto kind : {K::ReadScalar, K::PublishScalar, K::Observe, K::ShapeIf, K::Iterate,
+                    K::Gemm, K::Sqrt, K::Exp, K::ElementwiseBinary})
+    if (!rejectStep([&](auto &s) { s.body.front().kind = kind; })) return false;
+  for (cr::Id id : {0, 1, 2, 3, 5, 11})
+    if (!rejectStep([&](auto &s) { s.yield = id; })) return false;
+  if (!reject([](auto &ops) { ops[1].iteration.reset(); }) ||
+      !reject([](auto &ops) { ops[0].iteration = ops[1].iteration; }) ||
+      !reject([](auto &ops) { ops[1].result = 11; }) ||
+      !reject([](auto &ops) { ops[2].lhs = 4; }) || // locals cannot escape
+      !reject([](auto &ops) {
+        cr::Operation branch;
+        branch.kind = K::ShapeIf; branch.site = ops[1].site;
+        branch.then_body = {ops[1]};
+        ops = {branch};
+      }) ||
+      !rejectStep([](auto &s) { s.body.clear(); }) ||
+      !rejectStep([](auto &s) { s.site.length = 0; }) ||
+      !rejectStep([](auto &s) { s.yield_site.offset = 12; }) ||
+      !rejectStep([](auto &s) { s.body.front().site.offset = 0; }) ||
+      !rejectStep([](auto &s) { s.body.front().result = s.body.back().lhs = 5; }) ||
+      !rejectStep([](auto &s) { s.body.back().lhs = 1; }) || // dead multiply
+      !rejectStep([](auto &s) { s.body.front().lhs = s.body.front().rhs = 2; }))
+    return false;
+  for (bool outer : {true, false}) {
+    const auto extra = [&](auto mutate) {
+      return reject([&](auto &ops) { mutate(outer ? ops[1] : ops[1].iteration->body.front()); });
+    };
+    if (!extra([](auto &op) { op.helper_calls.push_back(op.site); }) ||
+        !extra([](auto &op) { op.numerical_profile = cr::NumericalProfile::ReassociateF32; }) ||
+        !extra([](auto &op) { op.resource = 2; }) ||
+        !extra([](auto &op) { op.read_extents.emplace_back(); }) ||
+        !extra([](auto &op) { op.else_body.emplace_back(); }) ||
+        !extra([](auto &op) { op.axis2 = 1; }) ||
+        !extra([](auto &op) { op.on_false = 1; }) ||
+        !extra([](auto &op) { op.condition_lhs.literal = 1; }) ||
+        !extra([](auto &op) { op.orientation = cr::MatrixOrientation::Transpose; }) ||
+        !extra([](auto &op) { op.elementwise = cr::ElementwiseKind::Mul; })) return false;
+  }
+  auto &s = *r.body[1].iteration;
+  s.count = {D::Literal, 0x7fffffffffffffffULL};
+  s.body = {mul}; s.yield = 3; // unused invariant is allowed
+  if (!valid()) return false;
+  s.count = {D::ShapeParameter, 0, 1};
+  for (unsigned i = 1; i <= 8; ++i) {
+    auto next = add;
+    next.lhs = s.yield; next.result = ++s.yield;
+    s.body.push_back(next);
+    if (i < 8 && !valid()) return false;
+  }
+  if (cr::verifyProgram(p, error, &types) || !types.regions.empty()) return false;
+  loop.iteration->count = {D::ShapeParameter, 0, 1};
+  r.body = {loop};
+  loop.lhs = 14; loop.result = 15;
+  r.body.push_back(loop); // repeated definition, new scope; final result dead
+  return cr::verifyProgram(p, error, &types) && types.regions[0].size() == 4;
+}
+
 int main() {
   // A sealed Program is issued by the frontend. This synthetic model tests
   // only verifier/link independence and owns no source or execution authority.
@@ -29,6 +140,7 @@ int main() {
   gemv.rhs = 2;
   region.body = {read(1, {2, 3}), read(2, {3}), gemv};
   p.regions.push_back(region);
+  if (!checkIteration(p)) return 63;
   std::string error;
   if (!cr::verifyProgram(p, error)) return 1;
   p.regions[0].body.back().orientation = cr::MatrixOrientation::Transpose;

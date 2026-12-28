@@ -61,10 +61,22 @@ struct Dimension {
 // reassociation permission. Restore the caller's errno and FP environment.
 enum class NumericalProfile { StrictF32, ReassociateF32, HostLibmF32 };
 enum class Comparison { Less, LessEqual, Equal, NotEqual, Greater, GreaterEqual };
+struct Operation;
+inline constexpr unsigned maxIterationBodyOps = 8;
+// One closed f32 recurrence. The body's isolated SSA namespace binds 1 to
+// the previous state and 2 to the invariant, then defines 3, 4, ... in
+// order. These are pure, strict steps, not individual checked frontiers.
+struct Iteration {
+  Dimension count; // Literal or ShapeParameter; check [0, INT64_MAX] at the call.
+  SourceSite site; // Step definition, not the outer operation's call site.
+  SourceSite yield_site;
+  std::vector<Operation> body;
+  Id yield = 0; // A local result; the next state.
+};
 struct Operation {
   enum class Kind { Read, Gemm, Publish, Observe, ShapeIf, Gemv, Dot, ScalarMul, ScalarAdd, PublishScalar,
                     ElementwiseBinary, Sum, ReadScalar, ReduceAxis, Broadcast, Contract, Sqrt,
-                    Max, MaxAxis, Exp, SwapAxes, ReshapeLike, SelectCmp };
+                    Max, MaxAxis, Exp, SwapAxes, ReshapeLike, SelectCmp, Iterate };
   Kind kind = Kind::Read;
   SourceSite site;
   // A helper's own source site remains `site`; its admitted call sites are
@@ -100,6 +112,9 @@ struct Operation {
   // f32 representation without arithmetic or a control-flow branch.
   Id on_true = 0;
   Id on_false = 0;
+  // Iterate only: lhs = seed, rhs = invariant, result = final scalar.
+  // Both operands are evaluated even at zero, which forwards the seed bits.
+  std::optional<Iteration> iteration;
 };
 struct Resource {
   Id id = 0;
@@ -137,8 +152,8 @@ struct Program {
   std::vector<Region> regions;
 };
 // Derived types only, not a source seal or a dominance certificate. All issued
-// IDs (including branch-local IDs) are unique within their region. Empty on
-// failure; never publishes partially verified facts.
+// region IDs (including branch-local IDs) are unique. Isolated iteration
+// locals never enter this table. Empty on failure; no partially verified facts.
 using RegionValueTypes = std::map<Id, ValueType>;
 struct VerifiedProgramTypes { std::vector<RegionValueTypes> regions; };
 bool verifyProgram(const Program &program, std::string &error, VerifiedProgramTypes *types = nullptr);
