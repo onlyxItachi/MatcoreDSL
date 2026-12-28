@@ -212,6 +212,38 @@ void checkIteration(mlir::MLIRContext &context) {
     dead->getResult(1).replaceAllUsesWith(dead->getOperand(0));
     dead->erase();
   }, "elision of dead iteration and its required check");
+
+  // Changing a noncommutative operation need not change any types,
+  // source sites, region effects or even the dependency graph.
+  auto rational = p;
+  auto &steps = rational.regions.front().body[3].iteration->body;
+  steps[0].kind = steps[1].kind = K::ElementwiseBinary;
+  steps[0].elementwise = cr::ElementwiseKind::Div;
+  steps[0].lhs = 2;
+  steps[1].elementwise = cr::ElementwiseKind::Sub;
+  steps[1].lhs = 1;
+  steps[1].rhs = 3;
+  auto ordered = cr::buildModule(rational, context);
+  check(ordered && cr::verifyModuleMatchesProgram(rational, *ordered.module, error),
+        "ordered div and sub: " + ordered.error);
+  if (!ordered) return;
+  auto math = *ordered.module;
+  for (auto name : {"step_div", "step_sub"}) {
+    if (all(math, name).size() != 1) {
+      check(false, "missing or duplicate step: " + std::string(name));
+      return;
+    }
+    reject(rational, math, [&](mlir::ModuleOp c) {
+      auto *step = all(c, name).front();
+      auto lhs = step->getOperand(0);
+      step->setOperand(0, step->getOperand(1));
+      step->setOperand(1, lhs);
+      check(cr::verifyModule(c, error), "reversed step is internally well typed");
+    }, "reversed operands of " + std::string(name), false);
+  }
+  steps[0].elementwise = cr::ElementwiseKind::Sub;
+  check(cr::verifyProgram(rational, error) && !cr::verifyModuleMatchesProgram(rational, math, error),
+        "valid sub cannot replace an authenticated div");
 }
 
 // Both operators are valid with either RHS. Self-consistency therefore

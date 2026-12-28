@@ -346,11 +346,10 @@ tensor::Recipe siteRecipe(const cr::Region &region, const cr::RegionValueTypes &
   auto dst=tensor::Destination::Fresh;
   if (op.kind==Kind::Iterate) {
     tensor::Recipe recipe{tensor::signature(op,types)};
-    using Step = tensor::ScalarStep;
     for (const auto &node : op.iteration->body) {
-      if (node.kind != Kind::ScalarAdd && node.kind != Kind::ScalarMul) return {0};
-      recipe.steps.push_back({node.kind == Kind::ScalarAdd ? Step::Kind::Add : Step::Kind::Mul,
-                              node.lhs, node.rhs});
+      auto kind=cr::iterationOperator(node);
+      if (!kind) return {0};
+      recipe.steps.push_back({*kind,node.lhs,node.rhs});
     }
     if (op.iteration->yield != recipe.steps.size()+2) return {0};
     return recipe;

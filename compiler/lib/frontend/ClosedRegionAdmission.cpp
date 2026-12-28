@@ -1123,7 +1123,7 @@ private:
       const auto before = step.body.size();
       if (!statement(stmt, local, step.body, Scope::IterationStep)) return false;
       if (step.body.size() != before + 1)
-        return reject(stmt->getBeginLoc(), "iterate local requires one strict f32 mul/add");
+        return reject(stmt->getBeginLoc(), "iterate local requires one strict f32 binary operation");
     }
     return reject(function->getLocation(), "iterate step requires a terminal return");
   }
@@ -1191,9 +1191,10 @@ private:
     // This gate precedes helper expansion. Reuse the authenticated scalar
     // overload and strict-profile checks, never the region's value allocator.
     if (step && (found == ops_.end() || primary ||
-                 (found->second != "mul" && found->second != "add") ||
+                 (found->second != "mul" && found->second != "add" &&
+                  found->second != "sub" && found->second != "div") ||
                  operations.size() >= cr::maxIterationBodyOps))
-      return reject(call->getExprLoc(), "iterate step admits only bounded strict f32 mul/add calls");
+      return reject(call->getExprLoc(), "iterate step admits only bounded strict f32 add/sub/mul/div calls");
     if (found == ops_.end()) return helperCall(call, callee, environment, operations, result);
     const std::string &name = found->second;
     if (!authenticateOperation(callee, name)) return false;

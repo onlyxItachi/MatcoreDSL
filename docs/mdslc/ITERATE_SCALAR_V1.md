@@ -50,7 +50,11 @@ auto total = m::iterate(steps, initial, advance, rate);
 - Use one named, static, non-overloaded function definition in the main
   file, as above. Its name is for direct iterate operands only, not host
   calls or aliases. No templates, lambdas, captures or indirect dispatch.
-  Write one to eight explicit qualified strict FP32 `add`/`mul` operations.
+  Write one to eight explicit qualified strict FP32 `add`, `sub`, `mul`
+  or `div` operations. Division uses the same masked FP scope as ordinary
+  scalar division: no reciprocal estimate, no additional checked failure
+  for a zero divisor. For example, `s - (c / s)` rounds the division
+  before subtraction, with the operands in exactly that order.
   All must feed the single returned result, which must use the state.
   There is no nested control, storage access, publication or host effect.
 - Only the outer operation is a checked frontier. The body cannot create

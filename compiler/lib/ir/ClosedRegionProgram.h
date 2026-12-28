@@ -116,6 +116,18 @@ struct Operation {
   // Both operands are evaluated even at zero, which forwards the seed bits.
   std::optional<Iteration> iteration;
 };
+// Inside an isolated step both operands are f32. Preserve the ordinary
+// Program encoding of scalar operators (notably sub and div are maps).
+inline std::optional<ElementwiseKind> iterationOperator(const Operation &op) {
+  using K = Operation::Kind;
+  if (op.kind == K::ScalarAdd) return ElementwiseKind::Add;
+  if (op.kind == K::ScalarMul) return ElementwiseKind::Mul;
+  if (op.kind == K::ElementwiseBinary &&
+      (op.elementwise == ElementwiseKind::Sub || op.elementwise == ElementwiseKind::Div))
+    return op.elementwise;
+  return std::nullopt;
+}
+
 struct Resource {
   Id id = 0;
   std::string name;

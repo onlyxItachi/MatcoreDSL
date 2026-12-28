@@ -12,6 +12,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <limits>
 #include <map>
 #include <set>
@@ -76,6 +77,8 @@ ADMISSION_OP(ShapeIfOp, "shape_if");
 ADMISSION_OP(DimOp, "dim");
 ADMISSION_OP(StepMulOp, "step_mul");
 ADMISSION_OP(StepAddOp, "step_add");
+ADMISSION_OP(StepSubOp, "step_sub");
+ADMISSION_OP(StepDivOp, "step_div");
 #undef ADMISSION_OP
 class IterateOp : public mlir::Op<IterateOp, mlir::OpTrait::NOperands<4>::Impl,
                                   mlir::OpTrait::NResults<2>::Impl,
@@ -102,7 +105,8 @@ public:
     addOperations<BeginOp, ReadOp, ReadScalarOp, CheckOp, GemmOp, CheckGemvOp, GemvOp, PublishOp, ObserveOp,
                   ShapeIfOp, DimOp, YieldOp, DotOp, ScalarMulOp, ScalarAddOp, PublishScalarOp, ElementwiseBinaryOp,
                   SumOp, ReduceAxisOp, MaxOp, MaxAxisOp, ExpOp, BroadcastOp, ContractOp, SqrtOp,
-                  SwapAxesOp, ReshapeLikeOp, SelectCmpOp, IterateOp, StepMulOp, StepAddOp>();
+                  SwapAxesOp, ReshapeLikeOp, SelectCmpOp, IterateOp, StepMulOp, StepAddOp,
+                  StepSubOp, StepDivOp>();
   }
   static llvm::StringRef getDialectNamespace() { return "mdsl_admission"; }
 };
@@ -352,6 +356,20 @@ mlir::Type witnessType(mlir::OpBuilder &b, const ValueType &type) {
     shape.push_back(extent ? static_cast<std::int64_t>(*extent) : dynamic);
   return mlir::RankedTensorType::get(shape, b.getF32Type());
 }
+// One closed vocabulary for emission and reconstruction, with the same
+// semantic operator tags as in a top-level scalar expression.
+struct StepEncoding {
+  llvm::StringRef name;
+  Operation::Kind kind;
+  ElementwiseKind elementwise = ElementwiseKind::Add;
+};
+const StepEncoding stepOps[] = {
+    {StepAddOp::getOperationName(), Operation::Kind::ScalarAdd},
+    {StepMulOp::getOperationName(), Operation::Kind::ScalarMul},
+    {StepSubOp::getOperationName(), Operation::Kind::ElementwiseBinary, ElementwiseKind::Sub},
+    {StepDivOp::getOperationName(), Operation::Kind::ElementwiseBinary, ElementwiseKind::Div},
+};
+
 void buildIterationBody(mlir::OpBuilder &b, mlir::Operation *op, const Iteration &iteration) {
   op->setAttr("step_definition", sourceAttr(b, iteration.site));
   mlir::OpBuilder::InsertionGuard guard(b);
@@ -361,9 +379,11 @@ void buildIterationBody(mlir::OpBuilder &b, mlir::Operation *op, const Iteration
   locals[1] = block->addArgument(b.getF32Type(), b.getUnknownLoc());
   locals[2] = block->addArgument(b.getF32Type(), b.getUnknownLoc());
   for (const auto &step : iteration.body) {
-    auto name = step.kind == Operation::Kind::ScalarMul ? StepMulOp::getOperationName()
-                                                        : StepAddOp::getOperationName();
-    auto *math = create(b, name, {locals.at(step.lhs), locals.at(step.rhs)}, b.getF32Type());
+    auto it = std::find_if(std::begin(stepOps), std::end(stepOps), [&](const StepEncoding &s) {
+      return s.kind == step.kind && s.elementwise == step.elementwise;
+    });
+    assert(it != std::end(stepOps) && "verified step operator");
+    auto *math = create(b, it->name, {locals.at(step.lhs), locals.at(step.rhs)}, b.getF32Type());
     math->setAttr("source", sourceAttr(b, step.site));
     math->setAttr("local_id", b.getI64IntegerAttr(step.result));
     addNumerics(math, b, step.numerical_profile, &arithmeticOp(step.kind));
@@ -648,12 +668,16 @@ bool verifyIteration(mlir::Operation *op, const VerifyState &state, std::string 
   llvm::SmallVector<llvm::StringRef> allowed{"source", "local_id"};
   allowNumerics(allowed);
   for (auto &step : block.without_terminator()) {
+    auto it = std::find_if(std::begin(stepOps), std::end(stepOps), [&](const StepEncoding &s) {
+      return s.name == step.getName().getStringRef();
+    });
     if (iteration.body.size() >= maxIterationBodyOps ||
-        !mlir::isa<StepMulOp, StepAddOp>(step) || step.getNumOperands() != 2 ||
+        it == std::end(stepOps) || step.getNumOperands() != 2 ||
         step.getNumResults() != 1 || !step.getResult(0).getType().isF32() || step.getNumRegions())
       return fail(error, "expected bounded pure binary f32 steps");
     auto &math = iteration.body.emplace_back();
-    math.kind = mlir::isa<StepMulOp>(step) ? Operation::Kind::ScalarMul : Operation::Kind::ScalarAdd;
+    math.kind = it->kind;
+    math.elementwise = it->elementwise;
     std::int64_t id;
     if (!attrsAre(&step, allowed, error) || !numericsValid(&step, &arithmeticOp(math.kind)) ||
         !sourceValid(step.getAttr("source"), files, &math.site) ||

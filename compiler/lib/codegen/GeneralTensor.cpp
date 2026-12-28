@@ -60,6 +60,16 @@ bool required(const cr::Region &region, const cr::RegionValueTypes &types) {
   });
 }
 
+static std::optional<T> binaryMap(cr::ElementwiseKind op) {
+  switch (op) {
+  case cr::ElementwiseKind::Add: return T::Add;
+  case cr::ElementwiseKind::Mul: return T::Mul;
+  case cr::ElementwiseKind::Sub: return T::Sub;
+  case cr::ElementwiseKind::Div: return T::Div;
+  }
+  return std::nullopt;
+}
+
 std::uint64_t signature(const cr::Operation &op, const cr::RegionValueTypes &types) {
   if (types.at(op.lhs).kind==cr::ValueKind::Scalar) {
     if (op.kind==K::Iterate) return abi::tensorSpec(T::ScalarIterate,0);
@@ -97,15 +107,12 @@ std::uint64_t signature(const cr::Operation &op, const cr::RegionValueTypes &typ
   case K::Sqrt: kind=T::Sqrt; break;
   case K::Broadcast: kind=T::Broadcast; break;
   case K::Contract: kind=T::Contract; break;
-  case K::ElementwiseBinary:
-    switch (op.elementwise) {
-    case cr::ElementwiseKind::Add: kind=T::Add; break;
-    case cr::ElementwiseKind::Mul: kind=T::Mul; break;
-    case cr::ElementwiseKind::Sub: kind=T::Sub; break;
-    case cr::ElementwiseKind::Div: kind=T::Div; break;
-    default: return 0;
-    }
+  case K::ElementwiseBinary: {
+    auto map=binaryMap(op.elementwise);
+    if (!map) return 0;
+    kind=*map;
     break;
+  }
   default: return 0;
   }
   return abi::tensorSpec(kind,types.at(op.lhs).shape.extents.size(),
@@ -363,7 +370,7 @@ static bool seedIteration(mlir::ModuleOp module, const Recipe &recipe) {
   live[result]=true;
   for (const auto &s : llvm::reverse(recipe.steps)) {
     if (!live[result] || !s.lhs || !s.rhs || s.lhs>=result || s.rhs>=result ||
-        (s.kind!=ScalarStep::Kind::Add && s.kind!=ScalarStep::Kind::Mul)) return false;
+        !binaryMap(s.kind)) return false;
     live[s.lhs]=live[s.rhs]=true;
     --result;
   }
@@ -385,11 +392,7 @@ static bool seedIteration(mlir::ModuleOp module, const Recipe &recipe) {
       [&](mlir::OpBuilder &body,mlir::Location at,mlir::Value,mlir::ValueRange carried) {
         llvm::SmallVector<mlir::Value> values{mlir::Value{},carried.front(),entry->getArgument(1)};
         for (const auto &s : recipe.steps) {
-          auto x=values[s.lhs], y=values[s.rhs];
-          if (s.kind==ScalarStep::Kind::Add)
-            values.push_back(mlir::arith::AddFOp::create(body,at,x,y));
-          else
-            values.push_back(mlir::arith::MulFOp::create(body,at,x,y));
+          values.push_back(mapElement(*binaryMap(s.kind),body,at,values[s.lhs],values[s.rhs]));
         }
         mlir::scf::YieldOp::create(body,at,mlir::ValueRange{values.back()});
       });

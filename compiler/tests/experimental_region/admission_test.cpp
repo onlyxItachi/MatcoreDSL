@@ -155,7 +155,14 @@ int main(int argc, char **argv) {
       reject("hidden conversion","struct C { operator float() const; };\n"+body("return m::add(x,C{},"+strict+");"));
       reject("dead operation",body("auto d=m::mul(x,c,"+strict+");return m::add(x,c,"+strict+");"));
       reject("loop-invariant yield",body("return m::add(c,c,"+strict+");"));
-      reject("unsupported arithmetic",body("return m::div(x,c,"+strict+");"));
+      {
+        Fixture f(argv[1],argv[2],include,header+body(
+            "auto q=m::div(c,x,"+strict+");return m::sub(x,q,"+strict+");"));
+        auto accepted=f.admit();
+        check(bool(accepted),"strict div/sub step at zero: "+accepted.error);
+        paired(accepted,"strict ordered noncommutative step");
+      }
+      reject("unsupported unary",body("return m::sqrt(x,"+strict+");"));
       reject("unqualified call",body("return add(x,c,"+strict+");"));
       reject("recurse",body("return m::iterate(1,x,step,c);"));
     }
