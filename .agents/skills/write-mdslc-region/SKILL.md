@@ -36,6 +36,14 @@ not imply execution support.
    `sum_axis<I>` drops one axis; full `sum` yields a scalar. Publish to
    writable storage, observe storage only if needed, end in
    `return m::complete();` with `namespace m = matcore::mdsl;`.
+   For [repeated steps](../../../docs/mdslc/ITERATE_SCALAR_V1.md), keep the
+   outer graph straight-line. Use `m::iterate(count, seed, step, invariant)`
+   when each coordinate depends only on itself and one shared float. Define
+   the named `static float step(float, float) noexcept` in the same TU
+   with strict arithmetic only. No host callbacks or neighbor reads.
+   Split at required observations. Test zero trips (bitwise seed), one,
+   several and invalid counts, including after a publication. Start with
+   baseline shims and no other optimization or lifetime flags.
 4. **Issue and run.** From a source directory, with an absolute SDK path
    and a new output directory away from source, a typical invocation is:
 

@@ -1,0 +1,20 @@
+#include "api.h"
+
+static float gain(float x, float rate) noexcept {
+  auto change = m::mul(x, rate, m::Numerics::strict_f32);
+  return m::add(x, change, m::Numerics::strict_f32);
+}
+
+MATCORE_REGION
+m::Result exposure(Signal signal, Signal checkpoint, Totals totals,
+                   Shape a, Shape b, Shape k, Shape d, Shape e,
+                   Shape count1, float rate1, Shape count2, float rate2) noexcept {
+  auto start = m::read(signal, a, b, k, d, e);
+  auto first = m::iterate(count1, start, gain, rate1);
+  m::publish(first, checkpoint);
+  m::observe(checkpoint);
+  auto second = m::iterate(count2, first, gain, rate2);
+  auto reduced = m::sum_axis<2>(second, m::Numerics::strict_f32);
+  m::publish(reduced, totals);
+  return m::complete();
+}
