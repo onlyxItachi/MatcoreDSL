@@ -197,6 +197,30 @@ void checkDispatch(const std::string &ir,const Dispatch &expected, bool dense,
   }
 }
 
+void challengeCoordinates(const fe::AuthenticatedClosedRegionEvidence &e,
+                          const cg::MlirNativeRegion &standard) {
+  using Opt=cg::ClosedHostOptimization;
+  const auto opt=Opt::VectorizeIterate;
+  std::string error;
+  auto packed=cg::MlirNativeRegion::issue(e,opt,false,error);
+  require(bool(packed),error);
+  // The schedule belongs below the identical graph and count checks.
+  require(packed->structuredRegion()==standard.structuredRegion() &&
+          packed->generalLeaf().structured_ir==standard.generalLeaf().structured_ir &&
+          packed->generalLeaf().scheduled_ir!=standard.generalLeaf().scheduled_ir &&
+          packed->identity()!=standard.identity(),"spatial schedule contaminated source or lost its binding");
+  checkDispatch(packed->generalLeaf().llvm_ir,grids,true);
+  require(cg::verifyMlirNativeRegionProposal(e,opt,packed->structuredRegion(),error),error);
+  require(!packed->matches(e,Opt::None,error) && !standard.matches(e,opt,error) &&
+          !packed->matches(e,Opt::UnrollIterate,error),"schedule identity substitution");
+  require(!cg::verifyMlirNativeRegionProposal(e,opt,packed->generalLeaf().scheduled_ir,error),
+          "accepted a packed private leaf as the authenticated control graph");
+  require(!cg::MlirNativeRegion::issue(e,opt,false,error,cpu::StrictGemmScheduleV1::ScalarMNK,
+          {},cg::ClosedCpuPolicy::GeneratedStrict,cg::TensorLifetime::Retire) &&
+          error=="vectorize-iterate requires standard tensor lifetimes",
+          "coordinate vectorization admitted retirement: "+error);
+}
+
 void challengeRetirement(const fe::AuthenticatedClosedRegionEvidence &e,
                          const cg::MlirNativeRegion &standard, mlir::MLIRContext &context) {
   using Life=cg::TensorLifetime;
@@ -336,7 +360,10 @@ void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
   auto dialects=cpu::RegionStrictOutlineV1::seed(context);
   require(bool(dialects.structured),dialects.error);
   context.loadDialect<mlir::cf::ControlFlowDialect,mlir::LLVM::LLVMDialect,mlir::scf::SCFDialect>();
-  if (dense) challengeRetirement(e,*native,context);
+  if (dense) {
+    challengeRetirement(e,*native,context);
+    challengeCoordinates(e,*native);
+  }
   // This very same step is also used at zero and a dynamic count. Only
   // f13 may use the literal copy. Reject a different yet well-typed caller.
   if (arithmetic==Arithmetic::Product) {

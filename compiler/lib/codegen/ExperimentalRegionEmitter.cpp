@@ -53,8 +53,8 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
   }
   if (!evidence.entryBinding()->iteration_steps.empty() &&
       (!native || policy != ClosedCpuPolicy::GeneratedStrict ||
-       (optimization != ClosedHostOptimization::None && optimization != ClosedHostOptimization::UnrollIterate))) {
-    result.error = "iterate requires --pipeline mlir-native --candidate generated-strict --optimization none or unroll-iterate";
+       (optimization != ClosedHostOptimization::None && !isIterationSchedule(optimization)))) {
+    result.error = "iterate requires --pipeline mlir-native --candidate generated-strict --optimization none, unroll-iterate or vectorize-iterate";
     return result;
   }
   if (!native && order != MappedSumOrder::Default) {

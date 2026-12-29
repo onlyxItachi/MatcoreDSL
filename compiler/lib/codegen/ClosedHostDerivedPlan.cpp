@@ -208,7 +208,27 @@ bool deriveTensorFrontiers(const closed_region::Program &program, const closed_r
     error = "expected a tensor optimization";
     return false;
   }
-  if (optimization == ClosedHostOptimization::UnrollIterate) {
+  if (optimization == ClosedHostOptimization::VectorizeIterate) {
+    if (lifetime != TensorLifetime::Standard) {
+      error = "vectorize-iterate requires standard tensor lifetimes";
+      return false;
+    }
+    // Checked dense steps have one identity-indexed state, an invariant
+    // scalar and no action or read of any other coordinate in the body.
+    for (std::size_t i = 0; i < region.body.size(); ++i) {
+      const auto &op = region.body[i];
+      if (op.kind != closed_region::Operation::Kind::Iterate) continue;
+      const auto value = types.find(op.result);
+      if (!op.iteration || value == types.end()) {
+        error = "missing checked iteration type"; return false;
+      }
+      if (value->second.kind == closed_region::ValueKind::Tensor) sites.vectorized.push_back(i + 1);
+    }
+    if (sites.vectorized.empty()) {
+      error = "vectorize-iterate requires at least one dense iteration";
+      return false;
+    }
+  } else if (optimization == ClosedHostOptimization::UnrollIterate) {
     if (lifetime != TensorLifetime::Standard) {
       error = "unroll-iterate requires standard tensor lifetimes";
       return false;
@@ -424,11 +444,11 @@ bool authenticatedSnapshot(
     return false;
   const auto &region = program.regions.front();
   if (optimization != ClosedHostOptimization::None &&
-      optimization != ClosedHostOptimization::UnrollIterate &&
+      !isIterationSchedule(optimization) &&
       std::any_of(region.body.begin(), region.body.end(), [](const auto &op) {
         return op.kind == cr::Operation::Kind::Iterate;
       })) {
-    error = "iterate currently requires --optimization none or unroll-iterate"; return false;
+    error = "iterate currently requires --optimization none, unroll-iterate or vectorize-iterate"; return false;
   }
   if (isSourceMathOptimization(optimization)) {
     if (!evidence.entryBinding() || !evidence.entryBinding()->value_helpers.empty()) {
@@ -650,6 +670,10 @@ std::string planIdentity(const Snapshot &snapshot, ClosedHostOptimization optimi
           << ':' << pair.a_read_frontier << ':' << pair.b_read_frontier
           << ':' << pair.d_read_frontier;
   const auto &sites = snapshot.tensor_frontiers;
+  if (!sites.vectorized.empty()) {
+    bytes << ":vectorize-iterate-x4-v1:" << sites.vectorized.size();
+    for (auto site : sites.vectorized) bytes << ':' << site;
+  }
   if (!sites.unrolled.empty()) {
     bytes << ":unroll-iterate-v1:" << sites.unrolled.size();
     for (const auto &[site, count] : sites.unrolled) bytes << ':' << site << ':' << count;
@@ -695,6 +719,7 @@ const char *closedHostOptimizationName(ClosedHostOptimization optimization) noex
   case ClosedHostOptimization::ProjectThenReuse: return "project-then-reuse";
   case ClosedHostOptimization::FuseMapSum: return "fuse-map-sum";
   case ClosedHostOptimization::UnrollIterate: return "unroll-iterate";
+  case ClosedHostOptimization::VectorizeIterate: return "vectorize-iterate";
   case ClosedHostOptimization::CarryReductions: return "carry-reductions";
   case ClosedHostOptimization::FuseMapChain: return "fuse-map-chain";
   case ClosedHostOptimization::FuseBroadcastReduction: return "fuse-broadcast-reduction";

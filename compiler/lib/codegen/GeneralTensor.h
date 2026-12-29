@@ -89,7 +89,7 @@ inline std::string bridge(const Recipe &recipe) { return "__mdsl_native_tensor_"
 
 bool operation(cr::Operation::Kind);
 bool carryEligible(const Recipe &);
-enum class FoldSchedule { Default, Carry, Input };
+enum class OutlineSchedule { Default, Carry, Input, VectorizeIterate };
 bool inputOrderEligible(const Recipe &);
 bool required(const cr::Region &, const cr::RegionValueTypes &);
 std::uint64_t signature(const cr::Operation &, const cr::RegionValueTypes &);
@@ -99,6 +99,8 @@ std::uint64_t fusedMapSignature(const cr::Operation &root, const cr::Operation &
                                 const cr::Operation &consumer,
                                 const cr::RegionValueTypes &);
 bool seed(mlir::ModuleOp, const Recipes &, std::string &);
+// Schedule a private, replay-verified dense recurrence, never input MLIR.
+bool vectorizeCoordinates(mlir::func::FuncOp, const Recipe &, std::string &);
 // Internal postconditions on two compiler-issued stages, not import validators.
 namespace detail {
 bool orderedMappedLoops(mlir::func::FuncOp, const Recipe &, bool input_order = false);
@@ -108,5 +110,5 @@ bool mappedArithmetic(llvm::Function &, const Recipe &, bool input_order = false
 unsigned loanableInputs(const Recipe &);
 std::string shim(const Recipe &recipe, unsigned borrowed_inputs = 0);
 cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp, const Recipes &, bool sanitized,
-                                   FoldSchedule schedule = FoldSchedule::Default);
+                                   OutlineSchedule schedule = OutlineSchedule::Default);
 } // namespace matcore::mdslc::codegen::tensor

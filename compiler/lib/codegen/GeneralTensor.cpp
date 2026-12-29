@@ -1182,7 +1182,34 @@ bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe,bool i
 }
 
 namespace {
-bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,bool inputOrder) {
+// The packed access spans four lanes, but the storage contract only
+// promises float alignment. Do not strengthen it for odd-length rows.
+// MemRef descriptor scratch (integer sizes and strides) is not payload.
+bool coordinateAccesses(llvm::Function &fn) {
+  for (auto &arg:fn.args()) if (arg.getType()->isPointerTy()) {
+    if (auto a=arg.getParamAlign(); a && a->value()>alignof(float)) return false;
+  }
+  auto *f32=llvm::Type::getFloatTy(fn.getContext());
+  auto *packed=llvm::FixedVectorType::get(f32,4);
+  unsigned loads[2]{},stores[2]{};
+  auto account=[&](auto *op, llvm::Type *type, unsigned *counts) {
+    if (!type->getScalarType()->isFloatTy()) return true;
+    if ((type!=f32 && type!=packed) || !op->isSimple() ||
+        op->getAlign().value()>alignof(float)) return false;
+    ++counts[type==packed];
+    return true;
+  };
+  for (auto &block:fn) for (auto &op:block) {
+    if (auto *r=llvm::dyn_cast<llvm::LoadInst>(&op))
+      if (!account(r,r->getType(),loads)) return false;
+    if (auto *w=llvm::dyn_cast<llvm::StoreInst>(&op))
+      if (!account(w,w->getValueOperand()->getType(),stores)) return false;
+  }
+  return loads[0]==1 && loads[1]==1 && stores[0]==1 && stores[1]==1;
+}
+
+bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,OutlineSchedule schedule) {
+  const bool inputOrder=schedule==OutlineSchedule::Input;
   auto &ctx=m.getContext();
   llvm::IRBuilder<> b(ctx);
   auto i64=b.getInt64Ty();
@@ -1202,6 +1229,8 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,bool inputOr
         !((s.scalarValid() || s.iterationValid()) ? kernel->getReturnType()->isFloatTy() : kernel->getReturnType()->isVoidTy()))
       return false;
     kernel->setLinkage(llvm::GlobalValue::InternalLinkage);
+    if (schedule==OutlineSchedule::VectorizeIterate && s.tensorIterationValid() &&
+        !coordinateAccesses(*kernel)) return false;
     if (s.fusedMap() && !detail::mappedArithmetic(*kernel,spec,inputOrder && inputOrderEligible(spec))) return false;
     if (maximum(s)) {
       if (!orderMaximum(*kernel,full(s)?s.rank:1)) return false;
@@ -1367,12 +1396,14 @@ static bool carryFold(mlir::func::FuncOp fn, Sig s, std::string &error) {
   return cpu_candidate::carryStrictReduction(fn,lhs,rhs,error);
 }
 
-cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes,bool sanitized,FoldSchedule schedule) {
+cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes,bool sanitized,OutlineSchedule schedule) {
   cpu_candidate::GemmArtifactV1 a;
   auto fail=[&](const char *error) { a.error=error; return a; };
-  const bool carry=schedule==FoldSchedule::Carry;
-  const bool inputOrder=schedule==FoldSchedule::Input;
-  if (!carry && !inputOrder && schedule!=FoldSchedule::Default) return fail("unknown tensor fold schedule");
+  const bool carry=schedule==OutlineSchedule::Carry;
+  const bool inputOrder=schedule==OutlineSchedule::Input;
+  const bool spatial=schedule==OutlineSchedule::VectorizeIterate;
+  if (!carry && !inputOrder && !spatial && schedule!=OutlineSchedule::Default)
+    return fail("unknown tensor outline schedule");
   auto *ctx=actual.getContext();
   if(recipes.empty() || mlir::failed(mlir::verify(actual))) return fail("invalid tensor outline");
   // The only producer is the native graph. Rebuild the prescribed structured
@@ -1387,10 +1418,12 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   // Neither alternate traversal grants a last-use destination or a
   // standalone broadcast projection. A projection folded into a map
   // chain has its own checked fused signature and a fresh destination.
-  if (carry || inputOrder) {
+  if (carry || inputOrder || spatial) {
     const bool incompatible=llvm::any_of(recipes,[](const auto &r) {
       return r.first.dst!=Destination::Fresh || Sig(r.first.spec).projected() || r.second.empty();
     });
+    if (spatial && (paired || incompatible || llvm::any_of(recipes,[](const auto &r){return r.first.unrolled;})))
+      return fail("vectorize-iterate requires fresh standalone recipes and general trip counts");
     if (carry && (paired || incompatible))
       return fail("carry-reductions requires fresh standalone recipes with source sites");
     if (inputOrder && incompatible)
@@ -1404,6 +1437,17 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     if (mlir::failed(mlir::verify(actual))) return fail("invalid fused tensor outline");
   }
   a.bufferized_ir=paired ? cr::printModule(actual) : a.structured_ir;
+  if (spatial) {
+    bool changed=false;
+    for (const auto &[recipe,sites] : recipes) {
+      if (!Sig(recipe.spec).tensorIterationValid()) continue;
+      auto fn=actual.lookupSymbol<mlir::func::FuncOp>(name(recipe));
+      if (!fn || sites.empty()) return fail("missing dense iteration");
+      if (!vectorizeCoordinates(fn,recipe,a.error)) return a;
+      changed=true;
+    }
+    if (!changed || mlir::failed(mlir::verify(actual))) return fail("missing or invalid coordinate vectorization");
+  }
   bool unrolled=false;
   for (const auto &[recipe,sites]:recipes) {
     if (!recipe.unrolled) continue;
@@ -1451,6 +1495,13 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   a.scheduled_ir=cr::printModule(actual);
   mlir::PassManager pm(ctx);
   pm.addPass(mlir::createSCFToControlFlowPass());
+  if (spatial) {
+    mlir::ConvertVectorToLLVMPassOptions options;
+    options.force32BitVectorIndices=false;
+    options.useVectorAlignment=false;
+    options.reassociateFPReductions=false;
+    pm.addPass(mlir::createConvertVectorToLLVMPass(options));
+  }
   pm.addPass(mlir::createConvertMathToLLVMPass());
   pm.addPass(mlir::createArithToLLVMConversionPass());
   pm.addPass(mlir::createFinalizeMemRefToLLVMConversionPass());
@@ -1463,7 +1514,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   llvm::LLVMContext lc;
   auto obj=mlir::translateModuleToLLVMIR(actual,lc);
   if(!obj || obj->getTargetTriple().str()!=cpu_candidate::kCpuTargetV1 ||
-     !dispatch(*obj,recipes,sanitized,inputOrder)) return fail("invalid strict tensor ABI or lowered effects");
+     !dispatch(*obj,recipes,sanitized,schedule)) return fail("invalid strict tensor ABI or lowered effects");
   { llvm::raw_string_ostream os(a.llvm_ir); obj->print(os,nullptr); }
   auto digest=[](const std::string &s) {
     return llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(s)),true);
@@ -1479,6 +1530,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     "\ntoolchain=21.1.8\ntarget="+std::string(cpu_candidate::kCpuTargetV1)+
     "\naddress_sanitizer="+(sanitized ? "function_attributes" : "off")+
     "\nsemantic_sha256="+digest(a.semantic_ir)+"\nstructured_sha256="+digest(a.structured_ir)+
+    (spatial ? "\nschedule=vectorize-iterate-x4-v1" : "")+
     (unrolled ? "\nschedule=unroll-iterate-v1" : "")+
     (carry ? "\nschedule=general-reduction-carry-v1" : "")+
     (inputOrder ? "\nschedule=mapped-sum-input-order-v1" : "")+
