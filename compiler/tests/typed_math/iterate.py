@@ -296,8 +296,9 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
 
 
 def shared_caller(lib, caller, sdk, expected, sanitized, *, region, stdout, fp_mode="-fno-fast-math",
-                  spatial=False, other=None):
-    artifacts(lib, sdk, expected, sanitized, library=True, region=region, spatial=spatial, other=other)
+                  spatial=False, other=None, sliced=False):
+    artifacts(lib, sdk, expected, sanitized, library=True, region=region, spatial=spatial, other=other,
+              sliced=sliced)
     root = lib.parent
     obj, app = root / "caller.o", root / "separate"
     include = sdk / "include" if sdk else scalar.HERE.parents[1] / "include"

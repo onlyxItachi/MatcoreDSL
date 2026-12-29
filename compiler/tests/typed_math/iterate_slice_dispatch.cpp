@@ -33,13 +33,14 @@ bool same(const std::array<float, N> &a, const std::array<float, N> &b) {
   return !std::memcmp(a.data(), b.data(), N * sizeof(float));
 }
 
-void exercise(U axis, bool shared) {
+void exercise(U axis, bool shared, bool singleton = false) {
   constexpr U high = U{1} << 63;
   const U spec = 31 | (5U << 8) | (2U << 16) | (1U << 24) | (axis << 32);
   const U site = axis ? 7 : 3;
-  const std::array<U, 5> shape = shared ? std::array<U, 5>{1, 3, 1, 1, 3}
+  const std::array<U, 5> shape = singleton ? std::array<U, 5>{1, 1, 1, 1, 3}
+                               : shared ? std::array<U, 5>{1, 3, 1, 1, 3}
                                        : std::array<U, 5>{2, 1, 3, 1, 3};
-  const U rows = shared ? 3 : 6;
+  const U rows = singleton ? 1 : shared ? 3 : 6;
   // Keep full output capacity even for the rejected out == matrix call.
   constexpr std::array<float, 18> a{0, 1, 0, 0, 0, 2, -1, 0, 1};
   constexpr std::array<float, 18> x{1, 2, 3, -5, 6, 7, 8, 9, -10,
@@ -136,6 +137,7 @@ int main() {
   for (U axis : {0, 1}) {
     exercise(axis, false);
     exercise(axis, true);
+    exercise(axis, false, true);
   }
   std::puts("slice dispatch passed");
 }

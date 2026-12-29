@@ -64,6 +64,16 @@ int main() {
   count=high;
   run("signed overflow",valid);
   count=2;
+  // Site 9 contracts the last axis against matrix axis 1. With a
+  // singleton prefix the payload sizes coincide, not the storage ABI.
+  const U rowShape[] = {1,1,2};
+  auto row = valid;
+  row.site = 9;
+  row.spec |= U{1} << 24;
+  row.dims = rowShape;
+  run("whole right edge",row,true);
+  row.spec ^= 1;
+  run("substituted slice tag",row);
   auto refuse = [&](const char *why, auto edit) { auto q=valid; edit(q); run(why,q); };
   refuse("frontier", [](auto &q){q.site=4;});
   refuse("wrong matrix axis", [](auto &q){q.spec^=U{1}<<32;});

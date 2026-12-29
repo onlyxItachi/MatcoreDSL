@@ -64,10 +64,22 @@ def channel_bank(driver, root, sdk, sanitized):
                   "incompatible slice issued an artifact")
 
 
+def shared_powers(driver, root, sdk, sanitized):
+    example = scalar.HERE.parents[1] / "examples" / "iterate_power"
+    lib = root / "powers" / "libpower.so"
+    lib.parent.mkdir()
+    b1.cmd([driver, example / "power.mdsl", "--region", "advance_power", *scalar.FLAGS[2:],
+            *OPT, "--shared-region", "-o", lib])
+    step = iterate_contract.contract(2, 1, 0, sliced=True)
+    iterate.shared_caller(lib, example / "caller.cpp", sdk, {2: step, 5: step}, sanitized,
+                          region="advance_power", stdout="PASS: matrix powers\n", sliced=True)
+
+
 def main():
     driver, root, sdk = scalar.producer("sliced-iteration")
     sanitized = b1.producer_sanitized(b1.cmd([driver, "--version"]))
     channel_bank(driver, root, sdk, sanitized)
+    shared_powers(driver, root, sdk, sanitized)
     iterate_contract.sweep(driver, root, sdk, sanitized, iterate.artifacts, sliced=True)
     print("strict row-local iteration and scratch checks passed")
 

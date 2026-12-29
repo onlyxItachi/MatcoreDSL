@@ -157,7 +157,7 @@ static void run(Shape n, Shape width, unsigned fault=0) {
           float sum = 0.F;
           for (Shape k=0; k<width; ++k)
             sum = plus(sum, onLeft(r) ? times(a[i*width+k], before[at(g,k)]) :
-                                  times(before[at(g,k)], a[k*width+i]));
+                                  times(before[at(g,k)], a[sliced && r==8 ? i*width+k : k*width+i]));
           expected[r][at(g,i)] = sum;
         }
       }
@@ -185,8 +185,10 @@ static void run(Shape n, Shape width, unsigned fault=0) {
     need(o.valid() == (r!=8 || !fault), "observation prefix");
     if (o.valid()) {
       need(o.rank() == r && (o.data() || !width), "observation");
+      constexpr unsigned prefix[]{1,2,1,4,2,2,4};
       for (unsigned j=0; j<r; ++j)
-        need(o.extent(j)==(j==(onLeft(r) ? 0 : r-1) ? width : 2), "axis order");
+        need(o.extent(j)==(j==(onLeft(r) ? 0 : r-1) ? width :
+                           sliced && r==8 ? prefix[j] : 2), "axis order");
     }
     for (Shape i=0; i<expected[r].size(); ++i) {
       unsigned word = std::bit_cast<unsigned>(expected[r][i]);
@@ -262,17 +264,20 @@ def sweep(driver, root, sdk, sanitized, artifacts, *, sliced=False):
     steps, parameters, arguments, body, sites = [], [], [], [], {}
     for rank in range(2 if sliced else 1, 9):
         right = sliced or rank % 2 == 0
-        dims = ["2"] * rank
+        # Keep 128 rows for allocation probes but make the highest rank
+        # check distinct and singleton bounds plus a transposed matrix.
+        transpose = sliced and rank == 8
+        dims = list("1214224") + ["width"] if transpose else ["2"] * rank
         dims[-1 if right else 0] = "width"
         axes = ", ".join(dims)
         state = "m::Value" if rank == 2 else f"m::tensor_value<float,{rank}>"
         operands = "state, a" if right else "a, state"
         steps.append(f"static {state} relay{rank}({state} state, m::Value a) noexcept {{\n"
-                     f"  return m::contract<{rank-1 if right else 1}, 0>"
+                     f"  return m::contract<{rank-1 if right else 1}, {int(transpose)}>"
                      f"({operands}, m::Numerics::strict_f32);\n}}")
         parameters.append(f"m::tensor_view<float,{rank}> x{rank}")
         arguments.append(f"{{x[{rank}].data()+1, {{{axes}}}, width<<{rank-1}, rw}}")
-        sites[len(body)+3] = contract(rank, int(right), 0 if right else 1, sliced=sliced)
+        sites[len(body)+3] = contract(rank, int(right), int(transpose or not right), sliced=sliced)
         body.extend([f"auto v{rank} = m::read(x{rank}, {axes});",
                      f"auto y{rank} = m::iterate(n, v{rank}, relay{rank}, map);",
                      f"m::publish(y{rank}, x{rank});", f"m::observe(x{rank});"])
