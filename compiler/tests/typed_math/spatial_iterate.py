@@ -3,6 +3,7 @@ from pathlib import Path
 import re
 
 import scalar
+from unroll_iterate import dispatch
 
 b1 = scalar.b1
 check = b1.require
@@ -22,7 +23,7 @@ def ledger(bundle, sites, record, manifest):
         check(f"{field}={record[field]}" in bound, "unbound " + field)
 
 
-def compare(driver, root, sdk, base, spatial):
+def compare(driver, root, sdk, base, spatial, expected):
     old, new = (Path(str(f) + ".mdslc-private") for f in (base, spatial))
     a, b = (b1.fields(d / "source-pattern.manifest") for d in (old, new))
     check(a["source_context_sha256"] == b["source_context_sha256"], "changed program")
@@ -30,6 +31,20 @@ def compare(driver, root, sdk, base, spatial):
         check((old / name).read_bytes() == (new / name).read_bytes(), "changed source or graph: " + name)
     for key in ("binding_sha256", "object_sha256", "dso_sha256", "region_derivation_sha256"):
         check(a[key] != b[key], "missing spatial specialization: " + key)
+    # Swap two labels with identical ABI and rank. Counts and the set of
+    # called functions are unchanged; the mathematical roles are not.
+    ir = (new / "tensor.ll").read_text()
+    target = re.findall(r"^    i64 (6|9), label %(\w+)$", ir, re.M)
+    labels = dict(target)
+    check(len(target) == len(labels) == 2 and labels["6"] != labels["9"], "missing distinct rank-two cases")
+    mutation = re.sub(r"^    i64 (6|9), label %\w+$",
+                      lambda m: f'    i64 {m[1]}, label %{labels["9" if m[1] == "6" else "6"]}', ir, flags=re.M)
+    try:
+        dispatch(mutation, expected)
+    except RuntimeError as error:
+        check(str(error) == "wrong generic body or runtime count", "wrong dispatch rejection")
+    else:
+        raise RuntimeError("swapped dense iteration sites accepted")
     if sdk:
         return
     for name, file, flags, diagnostic in (
@@ -38,7 +53,8 @@ def compare(driver, root, sdk, base, spatial):
         ("borrow", "iterate_ranks", ["--borrow-inputs"], "--borrow-inputs requires"),
     ):
         target = root / ("bad-spatial-" + name)
-        b1.cmd([driver, root / (file + ".mdsl"), *scalar.FLAGS, "--optimization", "vectorize-iterate",
+        source = root if name == "scalar" else base.parent / "inputs"
+        b1.cmd([driver, source / (file + ".mdsl"), *scalar.FLAGS, "--optimization", "vectorize-iterate",
                 *flags, "-o", target], refuse=diagnostic)
         check(not target.exists() and not Path(str(target) + ".mdslc-private").exists(), "published " + name)
 

@@ -1,6 +1,7 @@
 """The same independent rank sweep under default and explicit spatial schedules."""
 from string import Template
 
+import reuse
 import scalar
 
 
@@ -175,7 +176,9 @@ def rank_sweep(driver, root, sdk, sanitized, artifacts):
                         for anchor in ("auto corrected =", "m::publish(corrected,")]
     caller = ORACLE.substitute(arguments=",\n                      ".join(arguments),
                                iterate_line=iterate, publish_line=publish)
-    source = root / "iterate_ranks.mdsl"
+    root = root / "rank-sweep"
+    root.mkdir()
+    source = reuse.comparison_source(root, "iterate_ranks.mdsl")
     source.write_text(producer + (scalar.HERE / "strict_oracle.h").read_text() + caller)
     exe, spatial = root / "iterate_ranks", root / "iterate_ranks_vectorized"
     b1 = scalar.b1

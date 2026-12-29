@@ -102,7 +102,7 @@ def recurrences(lines):
 
 
 def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline", rank_eight_sum=False,
-              unrolled=None, spatial=False):
+              unrolled=None, spatial=False, other=None):
     record = reuse.checked_binding(exe)
     bundle = Path(str(exe) + ".mdslc-private")
     check(bytes.fromhex(record["region_name_hex"]).decode() == region and
@@ -147,7 +147,7 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
           "relaxed numerical permissions")
     if unrolled or spatial:
         for module in ir, linked_ir:
-            unroll_iterate.dispatch(module, sites)
+            unroll_iterate.dispatch(module, sites, other)
     for recipe in set(expected.values()):
         symbol = "__mdsl_tensor_body_" + recipe
         fn = re.search("func.func @" + symbol + r"\(.*?\n  \}", loops, re.S)
@@ -240,8 +240,9 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
             check(found and Path(found[1]).resolve(strict=True).is_relative_to(owner), "wrong " + dep)
 
 
-def shared_caller(lib, caller, sdk, expected, sanitized, *, region, stdout, fp_mode="-fno-fast-math"):
-    artifacts(lib, sdk, expected, sanitized, library=True, region=region)
+def shared_caller(lib, caller, sdk, expected, sanitized, *, region, stdout, fp_mode="-fno-fast-math",
+                  spatial=False, other=None):
+    artifacts(lib, sdk, expected, sanitized, library=True, region=region, spatial=spatial, other=other)
     root = lib.parent
     obj, app = root / "caller.o", root / "separate"
     include = sdk / "include" if sdk else scalar.HERE.parents[1] / "include"
@@ -286,6 +287,16 @@ def shared_recurrence(driver, root, sdk, cases, sanitized):
         driver, root, sdk, cases["iterate"], sanitized, "iterate", "S,S,S,S,S,S,Shape,Shape,Shape")
 
     if sdk:
+        # The same packed gain body must survive a checkpoint, then feed
+        # an unchanged ordered sum. Compile the actual example as two TUs.
+        example = scalar.HERE.parents[1] / "examples" / "iterate_exposure"
+        lib = root / "exposure" / "libexposure.so"
+        lib.parent.mkdir()
+        b1.cmd([driver, example / "exposure.mdsl", "--region", "exposure", *scalar.FLAGS[2:],
+                "--optimization", "vectorize-iterate", "--shared-region", "-o", lib])
+        gain = "1309_mul1_2_add1_3"
+        shared_caller(lib, example / "main.cpp", sdk, {2: gain, 5: gain}, sanitized, spatial=True,
+                      other={6: "33555718"}, region="exposure", stdout="PASS: exposure\n", fp_mode="-ffp-model=strict")
         grid = root / "tensor"
         grid.mkdir()
         issue_fixture(driver, grid, sdk, cases["iterate_tensor"], sanitized, "iterate_tensor",
@@ -376,7 +387,7 @@ def main():
     artifacts(exe, sdk, {3: "28_mul1_2_add1_3"}, sanitized)
     base, spatial, expected = rank_sweep(driver, root, sdk, sanitized, artifacts)
     artifacts(spatial, sdk, expected, sanitized, spatial=True)
-    spatial_iterate.compare(driver, root, sdk, base, spatial)
+    spatial_iterate.compare(driver, root, sdk, base, spatial, expected)
     shared_recurrence(driver, root, sdk, cases, sanitized)
     unroll_iterate.exercise(driver, root, sdk, sanitized, artifacts)
     if not sdk:

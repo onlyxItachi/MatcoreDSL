@@ -11,7 +11,10 @@ check = b1.require
 OPT = ["--optimization", "unroll-iterate"]
 
 
-def dispatch(ir, sites):
+def dispatch(ir, sites, other=None):
+    other = other or {}
+    check(sites.keys().isdisjoint(other), "frontier collision")
+    sites = {**sites, **other}
     table = re.search(r"^define i32 @__matcore_strict_tensor_v2\(.*?\n\}", ir, re.M | re.S)
     check(table, "no checked tensor dispatcher")
     blocks = dict(re.findall(r"^(\w+):[^\n]*\n((?:  [^\n]+\n)+)", table[0], re.M))
@@ -20,15 +23,27 @@ def dispatch(ir, sites):
           blocks["invalid"].strip() == "ret i32 0", "wrong dispatch domain")
     for site, label in cases:
         key = sites[int(site)]
-        if "_u" not in key:
-            continue
-        tag, n = key.split("_")[0], key.rsplit("_u", 1)[1]
+        tag = key.split("_")[0]
         slot = 5 if tag == "28" else 6
+        if int(site) in other:
+            edge = re.search(r"br i1 %\d+, label %(\w+), label %invalid\n$", blocks[label])
+            check(edge and f"icmp eq i64 %1, {tag}\n" in blocks[label] and
+                  f"@__mdsl_tensor_body_{key}(" in blocks[edge[1]], "wrong adjacent body")
+            continue
         test = blocks[label]
         edge = re.search(r"br i1 %\d+, label %(\w+), label %invalid\n$", test)
         check(edge and f"icmp eq i64 %1, {tag}\n" in test and
               f"icmp ne ptr %{slot}, null" in test and
               not re.search(r"\b(load|store|call)\b", test), "unguarded access")
+        if "_u" not in key:
+            # A rank/type tag alone does not distinguish same-rank recurrences.
+            apply = blocks[edge[1]]
+            read = re.search(rf"  (%\d+) = load i64, ptr %{slot}, align 4\n", apply)
+            check(read and len(re.findall(r"\bcall ", apply)) == 1 and
+                  re.search(r"@__mdsl_tensor_body_" + key + r"\([^\n]+i64 " + read[1] + r"\)\n", apply),
+                  "wrong generic body or runtime count")
+            continue
+        n = key.rsplit("_u", 1)[1]
         guard = re.fullmatch(rf"  (%\d+) = load i64, ptr %{slot}, align 4\n"
                              rf"  (%\d+) = icmp eq i64 \1, {n}\n"
                              r"  br i1 \2, label %(\w+), label %invalid\n", blocks[edge[1]])
