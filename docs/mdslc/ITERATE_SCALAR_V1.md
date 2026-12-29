@@ -70,10 +70,39 @@ internal definition before the final link; the caller sees only the
 ordinary region declaration. See the [two-stage reciprocal example](../../compiler/examples/iterate_library/README.md)
 for a published checkpoint and a second, independently counted stage.
 
-The hybrid default, optimization policies, input borrowing
-(`--borrow-inputs`), early retirement and alternate traversal paths do not
-gain iteration authority. This also excludes a loan-eligible tensor read
-feeding a sum before the scalar step.
+Use the default schedule (`--optimization none`) or explicitly request
+[short static expansion](#expand-short-static-steps). The hybrid default,
+input borrowing (`--borrow-inputs`), early retirement, other optimization
+policies and alternate traversal do not gain iteration authority. This
+also excludes borrowing a tensor read feeding a sum before a scalar step.
+
+## Expand short static steps
+
+On the same scalar CPU installation, add `--optimization unroll-iterate`
+to the MLIR-native generated-strict command for a region containing a
+literal count from **1 through 8**. For example, use
+`m::iterate(3, initial, advance, rate)` in place of the dynamic call in
+the snippet. This is an opt-in code-size budget, not a language restriction
+or a prediction that expansion is faster.
+
+- All eligible scalar and lifted sites are expanded. Zero, larger literals
+  and parameter counts in the same program keep the general loop. No
+  eligible site, alternate lifetime or incompatible schedule means rejection,
+  not silent fallback.
+- Only a private, rechecked copy sees a constant bound. MLIR's
+  [SCF unroller](https://github.com/llvm/llvm-project/blob/llvmorg-21.1.8/mlir/lib/Dialect/SCF/Utils/Utils.cpp#L429-L461)
+  expands **time**, not the tensor domain. Each copy takes its state from
+  the previous rounded yield and uses the same invariant. The compiler
+  checks the ordered operands, strict arithmetic and final yield before
+  lowering. It does not form a power, reassociate or contract operations.
+- The original source count still reaches the checked call. The private
+  entry rejects a mismatched count before executing the specialized body.
+  The derivation and `unrolled_iteration_sites` in the bound inspection
+  manifest identify each selected frontier and count. Neither that record
+  nor an edited MLIR file can issue a program.
+
+See the [mixed-count test](../../compiler/tests/typed_math/iterate_literals.mdsl)
+and the [private dispatch challenges](../../compiler/tests/typed_math/iterate_dispatch.cpp).
 
 ## What carries the semantics
 

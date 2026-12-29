@@ -1,0 +1,17 @@
+#include "api.h"
+
+MATCORE_REGION m::Result advanceN(Grid X, Grid Y, Shape a, Shape b,
+                                  Shape c, Shape d, float offset, Shape count) noexcept {
+  auto x0 = m::read(X, a, b, c, d);
+  auto q0 = m::mul(x0, x0, m::Numerics::strict_f32);
+  auto x1 = m::add(q0, offset, m::Numerics::strict_f32);
+  auto q1 = m::mul(x1, x1, m::Numerics::strict_f32);
+  auto x2 = m::add(q1, offset, m::Numerics::strict_f32);
+  auto q2 = m::mul(x2, x2, m::Numerics::strict_f32);
+  auto x3 = m::add(q2, offset, m::Numerics::strict_f32);
+  auto q3 = m::mul(x3, x3, m::Numerics::strict_f32);
+  auto x4 = m::add(q3, offset, m::Numerics::strict_f32);
+  m::publish(x4, Y);
+  m::observe(Y);
+  return m::complete();
+}
