@@ -5,7 +5,7 @@ reads a signal, advances each sample, publishes a checkpoint, observes
 that storage, advances the **value** again, reduces axis 2 and publishes.
 We ran the unchanged external region with and without
 [`--retire-temporaries`](../../mdslc/ITERATE_SCALAR_V1.md#drop-dead-outer-handles).
-The flag shortened lifetimes; **it did not eliminate any allocation here**.
+The flag shortened lifetimes; **it did not eliminate a counted payload request**.
 
 ## Observed on Linux x86-64
 
@@ -23,7 +23,8 @@ Cumulative and retained columns are the same for both policies.
 | 0 | 2,4 | empty | 1,320 | 1,320 | 1,320 | 0 |
 
 For k=13 and two positive counts, the peak went down by 26.4%.
-The input payload could die after the first advance, not after return.
+With retirement the input payload died before the third request instead
+of after the fifth. Both releases happened inside the call.
 The first state outlived its publication and observation until the second
 advance consumed it. With zero steps the corresponding advance shared
 backing with its seed. Releasing a handle need not free that backing.
