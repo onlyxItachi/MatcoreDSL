@@ -347,8 +347,13 @@ tensor::Recipe siteRecipe(const cr::Region &region, const cr::RegionValueTypes &
   if (op.kind==Kind::Iterate) {
     tensor::Recipe recipe{tensor::signature(op,types)};
     if (op.iteration->domain==cr::Iteration::Domain::WholeState) {
-      if (!tensor::abi::TensorSignature(recipe.spec).contractIterationValid() ||
-          tensorSites.unrolled.contains(frontier)) return {0};
+      const tensor::abi::TensorSignature sig(recipe.spec);
+      if (!sig.contractIterationValid() || tensorSites.unrolled.contains(frontier)) return {0};
+      if (llvm::is_contained(tensorSites.sliced,frontier)) {
+        recipe.spec=tensor::abi::tensorSpec(tensor::abi::TensorOp::SlicedContractIterate,
+                                            sig.rank,sig.rhs_rank,sig.axis,sig.axis2);
+        if (!tensor::abi::TensorSignature(recipe.spec).slicedContractIterationValid()) return {0};
+      }
       return recipe;
     }
     for (const auto &node : op.iteration->body) {
@@ -1590,14 +1595,15 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
   const bool iterative = llvm::any_of(region.body, [](const auto &op) { return op.kind==Kind::Iterate; });
   if (iterative && llvm::any_of(region.body, [&](const auto &op) {
         if (op.kind!=Kind::Iterate) return false;
-        if (plan.optimization()==ClosedHostOptimization::CarryReductions)
+        if (plan.optimization()==ClosedHostOptimization::CarryReductions ||
+            plan.optimization()==ClosedHostOptimization::SliceIterate)
           return mode!=TensorLifetime::Standard || order!=MappedSumOrder::Default ||
                  !op.iteration || op.iteration->domain!=cr::Iteration::Domain::WholeState;
         return !tensor::scalarValue(graph.types,op.rhs) &&
                (mode!=TensorLifetime::Standard || order!=MappedSumOrder::Default ||
                 plan.optimization()!=ClosedHostOptimization::None);
       })) {
-    error = "iterate with a tensor invariant requires the default schedule and owned inputs";
+    error = "iterate with a tensor invariant requires owned inputs and an eligible schedule";
     return false;
   }
   if (iterative && (mode != TensorLifetime::Standard || order != MappedSumOrder::Default)) {
@@ -1606,7 +1612,7 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
     // zero trips. Do not infer ownership transfer, or combine policies.
     const bool retireLift = mode==TensorLifetime::Retire && plan.optimization()==ClosedHostOptimization::None;
     const bool borrowSeed = mode==TensorLifetime::Borrow &&
-        (plan.optimization()==ClosedHostOptimization::None || isIterationSchedule(plan.optimization()));
+        (plan.optimization()==ClosedHostOptimization::None || isCoordinateSchedule(plan.optimization()));
     const bool dense = llvm::any_of(region.body, [&](const auto &op) {
       return op.kind==Kind::Iterate && !scalarResult(op, graph.types);
     });
@@ -1619,16 +1625,21 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
   const auto &permissions = plan.forwardedReads();
   if (!sourceFrontiers(*graph.module, region, graph.types, permissions, error, &bindings, nullptr,
                        plan.tensorFrontiers())) return false;
-  if (plan.optimization() == ClosedHostOptimization::VectorizeIterate) {
-    // Bodies may be shared by multiple sites. Require exactly the planned
-    // dense lifts, not just a recipe with an iteration-shaped signature.
+  const bool slice = plan.optimization() == ClosedHostOptimization::SliceIterate;
+  if (slice || plan.optimization() == ClosedHostOptimization::VectorizeIterate) {
+    // Bodies may be shared by multiple sites. Require exactly the source
+    // sites in the plan, not just a recipe with a suitable signature.
     std::vector<std::uint64_t> sites;
-    for (const auto &[recipe, users] : graph.recipes)
-      if (tensor::abi::TensorSignature(recipe.spec).tensorIterationValid())
+    for (const auto &[recipe, users] : graph.recipes) {
+      const tensor::abi::TensorSignature sig(recipe.spec);
+      if (slice ? sig.slicedContractIterationValid() : sig.tensorIterationValid())
         sites.insert(sites.end(),users.begin(),users.end());
+    }
     llvm::sort(sites);
-    if (sites.empty() || sites != plan.tensorFrontiers().vectorized) {
-      error = "vectorize-iterate dense site mismatch"; return false;
+    const auto &planned = plan.tensorFrontiers();
+    if (sites.empty() || sites != (slice ? planned.sliced : planned.vectorized)) {
+      error = slice ? "slice-iterate right-edge site mismatch" : "vectorize-iterate dense site mismatch";
+      return false;
     }
   }
   if (order != MappedSumOrder::Default) {
@@ -1972,7 +1983,8 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
         fn->moveBefore(kernels->getBody(),kernels->getBody()->end());
       }
       using Schedule = tensor::OutlineSchedule;
-      const auto traversal = optimization == ClosedHostOptimization::VectorizeIterate ?
+      const auto traversal = optimization == ClosedHostOptimization::SliceIterate ? Schedule::SliceIterate :
+          optimization == ClosedHostOptimization::VectorizeIterate ?
           Schedule::VectorizeIterate : graph.carry_tensor ? Schedule::Carry :
           graph.mapped_input.empty() ? Schedule::Default : Schedule::Input;
       result->general_leaf_=tensor::lower(*kernels,graph.recipes,sanitized,traversal);

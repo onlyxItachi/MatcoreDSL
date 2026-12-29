@@ -1,0 +1,17 @@
+#include "power.h"
+
+static m::Value advance(m::Value state, m::Value a) noexcept {
+  return m::contract<1, 0>(state, a, m::Numerics::strict_f32);
+}
+
+MATCORE_REGION
+m::Result advance_power(Matrix a, m::Shape n, m::Shape first, m::Shape extra,
+                        Matrix destination) noexcept {
+  auto base = m::read(a, n, n);
+  auto checkpoint = m::iterate(first, base, advance, base);
+  m::publish(checkpoint, a);
+  m::observe(a);
+  auto result = m::iterate(extra, checkpoint, advance, base);
+  m::publish(result, destination);
+  return m::complete();
+}

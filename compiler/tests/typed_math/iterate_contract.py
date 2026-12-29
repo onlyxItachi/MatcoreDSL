@@ -13,8 +13,8 @@ b1 = scalar.b1
 check = b1.require
 
 
-def contract(rank, right, matrix_axis):
-    return str(30 | (rank << 8) | (2 << 16) | (right << 24) | (matrix_axis << 32))
+def contract(rank, right, matrix_axis, *, sliced=False):
+    return str((31 if sliced else 30) | (rank << 8) | (2 << 16) | (right << 24) | (matrix_axis << 32))
 
 
 def flow(fn, bundle, recipe, symbol, *modules, carrying):
@@ -43,6 +43,39 @@ def flow(fn, bundle, recipe, symbol, *modules, carrying):
               (carrying or f"store float {ops[1][0]}," in body[0]) and
               not re.search(r"\b(fast|reassoc|contract|afn|arcp|nsz|nnan|ninf|call)\b", body[0]),
               "step is not an ordered product followed by accumulation: " + recipe)
+
+
+def slice_order(fn, recipe):
+    """Check the trajectory and which descriptor bounds each rotated access."""
+    rank = (int(recipe) >> 8) & 255
+    prefix, _, recurrence = fn.partition(" to %arg4 ")
+    rows = re.findall(r"scf\.for (%\w+) =", prefix)
+    roles = re.match(r"step %c1_i64 iter_args\((%\w+) = %arg0, (%\w+) = (%\w+), "
+                     r"(%\w+) = (%\w+)\)", recurrence)
+    loops = re.findall(r"scf\.for (%\w+) =", recurrence)
+    check(len(rows) == rank and roles and len(loops) == 2,
+          "expected prefix loops, then time, output column, reduction")
+    prev, dst, initial, spare, alternate = roles.groups()
+    low = re.search(r"(%\w+) = arith\.andi %arg4, %c1_i64 :", prefix)
+    odd = low and re.search(r"(%\w+) = arith\.cmpi ne, " + low[1] + ", %c0_i64 :", prefix)
+    check(odd and f"{initial} = arith.select {odd[1]}, %arg2, %arg3 :" in prefix and
+          f"{alternate} = arith.select {odd[1]}, %arg3, %arg2 :" in prefix,
+          "wrong initial state rotation")
+    for axis, iv in enumerate(rows[:-1]):
+        bound = re.search(r"(%\w+) = memref\.dim %arg0, " + f"%c{axis} :", prefix)
+        check(bound and f"scf.for {iv} = %c0 to {bound[1]} step %c1 " in prefix,
+              "prefix bound does not come from the corresponding seed extent")
+    check(f"scf.yield {dst}, {spare}, {dst} :" in recurrence, "wrong slice rotation")
+    for role, last in ((prev, loops[1]), (dst, loops[0])):
+        indices = []
+        for axis, iv in enumerate(rows[:-1]):
+            size = re.search(r"(%\w+) = memref\.dim " + role + f", %c{axis} :", recurrence)
+            small = size and re.search(r"(%\w+) = arith\.cmpi eq, " + size[1] + ", %c1 :", recurrence)
+            idx = small and re.search(r"(%\w+) = arith\.select " + small[1] + ", %c0, " + iv + " :", recurrence)
+            check(idx, "wrong prefix selection for " + role)
+            indices.append(idx[1])
+        check(role + "[" + ", ".join([*indices, last]) + "]" in recurrence,
+              "wrong row address for " + role)
 
 
 def transport(driver, root, sdk, sanitized, artifacts):
@@ -86,9 +119,17 @@ RANKS = Template("""
 #include <new>
 // Identify the largest live tensor payload, not allocations in smaller
 // states or session metadata. No private ABI or callbacks in this test.
-static unsigned attempts, inject;
+constexpr bool sliced = $sliced;
+constexpr unsigned first = sliced ? 2 : 1;
+constexpr unsigned observations = 9-first;
+static bool onLeft(unsigned r) { return !sliced && r%2; }
+static unsigned attempts, shortRows, inject;
 static bool watch;
 void *operator new(__SIZE_TYPE__ bytes) {
+  // K=17 singles out a row (68 bytes) from every state, descriptor,
+  // matrix and observation. K=3 singles out the full rank-eight payload.
+  if (watch && bytes == 17*sizeof(float) && ++shortRows == inject)
+    throw std::bad_alloc();
   if (watch && bytes == 3*128*sizeof(float) && ++attempts == inject)
     throw std::bad_alloc();
   if (auto *p = std::malloc(bytes ? bytes : 1)) return p;
@@ -101,8 +142,12 @@ static void run(Shape n, Shape width, unsigned fault=0) {
   constexpr auto rw = m::Access::read_write;
   F a{0.2F,0.7F,-0.32F, -0.55F,0.1F,0.25F, 0.F,0.0625F,-0.5F};
   if (width==1) a[0] = 1.F;
+  if (width==17) {
+    a.resize(17*17);
+    for (Shape i=0; i<a.size(); ++i) a[i] = float(int(i%13)-6)*0x1p-5F;
+  }
   F x[9], expected[9];
-  for (unsigned r=1; r<=8; ++r) {
+  for (unsigned r=first; r<=8; ++r) {
     const Shape lanes = 1U<<(r-1), size = lanes*width;
     x[r].assign(size+2,-80.25F);
     for (Shape i=0; i<size; ++i)
@@ -110,10 +155,10 @@ static void run(Shape n, Shape width, unsigned fault=0) {
                    0.17F * float(int(i%11)-4);
     expected[r] = x[r];
     if (!width || (fault && r==8)) continue;
-    // Odd: matrix * state; even: state * matrix. Read an entire
+    // Alternate orientations in the control, use only right edges for slices. Read an entire
     // unmodified previous step even where the output overlaps the input.
     auto at = [&](Shape g,Shape k) {
-      return 1+(r%2 ? k*lanes+g : g*width+k);
+      return 1+(onLeft(r) ? k*lanes+g : g*width+k);
     };
     for (Shape t=0; t<n; ++t) {
       const F before = expected[r];
@@ -121,14 +166,14 @@ static void run(Shape n, Shape width, unsigned fault=0) {
         for (Shape i=0; i<width; ++i) {
           float sum = 0.F;
           for (Shape k=0; k<width; ++k)
-            sum = plus(sum, r%2 ? times(a[i*width+k], before[at(g,k)]) :
-                                  times(before[at(g,k)], a[k*width+i]));
+            sum = plus(sum, onLeft(r) ? times(a[i*width+k], before[at(g,k)]) :
+                                  times(before[at(g,k)], a[sliced && r==8 ? i*width+k : k*width+i]));
           expected[r][at(g,i)] = sum;
         }
       }
     }
   }
-  attempts = 0;
+  shortRows = attempts = 0;
   inject = fault;
   watch = true;
   auto result = checked([&] {
@@ -137,20 +182,23 @@ static void run(Shape n, Shape width, unsigned fault=0) {
   });
   watch = false;
   if (fault) {
-    failed(result, 31, m::Error::allocation_failure, 29, 7, $line);
-    need(attempts == fault, "retried allocation");
+    const unsigned at = 4*observations-1;
+    failed(result, at, m::Error::allocation_failure, at-2, observations-1, $line);
+    need((width==17 ? shortRows : attempts) == fault, "retried allocation");
   } else {
-    done(result, 34, 8);
-    // Snapshot and observation, plus result and at most one spare.
-    need(attempts == (width==3 ? 2U+(n!=0)+(n>1) : 0U), "unbounded step storage");
+    done(result, 4*observations+2, observations);
+    need(attempts == (width==3 ? 2U+(n!=0)+(!sliced && n>1) : 0U), "full state payloads");
+    need(shortRows == (sliced && width==17 && n>1 ? observations : 0U), "row scratch payloads");
   }
-  for (unsigned r=1; r<=8; ++r) {
-    auto o = result.observation(r-1);
+  for (unsigned r=first; r<=8; ++r) {
+    auto o = result.observation(r-first);
     need(o.valid() == (r!=8 || !fault), "observation prefix");
     if (o.valid()) {
       need(o.rank() == r && (o.data() || !width), "observation");
+      constexpr unsigned prefix[]{1,2,1,4,2,2,4};
       for (unsigned j=0; j<r; ++j)
-        need(o.extent(j)==(j==(r%2 ? 0 : r-1) ? width : 2), "axis order");
+        need(o.extent(j)==(j==(onLeft(r) ? 0 : r-1) ? width :
+                           sliced && r==8 ? prefix[j] : 2), "axis order");
     }
     for (Shape i=0; i<expected[r].size(); ++i) {
       unsigned word = std::bit_cast<unsigned>(expected[r][i]);
@@ -169,7 +217,10 @@ int main() {
   run((1ULL<<63)-1,0);
   run(1,3,2);
   run(2,3,2);
-  run(3,3,3);
+  if (sliced) {
+    for (Shape n : {0,1,2,3,9}) run(n,17);
+    run(3,17,observations);  // fail the last short allocation after six completed publications
+  } else run(3,3,3);
   std::puts("coupled ranks passed");
 }
 """)
@@ -217,23 +268,26 @@ def compose(driver, root, sdk, sanitized, artifacts):
     carry.arithmetic(bundle, carry.GENERAL, "__mdsl_tensor_body_" + str(0x0102020a), True, True)
 
 
-def sweep(driver, root, sdk, sanitized, artifacts):
+def sweep(driver, root, sdk, sanitized, artifacts, *, sliced=False):
     root = root / "coupled-ranks"
     root.mkdir()
     steps, parameters, arguments, body, sites = [], [], [], [], {}
-    for rank in range(1, 9):
-        right = rank % 2 == 0
-        dims = ["2"] * rank
+    for rank in range(2 if sliced else 1, 9):
+        right = sliced or rank % 2 == 0
+        # Keep 128 rows for allocation probes but make the highest rank
+        # check distinct and singleton bounds plus a transposed matrix.
+        transpose = sliced and rank == 8
+        dims = list("1214224") + ["width"] if transpose else ["2"] * rank
         dims[-1 if right else 0] = "width"
         axes = ", ".join(dims)
         state = "m::Value" if rank == 2 else f"m::tensor_value<float,{rank}>"
         operands = "state, a" if right else "a, state"
         steps.append(f"static {state} relay{rank}({state} state, m::Value a) noexcept {{\n"
-                     f"  return m::contract<{rank-1 if right else 1}, 0>"
+                     f"  return m::contract<{rank-1 if right else 1}, {int(transpose)}>"
                      f"({operands}, m::Numerics::strict_f32);\n}}")
         parameters.append(f"m::tensor_view<float,{rank}> x{rank}")
         arguments.append(f"{{x[{rank}].data()+1, {{{axes}}}, width<<{rank-1}, rw}}")
-        sites[len(body)+3] = contract(rank, int(right), 0 if right else 1)
+        sites[len(body)+3] = contract(rank, int(right), int(transpose or not right), sliced=sliced)
         body.extend([f"auto v{rank} = m::read(x{rank}, {axes});",
                      f"auto y{rank} = m::iterate(n, v{rank}, relay{rank}, map);",
                      f"m::publish(y{rank}, x{rank});", f"m::observe(x{rank});"])
@@ -241,10 +295,16 @@ def sweep(driver, root, sdk, sanitized, artifacts):
                                 parameters=",\n                                  ".join(parameters),
                                 body="\n  ".join(body))
     line = next(i for i, s in enumerate(producer.splitlines(), 1) if "auto y8 =" in s)
-    caller = RANKS.substitute(arguments=",\n                    ".join(arguments), line=line)
+    caller = RANKS.substitute(arguments=",\n                    ".join(arguments), line=line,
+                              sliced=str(sliced).lower())
     src = reuse.comparison_source(root, "coupled.mdsl")
     src.write_text(producer + (scalar.HERE / "strict_oracle.h").read_text() + caller)
     out = root / "coupled"
+    if sliced:
+        b1.cmd([driver, src, *scalar.FLAGS, "--optimization", "slice-iterate", "-o", out])
+        check(b1.cmd([out]) == "coupled ranks passed\n", "sliced coupled contracts")
+        artifacts(out, sdk, sites, sanitized, sliced=True)
+        return
     b1.cmd([driver, src, *scalar.FLAGS, "-o", out])
     check(b1.cmd([out]) == "coupled ranks passed\n", "coupled contracts")
     artifacts(out, sdk, sites, sanitized)

@@ -49,7 +49,9 @@ not imply execution support.
    as the second operand. Use a single strict contraction on the first or
    last state axis. Only when every step is coupled, try
    [carrying the inner sum](../../../docs/mdslc/ITERATE_SCALAR_V1.md#carry-the-inner-reduction).
-   No lifetime flags for these contractions. No host callbacks.
+   When **all** iterations contract on the right (state ranks 2–8),
+   compare [`slice-iterate`](../../../docs/mdslc/ITERATE_SCALAR_V1.md#advance-one-row-at-a-time)
+   for one row of scratch instead. No lifetime flags or host callbacks.
    Split at required observations. Test zero trips (bitwise seed), one,
    several and invalid counts, including after a publication. Start with
    baseline shims and no other optimization or lifetime flags.

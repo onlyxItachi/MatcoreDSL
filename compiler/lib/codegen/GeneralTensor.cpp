@@ -37,6 +37,7 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/SHA256.h"
+#include <algorithm>
 #include <array>
 #include <iterator>
 #include <limits>
@@ -731,6 +732,7 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
           case T::ScalarSqrt:
           case T::Contract:
           case T::ContractIterate:
+          case T::SlicedContractIterate:
           case T::TensorIterate:
           case T::ScalarIterate:
           case T::ScalarExp: llvm_unreachable("scalar arithmetic is not a tensor indexing map");
@@ -1494,7 +1496,12 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,OutlineSched
     if (dst.size()!=outputRank(s)) return false;
     expand(b,args,fn->getArg(4),dst);
     if (whole) {
-      expand(b,args,scratch,x);
+      // A slice site issues a single K-element spare, never a full
+      // state. Singleton leading dimensions retain a common SCF type.
+      List spare=x;
+      if (s.slicedContractIterationValid())
+        std::fill(spare.begin(),spare.end()-1,b.getInt64(1));
+      expand(b,args,scratch,spare);
       args.push_back(trips);
     } else if (s.tensorIterationValid()) {
       if (!s.rhs_rank) args.push_back(fn->getArg(7));
@@ -1607,13 +1614,78 @@ static bool carryTransition(mlir::func::FuncOp fn, Sig s, std::string &error) {
   return mlir::succeeded(mlir::verify(fn));
 }
 
+// Precondition: the paired right contraction has just passed the exact
+// strict reduction matcher. The R-1 leading parallel IVs index only prev
+// and dst, identically. Neither the invariant nor the reduction crosses
+// those coordinates. Interchange this prefix with the time loop, leaving
+// the original j/k nest, arithmetic, time bounds and rotation intact.
+static bool sliceTransition(mlir::func::FuncOp fn, Sig s) {
+  using namespace mlir;
+  if (!s.slicedContractIterationValid()) return false;
+  auto times=fn.front().getOps<scf::ForOp>();
+  if (!llvm::hasSingleElement(times)) return false;
+  auto time=*times.begin();
+  if (!time->use_empty() || time.getRegionIterArgs().size()!=3) return false;
+  auto prev=time.getRegionIterArgs()[0], dst=time.getRegionIterArgs()[1];
+  SmallVector<Value> prefix;
+  scf::ForOp outer, column=time;
+  for (unsigned i=0;i<s.rank;++i) {
+    auto level=column.getBody()->getOps<scf::ForOp>();
+    if (!llvm::hasSingleElement(level)) return false;
+    column=*level.begin();
+    if (!column.getInitArgs().empty()) return false;
+    if (!i) outer=column;
+    if (i+1<s.rank) prefix.push_back(column.getInductionVar());
+  }
+  memref::LoadOp load;
+  memref::StoreOp store;
+  column.walk([&](memref::LoadOp op) { if (op.getMemRef()==prev) load=op; });
+  column.walk([&](memref::StoreOp op) { if (op.getMemRef()==dst) store=op; });
+  if (!load || !store || load.getIndices().size()!=s.rank || store.getIndices().size()!=s.rank)
+    return false;
+  for (auto [i,iv]:llvm::enumerate(prefix))
+    if (load.getIndices()[i]!=iv || store.getIndices()[i]!=iv || !iv.hasNUses(2)) return false;
+
+  IRRewriter rw(fn.getContext());
+  auto loc=time.getLoc();
+  rw.setInsertionPoint(time);
+  auto zero=arith::ConstantOp::create(rw,loc,rw.getIndexAttr(0));
+  auto one=arith::ConstantOp::create(rw,loc,rw.getIndexAttr(1));
+  SmallVector<Value> lows(prefix.size(),zero), highs, steps(prefix.size(),one);
+  for (unsigned i=0;i<prefix.size();++i)
+    highs.push_back(memref::DimOp::create(rw,loc,fn.getArgument(0),i));
+  auto nest=scf::buildLoopNest(rw,loc,lows,highs,steps);
+  rw.moveOpBefore(time,nest.loops.back().getBody()->getTerminator());
+  rw.setInsertionPoint(outer);
+
+  // The private spare has shape [1,...,1,K]. Each role can rotate
+  // independently; query that role's descriptor, not a guessed parity.
+  // A singleton in the original state also has exactly coordinate zero.
+  auto index=[&](auto op) {
+    SmallVector<Value> indices;
+    for (auto [i,loop]:llvm::enumerate(nest.loops)) {
+      auto size=memref::DimOp::create(rw,loc,op.getMemRef(),i);
+      auto single=arith::CmpIOp::create(rw,loc,arith::CmpIPredicate::eq,size,one);
+      indices.push_back(arith::SelectOp::create(rw,loc,single,zero,loop.getInductionVar()));
+    }
+    indices.push_back(op.getIndices().back());
+    rw.modifyOpInPlace(op,[&]{ op.getIndicesMutable().assign(indices); });
+  };
+  index(load);
+  index(store);
+  rw.moveOpBefore(column,outer);
+  rw.eraseOp(outer);
+  return succeeded(verify(fn));
+}
+
 cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes,bool sanitized,OutlineSchedule schedule) {
   cpu_candidate::GemmArtifactV1 a;
   auto fail=[&](const char *error) { a.error=error; return a; };
   const bool carry=schedule==OutlineSchedule::Carry;
+  const bool slice=schedule==OutlineSchedule::SliceIterate;
   const bool inputOrder=schedule==OutlineSchedule::Input;
   const bool spatial=schedule==OutlineSchedule::VectorizeIterate;
-  if (!carry && !inputOrder && !spatial && schedule!=OutlineSchedule::Default)
+  if (!carry && !slice && !inputOrder && !spatial && schedule!=OutlineSchedule::Default)
     return fail("unknown tensor outline schedule");
   auto *ctx=actual.getContext();
   if(recipes.empty() || mlir::failed(mlir::verify(actual))) return fail("invalid tensor outline");
@@ -1628,23 +1700,33 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   // Time expansion is attached to individual recipes, not to the
   // traversal enum. A sibling can request it even when this site does not.
   const bool expands=llvm::any_of(recipes,[](const auto &r){return r.first.unrolled;});
-  if ((schedule!=OutlineSchedule::Default || expands) && llvm::any_of(recipes,[&](const auto &r) {
-        Sig s(r.first.spec);
-        if (s.contractIterationValid()) return !carry || expands;
-        if (carry && (s.iterationValid() || s.tensorIterationValid())) return true;
-        return s.tensorIterationValid() && s.rhs_rank;
-      }))
-    return fail("tensor iteration with a field requires the default schedule; only whole-state steps allow carry");
+  // A short-spare recipe is never executable under another schedule,
+  // and slicing cannot quietly miss an ineligible recurrence.
+  for (const auto &[recipe,sites] : recipes) {
+    Sig s(recipe.spec);
+    if (s.contractIterationValid()) {
+      if (expands || inputOrder || spatial)
+        return fail("tensor iteration with a field requires the default schedule or an eligible contraction schedule");
+      if (s.slicedContractIterationValid()!=slice)
+        return fail("whole-state iteration schedule or private spare mismatch");
+    } else if ((slice || carry) && (s.iterationValid() || s.tensorIterationValid())) {
+      return fail("tensor iteration with a field requires the default schedule; only whole-state steps allow carry");
+    } else if ((schedule!=OutlineSchedule::Default || expands) && s.tensorIterationValid() && s.rhs_rank) {
+      return fail("tensor iteration with a field requires the default schedule");
+    }
+  }
   const bool paired=llvm::any_of(recipes,[](const auto &r){return Sig(r.first.spec).fusedMap();});
   // Neither alternate traversal grants a last-use destination or a
   // standalone broadcast projection. A projection folded into a map
   // chain has its own checked fused signature and a fresh destination.
-  if (carry || inputOrder || spatial) {
+  if (carry || inputOrder || spatial || slice) {
     const bool incompatible=llvm::any_of(recipes,[](const auto &r) {
       return r.first.dst!=Destination::Fresh || Sig(r.first.spec).projected() || r.second.empty();
     });
     if (spatial && (paired || incompatible || expands))
       return fail("vectorize-iterate requires fresh standalone recipes and general trip counts");
+    if (slice && (paired || incompatible || expands))
+      return fail("slice-iterate requires fresh standalone recipes and general trip counts");
     if (carry && (paired || incompatible))
       return fail("carry-reductions requires fresh standalone recipes with source sites");
     if (inputOrder && incompatible)
@@ -1690,7 +1772,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   mlir::OpBuilder b(ctx);
   actual->setAttr("llvm.target_triple",b.getStringAttr(cpu_candidate::kCpuTargetV1));
   bool carried=false;
-  if (carry) {
+  if (carry || slice) {
     for (const auto &[recipe,sites] : recipes) {
       Sig s(recipe.spec);
       if (!s.contractIterationValid()) continue;
@@ -1699,8 +1781,10 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
         if (a.error.empty()) return fail("could not carry the checked contraction inside iteration");
         return a;
       }
+      if (slice && !sliceTransition(fn,s)) return fail("invalid right-edge trajectory");
       carried=true;
     }
+    if (slice && !carried) return fail("slice-iterate requires a right-edge contraction");
   }
   if (!lowerLinalgLoops(actual,llvm::any_of(recipes,[](const auto &r){
         return Sig(r.first.spec).op==T::ReshapeLike;
@@ -1758,6 +1842,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     "\ntoolchain=21.1.8\ntarget="+std::string(cpu_candidate::kCpuTargetV1)+
     "\naddress_sanitizer="+(sanitized ? "function_attributes" : "off")+
     "\nsemantic_sha256="+digest(a.semantic_ir)+"\nstructured_sha256="+digest(a.structured_ir)+
+    (slice ? "\nschedule=slice-iterate-right-v1" : "")+
     (spatial ? "\nschedule=vectorize-iterate-x4-v1" : "")+
     (expands ? "\nschedule=unroll-iterate-v1" : "")+
     (carry ? "\nschedule=general-reduction-carry-v1" : "")+
