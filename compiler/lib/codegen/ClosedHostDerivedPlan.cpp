@@ -208,6 +208,33 @@ bool deriveTensorFrontiers(const closed_region::Program &program, const closed_r
     error = "expected a tensor optimization";
     return false;
   }
+  if (optimization == ClosedHostOptimization::SliceIterate) {
+    // A right contraction changes only the last axis. Each fixed tuple
+    // of leading coordinates has an independent trajectory. This is a
+    // physical traversal of a verified recurrence, not a new source op.
+    using namespace closed_region;
+    if (lifetime != TensorLifetime::Standard) {
+      error = "slice-iterate requires standard owned inputs"; return false;
+    }
+    for (std::size_t i = 0; i < region.body.size(); ++i) {
+      const auto &op = region.body[i];
+      if (op.kind != Operation::Kind::Iterate) continue;
+      const auto value = types.find(op.lhs);
+      if (!op.iteration || op.iteration->domain != Iteration::Domain::WholeState ||
+          op.iteration->body.size() != 1 || value == types.end() ||
+          value->second.kind != ValueKind::Tensor || value->second.shape.extents.size() < 2 ||
+          op.iteration->body.front().lhs != 1) {
+        error = "slice-iterate requires every step to contract a rank 2-8 state on the right";
+        return false;
+      }
+      sites.sliced.push_back(i + 1);
+    }
+    if (sites.sliced.empty()) {
+      error = "slice-iterate requires a right-edge iteration"; return false;
+    }
+    out = std::move(sites);
+    return true;
+  }
   for (const auto &op : region.body) {
     if (op.kind != closed_region::Operation::Kind::Iterate) continue;
     auto rhs = types.find(op.rhs);
@@ -682,6 +709,10 @@ std::string planIdentity(const Snapshot &snapshot, ClosedHostOptimization optimi
           << ':' << pair.a_read_frontier << ':' << pair.b_read_frontier
           << ':' << pair.d_read_frontier;
   const auto &sites = snapshot.tensor_frontiers;
+  if (!sites.sliced.empty()) {
+    bytes << ":slice-iterate-right-v1:" << sites.sliced.size();
+    for (auto site : sites.sliced) bytes << ':' << site;
+  }
   if (!sites.vectorized.empty()) {
     bytes << ":vectorize-iterate-x4-v1:" << sites.vectorized.size();
     for (auto site : sites.vectorized) bytes << ':' << site;
@@ -731,6 +762,7 @@ const char *closedHostOptimizationName(ClosedHostOptimization optimization) noex
   case ClosedHostOptimization::ProjectThenReuse: return "project-then-reuse";
   case ClosedHostOptimization::FuseMapSum: return "fuse-map-sum";
   case ClosedHostOptimization::UnrollIterate: return "unroll-iterate";
+  case ClosedHostOptimization::SliceIterate: return "slice-iterate";
   case ClosedHostOptimization::VectorizeIterate: return "vectorize-iterate";
   case ClosedHostOptimization::CarryReductions: return "carry-reductions";
   case ClosedHostOptimization::FuseMapChain: return "fuse-map-chain";

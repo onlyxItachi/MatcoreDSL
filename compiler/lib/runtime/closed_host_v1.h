@@ -256,9 +256,11 @@ public:
   // the same immutable value, but neither may be the output slot.
   Status strictIterateTensorField(Frontier, std::uint64_t spec, const Value &initial,
                                   const Value &invariant, std::uint64_t count, Value &out) noexcept;
-  // Whole-state backedge. Both inputs are immutable owners, possibly the
+  // Coupled backedge. Both inputs are immutable owners, possibly the
   // same value. The square matrix must preserve the selected state edge
   // even at zero trips. Neither input slot can be the result slot.
+  // Only the sliced right-edge signature shortens multi-trip scratch;
+  // the result always retains the entire state shape.
   Status strictIterateContract(Frontier, std::uint64_t spec, const Value &initial,
                                const Value &matrix, std::uint64_t count, Value &out) noexcept;
   // Guard-only broadcast for an authenticated adjacent, sole RHS use. The

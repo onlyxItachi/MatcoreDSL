@@ -568,6 +568,77 @@ MATCORE_REGION m::Result pipeline(m::tensor_view<float,2> X, float c) noexcept {
   }
 }
 
+void challengeSlices(mlir::MLIRContext &context) {
+  using Opt=cg::ClosedHostOptimization;
+  using Schedule=ten::OutlineSchedule;
+  using T=ten::abi::TensorOp;
+  using Life=cg::TensorLifetime;
+  constexpr auto opt=Opt::SliceIterate;
+  static_assert(static_cast<unsigned>(T::SlicedContractIterate)==31);
+  dr::Staging stage(std::filesystem::temp_directory_path());
+  auto admission=admit(stage.path/"slices.mdsl",R"cpp(
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using m::Value;
+static Value post(Value s, Value a) noexcept {
+  return m::contract<1,0>(s,a,m::Numerics::strict_f32);
+}
+MATCORE_REGION m::Result pipeline(m::Storage X, m::Shape n) noexcept {
+  auto x = m::read(X,2,2);
+  auto y = m::iterate(n,x,post,x);
+  auto unused = m::iterate(0,y,post,x);
+  m::publish(y,X);
+  return m::complete();
+}
+)cpp");
+  require(bool(admission),admission.error);
+  const auto &e=*admission.evidence;
+  std::string error;
+  auto issued=cg::MlirNativeRegion::issue(e,opt,false,error);
+  require(bool(issued),error);
+  auto control=cg::MlirNativeRegion::issue(e,Opt::CarryReductions,false,error);
+  require(bool(control),error);
+  const auto &proposal=issued->structuredRegion();
+  require(cg::verifyMlirNativeRegionProposal(e,opt,proposal,error),error);
+  require(issued->identity()!=control->identity() && issued->mathLLVM()!=control->mathLLVM() &&
+          issued->controlLLVM()!=control->controlLLVM() && issued->carriedReductions().empty() &&
+          !issued->matches(e,Opt::CarryReductions,error) && !control->matches(e,opt,error) &&
+          !cg::verifyMlirNativeRegionProposal(e,opt,control->structuredRegion(),error) &&
+          !cg::verifyMlirNativeRegionProposal(e,Opt::CarryReductions,proposal,error),
+          "full-state vs row scratch binding collision");
+  for (auto mode:{Life::Borrow,Life::Retire,Life::BorrowAndRetire})
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,proposal,error,mode) && !error.empty(),
+            "row-local traversal accepted a lifetime override");
+  require(!cg::verifyMlirNativeRegionProposal(e,opt,proposal,error,Life::Standard,
+                                              cg::MappedSumOrder::Input),
+          "row-local traversal accepted an alternate schedule");
+
+  const ten::Recipe shortRow{ten::abi::tensorSpec(T::SlicedContractIterate,2,2,1,0)};
+  const ten::Recipe full{ten::abi::tensorSpec(T::ContractIterate,2,2,1,0)};
+  require(!ten::loanableInputs(shortRow) && ten::shim(shortRow,1).empty(),
+          "sliced private shim accepted a loan");
+  auto sealed=mlir::parseSourceString<mlir::ModuleOp>(issued->generalLeaf().structured_ir,&context);
+  require(bool(sealed),"cannot parse right contraction");
+  for (auto schedule:{Schedule::Default,Schedule::Carry,Schedule::VectorizeIterate,Schedule::Input}) {
+    auto denied=ten::lower(*sealed,{{shortRow,{2,3}}},false,schedule);
+    require(!denied && denied.error.starts_with(schedule==Schedule::Default || schedule==Schedule::Carry ?
+            "whole-state iteration schedule" : "tensor iteration with a field"),
+            "short spare used by full-state schedule or wrong rejection: "+denied.error);
+  }
+  for (bool mixed:{false,true}) {
+    ten::Recipes recipes{{full,{2}}};
+    if (mixed) recipes[shortRow]={3};
+    mlir::OwningOpRef<mlir::ModuleOp> body=mlir::ModuleOp::create(sealed->getLoc());
+    require(ten::seed(*body,recipes,error),error);
+    auto denied=ten::lower(*body,recipes,false,Schedule::SliceIterate);
+    require(!denied && denied.error.starts_with("whole-state iteration schedule"),
+            "partial slice or spare mismatch: "+denied.error);
+  }
+  auto paired=ten::lower(*sealed,{{shortRow,{2,3}}},false,Schedule::SliceIterate);
+  require(paired && paired.scheduled_ir==issued->generalLeaf().scheduled_ir,
+          "could not reproduce the issued row-local traversal: "+paired.error);
+}
+
 void challengeContract() {
   // All operands have the same shape and all three bodies have the same ABI.
   dr::Staging stage(std::filesystem::temp_directory_path());
@@ -656,6 +727,10 @@ MATCORE_REGION m::Result pipeline(m::Storage X, m::Storage A, m::Shape n) noexce
   checkTransition(*body,pre,false,{0,2},{2,1});
   checkTransition(*body,post,true,{0,2},{2,1});
   challengeComposition(context);
+  challengeSlices(context);
+  require(!cg::verifyMlirNativeRegionProposal(e,Opt::SliceIterate,proposal,error) &&
+          error.starts_with("slice-iterate requires every step"),
+          "partial row schedule accepted an opposite-direction sibling: "+error);
   for (unsigned change=0; change<4; ++change) {
     mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone();
     llvm::SmallVector<mlir::func::CallOp> calls;

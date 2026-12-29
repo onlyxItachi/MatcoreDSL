@@ -74,6 +74,9 @@ the step takes the entire previous value and a fixed square matrix.
 With tensor invariants start without optimization or lifetime flags. Only if
 all iterations are coupled steps, you can request
 [an inner carry](ITERATE_SCALAR_V1.md#carry-the-inner-reduction).
+When all contract on the right at ranks 2–8, compare with
+[`slice-iterate`](ITERATE_SCALAR_V1.md#advance-one-row-at-a-time) for a
+single row of scratch. See the [power example](../../compiler/examples/iterate_power/README.md).
 
 ## Bind shapes and values
 

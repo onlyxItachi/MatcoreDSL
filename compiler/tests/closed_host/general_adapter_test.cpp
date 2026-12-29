@@ -41,6 +41,9 @@ static_assert(tensorSpec(Op::ScalarSub, 0) == 16 && tensorSpec(Op::ScalarDiv, 0)
 static_assert(tensorSpec(Op::ScalarIterate, 0) == 28 && tensorSpec(Op::TensorIterate, 8) == 0x081D);
 static_assert(tensorSpec(Op::TensorIterate, 4, 4) == 0x04041D);
 static_assert(tensorSpec(Op::ContractIterate, 8, 2, 1, 1) == 0x010102081EULL);
+static_assert(tensorSpec(Op::SlicedContractIterate, 8, 2, 1, 1) == 0x010102081FULL);
+static_assert(h::TensorSignature(0x010102081FULL).slicedContractIterationValid());
+static_assert(!h::TensorSignature(0x010102081EULL).slicedContractIterationValid());
 static_assert(!tensorSpec(Op::Add, 257)); // no spill into the next byte
 static_assert(tensorSpec(Op::MappedSum, 1, 1, 0, U(Op::Mul)) == 0x0200010114ULL);
 static_assert(tensorSpec(Op::MappedSumAxis, 8, 8, 7, U(Op::Div)) == 0x0407080815ULL);
@@ -409,6 +412,13 @@ static void fieldIterationRefusals(const Value &x, const Value &empty, float *da
 }
 
 static void contractIterationRefusals(float *data) {
+  constexpr auto sliced = Op::SlicedContractIterate;
+  auto checkSlice = [](U spec, bool valid) {
+    const h::TensorSignature sig(spec);
+    check(sig.slicedContractIterationValid() == valid && sig.contractIterationValid() == valid &&
+          !sig.valid() && !sig.tensorIterationValid() && !sig.scalarValid() && !sig.iterationValid(),
+          "slice signatures are exclusive to right-edge matrix iteration with a prefix");
+  };
   for (U byte = 0; byte < 256; ++byte) {
     const h::TensorSignature sig(tensorSpec(Op::ContractIterate, byte, 2));
     check(sig.contractIterationValid() == (byte >= 1 && byte <= 8) &&
@@ -417,10 +427,19 @@ static void contractIterationRefusals(float *data) {
           h::TensorSignature(tensorSpec(Op::ContractIterate, 3, 2, byte)).contractIterationValid() == (byte < 2) &&
           h::TensorSignature(tensorSpec(Op::ContractIterate, 3, 2, 1, byte)).contractIterationValid() == (byte < 2),
           "only state ranks 1..8, matrix invariant and two binary axes");
+    checkSlice(tensorSpec(sliced, byte, 2, 1), byte >= 2 && byte <= 8);
+    checkSlice(tensorSpec(sliced, 3, byte, 1), byte == 2);
+    checkSlice(tensorSpec(sliced, 3, 2, byte), byte == 1);
+    checkSlice(tensorSpec(sliced, 3, 2, 1, byte), byte <= 1);
+    const h::TensorSignature op(tensorSpec(Op(byte), 3, 2, 1, 1));
+    check(op.slicedContractIterationValid() == (byte == 31) &&
+          op.contractIterationValid() == (byte == 30 || byte == 31),
+          "only the sliced opcode can request the short spare");
   }
   constexpr U left = tensorSpec(Op::ContractIterate, 3, 2);
   constexpr U right = tensorSpec(Op::ContractIterate, 3, 2, 1, 1);
   constexpr U square = tensorSpec(Op::ContractIterate, 2, 2);
+  constexpr U slice = tensorSpec(sliced, 3, 2, 1, 1);
   const auto x = snapshot({2, 1, 3}, data), empty = snapshot({2, 0, 3});
   auto a = snapshot({2, 2}, data);
   const auto b = snapshot({3, 3}, data);
@@ -439,8 +458,20 @@ static void contractIterationRefusals(float *data) {
           !s.allocationAttemptsForTesting() && out.data() == x.data() &&
           !s.publishScalar(4, -1, sink) && published == 42, "sticky contraction guard precedence");
   };
-  for (unsigned bit = 33; bit < 64; ++bit)
+  for (unsigned bit = 33; bit < 64; ++bit) {
     reject(right | (U{1} << bit), x, b, 0, Code::invalid_value);
+    checkSlice(slice | (U{1} << bit), false);
+    reject(slice | (U{1} << bit), x, b, 0, Code::invalid_value);
+  }
+  for (U invalid : {tensorSpec(sliced, 1, 2, 1), tensorSpec(sliced, 9, 2, 1),
+                    tensorSpec(sliced, 3, 3, 1), tensorSpec(sliced, 3, 2, 0),
+                    tensorSpec(sliced, 3, 2, 2), tensorSpec(sliced, 3, 2, 1, 2)})
+    reject(invalid, x, b, UINT64_MAX, Code::invalid_value);
+  reject(slice, x, a, 0, Code::shape_mismatch);
+  reject(slice, empty, snapshot({2, 3}, data), UINT64_MAX, Code::shape_mismatch);
+  reject(slice, empty, snapshot({3, 2}, data), 0, Code::shape_mismatch);
+  reject(slice, empty, b, U{1} << 63, Code::extent_overflow, h::Candidate::automatic);
+  reject(slice, x, b, 0, Code::candidate_incompatible, h::Candidate::automatic);
   reject(tensorSpec(Op::ContractIterate, 3, 2, 2), x, a, 1, Code::invalid_value);
   reject(tensorSpec(Op::TensorIterate, 2, 2), a, a, 1, Code::invalid_value);
   reject(tensorSpec(Op::Contract, 3, 2), x, a, 0, Code::invalid_value);
@@ -461,6 +492,9 @@ static void contractIterationRefusals(float *data) {
   reject(left, x, a, 1, Code::candidate_unavailable);
   reject(left, x, a, 0, Code::candidate_unavailable);
   reject(right, empty, b, 1, Code::candidate_unavailable);
+  reject(slice, x, b, 0, Code::candidate_unavailable);
+  reject(slice, x, b, 2, Code::candidate_unavailable);
+  reject(slice, empty, b, 2, Code::candidate_unavailable);
 #endif
   Session seed({forced}), matrix({forced}), field({forced}), scalar({forced}), map({forced}),
           take({forced}), injected({forced});
@@ -476,6 +510,23 @@ static void contractIterationRefusals(float *data) {
         take.consumeTensor(1, square, a, &a, 0, out).code == Code::invalid_value &&
         injected.strictIterateContract(1, left, x, a, 1, out).code == Code::candidate_incompatible &&
         a.data() == saved && !out.valid(), "no in-place, callback, field or ordinary map substitution");
+  constexpr U row = tensorSpec(sliced, 2, 2, 1);
+  Session state({forced}), fixed({forced}), lift({forced}), point({forced}), dense({forced}),
+          consume({forced}), guard({forced}), unary({forced}), broadcast({forced}), arithmetic({forced});
+  auto sole = snapshot({2, 2}, data);
+  float slot = 42;
+  check(state.strictIterateContract(1, row, a, alias, 0, a).code == Code::invalid_value &&
+        fixed.strictIterateContract(1, row, alias, a, 2, a).code == Code::invalid_value &&
+        lift.strictIterateTensorField(1, row, a, a, 2, out).code == Code::invalid_value &&
+        point.strictIterateTensor(1, row, a, 1, 0, out).code == Code::invalid_value &&
+        dense.strictTensor(1, row, a, &a, 0, &out, nullptr).code == Code::invalid_value &&
+        consume.consumeTensor(1, row, sole, &a, 0, out).code == Code::invalid_value &&
+        guard.checkMap(1, row, a, a).code == Code::invalid_value &&
+        unary.checkScalarRhsMap(1, row, a).code == Code::invalid_value &&
+        broadcast.checkBroadcast(1, row, a, a).code == Code::invalid_value &&
+        arithmetic.strictScalarMap(1, row, 1, 2, slot).code == Code::invalid_value &&
+        a.data() == saved && sole.valid() && !out.valid() && slot == 42,
+        "slice tag grants no in-place, pointwise, ordinary tensor, scalar or guard authority");
 }
 
 static void consumeRefusals(float *data) {
@@ -954,17 +1005,21 @@ extern "C" std::uint32_t __matcore_strict_tensor_v2(
     check(expected.lhs && expected.rhs && !expected.loan && expected.unissued &&
           expected.unissued->valid() && expected.unissued->data() != out &&
           expected.unissued->data()[0] == 2 &&
-          a && b && b == expected.rhs->data() && b != out && out && lhs &&
+          a && a == expected.lhs->data() && a != out &&
+          b && b == expected.rhs->data() && b != out && out && lhs &&
           rhs && *rhs == expected.trips && *rhs != 0 && std::bit_cast<unsigned>(scalar) == 0,
           "contraction: two immutable owners, seed dimensions, count and positive zero");
+    U elements = 1;
+    for (U i = 0; i < sig.rank; ++i) elements *= expected.lhs->extent(i);
+    out[elements - 1] = -814; // The result always owns the complete state.
     if (*rhs > 1) {
       check(bundle && !extra[0] && !extra[1] && bundle->scratch && bundle->scratch != a &&
             bundle->scratch != b && bundle->scratch != out &&
             bundle->scratch != expected.unissued->data(), "independent recurrence scratch");
-      U elements = 1;
-      for (U i = 0; i < sig.rank; ++i) elements *= expected.lhs->extent(i);
+      const U spare = sig.op == Op::SlicedContractIterate ? expected.lhs->extent(sig.rank - 1)
+                                                         : elements;
       bundle->scratch[0] = 111;
-      bundle->scratch[elements - 1] = 222;
+      bundle->scratch[spare - 1] = 222;
     } else check(!bundle, "one-step contraction needs no scratch");
     expected.contract_output = out;
     std::feraiseexcept(FE_DIVBYZERO | FE_INEXACT);
@@ -1784,8 +1839,8 @@ static void tensorIterationBypasses() {
   const auto before = calls;
   const auto prior = closed_fp_fixture::snapshot();
   auto bypass = [&](std::initializer_list<U> dims, U trips, float *data, bool field,
-                    const Value *matrix = nullptr) {
-    const U spec = matrix ? tensorSpec(Op::ContractIterate, dims.size(), 2, 1)
+                    const Value *matrix = nullptr, Op contract = Op::ContractIterate) {
+    const U spec = matrix ? tensorSpec(contract, dims.size(), 2, 1)
                           : tensorSpec(Op::TensorIterate, dims.size(), field ? dims.size() : 0);
     Value held;
     {
@@ -1839,6 +1894,11 @@ static void tensorIterationBypasses() {
   bypass({2}, 0, data, false, &matrix);
   bypass({INT64_MAX, INT64_MAX, 0, 2}, INT64_MAX, nullptr, false, &matrix);
   bypass({INT64_MAX, INT64_MAX, 0}, INT64_MAX, nullptr, false, &zero);
+  data[0] = -0.F;
+  data[1] = std::bit_cast<float>(0x7fa12345u);
+  bypass({3, 2}, 0, data, false, &matrix, Op::SlicedContractIterate);
+  bypass({INT64_MAX, INT64_MAX, 0, 2}, INT64_MAX, nullptr, false, &matrix, Op::SlicedContractIterate);
+  bypass({INT64_MAX, INT64_MAX, 0}, INT64_MAX, nullptr, false, &zero, Op::SlicedContractIterate);
 
   Session s({forced});
   Loan loan;
@@ -1940,19 +2000,26 @@ static void tensorIterationExecution(float *data) {
   float values[24] = {7};
   const auto field = snapshot({2, 1, 2, 1, 3, 1, 2, 1}, values);
   const auto matrix = snapshot({2, 2}, values);
+  const auto right = snapshot({1, 1}, values);
   const auto old = snapshot({1}, data);
   const int rounding = std::fegetround();
   check(rounding != -1 && !std::fesetround(FE_DOWNWARD), "set caller rounding for tensor iteration");
   const auto prior = closed_fp_fixture::snapshot();
   enum class Fault { none, allocation, capture, refused, unexpected, controls, reentry };
-  enum class Form { scalar, loan, distinctField, sameField, contract };
+  enum class Form { scalar, loan, distinctField, sameField, contract, slice };
+  const auto allocations = [](Form form) {
+    // Rank-eight state (header, extents, payload), plus a second state
+    // or a rank-one spare (header, payload) for multi-trip contractions.
+    return form == Form::contract ? 6u : form == Form::slice ? 5u : 3u;
+  };
   auto exercise = [&](Form form, Fault fault, unsigned allocation = 0) {
     const bool borrow = form == Form::loan;
-    const bool contract = form == Form::contract;
-    const Value *rhs = contract ? &matrix : form == Form::distinctField ? &field :
-                       form == Form::sameField ? &seed : nullptr;
-    const U spec = contract ? tensorSpec(Op::ContractIterate, 8, 2, 0, 1)
-                            : tensorSpec(Op::TensorIterate, 8, rhs ? 8 : 0);
+    const bool contract = form == Form::contract || form == Form::slice;
+    const Value *rhs = form == Form::slice ? &right : contract ? &matrix :
+                       form == Form::distinctField ? &field : form == Form::sameField ? &seed : nullptr;
+    const U spec = form == Form::slice ? tensorSpec(Op::SlicedContractIterate, 8, 2, 1, 1)
+                 : contract ? tensorSpec(Op::ContractIterate, 8, 2, 0, 1)
+                 : tensorSpec(Op::TensorIterate, 8, rhs ? 8 : 0);
     Session s({forced});
     s.configureForTesting({allocation});
     float published = 0;
@@ -1979,7 +2046,7 @@ static void tensorIterationExecution(float *data) {
     if (fault == Fault::capture) failCapture = 1;
     const auto before = calls;
     const float invariant = std::bit_cast<float>(0x80000001u);
-    const auto status = contract ? s.strictIterateContract(f, spec, seed, matrix, expected.trips, out)
+    const auto status = contract ? s.strictIterateContract(f, spec, seed, *rhs, expected.trips, out)
         : rhs ? s.strictIterateTensorField(f, spec, seed, *rhs, expected.trips, out)
         : borrow ? s.strictIterateTensorInput(f, spec, Input{&loan}, invariant, expected.trips, out)
                  : s.strictIterateTensor(f, spec, seed, invariant, expected.trips, out);
@@ -1991,14 +2058,14 @@ static void tensorIterationExecution(float *data) {
                                                         : I::generated_strict_tensor_iterate) &&
           report.invocation_attempted == invoke && report.actual_threads == unsigned(invoke) &&
           report.value_issued == success && calls == before + invoke &&
-          s.allocationAttemptsForTesting() == (allocation ? allocation : contract ? 6u : 3u) &&
-          matrix.data()[0] == 7 &&
+          s.allocationAttemptsForTesting() == (allocation ? allocation : allocations(form)) &&
+          matrix.data()[0] == 7 && right.data()[0] == 7 &&
           seed.data()[0] == 2 && field.data()[0] == 7 && old.data()[0] == 2 && data[0] == 2 &&
           closed_fp_fixture::snapshot() == prior, "checked tensor iteration, isolated scratch and FP scope");
     if (success) {
       expectShape(out, {2, 1, 2, 1, 3, 1, 2, 1});
       check(status.completed_frontier == f && !status.failed_frontier &&
-            (!contract || out.data() == expected.contract_output) &&
+            (!contract || (out.data() == expected.contract_output && out.data()[23] == -814)) &&
             out.data() != seed.data() && out.data() != old.data() && out.data()[0] == -813 &&
             bool(s.complete(f + 1)), "one owned result issued only after successful completion");
     } else {
@@ -2009,8 +2076,9 @@ static void tensorIterationExecution(float *data) {
             "failed tensor iteration discards partial writes and keeps the prior prefix");
     }
   };
-  for (auto form : {Form::scalar, Form::loan, Form::distinctField, Form::sameField, Form::contract}) {
-    for (unsigned i = 1; i <= (form == Form::contract ? 6u : 3u); ++i)
+  for (auto form : {Form::scalar, Form::loan, Form::distinctField, Form::sameField,
+                    Form::contract, Form::slice}) {
+    for (unsigned i = 1; i <= allocations(form); ++i)
       exercise(form, Fault::allocation, i);
     for (auto fault : {Fault::none, Fault::capture, Fault::refused, Fault::unexpected,
                        Fault::controls, Fault::reentry}) exercise(form, fault);
@@ -2024,13 +2092,15 @@ static void contractIterationDestinations(float *data) {
   for (U side : {0u, 1u}) {
     for (U axis : {0u, 1u}) {
       for (U count : {1u, 2u, 3u}) {
-        auto run = [&](const Value &seed) {
+        auto run = [&](const Value &seed, Op op = Op::ContractIterate) {
           const auto before = calls;
           Session s({forced});
           // A distinct output slot can already share the seed's storage.
           Value out = seed;
-          const U spec = tensorSpec(Op::ContractIterate, seed.rank(), 2, side, axis);
-          const U allocations = count == 1 ? 2 : 4;
+          const U spec = tensorSpec(op, seed.rank(), 2, side, axis);
+          const U full = seed.rank() > 2 ? 3 : 2;
+          const U spare = op == Op::SlicedContractIterate ? 2 : full;
+          const U allocations = full + (count == 1 ? 0 : spare);
           s.configureForTesting({allocations + 1});
           expected = {1, spec, &seed, &matrix};
           expected.trips = count;
@@ -2041,12 +2111,23 @@ static void contractIterationDestinations(float *data) {
                 out.rank() == seed.rank() && seed.data()[0] == 2 && matrix.data()[0] == 2 &&
                 closed_fp_fixture::snapshot() == prior && s.complete(2),
                 "only the final-state buffer escapes, even with identical owners");
-          for (U i = 0; i < seed.rank(); ++i)
+          U elements = 1;
+          for (U i = 0; i < seed.rank(); ++i) {
             check(out.extent(i) == seed.extent(i), "contraction preserves state axes");
+            elements *= seed.extent(i);
+          }
+          check(out.data()[elements - 1] == -814, "the entire private destination is retained");
         };
         run(matrix);
         run(snapshot({2}, data));
         run(side ? snapshot({3, 2}, data) : snapshot({2, 3}, data));
+        if (side) {
+          run(matrix, Op::SlicedContractIterate);
+          run(snapshot({3, 2}, data), Op::SlicedContractIterate);
+          const auto grid = snapshot({3, 4, 2}, data);
+          run(grid);
+          run(grid, Op::SlicedContractIterate);
+        }
       }
     }
   }

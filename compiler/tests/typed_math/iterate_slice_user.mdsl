@@ -1,0 +1,210 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using m::Shape;
+using Bank = m::tensor_view<float, 5>; // batch, frame, height, width, channel
+using State = m::tensor_value<float, 5>;
+using Matrix = m::tensor_view<float, 2>;
+
+static State mix(State x, m::Value response) noexcept {
+  return m::contract<4, 0>(x, response, m::Numerics::strict_f32);
+}
+static State adjoint(State y, m::Value response) noexcept {
+  return m::contract<4, 1>(y, response, m::Numerics::strict_f32);
+}
+
+// Repeated channel mixing, then backproject a measured field through
+// the original response. The field can include the just-written samples.
+MATCORE_REGION m::Result pipeline(Bank input, Matrix response, Bank samples,
+                                  Bank measured, Bank output, Shape batches,
+                                  Shape frames, Shape h, Shape w, Shape channels,
+                                  Shape rows, Shape cols, Shape measuredChannels,
+                                  Shape passes, Shape depth) noexcept {
+  auto x = m::read(input, batches, frames, h, w, channels);
+  auto a = m::read(response, rows, cols);
+  auto y = m::iterate(passes, x, mix, a);
+  m::publish(y, samples);
+  m::observe(samples);
+  auto z = m::read(measured, batches, frames, h, w, measuredChannels);
+  auto back = m::iterate(depth, z, adjoint, a);
+  m::publish(back, output);
+  m::observe(output);
+  m::publish(x, input);
+  m::observe(input);
+  return m::complete();
+}
+
+#include "strict_oracle.h"
+#include <algorithm>
+
+// Advance the entire field one step at a time. For each input channel,
+// accumulate its contribution to ALL outputs before moving to the next.
+static F reference(F x, const F &a, Shape channels, Shape steps, bool transpose) {
+  if (x.empty()) return x;
+  for (Shape t = 0; t < steps; ++t) {
+    F next(x.size(), 0.F);
+    for (Shape k = 0; k < channels; ++k)
+      for (Shape j = 0; j < channels; ++j) {
+        float coefficient = a[transpose ? j * channels + k : k * channels + j];
+        for (Shape i = 0; i < x.size(); i += channels)
+          next[i + j] = plus(next[i + j], times(x[i + k], coefficient));
+      }
+    x.swap(next);
+  }
+  return x;
+}
+
+static F response(Shape k) {
+  F a(k * k);
+  for (Shape i = 0; i < k; ++i)
+    for (Shape j = 0; j < k; ++j)
+      a[i * k + j] = i && j ? .125F * (int((3 * i + j + i * j) % 7) - 3) : 1.F;
+  if (k > 1) a[k + 1] = 0x1.000002p0F;
+  return a;
+}
+
+static F samples(Shape size, Shape k, bool identity) {
+  F x(size);
+  for (Shape i = 0; i < size; ++i) x[i] = .03F * (int(i % 53) - 23);
+  if (size && k == 1) x[0] = -0.F;
+  if (k >= 3 && size >= 3 * k) {
+    std::fill_n(x.begin(), 3 * k, 0.F);
+    x[0] = -1.F;
+    x[1] = 0x1.fffffcp-1F;
+    x[k] = 0x1p25F;
+    x[k + 1] = -0x1p25F;
+    x[k + 2] = 1.F;
+    x[2 * k] = std::numeric_limits<float>::denorm_min();
+  }
+  if (identity && size > 1) {
+    x[size - 2] = -0.F;
+    x.back() = std::bit_cast<float>(0x7fa13579U);
+  }
+  return x;
+}
+
+static void compare(const float *data, const F &expected) {
+  need(data || expected.empty(), "missing channel data");
+  for (Shape i = 0; i < expected.size(); ++i)
+    need(std::bit_cast<unsigned>(data[i]) == std::bit_cast<unsigned>(expected[i]),
+         "wrong bank, observation or guard bits");
+}
+
+struct Layout {
+  Shape batches = 2, frames = 1, h = 3, w = 4, k = 5;
+};
+enum class Fault {
+  none, shortMatrix, rows, cols, denySamples, shortMeasured, channels, denyOutput, denyInput
+};
+using E = m::Error;
+
+static void run(Layout d, Shape passes, Shape depth, Fault fault = Fault::none,
+                unsigned failure = 0, E error = E::ok, bool shift = false) {
+  const Shape k = d.k, size = d.batches * d.frames * d.h * d.w * k;
+  const F a = response(k), x = samples(size, k, !passes && !depth);
+  // The checkpoint overwrites the matrix and overlaps the seed. The
+  // output starts one float later; restoring x obscures part of it.
+  F cells(a.size() + size + 3, -71.F);
+  const Shape base = 1 + a.size();
+  std::copy(a.begin(), a.end(), cells.begin() + 1);
+  std::copy(x.begin(), x.end(), cells.begin() + base);
+  F expected = cells;
+  const Shape rows = k - (fault == Fault::rows), cols = k - (fault == Fault::cols);
+  const Shape bands = k - (fault == Fault::channels);
+  Matrix matrix{cells.data() + 1, {rows, cols}, a.size()};
+  Bank input{cells.data() + base, {d.batches, d.frames, d.h, d.w, k}, size, m::Access::read_write};
+  Bank checkpoint = input, measured = input, output = input;
+  checkpoint.data = cells.data() + 1;
+  measured.data = checkpoint.data + shift;
+  measured.extents[4] = bands;
+  output.data = cells.data() + 2;
+  if (fault == Fault::shortMatrix) matrix.capacity_elements = 0;
+  if (fault == Fault::denySamples) checkpoint.access = m::Access::read_only;
+  if (fault == Fault::shortMeasured) measured.capacity_elements = 0;
+  if (fault == Fault::denyInput) input.access = m::Access::read_only;
+  // Compete with earlier failures to catch eager publication checks.
+  if (fault == Fault::denyOutput || (failure && failure < 8)) output.access = m::Access::read_only;
+
+  const unsigned kept = !failure ? 3 : failure > 9 ? 2 : failure > 5 ? 1 : 0;
+  m::Observation held[3];
+  {
+    auto result = checked([&] {
+      return pipeline(input, matrix, checkpoint, measured, output, d.batches, d.frames,
+                      d.h, d.w, k, rows, cols, bands, passes, depth);
+    });
+    if (failure) {
+      // One site per line starting at line 22.
+      failed(result, failure, error, kept == 2 ? 9 : kept ? 5 : 0, kept, 21 + failure);
+    } else {
+      done(result, 12, 3);
+      need(result.completed_effect_frontier() == 11, "last channel effect");
+    }
+    for (unsigned i = 0; i < kept; ++i) held[i] = result.observation(i);
+  }
+
+  F values[3];
+  if (kept) {
+    values[0] = reference(x, a, k, passes, false);
+    std::copy(values[0].begin(), values[0].end(), expected.begin() + 1);
+  }
+  if (kept >= 2) {
+    auto start = expected.begin() + 1 + shift;
+    values[1] = reference(F(start, start + size), a, k, depth, true);
+    std::copy(values[1].begin(), values[1].end(), expected.begin() + 2);
+  }
+  if (kept == 3) {
+    values[2] = x;
+    std::copy(x.begin(), x.end(), expected.begin() + base);
+  }
+  compare(cells.data(), expected);
+  std::fill(cells.begin(), cells.end(), 37.F);
+  for (unsigned i = 0; i < kept; ++i) {
+    const auto &o = held[i];
+    need(o.valid() && o.rank() == 5, "missing channel observation");
+    for (Shape j = 0; j < 5; ++j)
+      need(o.extent(j) == input.extents[j], "wrong observed channel layout");
+    compare(o.data(), values[i]);
+  }
+}
+
+int main() {
+  need(!std::fesetenv(FE_DFL_ENV), "reference needs default FP environment");
+  const F a = response(5), x = samples(15, 5, false);
+  for (bool transpose : {false, true}) {
+    const F pulse = reference({0, 1, 0, 0, 0}, a, 5, 1, transpose);
+    need(pulse[2] == (transpose ? -.125F : -.375F), "channel orientation");
+    const F first = reference(x, a, 5, 1, transpose);
+    // -1 + (1 - 2^-23)(1 + 2^-23); and 2^25 - 2^25 + 1.
+    need(first[1] == 0.F && std::fma(x[1], a[6], -1.F) == -0x1p-46F &&
+         first[5] == 1.F && plus(plus(1.F, x[6]), x[5]) == 0.F &&
+         first[10] == std::numeric_limits<float>::denorm_min(), "rounding controls");
+  }
+  for (Shape n : {0, 1, 2, 3, 4, 7}) {
+    run({}, n, 0);
+    run({}, 0, n);
+    run({.frames = 3, .h = 1, .w = 5, .k = 4}, n, 7 - n);
+    run({.k = 1}, n, n);
+    run({.k = 1}, 0, n);
+  }
+  run({.batches = 1, .frames = 4, .w = 1, .k = 7}, 5, 4, Fault::none, 0, E::ok, true);
+
+  constexpr Shape high = 1ULL << 63;
+  run({.k = 0}, high - 1, high - 1);
+  run({.h = 0}, high - 1, high - 1);
+  run({}, 0, 0, Fault::shortMatrix, 2, E::insufficient_capacity);
+  run({}, 3, high, Fault::shortMeasured, 6, E::insufficient_capacity);
+  for (Layout d : {Layout{}, Layout{.w = 0}}) {
+    // Both matrix axes must match even at zero. Shape wins over count;
+    // an invalid backprojection never preempts the checkpoint.
+    for (Shape count : {Shape{0}, Shape{1}, high}) {
+      run(d, count, high, Fault::rows, 3, E::shape_mismatch);
+      run(d, count, high, Fault::cols, 3, E::shape_mismatch);
+      run(d, 2, count, Fault::channels, 7, E::shape_mismatch);
+    }
+    run(d, high, high, Fault::none, 3, E::extent_overflow);
+    run(d, 2, high, Fault::denySamples, 4, E::access_denied);
+    run(d, 3, high, Fault::none, 7, E::extent_overflow);
+    run(d, 2, 5, Fault::denyOutput, 8, E::access_denied);
+    run(d, 3, 4, Fault::denyInput, 10, E::access_denied);
+  }
+  std::puts("iteration channel bank passed");
+}
