@@ -92,3 +92,43 @@ was created at 23:09:09, 1 s after the workflow, while the earlier
 verdict still waited. It then queued 553 s and ran 7 s. This tests
 admission past a pending verdict. The failed child was already terminal:
 it does not measure cancellation of a running build.
+
+## Why routing first
+
+On the recorded #180–206 snapshot, 675 executions cost 1,936,948 runner-s.
+Of these, 260 native or Windows push executions accounted for 897,278 s
+(46.3%). This is **exposure**, not recoverable savings. Pushes included
+distinct trees; routing has its own cost and main still runs after merge.
+
+Step medians (seconds), successful first-attempt jobs, both events, MLIR
+enabled with OpenBLAS off. Compute each column independently with the
+offline audit above; columns need not sum to the median job duration.
+
+| Job | n | Setup | Configure | Build | Test | Mixed | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Release scalar | 52 | 51 | 4 | 412.5 | 6,093 | 86 | 6,646 |
+| Debug | 52 | 49.5 | 5 | 411 | 2,928.5 | 0 | 3,404.5 |
+| ASan + UBSan | 39 | 47 | 5 | 565 | — | 7,338 | 7,994 |
+
+**Cache decision.** With Clang 21.1.8 and ccache 4.12.3 on Linux x86-64,
+two local Release Ninja commands (`ClosedRegionProgram.cpp` and
+`MatcoreContractionModel.cpp`, research build `9a9af210`) each produced
+a cold miss, direct hit, miss in a separate namespace, then matching
+uncached bytes. Content-based compiler check, isolated initially empty
+cache, no sloppiness, only object/depfile destinations changed. This
+shows the mechanism, not a hosted time win. Before enabling persistence,
+measure restore/save plus compilation against clean controls, partition
+by trust, target, toolchain and dependency content, flags, sanitizer,
+provider and schedule. Do not restore SDKs, generated code or build trees
+as proof. Keep clean validation, Linux tuple checks and Windows archive
+verification. Median setup was less than 1% of median Release or ASan
+occupancy. No pinned Linux image or compiler cache promoted.
+
+**Parallelism decision.** Do not split the in-place schedule change
+or run all installed tests in parallel. Installation updates shared
+build manifests and some clients deliberately replace archive members.
+Isolated test roots alone do not justify sharing an SDK. Start with a
+matched run of independently audited direct/relocated tests on one build,
+using at most one installer. Require identical registrations, environment,
+per-test limits, artifacts, switch checks, skips and failure propagation;
+measure peak memory, occupancy and completion before changing defaults.
