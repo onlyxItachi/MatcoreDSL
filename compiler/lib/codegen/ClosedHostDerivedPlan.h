@@ -8,8 +8,11 @@
 
 namespace matcore::mdslc::codegen {
 
-// Private compilation choice, orthogonal to candidate/target selection. None
-// retains the original read-at-frontier snapshot realization.
+// A private lifetime realization, independent of mathematical recipes and
+// hardware. Standard keeps ordinary snapshots. Do not silently combine choices.
+enum class TensorLifetime { Standard, Retire, Borrow };
+
+// Private compilation choice, orthogonal to candidate/target selection.
 enum class ClosedHostOptimization {
   None, PublicationReadForwarding, StrictFusedPair, ReuseLastUse, ProjectBroadcast,
   ProjectThenReuse, FuseMapSum, CarryReductions, FuseMapChain
@@ -23,6 +26,10 @@ constexpr bool reusesLastUse(ClosedHostOptimization opt) noexcept {
 }
 constexpr bool fusesTensorMap(ClosedHostOptimization opt) noexcept {
   return opt == ClosedHostOptimization::FuseMapSum || opt == ClosedHostOptimization::FuseMapChain;
+}
+// Ownership-changing policies and a loan are mutually exclusive.
+constexpr bool supportsReadLoans(ClosedHostOptimization opt) noexcept {
+  return opt == ClosedHostOptimization::None || fusesTensorMap(opt);
 }
 constexpr bool isGeneralTensorOptimization(ClosedHostOptimization optimization) noexcept {
   return reusesLastUse(optimization) || projectsBroadcast(optimization) ||

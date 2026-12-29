@@ -60,8 +60,10 @@ auto total = m::iterate(steps, initial, advance, rate);
   explicitly outside the loop.
 
 Use a single TU with `main`, baseline private shims and the flags above.
-The hybrid default, shared producer, optimization, early retirement and
-alternate traversal paths do not gain iteration authority.
+The hybrid default, shared producer, optimization, input borrowing
+(`--borrow-inputs`), early retirement and alternate traversal paths do not
+gain iteration authority. This also excludes a loan-eligible tensor read
+feeding a sum before the scalar step.
 
 ## What carries the semantics
 

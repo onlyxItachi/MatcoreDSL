@@ -185,10 +185,11 @@ static unsigned outputRank(Sig s) {
 
 // The shim knows only its private calling convention. No data pointer,
 // indirect callee, mutable shape or operation program crosses from the host.
-std::string shim(const Recipe &recipe) {
+std::string shim(const Recipe &recipe, unsigned mask) {
   const auto spec=recipe.spec;
   const bool take=recipe.dst!=Destination::Fresh;
   Sig s(spec);
+  if (mask && (s.iterationValid() || s.scalarValid())) return {};
   if (s.iterationValid())
     return "int "+bridge(recipe)+"(mch::Session *session,std::uint64_t f,float x,float y,"
            "std::uint64_t count,float *out) noexcept {return session->strictIterate(f,x,y,count,*out)?1:0;}\n";
@@ -198,19 +199,30 @@ std::string shim(const Recipe &recipe) {
            (pair ? "float y," : "")+"float *out) noexcept {return session->strictScalarMap(f,"+
            std::to_string(spec)+"ULL,x,"+(pair ? "y" : "0.0F")+",*out)?1:0;}\n";
   }
-  bool scalar = full(s);
+  const bool scalar = full(s), select = s.op==T::SelectCmp;
+  if (mask && (mask & ~loanableInputs(recipe))) return {};
+  auto param = [&](unsigned bit, const char *v) {
+    return std::string(mask & bit ? "const mch::ReadLoanV1 *" : "const mch::Value *") + v + ",";
+  };
+  auto input = [&](const char *v) {
+    return mask ? std::string("mch::TensorInputV1{") + v + "}" : std::string(v);
+  };
   std::string text = scalar ? "int " : "void *";
-  text += bridge(recipe) + "(mch::Session *session,std::uint64_t f,";
-  text += take ? "mch::Value *x," : "const mch::Value *x,";
-  if (s.rhs_rank) text += "const mch::Value *y,";
+  text += bridge(recipe);
+  if (mask) text += "_borrow_" + std::to_string(mask);
+  text += "(mch::Session *session,std::uint64_t f,";
+  text += take ? "mch::Value *x," : param(1,"x");
+  if (s.rhs_rank) text += param(2,"y");
   else if (binary(s)) text += "float y,";
   if (recipe.capturesScalar()) text += "float parameter,";
-  if (s.op==T::SelectCmp) text += "const mch::Value *t,const mch::Value *n,";
+  if (select) text += param(4,"t")+param(8,"n");
   text += scalar ? "float *out)" : "mch::Value *out)";
-  text += take ? " noexcept {return session->consumeTensor(f," : " noexcept {return session->strictTensor(f,";
-  text += std::to_string(spec) + "ULL,*x,";
-  text += recipe.capturesScalar() ? "y,parameter," : s.rhs_rank ? "y,0.0F," : binary(s) ? "nullptr,y," : "nullptr,0.0F,";
-  if (s.op==T::SelectCmp) return text+"out,nullptr,t,n)?out:nullptr;}\n";
+  text += " noexcept {return session->";
+  text += mask ? "strictTensorInputs(" : take ? "consumeTensor(" : "strictTensor(";
+  text += "f," + std::to_string(spec) + "ULL," + (mask ? input("x") : "*x") + ",";
+  text += s.rhs_rank ? input("y") : mask ? "{}" : "nullptr";
+  text += recipe.capturesScalar() ? ",parameter," : !s.rhs_rank && binary(s) ? ",y," : ",0.0F,";
+  if (select) return text+"out,nullptr,"+input("t")+","+input("n")+")?out:nullptr;}\n";
   text += take ? "*out)?out:nullptr;}\n" : scalar ? "nullptr,out)?1:0;}\n" : "out,nullptr)?out:nullptr;}\n";
   return text;
 }
@@ -237,6 +249,23 @@ static bool validOperands(const Recipe &r) {
          r.tail.size()==r.prefix.size()+s.mapPair() &&
          llvm::all_of(r.tail,[](auto v){return v<=MapInputs::PS;}) &&
          llvm::any_of(r.tail,[](auto v){return v!=MapInputs::PP;});
+}
+
+static bool validPrefix(const Recipe &r) {
+  return r.prefix.empty() || (Sig(r.spec).fusedMap() && r.dst==Destination::Fresh &&
+      r.prefix.size()<=maxMapPrefix &&
+      llvm::all_of(r.prefix,[](T op){return Sig::mapCode(static_cast<unsigned>(op));}));
+}
+
+unsigned loanableInputs(const Recipe &recipe) {
+  Sig s(recipe.spec);
+  // A dense tensor-only run uses both root operands at the first
+  // guard and terminal, and only the full lhs at interior guards.
+  // Keep projection and extra scalar captures on their owned adapters.
+  if (!s.valid() || recipe.dst != Destination::Fresh || s.projected() ||
+      s.projectedFusion() || recipe.capturesScalar() ||
+      !validPrefix(recipe) || !validOperands(recipe)) return 0;
+  return s.op == T::SelectCmp ? 15U : s.rhs_rank ? 3U : 1U;
 }
 
 // Read the source positions back against real SSA at each postcondition.
@@ -362,9 +391,7 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
     }
     if (!spec.steps.empty()) { error="recurrence attached to non-iterate body"; return false; }
     if (!validOperands(spec)) { error="invalid strict map chain operands"; return false; }
-    if (!spec.prefix.empty() &&
-        (!s.fusedMap() || spec.dst!=Destination::Fresh || spec.prefix.size()>maxMapPrefix ||
-         !llvm::all_of(spec.prefix,[](T op){return Sig::mapCode(static_cast<unsigned>(op));}))) {
+    if (!validPrefix(spec)) {
       error="invalid strict map chain prefix"; return false;
     }
     if (s.scalarValid() && !sites.empty() && spec.dst==Destination::Fresh) {

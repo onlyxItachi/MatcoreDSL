@@ -347,7 +347,7 @@ int main(int argc, char **argv) {
       for (const auto *name : {"positive", "wrong-source-factory", "other-source-direct-consumer",
                               "candidate-policy-change", "optimization-change", "sanitizer-profile-change",
                               "valid-candidate-bytes-change", "worker-contract-change",
-                              "lifetime-control-change"})
+                              "lifetime-control-change", "unknown-lifetime"})
         fs::create_directory(stage(name));
       auto a = bound.admit(installation), b = other.admit(installation);
       if (!a || !b) throw std::runtime_error(a.error + b.error);
@@ -379,9 +379,17 @@ int main(int argc, char **argv) {
       reject_consumer(*a.evidence, inputs, cg::ClosedCpuPolicy::GeneratedStrict,
           cg::ClosedHostOptimization::PublicationReadForwarding, "optimization-change");
       auto lifetime = inputs;
-      lifetime.retire_temporaries = true;
+      lifetime.tensor_lifetime = cg::TensorLifetime::Retire;
       reject_consumer(*a.evidence, lifetime, cg::ClosedCpuPolicy::GeneratedStrict,
           cg::ClosedHostOptimization::None, "lifetime-control-change");
+      lifetime.source_pattern_binding.reset();
+      lifetime.pipeline = cg::ExperimentalCompilerPipeline::Hybrid;
+      lifetime.staging_directory = stage("unknown-lifetime");
+      lifetime.tensor_lifetime = static_cast<cg::TensorLifetime>(99);
+      auto denied = cg::compileExperimentalRegionToLLVM(*a.evidence, lifetime,
+          cg::ClosedCpuPolicy::GeneratedStrict, cg::ClosedHostOptimization::None);
+      check(!denied && denied.error == "unknown tensor lifetime" &&
+            fs::is_empty(lifetime.staging_directory), "unknown lifetime ignored before emission");
       auto profile = inputs;
       profile.address_undefined_sanitizers = !profile.address_undefined_sanitizers;
       reject_consumer(*a.evidence, profile, cg::ClosedCpuPolicy::GeneratedStrict,
