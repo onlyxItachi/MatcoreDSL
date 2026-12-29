@@ -50,11 +50,21 @@ def slice_order(fn, recipe):
     rank = (int(recipe) >> 8) & 255
     prefix, _, recurrence = fn.partition(" to %arg4 ")
     rows = re.findall(r"scf\.for (%\w+) =", prefix)
-    roles = re.match(r"step %\w+ iter_args\((%\w+) = %arg0, (%\w+) = %\w+, (%\w+) = %\w+\)", recurrence)
+    roles = re.match(r"step %c1_i64 iter_args\((%\w+) = %arg0, (%\w+) = (%\w+), "
+                     r"(%\w+) = (%\w+)\)", recurrence)
     loops = re.findall(r"scf\.for (%\w+) =", recurrence)
     check(len(rows) == rank and roles and len(loops) == 2,
           "expected prefix loops, then time, output column, reduction")
-    prev, dst, spare = roles.groups()
+    prev, dst, initial, spare, alternate = roles.groups()
+    low = re.search(r"(%\w+) = arith\.andi %arg4, %c1_i64 :", prefix)
+    odd = low and re.search(r"(%\w+) = arith\.cmpi ne, " + low[1] + ", %c0_i64 :", prefix)
+    check(odd and f"{initial} = arith.select {odd[1]}, %arg2, %arg3 :" in prefix and
+          f"{alternate} = arith.select {odd[1]}, %arg3, %arg2 :" in prefix,
+          "wrong initial state rotation")
+    for axis, iv in enumerate(rows[:-1]):
+        bound = re.search(r"(%\w+) = memref\.dim %arg0, " + f"%c{axis} :", prefix)
+        check(bound and f"scf.for {iv} = %c0 to {bound[1]} step %c1 " in prefix,
+              "prefix bound does not come from the corresponding seed extent")
     check(f"scf.yield {dst}, {spare}, {dst} :" in recurrence, "wrong slice rotation")
     for role, last in ((prev, loops[1]), (dst, loops[0])):
         indices = []
