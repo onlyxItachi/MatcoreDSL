@@ -56,11 +56,11 @@ struct TensorSignature {
   constexpr bool iterationValid() const noexcept {
     return op == TensorOp::ScalarIterate && !rank && !rhs_rank && !axis && !axis2;
   }
-  // Dense lift retains the seed's rank. Only its dedicated adapter can
-  // supply both the checked shape and the separate u64 trip count.
+  // Dense lift retains the seed's rank. The invariant is a scalar or a
+  // same-shape field; both have a separate checked u64 trip count.
   constexpr bool tensorIterationValid() const noexcept {
     return op == TensorOp::TensorIterate && rank && rank <= maxTensorRank &&
-           !rhs_rank && !axis && !axis2;
+           (!rhs_rank || rhs_rank == rank) && !axis && !axis2;
   }
   constexpr bool scalarValid() const noexcept {
     return !rank && !rhs_rank && !axis && !axis2 &&
