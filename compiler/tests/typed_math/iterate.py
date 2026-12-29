@@ -247,7 +247,9 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
               "rank-eight full sum missing")
         required.add("add")
     check({op for ops in arithmetic.values() for op in ops} == required, "wrong linked scalar arithmetic")
-    if "div" in required:
+    # Require the linked pair for every study that actually contains
+    # the two-op sequence. A division-only step must have no subtraction.
+    if any(re.search(r"_div\d+_\d+_sub", recipe) for recipe in expected.values()):
         check(any(("div", "sub") in zip(ops, ops[1:]) for ops in arithmetic.values()),
               "no linked scalar division followed by subtraction in the same reachable function")
     if sanitized:
