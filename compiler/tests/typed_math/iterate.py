@@ -17,8 +17,8 @@ from iterate_ranks import rank_sweep
 
 b1 = scalar.b1
 check = b1.require
-STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|6square|11squareShift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay|8increase|8decrease|4grow|4step|4gain|6screen|6adjust)ff"
-STEP_SYMBOL += r"|_ZL(?:8moveRows|11moveColumns|9valueRows|12valueColumns|6relay[1-8])N"
+STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|6square|11squareShift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay|8increase|8decrease|4grow|4step|4gain|6screen|6adjust|10compensate)ff"
+STEP_SYMBOL += r"|_ZL(?:8moveRows|11moveColumns|9valueRows|12valueColumns|9propagate|6relay[1-8])N"
 
 
 def verify_carry(body, recipe, seed, invariant, outputs, tag, *, rank=0, dtype="float"):
@@ -442,6 +442,7 @@ def main():
     iterate_field_ranks.exercise(driver, root, sdk, sanitized, artifacts)
     iterate_contract.transport(driver, root, sdk, sanitized, artifacts)
     iterate_contract.sweep(driver, root, sdk, sanitized, artifacts)
+    iterate_contract.compose(driver, root, sdk, sanitized, artifacts)
     if not sdk:
         refusals(driver, root)
         # Zero-step results can retain another owner of the same storage.

@@ -90,6 +90,7 @@ void operator delete(void *p, __SIZE_TYPE__) noexcept { std::free(p); }
 static void run(Shape n, Shape width, unsigned fault=0) {
   constexpr auto rw = m::Access::read_write;
   F a{0.2F,0.7F,-0.32F, -0.55F,0.1F,0.25F, 0.F,0.0625F,-0.5F};
+  if (width==1) a[0] = 1.F;
   F x[9], expected[9];
   for (unsigned r=1; r<=8; ++r) {
     const Shape lanes = 1U<<(r-1), size = lanes*width;
@@ -131,7 +132,7 @@ static void run(Shape n, Shape width, unsigned fault=0) {
   } else {
     done(result, 34, 8);
     // Snapshot and observation, plus result and at most one spare.
-    need(attempts == (width ? 2U+(n!=0)+(n>1) : 0U), "unbounded step storage");
+    need(attempts == (width==3 ? 2U+(n!=0)+(n>1) : 0U), "unbounded step storage");
   }
   for (unsigned r=1; r<=8; ++r) {
     auto o = result.observation(r-1);
@@ -153,6 +154,8 @@ static void run(Shape n, Shape width, unsigned fault=0) {
 int main() {
   need(!std::fesetenv(FE_DFL_ENV), "oracle FP");
   for (Shape n : {0,1,2,3,7,64}) run(n,3);
+  // A length-one negative-zero product must still be added to +0.
+  for (Shape n : {0,1,2}) run(n,1);
   run((1ULL<<63)-1,0);
   run(1,3,2);
   run(2,3,2);
@@ -160,6 +163,15 @@ int main() {
   std::puts("coupled ranks passed");
 }
 """)
+
+
+def compose(driver, root, sdk, sanitized, artifacts):
+    src = reuse.comparison_source(root, "iterate_coupled.mdsl")
+    src.write_text((scalar.HERE / src.name).read_text())
+    out = root / "mixed_contract"
+    b1.cmd([driver, src, *scalar.FLAGS, "-o", out])
+    check(b1.cmd([out]) == "coupled composition passed\n", "same state and invariant")
+    artifacts(out, sdk, {2: contract(2, 0, 1), 5: "131613_sub1_2"}, sanitized)
 
 
 def sweep(driver, root, sdk, sanitized, artifacts):
