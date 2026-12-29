@@ -18,7 +18,8 @@ declaration header with each consumer and include it from the producer: return
 type and noexcept need not be encoded in a link name. The one exception for
 [scalar and elementwise recurrence](ITERATE_SCALAR_V1.md) is a compiler-authenticated
 static step used only as an iteration operand. It is removed, not linked
-as an extra function. The baseline policy applies. Other definitions,
+as an extra function. Keep `--native-shims baseline` (the default) even
+with explicit time expansion. Other definitions,
 startup, globals and ordinary C++ computation belong in separate translation
 units. Include the SDK's installed include directory in the consumer build.
 Link the resulting libNAME.so with the ordinary Clang++ driver, using an
@@ -46,13 +47,15 @@ Eligible graphs can request one checked optimization:
 [`project-broadcast`, `reuse-last-use` or `project-then-reuse`](GENERAL_TENSOR_EXECUTION_V1.md#project-first-then-reuse-elsewhere),
 [`fuse-map-sum`](GENERAL_TENSOR_EXECUTION_V1.md#strict-mapped-sums),
 [`fuse-map-chain`](GENERAL_TENSOR_EXECUTION_V1.md#strict-adjacent-map-chains),
-[`fuse-broadcast-reduction`](GENERAL_TENSOR_EXECUTION_V1.md#fuse-across-an-interior-broadcast), or
-[`carry-reductions`](GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction).
+[`fuse-broadcast-reduction`](GENERAL_TENSOR_EXECUTION_V1.md#fuse-across-an-interior-broadcast),
+[`carry-reductions`](GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction), or
+[`unroll-iterate`](ITERATE_SCALAR_V1.md#expand-short-static-steps) for strict
+scalar or dense steps with at least one literal count in 1…8.
 All three fusion policies also accept [input-order traversal](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order)
 when at least one fused sum drops a non-final axis.
 
-For general tensor code, select lifetime options at **producer**
-compilation. [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)
+For general tensor code **without iteration**, select lifetime options at
+**producer** compilation. [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)
 can shorten private handle lifetimes except with carry.
 [`--borrow-inputs`](GENERAL_TENSOR_EXECUTION_V1.md#borrow-inputs) works only with
 `none`, `fuse-map-sum`, `fuse-map-chain` or `fuse-broadcast-reduction` and

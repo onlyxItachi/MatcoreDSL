@@ -108,7 +108,8 @@ windows (including compilation) were 26.27 and 24.11 s. SMT sibling CPU
 B had none. Neither had swap-outs or OOM kills. No machine isolation or
 claim that these events occurred in timed batches.
 
-One recorded process per study. Grids [2,3,4,17] and [2,95,8,67] in
+One timed process per study after a separate correctness process.
+Grids [2,3,4,17] and [2,95,8,67] in
 that order; 32,768 and 128 calls per measured batch respectively.
 One warm-up per arm (one eighth the repetitions), then a six-row balanced
 order and the same rows in reverse order. Each arm occupies each position
