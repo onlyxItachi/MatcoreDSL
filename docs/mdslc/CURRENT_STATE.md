@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#181](https://github.com/onlyxItachi/MatcoreDSL/pull/181),
-normal merge `7c6fe4fd3f9fb03bf506ac14b88f65c0232a3ccd`.
+Latest canonical engineering checkpoint: [#182](https://github.com/onlyxItachi/MatcoreDSL/pull/182),
+normal merge `f4229ff7d41d9f1b9fb0f9e9f993cc7d5fa4e9bd`.
 
 ## Architecture
 
@@ -24,7 +24,7 @@ normal merge `7c6fe4fd3f9fb03bf506ac14b88f65c0232a3ccd`.
 
 ## Material change
 
-The [controlled CPU studies](../performance/cpu/alpha-costs-20261228.md) are recorded separately from compiler support. The [native replay](../performance/cpu/native-replay-20261217.md) is not generated-code performance evidence.
+The required OpenBLAS Release job has the same 180-minute full-suite window as its no-provider counterpart. Individual test limits and all mandatory selections are unchanged.
 
 ## Unsupported or unproven
 
@@ -35,4 +35,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Keep full-suite qualification practical for the required OpenBLAS configuration without dropping any tests or relaxing individual test limits.
+Record [the owner’s three levels of intent](https://github.com/onlyxItachi/MatcoreDSL/pull/183) before changing semantic control flow: a recurrence is not an implied device schedule.
