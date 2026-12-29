@@ -18,8 +18,8 @@
 
 namespace matcore::mdsl {
 using Shape = unsigned long long;
-using Access = mdslc::runtime::closed_host_v1::Access;
-using Error = mdslc::runtime::closed_host_v1::Code;
+using Access = ::matcore::mdslc::runtime::closed_host_v1::Access;
+using Error = ::matcore::mdslc::runtime::closed_host_v1::Code;
 enum class Numerics { strict_f32, reassociate_f32, host_libm_f32 };
 enum class Orientation { normal, transpose };
 enum class Predicate { less, less_equal, equal, not_equal, greater, greater_equal };
@@ -83,8 +83,8 @@ public:
   const float *data() const noexcept;
 private:
   friend class Result;
-  Observation(mdslc::runtime::closed_host_v1::ObservationBlock *, Shape) noexcept;
-  mdslc::runtime::closed_host_v1::ObservationBlock *block_ = nullptr;
+  Observation(::matcore::mdslc::runtime::closed_host_v1::ObservationBlock *, Shape) noexcept;
+  ::matcore::mdslc::runtime::closed_host_v1::ObservationBlock *block_ = nullptr;
   Shape index_ = 0;
 };
 
@@ -104,7 +104,7 @@ public:
   Error error() const noexcept { return status_.code; }
   SourceLocation failure_location() const noexcept { return failure_; }
   const char *message() const noexcept {
-    return mdslc::runtime::closed_host_v1::message(status_.code);
+    return ::matcore::mdslc::runtime::closed_host_v1::message(status_.code);
   }
   Shape publication_count() const noexcept { return status_.publications; }
   Shape observation_count() const noexcept;
@@ -116,13 +116,13 @@ public:
     return status_.completed_effect_frontier;
   }
 private:
-  friend mdslc::runtime::closed_host_v1::Session;
-  Result(mdslc::runtime::closed_host_v1::Status status,
-         mdslc::runtime::closed_host_v1::ObservationBlock *observations,
+  friend ::matcore::mdslc::runtime::closed_host_v1::Session;
+  Result(::matcore::mdslc::runtime::closed_host_v1::Status status,
+         ::matcore::mdslc::runtime::closed_host_v1::ObservationBlock *observations,
          SourceLocation failure) noexcept
       : status_(status), observations_(observations), failure_(failure) {}
-  mdslc::runtime::closed_host_v1::Status status_;
-  mdslc::runtime::closed_host_v1::ObservationBlock *observations_ = nullptr;
+  ::matcore::mdslc::runtime::closed_host_v1::Status status_;
+  ::matcore::mdslc::runtime::closed_host_v1::ObservationBlock *observations_ = nullptr;
   SourceLocation failure_;
 };
 
@@ -131,9 +131,9 @@ private:
 // and the independent Program shape law before a value can be issued.
 namespace detail {
 template<unsigned Rank>
-using dense_result = std::conditional_t<Rank == 2, Value, tensor_value<float, Rank>>;
+using dense_result = ::std::conditional_t<Rank == 2, Value, tensor_value<float, Rank>>;
 template<class T>
-concept DenseValue = T::rank > 0 && T::rank <= 8 && std::is_same_v<T, dense_result<T::rank>>;
+concept DenseValue = T::rank > 0 && T::rank <= 8 && ::std::is_same_v<T, dense_result<T::rank>>;
 } // namespace detail
 
 // Snapshot one external f32 object at this checked read frontier. The scalar

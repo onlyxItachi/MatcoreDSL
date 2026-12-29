@@ -63,6 +63,46 @@ int main(int argc, char **argv) {
     check(cg::sameAuthenticatedHostCallInterface(*original.clean, *original.clean), "clean reflexivity");
     check(!cg::sameAuthenticatedHostCallInterface(*original.clean, *original.effect_altered),
           "actual call-only weakref effect rejected");
+    // A packed source header can be rejected before the LLVM declaration
+    // comparison. Exercise that independent gate directly, without changing
+    // the real fixture's calls or leaving mismatched callers in the probe.
+    const auto *witness = original.clean->getCalledFunction();
+    if (!witness->isDeclaration()) throw std::runtime_error("expected a foreign declaration");
+    for (unsigned index : {0u, 1u}) {
+      auto &context = reference_context;
+      llvm::Module probe("declaration-abi", context);
+      probe.setTargetTriple(reference->getTargetTriple());
+      probe.setDataLayout(reference->getDataLayout());
+      auto *candidate = llvm::Function::Create(witness->getFunctionType(), witness->getLinkage(),
+          witness->getAddressSpace(), witness->getName(), &probe);
+      candidate->copyAttributesFrom(witness);
+      const bool result = index == 0;
+      auto *type = result ? witness->getParamStructRetType(index) : witness->getParamByValType(index);
+      auto *record = llvm::dyn_cast_or_null<llvm::StructType>(type);
+      const bool indirectStorage = !result && !type && reference->getTargetTriple().isAArch64();
+      if (!indirectStorage && (!record || record->isOpaque()))
+        throw std::runtime_error("unexpected Result sret or Storage byval record");
+      const std::string label = result ? "Result sret" : (record ? "Storage byval" : "Storage indirect");
+      auto setRecord = [&](llvm::StructType *replacement) {
+        candidate->addParamAttr(index, result
+            ? llvm::Attribute::getWithStructRetType(context, replacement)
+            : llvm::Attribute::getWithByValType(context, replacement));
+      };
+      // A distinct record identity with identical fields and packing is valid.
+      if (record)
+        setRecord(llvm::StructType::create(context, record->elements(), "", record->isPacked()));
+      check(!llvm::verifyModule(probe, &llvm::errs()), label + " declaration control is valid LLVM");
+      check(cg::sameAuthenticatedHostABI(*candidate, *witness, false), label + " declaration accepted");
+      if (record) {
+        setRecord(llvm::StructType::create(context, record->elements(), "", !record->isPacked()));
+      } else {
+        // AArch64's opaque indirect Storage carries no record layout to
+        // compare. Adding byval instead changes its argument-passing ABI.
+        setRecord(llvm::StructType::get(context, {llvm::Type::getInt64Ty(context)}, false));
+      }
+      check(!llvm::verifyModule(probe, &llvm::errs()), label + " mismatch is valid LLVM");
+      check(!cg::sameAuthenticatedHostABI(*candidate, *witness, false), label + " mismatch rejected");
+    }
     for (unsigned mutation = 0; mutation != 11; ++mutation) {
       // Like the real program compiler, both modules belong to one owned
       // context. Attribute identity from unrelated contexts is not this API's
