@@ -14,12 +14,23 @@ check = b1.require
 STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay|8increase|8decrease)ff"
 
 
-def verify_carry(body, recipe, seed, invariant, outputs, tag):
+def verify_carry(body, recipe, seed, invariant, outputs, tag, *, rank=0):
+    # The pinned MemRef conversion unpacks each dynamic size via a
+    # fixed-size integer array in the entry block. Account for each one;
+    # neither a scalar recipe nor any loop may allocate state.
+    entry = body.partition("  br label ")[0]
+    dims = rf"\[{rank} x i64\]"
+    axes = re.findall(rf"(%\w+) = alloca {dims}, i64 1, align 8\n"
+                      rf"  store {dims} %\w+, ptr \1, align 4\n"
+                      rf"  (%\w+) = getelementptr {dims}, ptr \1, i32 0, i64 (\d+)\n"
+                      rf"  %\w+ = load i64, ptr \2, align 4", entry)
+    check([int(i) for _, _, i in axes] == list(range(rank)) and
+          body.count("alloca") == rank, "unexpected scratch storage: " + recipe)
     phis = re.findall(r"(%[\w.-]+) = phi float (.*)", body)
     ops = re.findall(r"(%[\w.-]+) = f(\w+) float (%[\w.-]+), (%[\w.-]+)", body)
     check(len(phis) == 1 and "icmp slt i64" in body and
           re.findall(r"\bf(\w+) float\b", body) == [op[1] for op in ops] and
-          not re.search(r"\b(?:fast|reassoc|contract|afn|arcp|nsz|nnan|ninf|call|alloca)\b", body),
+          not re.search(r"\b(?:fast|reassoc|contract|afn|arcp|nsz|nnan|ninf|call)\b", body),
           "wrong carry body: " + recipe)
     state, incoming = phis[0]
     roles = {state: 1, invariant: 2}
@@ -74,7 +85,7 @@ def tensor_flow(fn, bundle, recipe, symbol, ir, linked_ir):
         check(len(seeds) == len(stores) == 1 and
               re.search(r"icmp slt i64 %[\w.-]+, " + re.escape(count) + r"\b", body[0]),
               "unexpected dense seed, result or count")
-        verify_carry(body[0], recipe, seeds[0], invariant, stores, str(spec))
+        verify_carry(body[0], recipe, seeds[0], invariant, stores, str(spec), rank=rank)
 
 
 def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline", rank_eight_sum=False):
