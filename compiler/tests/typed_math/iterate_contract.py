@@ -57,14 +57,15 @@ def transport(driver, root, sdk, sanitized, artifacts):
     if not sdk:
         # Probe the issued dispatcher directly; this test link has no
         # authority to replace the separately exercised region route.
-        llvm = Path(str(output) + ".mdslc-private") / "tensor.ll"
-        app = root / "contract_dispatch"
         clang = [os.environ["MDSLC_TEST_CXX"], "--no-default-config", "-std=c++20", "-O2",
                  "-fno-fast-math", "-ffp-contract=off"]
         if sanitized:
             clang.append("-fsanitize=address,undefined")
-        b1.cmd([*clang, scalar.HERE / "iterate_contract_dispatch.cpp", llvm, "-o", app])
-        check(b1.cmd([app]) == "contract dispatch passed\n", "private dispatcher")
+        for program in (output, active):
+            llvm = Path(str(program) + ".mdslc-private") / "tensor.ll"
+            app = root / ("dispatch_" + program.name)
+            b1.cmd([*clang, scalar.HERE / "iterate_contract_dispatch.cpp", llvm, "-o", app])
+            check(b1.cmd([app]) == "contract dispatch passed\n", "private dispatcher")
 
 
 # One authenticated program exercises all ranks and both sides of the carried
