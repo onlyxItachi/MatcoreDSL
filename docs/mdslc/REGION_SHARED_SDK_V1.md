@@ -16,7 +16,7 @@ mdslc-region compiler/examples/aten_mse/producer.mdsl --region pipeline \
 A producer is valid C++20 with one external region definition. Share a plain
 declaration header with each consumer and include it from the producer: return
 type and noexcept need not be encoded in a link name. The one exception for
-[scalar and elementwise recurrence](ITERATE_SCALAR_V1.md) is a compiler-authenticated
+[scalar, elementwise and coupled recurrence](ITERATE_SCALAR_V1.md) is a compiler-authenticated
 static step used only as an iteration operand. It is removed, not linked
 as an extra function. Keep `--native-shims baseline` (the default) even
 with explicit time expansion. Other definitions,
@@ -56,9 +56,11 @@ for dense steps, including dynamic counts.
 All three fusion policies also accept [input-order traversal](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order)
 when at least one fused sum drops a non-final axis.
 
-A [fixed tensor field](ITERATE_SCALAR_V1.md#use-a-fixed-field) or
-[coupled contraction](ITERATE_SCALAR_V1.md#couple-coordinates-with-a-contraction) requires
+A [fixed tensor field](ITERATE_SCALAR_V1.md#use-a-fixed-field) requires
 `--optimization none` and standard owned lifetimes throughout its region.
+[Coupled contractions](ITERATE_SCALAR_V1.md#couple-coordinates-with-a-contraction)
+also use owned lifetimes. If all iterations are coupled, producers may
+request [inner reduction carries](ITERATE_SCALAR_V1.md#carry-the-inner-reduction).
 For iteration with scalar invariants only, [retirement alone](ITERATE_SCALAR_V1.md#drop-dead-outer-handles)
 is available at producer compilation for a region containing a dense step
 under the default schedule. Alternatively, [borrow eligible seeds](ITERATE_SCALAR_V1.md#borrow-dense-seeds)

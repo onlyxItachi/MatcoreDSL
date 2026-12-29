@@ -72,9 +72,10 @@ internal definition before the final link; the caller sees only the
 ordinary region declaration. See the [two-stage reciprocal example](../../compiler/examples/iterate_library/README.md)
 for a published checkpoint and a second, independently counted stage.
 
-For a [fixed tensor field](#use-a-fixed-field) or a
-[coupled step](#couple-coordinates-with-a-contraction), use the default schedule,
-owned inputs and standard lifetimes for the **entire** region. With only
+Use standard lifetimes and owned inputs throughout a region with a
+[fixed tensor field](#use-a-fixed-field) or [coupled step](#couple-coordinates-with-a-contraction).
+Keep the default schedule unless [carrying the inner reduction](#carry-the-inner-reduction).
+With only
 scalar invariants, use the default schedule (`--optimization none`), request
 [short static expansion](#expand-short-static-steps) or
 [pack independent coordinates](#pack-independent-coordinates). None requests
@@ -272,7 +273,7 @@ auto result = m::iterate(count, seed, mix, matrix);
 - Both matrix extents must match that state axis. Reject static
   contradictions. Dynamic mismatch fails at the iterate site **before**
   checking the count, even for a dead result, zero trips or an empty axis.
-  Baseline shims, default schedule and standard owned lifetimes only.
+  Use baseline shims and standard owned lifetimes.
 - Every trip reads an immutable previous state and the original fixed
   matrix. Start each output at +0; round each product and each addition
   separately in increasing contracted index order. Even one term is added
@@ -293,6 +294,25 @@ the same immutable matrix seeds and drives the recurrence. Two trips
 compute `A * (A * A)`, not repeated squaring. Publication changes a
 subsequent read, never the old `A`. To expose an intermediate state,
 split the recurrence at a publication; there is no callback per trip.
+
+### Carry the inner reduction
+
+If **all** iterations have a coupled contraction step, try
+`--optimization carry-reductions` instead of the default schedule. This
+is the [same strict fold](GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction)
+used by ordinary eligible siblings. It changes the inner reduction, not
+the number or order of transitions. Each output starts its own FP32
+accumulator at +0 and stores the final sum once. It needs the same
+destination and spare. No reassociation, loans or storage reuse across
+source events. Even a zero-trip pointwise sibling disqualifies this request.
+
+The compiler isolates the actual paired contraction for Linalg lowering
+and verification, then inlines the checked fold with the original matrix,
+previous state and destination. The outer time loop still rotates complete
+states. Inspect `carried_reduction_frontiers` and
+`tensor.ll.scheduled.mlir`: a scalar reduction carry **inside** the
+whole-state carry, not a call per trip. See the
+[paired tests](../../compiler/tests/typed_math/iterate_contract.py).
 
 ## Pack independent coordinates
 

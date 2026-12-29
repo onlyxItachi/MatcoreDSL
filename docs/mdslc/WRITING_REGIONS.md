@@ -71,7 +71,9 @@ does not declare or invoke it. A pointwise step can take a shared float or
 a [fixed value of identical shape](ITERATE_SCALAR_V1.md#use-a-fixed-field).
 For a [coupled contraction](ITERATE_SCALAR_V1.md#couple-coordinates-with-a-contraction),
 the step takes the entire previous value and a fixed square matrix.
-Use no optimization or lifetime flags when the invariant is a tensor.
+With tensor invariants start without optimization or lifetime flags. Only if
+all iterations are coupled steps, you can request
+[an inner carry](ITERATE_SCALAR_V1.md#carry-the-inner-reduction).
 
 ## Bind shapes and values
 
