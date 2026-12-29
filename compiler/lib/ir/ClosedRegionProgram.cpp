@@ -148,7 +148,7 @@ static bool compatibleAxes(const ValueType &lhs, const ValueType &rhs, std::stri
     if (a[i] && b[i] && a[i] != b[i]) return fail(error, "statically incompatible tensor dimensions");
   return true;
 }
-bool verifyIterationOperands(const ValueType &seed, const ValueType &invariant, std::string &error) {
+static bool pointwiseOperands(const ValueType &seed, const ValueType &invariant, std::string &error) {
   const auto scalar = ValueType::scalar(ElementType::F32);
   if (seed == scalar)
     return invariant == scalar || fail(error, "scalar iterate requires a scalar f32 invariant");
@@ -316,13 +316,13 @@ static bool verifyBody(const std::vector<Operation> &body,
       if (depth || op.site.file_id != 1 || !op.helper_calls.empty() ||
           op.resource || hasShape || hasControl || !knownValue(op.lhs) || !knownValue(op.rhs))
         return atSite(fail(error, "iterate requires a top-level state and invariant"));
-      if (!atSite(verifyIterationOperands(values.at(op.lhs), values.at(op.rhs), error))) return false;
       const auto &count = op.iteration->count;
       if (count.kind != Dimension::Kind::Literal && count.kind != Dimension::Kind::ShapeParameter)
         return atSite(fail(error, "iterate count must be a literal or shape parameter"));
       Extent ignored;
       if (!atSite(dimension(count, parameters, values, ignored, error)) ||
-          !atSite(verifyIterationBody(*op.iteration, files, error)) || !newValue(values.at(op.lhs)))
+          !atSite(verifyIterationBody(*op.iteration, values.at(op.lhs), values.at(op.rhs), files, error)) ||
+          !newValue(values.at(op.lhs)))
         return false;
       break;
     }
@@ -429,7 +429,8 @@ static bool verifyBody(const std::vector<Operation> &body,
   return true;
 }
 
-bool verifyIterationBody(const Iteration &iteration, const std::vector<SourceFile> &files,
+bool verifyIterationBody(const Iteration &iteration, const ValueType &seed,
+                         const ValueType &invariant, const std::vector<SourceFile> &files,
                          std::string &error) {
   const auto &definition = iteration.site;
   const auto withinDefinition = [&](const SourceSite &site) {
@@ -441,20 +442,41 @@ bool verifyIterationBody(const Iteration &iteration, const std::vector<SourceFil
     return fail(error, "invalid iterate step definition or yield site");
   if (iteration.body.empty() || iteration.body.size() > maxIterationBodyOps)
     return fail(error, "iterate step must have one to eight operations");
+  const bool whole = iteration.domain == Iteration::Domain::WholeState;
+  if (whole) {
+    // An edge contraction must replace exactly the axis it removes.
+    // A and X may even be the same logical value. Neither may be updated.
+    const auto &op = iteration.body.front();
+    if (!denseTensor(seed) || !denseTensor(invariant) || invariant.shape.extents.size() != 2 ||
+        iteration.body.size() != 1 || op.kind != Operation::Kind::Contract ||
+        !((op.lhs == 2 && op.rhs == 1 && op.axis2 == 0) ||
+          (op.lhs == 1 && op.rhs == 2 && op.axis == seed.shape.extents.size() - 1)))
+      return fail(error, "whole-state iterate requires a matrix contraction on the leading or trailing state axis");
+    // The free axis must replace the contracted one, so the matrix has
+    // to be square even when the state extent is unknown at this point.
+    const auto &dims = invariant.shape.extents;
+    if (dims[0] && dims[1] && dims[0] != dims[1])
+      return fail(error, "iterate requires a square invariant matrix");
+  } else {
+    if (iteration.domain != Iteration::Domain::Pointwise)
+      return fail(error, "unknown iteration domain");
+    if (!pointwiseOperands(seed, invariant, error)) return false;
+  }
   Id next = 3;
   for (const auto &op : iteration.body) {
-    if (!iterationOperator(op) ||
+    if ((!whole && !iterationOperator(op)) ||
         op.result != next || !op.helper_calls.empty() || !withinDefinition(op.site))
       return fail(error, "iterate step requires local strict binary arithmetic definitions in order");
     ++next;
   }
-  // Reuse the ordinary scalar legality and dominance checks, with no outer
-  // names, resources or shape parameters. Never export these local facts.
+  // Reuse ordinary operand, arithmetic, profile, shape and dominance rules.
+  // No outer identifiers, resource handles or implicit captures are in scope.
   const auto scalar = ValueType::scalar(ElementType::F32);
-  RegionValueTypes locals{{1, scalar}, {2, scalar}};
+  RegionValueTypes locals{{1, whole ? seed : scalar}, {2, whole ? invariant : scalar}};
   if (!verifyBody(iteration.body, {}, {}, locals, locals, files, 1, error)) return false;
   if (iteration.yield < 3 || !locals.count(iteration.yield))
     return fail(error, "iterate step must yield a local result");
+  if (whole && !compatibleAxes(seed, locals.at(iteration.yield), error)) return false;
   std::set<Id> live{iteration.yield};
   for (auto it = iteration.body.rbegin(); it != iteration.body.rend(); ++it) {
     if (!live.count(it->result)) return fail(error, "iterate step contains a dead definition");
