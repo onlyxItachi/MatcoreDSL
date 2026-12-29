@@ -90,6 +90,20 @@ class Routes(unittest.TestCase):
         self.note.write_text("Feature\n")
         self.plan("both", self.preview(divergent=True))
 
+    def test_divergent_workflow_cannot_qualify_head(self):
+        # Local reusable workflows are resolved at the merge commit. Checking
+        # out the older source is not the same as running its workflow.
+        self.note.write_text("Feature\n")
+        head = self.commit()
+        self.git("switch", "-q", "--detach", self.base)
+        recipe = self.repo / ".github/workflows/ci.yml"
+        recipe.parent.mkdir(parents=True)
+        recipe.write_text("name: new\n")
+        base = self.commit()
+        self.git("merge", "-q", "--no-ff", "-m", "preview", head)
+        self.plan(None, {"pull_request": {"number": 37, "base": {"sha": base},
+                                         "head": {"sha": head}}})
+
     def test_not_proven_prose(self):
         def mixed():
             self.note.write_text("New text\n")
