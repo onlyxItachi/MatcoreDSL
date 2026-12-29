@@ -43,6 +43,7 @@ def exercise(driver, root, sdk, sanitized):
     else:
         shared.check_owners(app, None, [bundle / record["candidate_soname"]])
     b1.require(b1.cmd([app]) == "iteration field compositing passed\n", "field oracle did not finish")
+    return output
 
 
 if __name__ == "__main__":
