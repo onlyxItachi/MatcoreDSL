@@ -250,6 +250,21 @@ int main() {
         control_edges(exe, record, frontier, early)
 
 
+def mixed_state(driver, root, sdk):
+    # The rate is itself a scalar recurrence. The sum at site 9 loads a
+    # scalar result before dropping the last owning tensor slot.
+    source = root / "iterate_mixed.mdsl"
+    text = (scalar.HERE / source.name).read_text()
+    source.write_text(text.replace("// APPEND_ORACLE", (scalar.HERE / "strict_oracle.h").read_text()))
+    exe = root / "mixed-lifetime"
+    b1.cmd([driver, source, *scalar.FLAGS, FLAG, "-o", exe])
+    check(b1.cmd([exe]) == "iterate mixed passed\n", "mixed time oracle failed")
+    sanitized = b1.producer_sanitized(b1.cmd([driver, "--version"]))
+    iterate.artifacts(exe, sdk, {3: "28_mul1_2_sub1_3", 6: "2077_mul1_2_sub1_3"},
+                      sanitized, rank_eight_sum=True)
+    control_edges(exe, reuse.checked_binding(exe), 11, "6:1,9:6")
+
+
 def exposed_state(driver, root, sdk):
     # The observation must survive both checkpoint reuse and early
     # retirement. The second call can fail after the observation. It can
@@ -324,6 +339,7 @@ int main() {{ float x=1; return !pipeline({{&x,{{{dims}}},1}}); }}
     mixed_payload(driver, root)
     mapped(driver, root, sdk)
     exposed_state(driver, root, sdk)
+    mixed_state(driver, root, sdk)
     print("Success-edge tensor retirement passed")
 
 
