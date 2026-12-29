@@ -17,7 +17,8 @@ value. This is neither a strided-view API nor runtime-dynamic rank.
 A [scalar step can evolve each coordinate](ITERATE_SCALAR_V1.md#lift-a-scalar-step-over-tensor-state)
 with the original dynamic shape and an explicit invariant. It changes no
 other coordinate. Use generated-strict with the default schedule or opt in
-to [short static expansion](ITERATE_SCALAR_V1.md#expand-short-static-steps).
+to [short static expansion](ITERATE_SCALAR_V1.md#expand-short-static-steps)
+or [independent coordinate packing](ITERATE_SCALAR_V1.md#pack-independent-coordinates).
 Except for [early release with a dense step](ITERATE_SCALAR_V1.md#drop-dead-outer-handles)
 on the default schedule, the other scheduling and lifetime policies below
 exclude iteration.

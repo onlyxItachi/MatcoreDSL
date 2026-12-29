@@ -70,8 +70,9 @@ internal definition before the final link; the caller sees only the
 ordinary region declaration. See the [two-stage reciprocal example](../../compiler/examples/iterate_library/README.md)
 for a published checkpoint and a second, independently counted stage.
 
-Use the default schedule (`--optimization none`) or explicitly request
-[short static expansion](#expand-short-static-steps). Neither enables
+Use the default schedule (`--optimization none`), request
+[short static expansion](#expand-short-static-steps) or
+[pack independent coordinates](#pack-independent-coordinates). None enables
 borrowing, including for otherwise eligible reads elsewhere in this
 region. The hybrid default, other optimization policies, destructive
 last-use updates and alternate traversal do not gain iteration authority.
@@ -184,3 +185,32 @@ an observation *inside* the step is outside this lift. Split a computation
 at an externally required observation using two explicitly counted stages.
 A general tensor backedge will need its own lifetime and failure proof;
 a straight-line last use is insufficient.
+
+## Pack independent coordinates
+
+Use `--optimization vectorize-iterate` **instead of** time expansion.
+This explicit Linux x86-64 schedule requires at least one dense step.
+It applies to all dense recurrences in the region, including runtime
+counts. Scalar siblings keep their scalar loops. Use the normal lifetime
+policy; do not combine this with loans, retirement or other schedules.
+
+For a contiguous last extent N, process the first `N - N % 4` entries
+of **each row** as independent packs of four FP32 states. Carry the four
+values across time together; no lane depends on another lane. Finish the
+row with the original scalar step. A row shorter than four has only that
+remainder. Never round up a bound or run a divide on invented padding.
+Neither four-lane alignment nor a multiple-of-four shape is required.
+
+The [schedule](../../compiler/lib/codegen/CoordinateIteration.cpp)
+starts from the private Linalg map. MLIR converts it to Affine loops
+and vectorizes the full prefix. Only after checking bounds, memory
+indices, operand order, strict attributes and yielded state against the
+scalar remainder does the compiler promise in-bounds transfers. Count
+validation, preexisting zero-trip and empty behavior, result ownership,
+publication and failure order stay with the original checked graph.
+The linked artifact binds `vectorized_iteration_sites` and
+`vectorize-iterate-x4-v1`; the receipt grants no import authority.
+The [machine and graph checks](../../compiler/tests/typed_math/spatial_iterate.py)
+and [rank sweep](../../compiler/tests/typed_math/iterate_ranks.py)
+distinguish this schedule from merely spelling a vector type. This is
+not automatic selection or a claim that packing is always faster.

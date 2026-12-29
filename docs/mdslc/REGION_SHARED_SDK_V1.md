@@ -48,15 +48,17 @@ Eligible graphs can request one checked optimization:
 [`fuse-map-sum`](GENERAL_TENSOR_EXECUTION_V1.md#strict-mapped-sums),
 [`fuse-map-chain`](GENERAL_TENSOR_EXECUTION_V1.md#strict-adjacent-map-chains),
 [`fuse-broadcast-reduction`](GENERAL_TENSOR_EXECUTION_V1.md#fuse-across-an-interior-broadcast),
-[`carry-reductions`](GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction), or
+[`carry-reductions`](GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction),
 [`unroll-iterate`](ITERATE_SCALAR_V1.md#expand-short-static-steps) for strict
-scalar or dense steps with at least one literal count in 1…8.
+scalar or dense steps with at least one literal count in 1…8, or
+[`vectorize-iterate`](ITERATE_SCALAR_V1.md#pack-independent-coordinates)
+for dense steps, including dynamic counts.
 All three fusion policies also accept [input-order traversal](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order)
 when at least one fused sum drops a non-final axis.
 
 With iteration, [retirement alone](ITERATE_SCALAR_V1.md#drop-dead-outer-handles)
 is available at producer compilation for a region containing a dense step
-under the default schedule. Do not combine it with explicit expansion or
+under the default schedule. Do not combine it with expansion or packing, or
 borrow any inputs in an iterative program.
 
 For general tensor code **without iteration**, select lifetime options at
