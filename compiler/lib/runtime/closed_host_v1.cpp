@@ -1338,6 +1338,18 @@ Status SessionAbiV2::strictIterateTensor(Frontier f, std::uint64_t spec, const V
 
 Status SessionAbiV2::strictIterateTensorInput(Frontier f, std::uint64_t spec, TensorInputV1 initial,
                                               float invariant, std::uint64_t count, Value &out) noexcept {
+  return invokeTensorIteration(f, spec, initial, invariant, nullptr, count, out);
+}
+
+Status SessionAbiV2::strictIterateTensorField(Frontier f, std::uint64_t spec, const Value &initial,
+                                              const Value &invariant, std::uint64_t count,
+                                              Value &out) noexcept {
+  return invokeTensorIteration(f, spec, TensorInputV1{&initial}, 0.0F, &invariant, count, out);
+}
+
+Status SessionAbiV2::invokeTensorIteration(Frontier f, std::uint64_t spec, TensorInputV1 initial,
+                                           float scalar, const Value *field, std::uint64_t count,
+                                           Value &out) noexcept {
   if (!begin(f)) return status_;
   ActiveCall active(*this);
   candidate_report_ = {f, options_.candidate, Implementation::none, Numeric::strict_f32};
@@ -1346,10 +1358,17 @@ Status SessionAbiV2::strictIterateTensorInput(Frontier f, std::uint64_t spec, Te
     return fail(code, f);
   };
   const TensorSignature sig(spec);
-  if (!sig.tensorIterationValid() || !initial.valid(this, status_.publications) ||
-      &out == initial.owner())
+  if (!sig.tensorIterationValid() || (sig.rhs_rank != 0) != (field != nullptr) ||
+      !initial.valid(this, status_.publications) || &out == initial.owner() ||
+      (field && (initial.borrowed_ || !field->valid() || &out == field)))
     return reject(Code::invalid_value);
-  if (initial.rank() != sig.rank) return reject(Code::shape_mismatch);
+  if (initial.rank() != sig.rank || (field && field->rank() != sig.rhs_rank))
+    return reject(Code::shape_mismatch);
+  std::array<std::uint64_t, maxTensorRank> dims{};
+  for (std::uint64_t i = 0; i < sig.rank; ++i) {
+    dims[i] = initial.extent(i);
+    if (field && field->extent(i) != dims[i]) return reject(Code::shape_mismatch);
+  }
   // The trip count is independent of cardinality. Even an empty domain
   // must reject a count outside the signed SCF loop's range at this site.
   if (count > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
@@ -1360,17 +1379,16 @@ Status SessionAbiV2::strictIterateTensorInput(Frontier f, std::uint64_t spec, Te
   if (test_candidate_) return reject(Code::candidate_incompatible);
 #endif
 #if !defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
-  (void)invariant;
+  (void)scalar;
   return reject(Code::candidate_unavailable);
 #else
-  std::array<std::uint64_t, maxTensorRank> dims{};
-  for (std::uint64_t i = 0; i < sig.rank; ++i) dims[i] = initial.extent(i);
   std::size_t elements = 0;
   auto code = rankedExtent(sig.rank, dims.data(), elements);
   if (code != Code::ok) return reject(code);
   const auto available = initial.borrowed_ ? initial.loan_->count_
                                            : initial.owned_->storage_->elements.size();
-  if (elements != available) return reject(Code::invalid_value);
+  if (elements != available || (field && field->storage_->elements.size() != elements))
+    return reject(Code::invalid_value);
   Value result;
   const bool execute = count && elements;
   if (execute || initial.borrowed_) {
@@ -1391,10 +1409,11 @@ Status SessionAbiV2::strictIterateTensorInput(Frontier f, std::uint64_t spec, Te
     candidate_report_.actual = Implementation::generated_strict_tensor_iterate;
     candidate_report_.invocation_attempted = true;
     candidate_report_.actual_threads = 1;
-    // Only TensorIterate uses y_dims for a checked count. Neither the seed
-    // nor the caller's result slot can be the leaf's write destination.
-    if (__matcore_strict_tensor_v2(f, spec, initial.data(), nullptr, result.storage_->elements.data(),
-                                   dims.data(), &count, invariant, nullptr) != 1)
+    // x_dims covers both inputs. Even with a field, y_dims points to
+    // just one checked count, never a second shape.
+    if (__matcore_strict_tensor_v2(f, spec, initial.data(), field ? field->data() : nullptr,
+                                   result.storage_->elements.data(), dims.data(), &count,
+                                   scalar, nullptr) != 1)
       code = Code::candidate_failure;
   }
   if (!fp.controlsUnchanged()) code = Code::candidate_failure;
