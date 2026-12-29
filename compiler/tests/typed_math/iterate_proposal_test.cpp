@@ -47,6 +47,8 @@ const Dispatch products={{3,square},{7,square},{10,affine},{13,square},{16,affin
 const Dispatch divisions={{3,settle},{6,rescale},{9,settle}};
 constexpr auto newton="__mdsl_tensor_body_797_mul1_1_sub3_2_add1_1_div4_5_sub1_6";
 const Dispatch grids={{3,newton},{7,newton},{10,newton}};
+constexpr auto fieldNewton="__mdsl_tensor_body_197405_mul1_1_sub3_2_add1_1_div4_5_sub1_6";
+const Dispatch fields={{3,fieldNewton},{7,fieldNewton},{10,fieldNewton}};
 
 void checkDispatch(const std::string &ir,const Dispatch &expected, bool dense,
                    const std::map<std::uint64_t,unsigned> &literals={}) {
@@ -72,6 +74,7 @@ void checkDispatch(const std::string &ir,const Dispatch &expected, bool dense,
     auto f=site.getCaseValue()->getZExtValue();
     auto step=expected.find(f);
     require(step!=expected.end(),"unknown iteration frontier "+std::to_string(f));
+    const bool field=step->second==fieldNewton;
     auto *check=site.getCaseSuccessor();
     for (const auto &i:*check)
       require(!i.mayReadOrWriteMemory(),"memory access before the signature guard");
@@ -80,11 +83,11 @@ void checkDispatch(const std::string &ir,const Dispatch &expected, bool dense,
             "signature failure does not reject");
     // Follow the condition actually guarding the loads. A dead comparison
     // or an OR with some unrelated predicate does not guard the call.
-    auto guards=[&](auto &&self, llvm::Value *v, unsigned slot, bool equal) -> bool {
+    auto guards=[&](auto &&self, llvm::Value *v, unsigned slot, bool equal, unsigned input=2) -> bool {
       if (auto *op=llvm::dyn_cast<llvm::BinaryOperator>(v);
           op && op->getOpcode()==llvm::Instruction::And)
-        return self(self,op->getOperand(0),slot,equal) ||
-               self(self,op->getOperand(1),slot,equal);
+        return self(self,op->getOperand(0),slot,equal,input) ||
+               self(self,op->getOperand(1),slot,equal,input);
       // Slot 0 is the frontier, not a pointer. Here it requests the
       // distinct-input/output comparison rather than a null check.
       if (slot==0) {
@@ -94,7 +97,7 @@ void checkDispatch(const std::string &ir,const Dispatch &expected, bool dense,
             !llvm::cast<llvm::ConstantInt>(neg->getOperand(1))->isOne()) return false;
         auto *eq=llvm::dyn_cast<llvm::ICmpInst>(neg->getOperand(0));
         return eq && eq->getPredicate()==llvm::CmpInst::ICMP_EQ &&
-               eq->getOperand(0)==fn->getArg(2) && eq->getOperand(1)==fn->getArg(4);
+               eq->getOperand(0)==fn->getArg(input) && eq->getOperand(1)==fn->getArg(4);
       }
       auto *cmp=llvm::dyn_cast<llvm::ICmpInst>(v);
       if (!cmp || cmp->getPredicate()!=(equal ? llvm::CmpInst::ICMP_EQ : llvm::CmpInst::ICMP_NE) ||
@@ -102,12 +105,24 @@ void checkDispatch(const std::string &ir,const Dispatch &expected, bool dense,
       auto *other=cmp->getOperand(1);
       if (slot!=1) return llvm::isa<llvm::ConstantPointerNull>(other);
       auto *tag=llvm::dyn_cast<llvm::ConstantInt>(other);
-      return tag && tag->equalsInt(dense ? 797 : 28);
+      return tag && tag->equalsInt(field ? 197405 : dense ? 797 : 28);
     };
     for (unsigned slot : {1u,2u,3u,4u,5u,6u,8u})
-      require(guards(guards,branch->getCondition(),slot,slot==1 || slot==3 || (!dense && slot==6) || slot==8),
+      require(guards(guards,branch->getCondition(),slot,
+                     slot==1 || (!field && slot==3) || (!dense && slot==6) || slot==8),
               "missing required iteration guard for slot "+std::to_string(slot));
     if (dense) require(guards(guards,branch->getCondition(),0,false), "unguarded state mutation");
+    if (field) {
+      // Seven signature checks and two output exclusions exhaust the
+      // condition: no third relation may prohibit coincident read inputs.
+      auto leaves=[](auto &&self, llvm::Value *v) -> unsigned {
+        auto *op=llvm::dyn_cast<llvm::BinaryOperator>(v);
+        if (!op || op->getOpcode()!=llvm::Instruction::And) return 1;
+        return self(self,op->getOperand(0))+self(self,op->getOperand(1));
+      };
+      require(guards(guards,branch->getCondition(),0,false,3) && leaves(leaves,branch->getCondition())==9,
+              "field must differ from the output but may coincide with the seed");
+    }
     auto *apply=branch->getSuccessor(0);
     auto symbol=step->second.str();
     const unsigned countSlot=dense ? 6 : 5;
@@ -145,13 +160,14 @@ void checkDispatch(const std::string &ir,const Dispatch &expected, bool dense,
     }
     auto *callee=body ? body->getCalledFunction() : nullptr;
     require(callee && callee->hasInternalLinkage() && !callee->isDeclaration() &&
-            body->arg_size()==(dense ? 20u : 3u) && callee->getName()==symbol,
+            !callee->isVarArg() && callee->arg_size()==body->arg_size() &&
+            body->arg_size()==(field ? 28u : dense ? 20u : 3u) && callee->getName()==symbol,
             "wrong step at frontier "+std::to_string(f));
     auto loadFrom=[&](unsigned arg,unsigned slot) {
       auto *value=llvm::dyn_cast<llvm::LoadInst>(body->getArgOperand(arg));
       return value && value->getParent()==apply && value->getPointerOperand()==fn->getArg(slot);
     };
-    const unsigned countArg=dense ? 19 : 2;
+    const unsigned countArg=field ? 27 : dense ? 19 : 2;
     if (checkedCount) {
       // Equal recipes share one guarded call, even at nonadjacent sites.
       require(callee->hasOneUse() && checkedCount->hasNUses(2) &&
@@ -171,22 +187,37 @@ void checkDispatch(const std::string &ir,const Dispatch &expected, bool dense,
       require(loadFrom(countArg,countSlot),"generic loop lost its dynamic count");
     }
     if (dense) {
-      // Two flattened rank-three memrefs (9 arguments each). The invariant
-      // and *one* count follow. Check actual uses, not just matching types.
-      require(!output && body->getArgOperand(0)==fn->getArg(2) &&
-              body->getArgOperand(1)==fn->getArg(2) && body->getArgOperand(9)==fn->getArg(4) &&
-              body->getArgOperand(10)==fn->getArg(4) && body->getArgOperand(18)==fn->getArg(7),
+      // Rank-three memrefs (9 arguments each), scalar only if needed, count.
+      auto descriptor=[&](unsigned arg,unsigned slot) {
+        return body->getArgOperand(arg)==fn->getArg(slot) && body->getArgOperand(arg+1)==fn->getArg(slot);
+      };
+      require(!output && descriptor(0,2) && descriptor(field ? 18 : 9,4) &&
+              (field ? descriptor(9,3) : body->getArgOperand(18)==fn->getArg(7)),
               "wrong tensor recurrence ABI slots");
+      if (field) {
+        // All three sites share one dispatch case. The null comparison and
+        // this direct load exhaust y_dims, excluding even dead shape GEPs.
+        auto *count=llvm::cast<llvm::LoadInst>(body->getArgOperand(countArg));
+        require(callee->hasOneUse() && fn->getArg(6)->hasNUses(2) && count->hasOneUse() &&
+                count->isSimple() && count->getType()->isIntegerTy(64) && fn->getArg(7)->use_empty(),
+                "field count reused as a shape, reloaded, or mixed with a scalar");
+        for (unsigned arg : {0u,1u,9u,10u})
+          require(!fn->getArg(arg<9 ? 2 : 3)->hasNoAliasAttr() && !callee->getArg(arg)->hasNoAliasAttr() &&
+                  !body->paramHasAttr(arg,llvm::Attribute::NoAlias),"assumed disjoint field inputs");
+      }
       for (unsigned axis=0;axis<3;++axis) {
         auto *dim=llvm::dyn_cast<llvm::LoadInst>(body->getArgOperand(3+axis));
-        require(dim && dim->getParent()==apply && dim==body->getArgOperand(12+axis),
+        require(dim && dim->getParent()==apply && dim->isSimple() && dim->getType()->isIntegerTy(64) &&
+                dim==body->getArgOperand(12+axis) &&
+                (!field || dim==body->getArgOperand(21+axis)),
                 "unpaired recurrence extents");
         auto *from=dim->getPointerOperand();
         if (axis==0 && from==fn->getArg(5)) continue;
         auto *gep=llvm::dyn_cast<llvm::GetElementPtrInst>(from);
         auto *index=gep && gep->getNumIndices()==1 ?
             llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1)) : nullptr;
-        require(index && index->equalsInt(axis) && gep->getPointerOperand()==fn->getArg(5),
+        require(index && index->equalsInt(axis) && gep->getSourceElementType()->isIntegerTy(64) &&
+                gep->getPointerOperand()==fn->getArg(5),
                 "wrong recurrence dimension source");
       }
       continue;
@@ -333,12 +364,13 @@ void challengeRetirement(const fe::AuthenticatedClosedRegionEvidence &e,
   require(fe::verifyClosedRegionMatchesEvidence(e,*witness.module,error),error);
 }
 
-enum class Arithmetic { Product, Division, Dense, LiteralDense };
+enum class Arithmetic { Product, Division, Dense, LiteralDense, Field };
 void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
   const bool division=arithmetic==Arithmetic::Division;
   const bool literalDense=arithmetic==Arithmetic::LiteralDense;
-  const bool dense=arithmetic==Arithmetic::Dense || literalDense;
-  const auto &expected=dense ? grids : division ? divisions : products;
+  const bool field=arithmetic==Arithmetic::Field;
+  const bool dense=arithmetic==Arithmetic::Dense || literalDense || field;
+  const auto &expected=field ? fields : dense ? grids : division ? divisions : products;
   dr::Staging stage(std::filesystem::temp_directory_path());
   const auto source=stage.path/"recurrences.mdsl";
   std::ifstream input(fixture);
@@ -346,6 +378,14 @@ void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
   const auto mark=contents.find("// APPEND_ORACLE");
   require(mark!=std::string::npos,"expected complete source fixture");
   auto producer=contents.substr(0,mark);
+  if (field) {
+    // Preserve all three Newton sites, including the unused final result.
+    const std::string param="Cell Target", read="m::read(Target)";
+    auto p=producer.find(param), r=producer.find(read);
+    require(p<r && r!=std::string::npos,"missing Newton target");
+    producer.replace(r,read.size(),"m::read(Target, d0, d1, d2)");
+    producer.replace(p,param.size(),"Grid Target");
+  }
   if (literalDense) {
     // The published first and unused last Newton results share a recipe.
     // The middle site still takes k from the caller.
@@ -376,14 +416,15 @@ void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
     return;
   }
   checkDispatch(native->generalLeaf().llvm_ir,expected,dense);
-  ten::Recipe step{dense ? ten::abi::tensorSpec(ten::abi::TensorOp::TensorIterate,3)
+  ten::Recipe step{dense ? ten::abi::tensorSpec(ten::abi::TensorOp::TensorIterate,3,field ? 3 : 0)
                          : ten::abi::tensorSpec(ten::abi::TensorOp::ScalarIterate,0)};
   using K=ten::ScalarStep::Kind;
   if (division) step.steps={{K::Div,2,1},{K::Sub,1,3}};
   else step.steps={{K::Mul,1,1},{K::Add,3,2}};
-  require(!ten::shim(step).empty() && ten::loanableInputs(step)==unsigned(dense) &&
-          ten::shim(step,1).empty()!=dense && ten::shim(step,2).empty() && ten::shim(step,3).empty(),
-          "only the dense seed may borrow");
+  const bool loan=dense && !field;
+  require(!ten::shim(step).empty() && ten::loanableInputs(step)==unsigned(loan) &&
+          ten::shim(step,1).empty()!=loan && ten::shim(step,2).empty() && ten::shim(step,3).empty(),
+          "only a dense seed with scalar invariant may borrow");
   auto forged=step;
   forged.steps.front().lhs=3;
   require(!ten::loanableInputs(forged) && ten::shim(forged,1).empty(),
@@ -395,7 +436,18 @@ void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
   auto dialects=cpu::RegionStrictOutlineV1::seed(context);
   require(bool(dialects.structured),dialects.error);
   context.loadDialect<mlir::cf::ControlFlowDialect,mlir::LLVM::LLVMDialect,mlir::scf::SCFDialect>();
-  if (dense) {
+  if (field) {
+    // Even Default can hide a non-default recipe on a different frontier.
+    auto sibling=step;
+    sibling.spec=ten::abi::tensorSpec(ten::abi::TensorOp::TensorIterate,3);
+    sibling.unrolled=2;
+    ten::Recipes mixed{{step,{3}},{sibling,{7}}};
+    mlir::OwningOpRef<mlir::ModuleOp> body=mlir::ModuleOp::create(mlir::UnknownLoc::get(&context));
+    require(ten::seed(*body,mixed,error),error);
+    auto denied=ten::lower(*body,mixed,false);
+    require(!denied && denied.error=="tensor iteration with a field requires the default schedule",
+            "mixed field/unrolled recipe accepted or rejected elsewhere: "+denied.error);
+  } else if (dense) {
     challengeRetirement(e,*native,context);
     challengeCoordinates(e,*native);
   }
@@ -434,12 +486,13 @@ void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
   auto module=mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(), &context);
   require(bool(module),"parse issued recurrence graph");
 
-  for (unsigned change=0;change!=(dense ? 6u : division ? 8u : 7u);++change) {
+  for (unsigned change=0;change!=(field ? 9u : dense ? 6u : division ? 8u : 7u);++change) {
     mlir::OwningOpRef<mlir::ModuleOp> copy=module->clone();
     llvm::SmallVector<mlir::func::CallOp> calls;
     llvm::SmallVector<mlir::scf::ForOp> loops;
     copy->walk([&](mlir::func::CallOp call) {
-      if (call.getCallee().starts_with(dense ? "__mdsl_native_checked_tensor_797_" :
+      if (call.getCallee().starts_with(field ? "__mdsl_native_checked_tensor_197405_" :
+                                        dense ? "__mdsl_native_checked_tensor_797_" :
                                                 "__mdsl_native_checked_tensor_28_")) calls.push_back(call);
     });
     copy->walk([&](mlir::scf::ForOp loop){ loops.push_back(loop); });
@@ -463,6 +516,22 @@ void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
         auto lhs=op->getOperand(0);
         op->setOperand(0,op->getOperand(1));
         op->setOperand(1,lhs);
+        break;
+      }
+      case 6: { // Swap two valid owners at the same frontier.
+        auto seed=call.getOperand(3);
+        call->setOperand(3,call.getOperand(4));
+        call->setOperand(4,seed);
+        break;
+      }
+      case 7: call->setOperand(4,calls[1].getOperand(3)); break; // late X instead of original Target
+      case 8: {
+        auto args=loop->getBlock()->getArguments();
+        auto *residual=loop.getBody()->front().getNextNode();
+        require(args.size()==3 && loop.getInitArgs().front()==args[0] &&
+                residual && mlir::isa<mlir::arith::SubFOp>(residual) && residual->getOperand(1)==args[1],
+                "Newton must bind the seed and field from the same coordinate in order");
+        residual->setOperand(1,loop.getRegionIterArgs().front()); // carried state instead of fixed field
         break;
       }
       }
@@ -506,7 +575,7 @@ void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
     require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
             !error.empty() && error!="invalid MLIR-native proposal",
             "source-unrelated recurrence accepted: "+std::to_string(change));
-    if (change<3)
+    if (change<3 || (field && (change==6 || change==7)))
       require(error.starts_with("MLIR-native source frontier verification failed:"),
               "recurrence operand reached structural comparison: "+error);
   }
@@ -520,6 +589,7 @@ int main(int argc, char **argv) {
     challenge(argv[2],Arithmetic::Division);
     challenge(argv[3],Arithmetic::Dense);
     challenge(argv[3],Arithmetic::LiteralDense);
+    challenge(argv[3],Arithmetic::Field);
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n'; return 1;
