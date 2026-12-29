@@ -4,13 +4,13 @@ Three separate single-thread CPU experiments. All apply `X ← X A` four
 times for X[H,K] and fixed A[K,K]. Each output element starts at +0 and
 accumulates separately rounded FP32 products in increasing K order.
 Strict operations are compared at the bit level. No provider dispatch,
-accelerator, fast math or optimization default is under test.
+accelerator or fast math is under test. No default change is proposed.
 
 | Arm | Program | Scope of comparison |
 | --- | --- | --- |
 | R | Dynamic-count `iterate`, default | Whole-state baseline |
 | K | Same with `carry-reductions` | Replace inner accumulation traffic with one ordered SSA fold |
-| T | Same with `stream-columns` | Advance independent columns inside each reduction step |
+| T | R with `stream-columns` | Advance independent columns inside each reduction step |
 | M | Four explicit contracts, default | Fixed count, four checked steps |
 | F | Same with `carry-reductions` | Ordered SSA fold at each explicit site |
 | S | Dynamic-count `iterate`, `slice-iterate` | Per-row time traversal, one spare row, same SSA fold |
