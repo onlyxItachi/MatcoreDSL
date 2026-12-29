@@ -1581,7 +1581,19 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
   const auto &region = e.program().regions.front();
   if ((mode != TensorLifetime::Standard || order != MappedSumOrder::Default) &&
       llvm::any_of(region.body, [](const auto &op) { return op.kind==Kind::Iterate; })) {
-    error = "iterate does not admit borrowing, temporary retirement or alternate traversal"; return false;
+    // A dense lift carries only FP32 inside the checked call. On success
+    // its result owns the backing even at zero trips or on an empty domain.
+    // Only retire outer handles; neither lend nor take their storage.
+    const bool retireLift = mode==TensorLifetime::Retire && order==MappedSumOrder::Default &&
+        plan.optimization()==ClosedHostOptimization::None &&
+        llvm::any_of(region.body, [&](const auto &op) {
+          return op.kind==Kind::Iterate && !scalarResult(op, graph.types);
+        });
+    if (!retireLift) {
+      error = "iterate does not admit this lifetime or traversal; only a dense lift with "
+              "--optimization none supports --retire-temporaries";
+      return false;
+    }
   }
   const auto &permissions = plan.forwardedReads();
   if (!sourceFrontiers(*graph.module, region, graph.types, permissions, error, &bindings, nullptr,
