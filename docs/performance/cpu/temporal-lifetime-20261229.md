@@ -29,7 +29,7 @@ advance consumed it. With zero steps the corresponding advance shared
 backing with its seed. Releasing a handle need not free that backing.
 For k=0 the nonempty reduction output still had 330 elements.
 
-The [untimed observer](../../../compiler/benchmarks/temporal/exposure_requests.cpp)
+The [untimed observer](../../../compiler/benchmarks/temporal/lifetime/probe.cpp)
 interposes ordinary replaceable C++ new/delete on the caller thread.
 For these shapes it checks the number and sizes of all requests over
 512 bytes against the predicted read, positive stages, observation and
@@ -55,18 +55,18 @@ not part of the consumer contract.
 
 Use a matching uninstrumented scalar CPU Release SDK with Clang, LLVM
 and MLIR 21.1.8 and libstdc++ as in the example. From the repository root,
-set `sdk` to its absolute prefix. Keep the observer named `probe.cpp` in its
-compile command as in the recorded run (same bytes; original name below).
+set `sdk` to its absolute prefix. Compile the observer in its own source
+directory: `api.h` is the exposure example’s, not the temporal timing suite’s.
 
 ```sh
 set -eu
 src=compiler/examples/iterate_exposure
 out=$(realpath -e -- "$(mktemp -d)")
 clean() { env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$out" "$@"; }
-cp compiler/benchmarks/temporal/exposure_requests.cpp "$out/probe.cpp"
+probe=compiler/benchmarks/temporal/lifetime/probe.cpp
 cxx() { clean /usr/bin/clang++-21 --no-default-config -std=c++20 -O2 \
   -ffp-model=strict -ffp-contract=off "$@"; }
-cxx -I"$sdk/include" -I"$src" -c "$out/probe.cpp" -o "$out/probe.o"
+cxx -I"$sdk/include" -I"$src" -c "$probe" -o "$out/probe.o"
 arm() {
   dir="$out/$1"
   shift
