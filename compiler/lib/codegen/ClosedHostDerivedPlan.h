@@ -30,7 +30,7 @@ constexpr bool validLifetime(TensorLifetime mode) noexcept {
 enum class ClosedHostOptimization {
   None, PublicationReadForwarding, StrictFusedPair, ReuseLastUse, ProjectBroadcast,
   ProjectThenReuse, FuseMapSum, CarryReductions, FuseMapChain, FuseBroadcastReduction,
-  UnrollIterate, VectorizeIterate, SliceIterate
+  UnrollIterate, VectorizeIterate, SliceIterate, StreamColumns
 };
 const char *closedHostOptimizationName(ClosedHostOptimization) noexcept;
 constexpr bool projectsBroadcast(ClosedHostOptimization opt) noexcept {
@@ -47,7 +47,8 @@ constexpr bool isCoordinateSchedule(ClosedHostOptimization opt) noexcept {
   return opt == ClosedHostOptimization::UnrollIterate || opt == ClosedHostOptimization::VectorizeIterate;
 }
 constexpr bool isIterationSchedule(ClosedHostOptimization opt) noexcept {
-  return isCoordinateSchedule(opt) || opt == ClosedHostOptimization::SliceIterate;
+  return isCoordinateSchedule(opt) || opt == ClosedHostOptimization::SliceIterate ||
+         opt == ClosedHostOptimization::StreamColumns;
 }
 // Whole-state schedules do not admit seed loans.
 constexpr bool supportsReadLoans(ClosedHostOptimization opt) noexcept {
@@ -73,7 +74,7 @@ inline constexpr unsigned maxUnrolledIterations = 8;
 // Ordered one-based sites of an already verified straight-line Program.
 // Projection and fusion record the guarded producer; reuse the consuming map.
 struct TensorFrontiers {
-  std::vector<std::uint64_t> projected, consumed, mapped, bridged, vectorized, sliced;
+  std::vector<std::uint64_t> projected, consumed, mapped, bridged, vectorized, sliced, streamed;
   std::map<std::uint64_t, unsigned> unrolled; // selected site -> source trip count
   bool bridges(std::uint64_t frontier) const;
   bool projects(std::uint64_t frontier) const;

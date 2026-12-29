@@ -1596,7 +1596,8 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
   if (iterative && llvm::any_of(region.body, [&](const auto &op) {
         if (op.kind!=Kind::Iterate) return false;
         if (plan.optimization()==ClosedHostOptimization::CarryReductions ||
-            plan.optimization()==ClosedHostOptimization::SliceIterate)
+            plan.optimization()==ClosedHostOptimization::SliceIterate ||
+            plan.optimization()==ClosedHostOptimization::StreamColumns)
           return mode!=TensorLifetime::Standard || order!=MappedSumOrder::Default ||
                  !op.iteration || op.iteration->domain!=cr::Iteration::Domain::WholeState;
         return !tensor::scalarValue(graph.types,op.rhs) &&
@@ -1625,20 +1626,22 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
   const auto &permissions = plan.forwardedReads();
   if (!sourceFrontiers(*graph.module, region, graph.types, permissions, error, &bindings, nullptr,
                        plan.tensorFrontiers())) return false;
+  const bool stream = plan.optimization() == ClosedHostOptimization::StreamColumns;
   const bool slice = plan.optimization() == ClosedHostOptimization::SliceIterate;
-  if (slice || plan.optimization() == ClosedHostOptimization::VectorizeIterate) {
+  if (stream || slice || plan.optimization() == ClosedHostOptimization::VectorizeIterate) {
     // Bodies may be shared by multiple sites. Require exactly the source
     // sites in the plan, not just a recipe with a suitable signature.
     std::vector<std::uint64_t> sites;
     for (const auto &[recipe, users] : graph.recipes) {
       const tensor::abi::TensorSignature sig(recipe.spec);
-      if (slice ? sig.slicedContractIterationValid() : sig.tensorIterationValid())
+      if (stream ? tensor::streamEligible(recipe) :
+          slice ? sig.slicedContractIterationValid() : sig.tensorIterationValid())
         sites.insert(sites.end(),users.begin(),users.end());
     }
     llvm::sort(sites);
     const auto &planned = plan.tensorFrontiers();
-    if (sites.empty() || sites != (slice ? planned.sliced : planned.vectorized)) {
-      error = slice ? "slice-iterate right-edge site mismatch" : "vectorize-iterate dense site mismatch";
+    if (sites.empty() || sites != (stream ? planned.streamed : slice ? planned.sliced : planned.vectorized)) {
+      error = stream ? "stream-columns contraction site mismatch" : slice ? "slice-iterate right-edge site mismatch" : "vectorize-iterate dense site mismatch";
       return false;
     }
   }
@@ -1983,7 +1986,8 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
         fn->moveBefore(kernels->getBody(),kernels->getBody()->end());
       }
       using Schedule = tensor::OutlineSchedule;
-      const auto traversal = optimization == ClosedHostOptimization::SliceIterate ? Schedule::SliceIterate :
+      const auto traversal = optimization == ClosedHostOptimization::StreamColumns ? Schedule::StreamColumns :
+          optimization == ClosedHostOptimization::SliceIterate ? Schedule::SliceIterate :
           optimization == ClosedHostOptimization::VectorizeIterate ?
           Schedule::VectorizeIterate : graph.carry_tensor ? Schedule::Carry :
           graph.mapped_input.empty() ? Schedule::Default : Schedule::Input;

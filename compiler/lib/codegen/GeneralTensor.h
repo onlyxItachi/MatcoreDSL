@@ -89,7 +89,8 @@ inline std::string bridge(const Recipe &recipe) { return "__mdsl_native_tensor_"
 
 bool operation(cr::Operation::Kind);
 bool carryEligible(const Recipe &);
-enum class OutlineSchedule { Default, Carry, Input, VectorizeIterate, SliceIterate };
+bool streamEligible(const Recipe &);
+enum class OutlineSchedule { Default, Carry, Input, VectorizeIterate, SliceIterate, StreamColumns };
 bool inputOrderEligible(const Recipe &);
 bool required(const cr::Region &, const cr::RegionValueTypes &);
 std::uint64_t signature(const cr::Operation &, const cr::RegionValueTypes &);
