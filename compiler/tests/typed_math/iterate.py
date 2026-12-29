@@ -11,6 +11,7 @@ import unroll_iterate
 import spatial_iterate
 import iterate_loans
 import iterate_field_user
+import iterate_field_ranks
 from iterate_ranks import rank_sweep
 
 b1 = scalar.b1
@@ -423,6 +424,7 @@ def main():
     field = iterate_field_user.exercise(driver, root, sdk, sanitized)
     screen = "197405_mul1_2_sub2_3_add1_4"
     artifacts(field, sdk, dict.fromkeys((2, 6, 7, 11), screen), sanitized, library=bool(sdk))
+    iterate_field_ranks.exercise(driver, root, sdk, sanitized, artifacts)
     if not sdk:
         refusals(driver, root)
         # Zero-step results can retain another owner of the same storage.
