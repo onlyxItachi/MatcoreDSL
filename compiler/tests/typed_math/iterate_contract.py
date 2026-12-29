@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 from string import Template
 
+import carry_reductions as carry
 import iterate_contract_user
 import reuse
 import scalar
@@ -16,7 +17,7 @@ def contract(rank, right, matrix_axis):
     return str(30 | (rank << 8) | (2 << 16) | (right << 24) | (matrix_axis << 32))
 
 
-def flow(fn, bundle, recipe, symbol, *modules):
+def flow(fn, bundle, recipe, symbol, *modules, carrying):
     rank = (int(recipe) >> 8) & 255
     structured = (bundle / "tensor.ll.structured.mlir").read_text()
     high = re.search("func.func @" + symbol + r"\(.*?\n  \}", structured, re.S)
@@ -25,37 +26,46 @@ def flow(fn, bundle, recipe, symbol, *modules):
           high[0].count('"parallel"') == rank and high[0].count('"reduction"') == 1 and
           high[0].index("scf.for") < high[0].index("linalg.fill") < high[0].index("linalg.generic"),
           "whole state lost its enclosing loop or per-trip initialization: " + recipe)
-    check(fn and fn[0].count("scf.for") == 2*rank + 2 and
+    check(fn and fn[0].count("scf.for") == (rank+2 if carrying else 2*rank+2) and
+          fn[0].count("iter_args") == (2 if carrying else 1) and
           "to %arg4 " in fn[0].partition("iter_args")[0] and
           not re.search(r"alloc|call|fastmath|memref\.copy", fn[0]),
           "unexpected transition realization: " + recipe)
+    if carrying:
+        # Require the actual phi, seed, linked arithmetic and single store.
+        carry.arithmetic(bundle, carry.GENERAL, symbol, True, True)
     for module in modules:
         body = re.search(r"^define internal void @" + symbol + r"\(.*?\n\}", module, re.M | re.S)
         check(body and module.count("call void @" + symbol + "(") == 1,
               "missing or disconnected whole-state kernel")
         ops = re.findall(r"(%[\w.-]+) = f(\w+) float (%[\w.-]+), (%[\w.-]+)", body[0])
         check([op[1] for op in ops] == ["mul", "add"] and ops[1][3] == ops[0][0] and
-              f"store float {ops[1][0]}," in body[0] and
+              (carrying or f"store float {ops[1][0]}," in body[0]) and
               not re.search(r"\b(fast|reassoc|contract|afn|arcp|nsz|nnan|ninf|call)\b", body[0]),
               "step is not an ordered product followed by accumulation: " + recipe)
 
 
 def transport(driver, root, sdk, sanitized, artifacts):
-    output = iterate_contract_user.exercise(driver, root, sdk, sanitized)
+    source = iterate_contract_user.inputs(root, sdk)
+    output = iterate_contract_user.exercise(driver, root, sdk, sanitized, source=source)
     sites = {4: contract(3, 0, 0), 5: contract(3, 1, 0), 9: contract(3, 1, 1),
              10: contract(3, 0, 1), 14: contract(3, 0, 0)}
     artifacts(output, sdk, sites, sanitized, library=bool(sdk))
+    active = iterate_contract_user.exercise(driver, root, sdk, sanitized, source=source,
+                                            policy=carry.OPT[1])
+    artifacts(active, sdk, sites, sanitized, library=bool(sdk), carried_from=output)
     if not sdk:
         # Probe the issued dispatcher directly; this test link has no
         # authority to replace the separately exercised region route.
-        llvm = Path(str(output) + ".mdslc-private") / "tensor.ll"
-        app = root / "contract_dispatch"
         clang = [os.environ["MDSLC_TEST_CXX"], "--no-default-config", "-std=c++20", "-O2",
                  "-fno-fast-math", "-ffp-contract=off"]
         if sanitized:
             clang.append("-fsanitize=address,undefined")
-        b1.cmd([*clang, scalar.HERE / "iterate_contract_dispatch.cpp", llvm, "-o", app])
-        check(b1.cmd([app]) == "contract dispatch passed\n", "private dispatcher")
+        for program in (output, active):
+            llvm = Path(str(program) + ".mdslc-private") / "tensor.ll"
+            app = root / ("dispatch_" + program.name)
+            b1.cmd([*clang, scalar.HERE / "iterate_contract_dispatch.cpp", llvm, "-o", app])
+            check(b1.cmd([app]) == "contract dispatch passed\n", "private dispatcher")
 
 
 # One authenticated program exercises all ranks and both sides of the carried
@@ -174,6 +184,37 @@ def compose(driver, root, sdk, sanitized, artifacts):
     b1.cmd([driver, src, *scalar.FLAGS, "-o", out])
     check(b1.cmd([out]) == "coupled composition passed\n", "same state and invariant")
     artifacts(out, sdk, {2: contract(2, 0, 1), 5: "131613_sub1_2"}, sanitized)
+    # A scalar step in the same region blocks this explicit request, even
+    # when preceded by an eligible coupled step.
+    if not sdk:
+        refused = root / "no-partial-carry"
+        b1.cmd([driver, src, *scalar.FLAGS, *carry.OPT, "-o", refused],
+               refuse="iterate currently requires")
+        check(not refused.exists() and not Path(str(refused) + ".mdslc-private").exists(),
+              "issued carry with a pointwise sibling")
+
+    # With two ordinary contract siblings, b=A^(n+1); c=b*(b*A).
+    # Bind all three reductions, including both sites of the shared recipe.
+    text = src.read_text()
+    start = text.index("static float compensate")
+    end = text.index("MATCORE_REGION")
+    text = text[:start] + text[end:]
+    text = text.replace("m::iterate(1, b, compensate, a)", "m::contract<1, 0>(b, a, m::Numerics::strict_f32)")
+    text = text.replace("{0.F,float(n),0.F,0.F}", "{1.F,2.F*float(n)+3.F,0.F,1.F}")
+    text = text[:text.index("  // A=I+N")] + text[text.index("  for (Shape n=0;"):]
+    pair_root = root / "two-folds"
+    pair_root.mkdir()
+    source = reuse.comparison_source(pair_root, "composition.mdsl")
+    source.write_text(text)
+    before = root / "plain"
+    after = root / "carried"
+    for target, flags in ((before, []), (after, carry.OPT)):
+        b1.cmd([driver, source, *scalar.FLAGS, *flags, "-o", target])
+        check(b1.cmd([target]) == "coupled composition passed\n", "coupled and ordinary contracts")
+        artifacts(target, sdk, {2: contract(2, 0, 1)}, sanitized,
+                  carried_from=before if flags else None, extra_folds=(5, 7))
+    bundle = Path(str(after) + ".mdslc-private")
+    carry.arithmetic(bundle, carry.GENERAL, "__mdsl_tensor_body_" + str(0x0102020a), True, True)
 
 
 def sweep(driver, root, sdk, sanitized, artifacts):
@@ -207,6 +248,10 @@ def sweep(driver, root, sdk, sanitized, artifacts):
     b1.cmd([driver, src, *scalar.FLAGS, "-o", out])
     check(b1.cmd([out]) == "coupled ranks passed\n", "coupled contracts")
     artifacts(out, sdk, sites, sanitized)
+    active = root / "coupled-carried"
+    b1.cmd([driver, src, *scalar.FLAGS, *carry.OPT, "-o", active])
+    check(b1.cmd([active]) == "coupled ranks passed\n", "carried coupled contracts")
+    artifacts(active, sdk, sites, sanitized, carried_from=out)
     if not sdk:
         for flag in (["--borrow-inputs"], ["--retire-temporaries"],
                      ["--optimization", "unroll-iterate"], ["--optimization", "vectorize-iterate"]):

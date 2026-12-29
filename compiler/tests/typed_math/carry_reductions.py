@@ -106,7 +106,7 @@ def arithmetic(bundle, stem, name, carried, product):
     return scheduled
 
 
-def matched(before, after, selected, *, chain=False):
+def matched_stages(before, after, selected):
     old, a, left = before
     new, b, right = after
     for key in ("source_context_sha256", "relink_kit_sha256", "region_structured_sha256",
@@ -130,6 +130,10 @@ def matched(before, after, selected, *, chain=False):
                 check(leaf["schedule"] == expected, "wrong active schedule " + stem)
     delta = {name for name in left if left[name] != right.get(name)}
     check(left.keys() == right.keys() and delta == changed, f"unexpected changed stages: {delta ^ changed}")
+
+def matched(before, after, selected, *, chain=False):
+    matched_stages(before, after, selected)
+    old, new = before[0], after[0]
     graph = (new / "region.executable.mlir").read_text()
     control = (new / "region.control.ll").read_text()
     if chain:
