@@ -188,6 +188,37 @@ void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
   auto dialects=cpu::RegionStrictOutlineV1::seed(context);
   require(bool(dialects.structured),dialects.error);
   context.loadDialect<mlir::cf::ControlFlowDialect,mlir::LLVM::LLVMDialect,mlir::scf::SCFDialect>();
+  // This very same step is also used at zero and a dynamic count. Only
+  // f13 may use the literal copy. Reject a different yet well-typed caller.
+  if (arithmetic==Arithmetic::Product) {
+    const auto unroll=cg::ClosedHostOptimization::UnrollIterate;
+    auto issued=cg::MlirNativeRegion::issue(e,unroll,false,error);
+    require(bool(issued),error);
+    require(cg::verifyMlirNativeRegionProposal(e,unroll,issued->structuredRegion(),error),error);
+    require(!cg::verifyMlirNativeRegionProposal(e,unroll,native->structuredRegion(),error),
+            "accepted generic source graph as specialized");
+    for (unsigned change : {0u,1u,2u}) {
+      auto proposal=mlir::parseSourceString<mlir::ModuleOp>(issued->structuredRegion(), &context);
+      require(bool(proposal),"parse selected iteration graph");
+      mlir::func::CallOp dynamic, selected;
+      proposal->walk([&](mlir::func::CallOp op) {
+        if (!op.getCallee().starts_with("__mdsl_native_checked_tensor_28_")) return;
+        auto f=op.getOperand(2).getDefiningOp<mlir::arith::ConstantIntOp>();
+        if (f && f.value()==7) dynamic=op;
+        if (f && f.value()==13) selected=op;
+      });
+      require(dynamic && selected && selected.getCallee().ends_with("_u2") &&
+              dynamic.getCallee().str()+"_u2"==selected.getCallee(),"unbound specialization");
+      if (change==0) selected->setOperand(5,dynamic.getOperand(5));
+      if (change==1) selected.setCallee(dynamic.getCallee());
+      if (change==2) dynamic.setCallee(selected.getCallee());
+      require(mlir::succeeded(mlir::verify(*proposal)),"ill-typed specialization counterexample");
+      require(!cg::verifyMlirNativeRegionProposal(e,unroll,cr::printModule(*proposal),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:"),
+              "literal mismatch was not caught at the site: " + error);
+    }
+  }
+
   auto module=mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(), &context);
   require(bool(module),"parse issued recurrence graph");
 

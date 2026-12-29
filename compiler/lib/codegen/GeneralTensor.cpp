@@ -684,7 +684,7 @@ static bool unrollIteration(mlir::func::FuncOp fn,const Recipe &r) {
     return false;
   Value state=loop.getInitArgs().front();
   OpBuilder b(loop);
-  loop.getUpperBoundMutable().assign(
+  loop.getUpperBoundMutable().set(
       arith::ConstantOp::create(b,loop.getLoc(),b.getI64IntegerAttr(r.unrolled)).getResult());
   if (failed(loopUnrollFull(loop))) return false;
 
