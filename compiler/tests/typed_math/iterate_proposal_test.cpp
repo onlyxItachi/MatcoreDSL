@@ -2,15 +2,19 @@
 #include "DriverSupport.h"
 #include "../../lib/codegen/MlirNativeRegion.h"
 #include "../../lib/codegen/GeneralTensor.h"
+#include "../../lib/mlir/StrictReductionCarry.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/Constants.h"
@@ -384,8 +388,184 @@ void rejectSibling(mlir::MLIRContext &context,const ten::Recipe &step) {
   std::string error;
   require(ten::seed(*body,mixed,error),error);
   auto denied=ten::lower(*body,mixed,false);
-  require(!denied && denied.error=="tensor iteration with a field requires the default schedule",
+  require(!denied && denied.error.starts_with("tensor iteration with a field requires"),
           "mixed tensor invariant/unrolled recipe accepted or rejected elsewhere: "+denied.error);
+  auto combined=ten::lower(*body,mixed,false,ten::OutlineSchedule::Carry);
+  require(!combined && combined.error.starts_with("tensor iteration with a field requires"),
+          "time expansion hidden by carry schedule: "+combined.error);
+}
+
+// Inspect the final scheduled SSA, not the issuer's recipe matcher. Each
+// list maps physical operand axes to output IVs, with K numbered last.
+void checkTransition(mlir::ModuleOp module,const ten::Recipe &recipe,bool stateFirst,
+                     llvm::ArrayRef<unsigned> lhs,llvm::ArrayRef<unsigned> rhs) {
+  using namespace mlir;
+  auto fn=module.lookupSymbol<func::FuncOp>(ten::name(recipe));
+  require(fn && fn.getNumArguments()==5 && llvm::hasSingleElement(fn.getBody()),
+          "missing scheduled transition");
+  const auto rank=lhs.size()+rhs.size()-2;
+  llvm::SmallVector<scf::ForOp> loops;
+  llvm::SmallVector<memref::LoadOp> loads;
+  llvm::SmallVector<memref::StoreOp> stores;
+  fn.walk<WalkOrder::PreOrder>([&](Operation *op) {
+    if (auto loop=dyn_cast<scf::ForOp>(op)) loops.push_back(loop);
+    else if (auto load=dyn_cast<memref::LoadOp>(op)) loads.push_back(load);
+    else if (auto store=dyn_cast<memref::StoreOp>(op)) stores.push_back(store);
+    else require(isa<func::FuncOp,func::ReturnOp,scf::YieldOp,memref::DimOp,arith::ConstantOp,
+                     arith::SelectOp,arith::AndIOp,arith::CmpIOp,arith::MulFOp,arith::AddFOp>(op),
+                 "unexpected helper, fill or other operation in transition");
+  });
+  require(loops.size()==rank+2 && loads.size()==2 && stores.size()==1,
+          "expected only time, output and K loops with two reads and one final write");
+  auto time=loops.front(), fold=loops.back();
+  auto init=time.getInitArgs();
+  require(init.size()==3 && init[0]==fn.getArgument(0) && time.getUpperBound()==fn.getArgument(4) &&
+          time->getBlock()==&fn.front() && time.getInductionVar().use_empty(),
+          "wrong time loop or seed");
+  auto first=init[1].getDefiningOp<arith::SelectOp>(), second=init[2].getDefiningOp<arith::SelectOp>();
+  require(first && second && first.getCondition()==second.getCondition() &&
+          first.getTrueValue()==fn.getArgument(2) && first.getFalseValue()==fn.getArgument(3) &&
+          second.getTrueValue()==fn.getArgument(3) && second.getFalseValue()==fn.getArgument(2),
+          "wrong output/scratch selection");
+  auto odd=first.getCondition().getDefiningOp<arith::CmpIOp>();
+  require(odd && odd.getPredicate()==arith::CmpIPredicate::ne && matchPattern(odd.getRhs(),m_Zero()),
+          "wrong parity test");
+  auto bit=odd.getLhs().getDefiningOp<arith::AndIOp>();
+  require(bit && bit.getLhs()==fn.getArgument(4) && matchPattern(bit.getRhs(),m_One()),
+          "expected count & 1");
+  auto args=time.getRegionIterArgs();
+  auto *rotate=time.getBody()->getTerminator();
+  require(rotate->getOperand(0)==args[1] && rotate->getOperand(1)==args[2] &&
+          rotate->getOperand(2)==args[1],"wrong whole-state rotation");
+
+  Value matrix=fn.getArgument(1), state=args[0];
+  Value left=stateFirst ? state : matrix, right=stateFirst ? matrix : state;
+  llvm::SmallVector<Value> coords;
+  for (auto [i,loop]:llvm::enumerate(loops)) {
+    require(matchPattern(loop.getLowerBound(),m_Zero()) && matchPattern(loop.getStep(),m_One()),
+            "expected ascending unit traversal from zero");
+    if (!i) continue;
+    auto dim=loop.getUpperBound().getDefiningOp<memref::DimOp>();
+    // K is shared: its actual loop bound comes from the left operand.
+    const bool fromLeft=llvm::is_contained(lhs,i-1);
+    auto axes=fromLeft ? lhs : rhs;
+    require(loop->getBlock()==loops[i-1].getBody() && loop.getNumRegionIterArgs()==unsigned(loop==fold) &&
+            dim && dim.getSource()==(fromLeft ? left : right) &&
+            dim.getConstantIndex()==llvm::find(axes,i-1)-axes.begin(),"wrong transition bound or carry");
+    coords.push_back(loop.getInductionVar());
+  }
+  auto loadAt=[&](memref::LoadOp load,Value source,llvm::ArrayRef<unsigned> axes) {
+    require(load->getBlock()==fold.getBody() && load.getMemRef()==source &&
+            load.getIndices().size()==axes.size(),"wrong transition input");
+    for (auto [index,axis]:llvm::zip(load.getIndices(),axes))
+      require(index==coords[axis],"wrong transition input axis");
+  };
+  loadAt(loads[0],left,lhs);
+  loadAt(loads[1],right,rhs);
+  auto seed=fold.getInitArgs()[0].getDefiningOp<arith::ConstantFloatOp>();
+  auto sum=fold.getBody()->getTerminator()->getOperand(0).getDefiningOp<arith::AddFOp>();
+  require(seed && seed.getResult().getType().isF32() && seed.value().isPosZero() &&
+          sum && sum.getFastmath()==arith::FastMathFlags::none && sum.getLhs()==fold.getRegionIterArgs()[0],
+          "expected a strict f32 sum from positive zero");
+  auto mul=sum.getRhs().getDefiningOp<arith::MulFOp>();
+  require(mul && llvm::range_size(fold.getBody()->without_terminator())==4 &&
+          mul.getFastmath()==arith::FastMathFlags::none &&
+          mul.getLhs()==loads[0].getResult() && mul.getRhs()==loads[1].getResult(),
+          "wrong strict product or operand order");
+  coords.pop_back();
+  auto store=stores.front();
+  require(fold->getNextNode()==store.getOperation() && store.getValue()==fold.getResult(0) &&
+          store.getMemRef()==args[1] && llvm::equal(store.getIndices(),coords),
+          "expected a single store of the K result to the current destination");
+}
+
+void challengeComposition(mlir::MLIRContext &context) {
+  using T=ten::abi::TensorOp;
+  using Opt=cg::ClosedHostOptimization;
+  dr::Staging stage(std::filesystem::temp_directory_path());
+  // Two nonadjacent uses of one transition span publication and an
+  // independent ordinary contraction of exactly the same shape.
+  auto admission=admit(stage.path/"composition.mdsl",R"cpp(
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Cube = m::tensor_value<float,3>;
+using Line = m::tensor_value<float,1>;
+static Cube project(Cube s, m::Value a) noexcept {
+  return m::contract<2,1>(s,a,m::Numerics::strict_f32);
+}
+static Line apply(Line s, m::Value a) noexcept {
+  return m::contract<1,0>(a,s,m::Numerics::strict_f32);
+}
+MATCORE_REGION m::Result pipeline(m::tensor_view<float,3> X, m::tensor_view<float,2> A,
+                                  m::Shape n) noexcept {
+  auto x = m::read(X,3,4,2);
+  auto a = m::read(A,2,2);
+  auto y = m::iterate(n,x,project,a);
+  m::publish(y,X);
+  m::observe(X);
+  auto z = m::contract<2,1>(y,a,m::Numerics::strict_f32);
+  auto rows = m::sum_axis<1>(z,m::Numerics::strict_f32);
+  auto v = m::sum_axis<0>(rows,m::Numerics::strict_f32);
+  auto line = m::iterate(1,v,apply,a);
+  auto unused = m::iterate(0,z,project,a);
+  return m::complete();
+}
+)cpp");
+  require(bool(admission),admission.error);
+  std::string error;
+  auto carry=cg::MlirNativeRegion::issue(*admission.evidence,Opt::CarryReductions,false,error);
+  require(bool(carry),error);
+  require(carry->carriedReductions()=="3,6,7,8,9,10","wrong shared or ordinary reduction frontiers");
+  auto body=mlir::parseSourceString<mlir::ModuleOp>(carry->generalLeaf().scheduled_ir,&context);
+  require(body && llvm::range_size(body->getOps<mlir::func::FuncOp>())==5,
+          "lost or extra transition or ordinary reduction body");
+  checkTransition(*body,{ten::abi::tensorSpec(T::ContractIterate,3,2,1,1)},true,{0,1,3},{2,3});
+  checkTransition(*body,{ten::abi::tensorSpec(T::ContractIterate,1,2,0,1)},false,{0,1},{1});
+  auto ordinary=[&](std::uint64_t spec,llvm::ArrayRef<unsigned> lhs,llvm::ArrayRef<unsigned> rhs) {
+    auto fn=body->lookupSymbol<mlir::func::FuncOp>(ten::name({spec}));
+    require(bool(fn),"missing ordinary sibling");
+    require(cpu::verifyCarriedReduction(fn,lhs,rhs,error),error);
+  };
+  ordinary(ten::abi::tensorSpec(T::Contract,3,2,2,1),{0,1,3},{2,3});
+  ordinary(ten::abi::tensorSpec(T::SumAxis,3,0,1),{0,2,1},{});
+  ordinary(ten::abi::tensorSpec(T::SumAxis,2,0,0),{1,0},{});
+}
+
+void rejectMixedCarry() {
+  using Opt=cg::ClosedHostOptimization;
+  // A valid transition before AND after the incompatible step rules out
+  // checking only the first/last iteration or only the eligible subset.
+  for (const char *operands : {"y,point,x","y,point,c","c,point,c"}) {
+    dr::Staging stage(std::filesystem::temp_directory_path());
+    std::string producer=R"cpp(
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+static m::Value advance(m::Value s, m::Value a) noexcept {
+  return m::contract<1,0>(s,a,m::Numerics::strict_f32);
+}
+static float point(float s, float x) noexcept {
+  return m::sub(s,x,m::Numerics::strict_f32);
+}
+MATCORE_REGION m::Result pipeline(m::tensor_view<float,2> X, float c) noexcept {
+  auto x = m::read(X,2,2);
+  auto y = m::iterate(1,x,advance,x);
+  auto other = m::iterate(0,)cpp";
+    producer+=operands;
+    producer+=R"cpp();
+  auto z = m::iterate(2,y,advance,x);
+  return m::complete();
+}
+)cpp";
+    auto admission=admit(stage.path/"mixed.mdsl",producer);
+    require(bool(admission),admission.error);
+    const auto &e=*admission.evidence;
+    std::string error;
+    auto base=cg::MlirNativeRegion::issue(e,Opt::None,false,error);
+    require(bool(base),error);
+    require(!cg::verifyMlirNativeRegionProposal(e,Opt::CarryReductions,base->structuredRegion(),error) &&
+            error.starts_with("iterate currently requires"),
+            "carry admitted a mixed iteration or rejected outside the schedule gate: "+error);
+  }
 }
 
 void challengeContract() {
@@ -421,19 +601,45 @@ MATCORE_REGION m::Result pipeline(m::Storage X, m::Storage A, m::Shape n) noexce
   require(bool(native),error);
   const auto &proposal=native->structuredRegion();
   require(cg::verifyMlirNativeRegionProposal(e,Opt::None,proposal,error),error);
+  const auto optCarry=Opt::CarryReductions;
+  auto carry=cg::MlirNativeRegion::issue(e,optCarry,false,error);
+  require(bool(carry),error);
+  const auto &scheduled=carry->generalLeaf();
+  require(carry->structuredRegion()==proposal && carry->controlLLVM()==native->controlLLVM() &&
+          scheduled.structured_ir==native->generalLeaf().structured_ir &&
+          scheduled.bufferized_ir==native->generalLeaf().bufferized_ir &&
+          scheduled.scheduled_ir!=native->generalLeaf().scheduled_ir &&
+          carry->mathLLVM()!=native->mathLLVM() && carry->identity()!=native->identity() &&
+          carry->tensorLifetime()==cg::TensorLifetime::Standard && carry->mappedInputSites().empty() &&
+          native->carriedReductions().empty() && carry->carriedReductions()=="3,4,5",
+          "carry changed control, lost a frontier or failed to change the issued math");
+  require(cg::verifyMlirNativeRegionProposal(e,optCarry,proposal,error),error);
+  require(!native->matches(e,optCarry,error) && !carry->matches(e,Opt::None,error) &&
+          !cg::verifyMlirNativeRegionProposal(e,optCarry,scheduled.scheduled_ir,error),
+          "accepted stale schedule or private loops as the source graph");
+  using Life=cg::TensorLifetime;
+  for (auto mode : {Life::Borrow,Life::Retire,Life::BorrowAndRetire})
+    require(!cg::verifyMlirNativeRegionProposal(e,optCarry,proposal,error,mode) && !error.empty(),
+            "whole-state carry admitted a non-default lifetime");
+  require(!cg::verifyMlirNativeRegionProposal(e,optCarry,proposal,error,Life::Standard,
+                                             cg::MappedSumOrder::Input) && !error.empty(),
+          "whole-state carry admitted alternate traversal");
   for (auto opt : {Opt::UnrollIterate,Opt::VectorizeIterate})
     require(!cg::verifyMlirNativeRegionProposal(e,opt,proposal,error) &&
-            error=="iterate with a tensor invariant requires --optimization none",
+            error.starts_with("iterate with a tensor invariant requires"),
             "wrong schedule gate for whole-state iteration: "+error);
+  require(!cg::verifyMlirNativeRegionProposal(e,Opt::ProjectBroadcast,proposal,error) &&
+          error.starts_with("iterate currently requires"),"whole-state projection gate: "+error);
   for (auto mode : {cg::TensorLifetime::Borrow,cg::TensorLifetime::Retire})
     require(!cg::verifyMlirNativeRegionProposal(e,Opt::None,proposal,error,mode) &&
-            error=="iterate with a tensor invariant requires the default schedule and owned inputs",
+            error.starts_with("iterate with a tensor invariant requires"),
             "wrong lifetime gate for whole-state iteration: "+error);
 
   mlir::MLIRContext context;
   auto dialects=cpu::RegionStrictOutlineV1::seed(context);
   require(bool(dialects.structured),dialects.error);
-  context.loadDialect<mlir::cf::ControlFlowDialect,mlir::LLVM::LLVMDialect,mlir::scf::SCFDialect>();
+  context.loadDialect<mlir::cf::ControlFlowDialect,mlir::LLVM::LLVMDialect,mlir::scf::SCFDialect,
+                      mlir::memref::MemRefDialect>();
   auto graph=mlir::parseSourceString<mlir::ModuleOp>(proposal,&context);
   auto leaf=mlir::parseSourceString<mlir::ModuleOp>(native->generalLeaf().structured_ir,&context);
   require(graph && leaf,"parse issued whole-state recurrence");
@@ -443,6 +649,13 @@ MATCORE_REGION m::Result pipeline(m::Storage X, m::Storage A, m::Shape n) noexce
   const ten::Recipe pre{ten::abi::tensorSpec(T::ContractIterate,2,2,0,1)};
   const ten::Recipe post{ten::abi::tensorSpec(T::ContractIterate,2,2,1,0)};
   const ten::Recipes recipes{{preT,{3}},{pre,{4}},{post,{5}}};
+  auto body=mlir::parseSourceString<mlir::ModuleOp>(scheduled.scheduled_ir,&context);
+  require(body && llvm::range_size(body->getOps<mlir::func::FuncOp>())==recipes.size(),
+          "missing whole-state function or surviving helper");
+  checkTransition(*body,preT,false,{2,0},{2,1});
+  checkTransition(*body,pre,false,{0,2},{2,1});
+  checkTransition(*body,post,true,{0,2},{2,1});
+  challengeComposition(context);
   for (unsigned change=0; change<4; ++change) {
     mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone();
     llvm::SmallVector<mlir::func::CallOp> calls;
@@ -467,9 +680,10 @@ MATCORE_REGION m::Result pipeline(m::Storage X, m::Storage A, m::Shape n) noexce
       call->setOperand(4,state);
     } else call->setOperand(5,calls[0].getOperand(5));
     require(mlir::succeeded(mlir::verify(*copy)),"ill-typed whole-state call change");
-    require(!cg::verifyMlirNativeRegionProposal(e,Opt::None,cr::printModule(*copy),error) &&
-            error.starts_with("MLIR-native source frontier verification failed:"),
-            "whole-state substitution missed at source frontier: "+error);
+    for (auto opt : {Opt::None,optCarry})
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
+              error.starts_with("MLIR-native source frontier verification failed:"),
+              "whole-state substitution missed at source frontier: "+error);
   }
 
   // Mutate the same body in both the proposal and the transported outline.
@@ -510,37 +724,84 @@ MATCORE_REGION m::Result pipeline(m::Storage X, m::Storage A, m::Shape n) noexce
       fill->erase();
       break;
     }
+    case 6: { // Swap the destinations without changing the rotation.
+      auto init=loop.getInitArgs();
+      loop.getInitArgsMutable().assign(mlir::ValueRange{init[0],init[2],init[1]});
+      break;
+    }
+    case 7: {
+      auto fill=mlir::dyn_cast<mlir::linalg::FillOp>(product->getPrevNode());
+      require(bool(fill),"missing transition initialization");
+      auto seed=fill->getOperand(0).getDefiningOp<mlir::arith::ConstantFloatOp>();
+      require(seed && seed.value().isPosZero(),"wrong transition sum seed");
+      seed->setAttr("value",b.getF32FloatAttr(-0.0f));
+      break;
+    }
+    case 8: {
+      mlir::arith::MulFOp mul;
+      product.walk([&](mlir::arith::MulFOp op){mul=op;});
+      require(bool(mul),"missing transition multiply");
+      mul.setFastmath(mlir::arith::FastMathFlags::contract);
+      break;
+    }
     }
     require(mlir::succeeded(mlir::verify(module)),"ill-typed whole-state loop change");
   };
-  for (unsigned change=0; change<6; ++change) {
+  using Schedule=ten::OutlineSchedule;
+  mlir::OwningOpRef<mlir::ModuleOp> replay=leaf->clone();
+  auto direct=ten::lower(*replay,recipes,false,Schedule::Carry);
+  require(direct && direct.scheduled_ir==scheduled.scheduled_ir,
+          "transported transition replay did not reproduce the issued schedule: "+direct.error);
+  for (unsigned change=0; change<9; ++change) {
     mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone(), outline=leaf->clone();
     mutate(*copy,change);
     mutate(*outline,change);
-    require(!cg::verifyMlirNativeRegionProposal(e,Opt::None,cr::printModule(*copy),error) &&
-            error.starts_with("proposal differs from source-bound"),"changed loop in proposal: "+error);
-    auto denied=ten::lower(*outline,recipes,false);
-    require(!denied && denied.error=="source tensor body differs from the strict indexing contract",
-            "changed loop reached lowering: "+denied.error);
+    for (auto opt : {Opt::None,optCarry})
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
+              error.starts_with("proposal differs from source-bound"),"changed loop in proposal: "+error);
+    for (auto schedule : {Schedule::Default,Schedule::Carry}) {
+      auto denied=ten::lower(*outline,recipes,false,schedule);
+      require(!denied && denied.error=="source tensor body differs from the strict indexing contract",
+              "changed loop reached lowering: "+denied.error);
+    }
   }
 
-  using Schedule=ten::OutlineSchedule;
-  for (auto schedule : {Schedule::VectorizeIterate,Schedule::Carry,Schedule::Input}) {
+  for (auto schedule : {Schedule::VectorizeIterate,Schedule::Input}) {
     auto denied=ten::lower(*leaf,recipes,false,schedule);
-    require(!denied && denied.error=="tensor iteration with a field requires the default schedule",
+    require(!denied && denied.error.starts_with("tensor iteration with a field requires"),
             "whole-state schedule accepted or rejected elsewhere: "+denied.error);
   }
   rejectSibling(context,preT);
+  // These individual recipes seed correctly. They must not ride along
+  // with a qualified body across the independent outline boundary.
+  for (auto spec : {ten::abi::tensorSpec(T::TensorIterate,2,2),ten::abi::tensorSpec(T::TensorIterate,2),
+                    ten::abi::tensorSpec(T::ScalarIterate,0),ten::abi::tensorSpec(T::Add,2,1,0,128)}) {
+    ten::Recipe other{spec};
+    if (!ten::abi::TensorSignature(spec).projected())
+      other.steps={{ten::ScalarStep::Kind::Mul,1,2}};
+    ten::Recipes mixed{{preT,{3}},{other,{4}}};
+    mlir::OwningOpRef<mlir::ModuleOp> outline=mlir::ModuleOp::create(graph->getLoc());
+    require(ten::seed(*outline,mixed,error),error);
+    auto denied=ten::lower(*outline,mixed,false,Schedule::Carry);
+    require(!denied && !denied.error.empty() &&
+            denied.error!="source tensor body differs from the strict indexing contract",
+            "invalid private carry mixture admitted or failed before schedule check: "+denied.error);
+  }
   require(!ten::loanableInputs(preT) && ten::shim(preT,1).empty() && ten::shim(preT,2).empty(),
           "whole-state step admitted a borrowed seed or matrix");
-  for (unsigned change=0; change<4; ++change) {
+  for (unsigned change=0; change<6; ++change) {
     auto forged=preT;
     if (change==0) forged.spec|=std::uint64_t{1}<<40;
     if (change==1) forged.dst=ten::Destination::LastLhs;
     if (change==2) forged.steps={{ten::ScalarStep::Kind::Mul,1,2}};
     if (change==3) forged.unrolled=2;
+    if (change==4) forged.projectedLhs=true;
+    if (change==5) forged.prefix={T::Add};
     mlir::OwningOpRef<mlir::ModuleOp> invalid=mlir::ModuleOp::create(graph->getLoc());
     require(!ten::seed(*invalid,{{forged,{3}}},error),"accepted forged whole-state signature or role");
+    auto denied=ten::lower(*leaf,{{forged,{3}},{pre,{4}},{post,{5}}},false,Schedule::Carry);
+    require(!denied && denied.error=="source tensor body differs from the strict indexing contract",
+            "carry accepted a malformed transition recipe");
   }
 }
 
@@ -759,6 +1020,7 @@ int main(int argc, char **argv) {
     challenge(argv[3],Arithmetic::LiteralDense);
     challenge(argv[3],Arithmetic::Field);
     challengeContract();
+    rejectMixedCarry();
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n'; return 1;
