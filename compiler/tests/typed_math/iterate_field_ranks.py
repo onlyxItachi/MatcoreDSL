@@ -1,4 +1,5 @@
 """One source graph for all dense ranks, including a dead step with an unused field."""
+from pathlib import Path
 from string import Template
 
 import reuse
