@@ -67,7 +67,9 @@ regions. For scalar and coordinate-wise updates see [iteration](ITERATE_SCALAR_V
 a named, statically bound step describes a closed mathematical body, **not**
 a callable host helper. Define the step in the same TU as the region;
 the [separate caller](../../compiler/examples/iterate_library/README.md)
-does not declare or invoke it.
+does not declare or invoke it. A dense step can take a shared float or
+a [fixed value of identical shape](ITERATE_SCALAR_V1.md#use-a-fixed-field).
+For the latter use no optimization or lifetime flags.
 
 ## Bind shapes and values
 
