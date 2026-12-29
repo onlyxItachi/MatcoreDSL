@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#186](https://github.com/onlyxItachi/MatcoreDSL/pull/186),
-normal merge `01bd458cc775138b1288d171423da5416b068cde`.
+Latest canonical engineering checkpoint: [#187](https://github.com/onlyxItachi/MatcoreDSL/pull/187),
+normal merge `53d1fa0324e11612378615879e2f0b089260b9f0`.
 
 ## Architecture
 
@@ -24,7 +24,7 @@ normal merge `01bd458cc775138b1288d171423da5416b068cde`.
 
 ## Material change
 
-[Borrowed inputs](GENERAL_TENSOR_EXECUTION_V1.md#borrow-inputs) can avoid selected read snapshots under a separate opt-in. The issuer proves eligibility; overlapping or late-observed storage and recurrences retain their existing obligations.
+[Input borrowing](GENERAL_TENSOR_EXECUTION_V1.md#borrow-inputs) and private last-use retirement can now coexist in eligible straight-line programs. They are independent proofs, not blanket permission to recycle live or externally visible storage.
 
 ## Unsupported or unproven
 
@@ -35,4 +35,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Qualify input loans together with last-use temporary retirement; neither proof alone licenses the other policy.
+Qualify an opt-in projected broadcast on the edge between two mapped reductions so an intermediate expansion need not acquire physical storage.
