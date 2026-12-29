@@ -1,0 +1,14 @@
+#include "api.h"
+
+// Explicit four-step composition: count has the same ABI but is ignored.
+MATCORE_REGION m::Result propagateM(Matrix X, Matrix A, Matrix Y, Shape h, Shape k, Shape count) noexcept {
+  auto start = m::read(X, h, k);
+  auto map = m::read(A, k, k);
+  auto one = m::contract<1, 0>(start, map, m::Numerics::strict_f32);
+  auto two = m::contract<1, 0>(one, map, m::Numerics::strict_f32);
+  auto three = m::contract<1, 0>(two, map, m::Numerics::strict_f32);
+  auto result = m::contract<1, 0>(three, map, m::Numerics::strict_f32);
+  m::publish(result, Y);
+  m::observe(Y);
+  return m::complete();
+}

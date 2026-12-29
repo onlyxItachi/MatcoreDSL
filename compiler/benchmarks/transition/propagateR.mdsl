@@ -1,0 +1,14 @@
+#include "api.h"
+
+static m::Value nextState(m::Value previous, m::Value a) noexcept {
+  return m::contract<1, 0>(previous, a, m::Numerics::strict_f32);
+}
+
+MATCORE_REGION m::Result propagateR(Matrix X, Matrix A, Matrix Y, Shape h, Shape k, Shape count) noexcept {
+  auto start = m::read(X, h, k);
+  auto map = m::read(A, k, k);
+  auto result = m::iterate(count, start, nextState, map);
+  m::publish(result, Y);
+  m::observe(Y);
+  return m::complete();
+}

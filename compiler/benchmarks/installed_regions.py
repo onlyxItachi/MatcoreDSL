@@ -34,7 +34,14 @@ def receipt(path, **expected):
 
 
 def issue(name, unit, source, out, driver, hashes, run, *, policy, count,
-          fused=None, ordered=None, unrolled=None, vectorized=None, borrowed=None):
+          fused=None, ordered=None, unrolled=None, vectorized=None, borrowed=None,
+          carried=None, sliced=None):
+    require((sliced is not None) == (policy == "slice-iterate") and
+            (sliced is None or (sliced and not any((fused, ordered, unrolled, vectorized, borrowed, carried)))),
+            "invalid slice request")
+    require((carried is not None) == (policy == "carry-reductions") and
+            (carried is None or (carried and not any((fused, ordered, unrolled, vectorized, borrowed)))),
+            "invalid carry request")
     unit = out / "source" / unit
     unit.write_bytes(source)
     lib = out / f"lib{name}.so"
@@ -52,7 +59,9 @@ def issue(name, unit, source, out, driver, hashes, run, *, policy, count,
                 compiler_pipeline="mlir-native-v1", candidate="generated-strict",
                 realization="source-general-tensor-strict-f32",
                 optimization=policy,
-                pattern_parameters="none;" + ("vectorize-iterate-x4-v1" if vectorized else
+                pattern_parameters="none;" + ("slice-iterate-right-v1" if sliced else
+                                              "strict-reduction-carry-v1" if carried else
+                                              "vectorize-iterate-x4-v1" if vectorized else
                                               "unroll-iterate-v1" if unrolled else
                                               "mapped-sum-input-order-v1" if ordered else "baseline-only"),
                 region_name_hex=name.encode().hex(), target="x86_64-pc-linux-gnu",
@@ -64,9 +73,10 @@ def issue(name, unit, source, out, driver, hashes, run, *, policy, count,
     require(m.get("unrolled_iteration_sites") == unrolled, "wrong iteration count binding")
     require(m.get("vectorized_iteration_sites") == vectorized, "wrong iteration lane binding")
     require(m.get("borrowed_tensor_reads") == borrowed, "wrong borrowed reads")
+    require(m.get("carried_reduction_frontiers") == carried, "wrong carried reductions")
+    require(m.get("sliced_iteration_sites") == sliced, "wrong row-local coverage")
     unrelated = {"bridged_broadcast_frontiers", "retired_tensor_handles",
-                 "projected_broadcast_frontiers",
-                 "reuse_lhs_frontiers", "carried_reduction_frontiers"}
+                 "projected_broadcast_frontiers", "reuse_lhs_frontiers"}
     require(unrelated.isdisjoint(m), "unexpected optimization in study arm")
     stages = {m[f"stage_{i}_name"]: m[f"stage_{i}_sha256"] for i in range(count)}
     require(len(stages) == count, "duplicate stage")
@@ -179,6 +189,8 @@ def compare(description, here, sources, prepare, cells, order, prefix, *, runtim
     sources = [here / n for n in ("api.h", "client.h", "consumer.cpp", "direct.cpp",
                                   "checked.cpp", "run.py", *sources)]
     sources.append(Path(__file__).resolve())
+    if runtime_arg:
+        sources.append(Path(__file__).resolve().with_name("installed_trial.h"))
     if allow_openblas and args.openblas:
         provider = args.openblas.resolve(strict=True)
         require(provider.is_file() and provider.name.startswith("libopenblas"), "not an OpenBLAS library")
