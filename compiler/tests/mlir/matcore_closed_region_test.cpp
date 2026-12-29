@@ -90,6 +90,120 @@ void modelReject(cr::Program p, const std::function<void(cr::Program &)> &mutati
   std::string error;
   check(!cr::verifyProgram(p, error) && !error.empty(), message);
 }
+void checkFieldIteration(const cr::Program &common, mlir::ModuleOp scalarInvariant) {
+  auto p = common;
+  auto &r = p.regions.front();
+  auto &ops = r.body;
+  ops[0].read_extents[0] = {cr::Dimension::Kind::ShapeParameter, 0, 2};
+  ops[1].read_extents[0] = literal(2);
+  ops[3].rhs = ops[5].rhs = 2;
+  // Valid, dominating alternatives with a wrong trailing extent or rank.
+  r.resources[3].type = cr::ValueType::tensor(cr::ElementType::F32, 1);
+  auto vector = read(4, 4, 6, 1);
+  vector.read_extents.pop_back();
+  ops.insert(ops.begin() + 2, {read(3, 3, 2, 1), vector});
+
+  auto &context = *scalarInvariant.getContext();
+  std::string error;
+  auto built = cr::buildModule(p, context);
+  check(built && cr::verifyModuleMatchesProgram(p, *built.module, error),
+        "dense field iteration pairs: " + built.error);
+  if (!built) return;
+  auto m = *built.module;
+  auto parsed = mlir::parseSourceString<mlir::ModuleOp>(cr::printModule(m), &context);
+  check(parsed && cr::verifyModuleMatchesProgram(p, *parsed, error), "field witness round trip");
+  auto loops = all(m, "iterate"), reads = all(m, "read");
+  if (loops.size() != 2 || reads.size() != 4) {
+    check(false, "field iteration lost an operand or dead zero-trip site");
+    return;
+  }
+  auto *live = loops.front(), *dead = loops.back();
+  auto seed = reads[0]->getResult(0), field = reads[1]->getResult(0);
+  check(live->getOperand(2) == seed && live->getOperand(3) == field &&
+        dead->getOperand(2) == live->getResult(0) && dead->getOperand(3) == field &&
+        seed.getType() != field.getType() && live->getResult(0).getType() == seed.getType() &&
+        dead->getResult(0).getType() == seed.getType(),
+        "field is an immutable operand, not a refinement of the carried type");
+  for (auto *loop : loops) {
+    auto &step = loop->getRegion(0).front();
+    auto *add = step.back().getOperand(0).getDefiningOp();
+    check(step.getNumArguments() == 2 && step.getArgument(0).getType().isF32() &&
+          step.getArgument(1).getType().isF32() && step.back().getOperand(0).getType().isF32() &&
+          step.front().getOperand(0) == step.getArgument(0) &&
+          step.front().getOperand(1) == step.getArgument(0) &&
+          add && add->getOperand(1) == step.getArgument(1),
+          "a field supplies one local f32 per coordinate");
+  }
+  auto old = all(scalarInvariant, "iterate").back()->getAttrOfType<mlir::DictionaryAttr>("obligations");
+  auto obligations = dead->getAttrOfType<mlir::DictionaryAttr>("obligations");
+  check(old && obligations && obligations == live->getAttr("obligations") && obligations != old &&
+        old.get("dispatch_retained") == obligations.get("dispatch_retained"),
+        "the dead zero-trip site retains the same additional field obligations");
+  if (!old || !obligations) return;
+  const auto require = [&](llvm::StringRef key, llvm::StringRef name) {
+    auto items = obligations.getAs<mlir::ArrayAttr>(key);
+    auto token = mlir::StringAttr::get(&context, name);
+    if (!items) {
+      check(false, "missing obligation array " + key.str());
+      return;
+    }
+    for (bool replace : {false, true}) {
+      reject(p, m, [&](mlir::ModuleOp c) {
+        mlir::NamedAttrList changed(obligations);
+        llvm::SmallVector<mlir::Attribute> entries;
+        for (auto item : items) {
+          if (item != token) entries.push_back(item);
+          else if (replace) entries.push_back(mlir::StringAttr::get(&context, "invariant_unchanged"));
+        }
+        auto array = mlir::ArrayAttr::get(&context, entries);
+        if (!replace)
+          check(items.size() == entries.size() + 1 && array == old.get(key),
+                "dense obligations extended exactly by " + name.str());
+        changed.set(key, array);
+        all(c, "iterate").back()->setAttr("obligations", changed.getDictionary(&context));
+      }, std::string(replace ? "substitution of " : "removal of ") + name.str());
+    }
+  };
+  require("runtime_required", "invariant_same_shape_before_count");
+  require("realization_required", "invariant_at_same_coordinate");
+  reject(p, m, [&](mlir::ModuleOp c) {
+    all(c, "iterate").front()->setAttr("obligations", old);
+  }, "dense field cannot borrow common scalar obligations");
+  reject(common, scalarInvariant, [&](mlir::ModuleOp c) {
+    all(c, "iterate").back()->setAttr("obligations", obligations);
+  }, "common scalar cannot borrow dense field obligations");
+  for (auto i : {2u, 3u})
+    reject(p, m, [i](mlir::ModuleOp c) {
+      all(c, "iterate").back()->setOperand(3, all(c, "read")[i]->getResult(0));
+    }, i == 2 ? "static axis conflict after dynamic axis" : "rank mismatch");
+  reject(p, m, [](mlir::ModuleOp c) {
+    auto *op = all(c, "iterate").back();
+    op->getResult(0).setType(op->getOperand(3).getType());
+  }, "even a dead zero-trip result cannot adopt the field shape");
+  reject(p, m, [](mlir::ModuleOp c) {
+    auto *op = all(c, "iterate").back();
+    op->getRegion(0).front().getArgument(1).setType(op->getOperand(3).getType());
+  }, "field cannot change the scalar step signature");
+
+  // Same tensor types, independent dynamic extents. Swapping the live
+  // operands is well typed and must fail only when paired to the original.
+  ops[1].read_extents[0] = {cr::Dimension::Kind::ShapeParameter, 0, 3};
+  ops.back().rhs = ops.back().lhs; // immutable seed also serves as the field
+  auto forward = cr::buildModule(p, context);
+  check(forward && cr::verifyModuleMatchesProgram(p, *forward.module, error),
+        "independent extents and repeated SSA operand: " + forward.error);
+  if (!forward) return;
+  auto reversed = p;
+  auto &first = reversed.regions.front().body[5];
+  first.lhs = 2; first.rhs = 1;
+  auto opposite = cr::buildModule(reversed, context);
+  check(opposite && cr::verifyModuleMatchesProgram(reversed, *opposite.module, error),
+        "opposite field binding independently pairs: " + opposite.error);
+  if (!opposite) return;
+  check(!cr::verifyModuleMatchesProgram(p, *opposite.module, error) &&
+        !cr::verifyModuleMatchesProgram(reversed, *forward.module, error),
+        "valid equal-typed seed and field bindings are not interchangeable");
+}
 void checkIteration(mlir::MLIRContext &context) {
   using K = cr::Operation::Kind;
   auto p = program();
@@ -154,6 +268,9 @@ void checkIteration(mlir::MLIRContext &context) {
   reject(p, m, [](mlir::ModuleOp c) {
     all(c, "iterate").front()->setOperand(2, all(c, "read").front()->getResult(0));
   }, "tensor cannot replace a scalar seed");
+  reject(p, m, [](mlir::ModuleOp c) {
+    all(c, "iterate").back()->setOperand(3, all(c, "read").front()->getResult(0));
+  }, "a scalar seed cannot bind a field invariant");
   reject(p, m, [](mlir::ModuleOp c) {
     all(c, "step_mul").front()->setOperand(0, all(c, "iterate").front()->getOperand(2));
   }, "step cannot capture the initial seed instead of using the current state");
@@ -270,7 +387,8 @@ void checkIteration(mlir::MLIRContext &context) {
   reject(lifted, module, [](mlir::ModuleOp c) {
     auto *outer = all(c, "iterate").front();
     outer->setOperand(3, outer->getOperand(2));
-  }, "dense state as a scalar invariant");
+  }, "field substituted without replacing scalar-invariant obligations");
+  checkFieldIteration(lifted, module);
 }
 
 // Both operators are valid with either RHS. Self-consistency therefore

@@ -252,6 +252,10 @@ public:
   // Even a bypass must materialize an owned result for a borrowed seed.
   Status strictIterateTensorInput(Frontier, std::uint64_t spec, TensorInputV1 initial,
                                   float invariant, std::uint64_t count, Value &out) noexcept;
+  // Owned, same-shape invariant at each coordinate. Both inputs may be
+  // the same immutable value, but neither may be the output slot.
+  Status strictIterateTensorField(Frontier, std::uint64_t spec, const Value &initial,
+                                  const Value &invariant, std::uint64_t count, Value &out) noexcept;
   // Guard-only broadcast for an authenticated adjacent, sole RHS use. The
   // compiler keeps both operands live and binds that same like as the next
   // map's lhs. No Value, allocation, candidate invocation or borrowed pointer.
@@ -350,6 +354,9 @@ private:
   struct ActiveCall;
   Status invokeStrictScalar(Frontier, std::uint64_t spec, float x, float y,
                             const std::uint64_t *steps, float &out) noexcept;
+  Status invokeTensorIteration(Frontier, std::uint64_t spec, TensorInputV1 initial,
+                               float scalar, const Value *field, std::uint64_t count,
+                               Value &out) noexcept;
   struct TensorShape;
   Status issueLoan(Frontier, const float *, std::size_t count, std::uint64_t rank,
                    const std::uint64_t *dims, ReadLoanV1 &) noexcept;

@@ -112,7 +112,8 @@ struct Operation {
   // f32 representation without arithmetic or a control-flow branch.
   Id on_true = 0;
   Id on_false = 0;
-  // Iterate only: lhs = scalar or dense seed, rhs = common scalar invariant.
+  // Iterate only: lhs = scalar or dense seed. Bind the rhs scalar everywhere,
+  // or take rhs[p] once per coordinate from a same-shape immutable tensor.
   // The same scalar SSA body applies to each state element independently.
   // The result preserves every seed extent, with no cross-element edges.
   // Both operands are evaluated even at zero, which forwards the seed bits.

@@ -118,6 +118,25 @@ int main(int argc, char **argv) {
       };
       for (const auto &count : {"-1", "9223372036854775808ULL", "true", "1.0", "+n", "n+1"})
         reject(count, step+call(count));
+      // The field overload must be an implicit instantiation of the real
+      // declaration. A type-compatible replacement is still an arbitrary
+      // C++ call; this is not permission to silently reinterpret it.
+      const auto dense = [](const std::string &callee) {
+        return "MATCORE_REGION Result region(Storage x, Storage y, Shape n) noexcept {"
+               "auto a=read(x,2,3); auto b=read(y,2,3); auto v=" + callee +
+               "(n,a,step,b); publish(v,y);return complete();}\n";
+      };
+      {
+        Fixture f(argv[1],argv[2],include,header+step+dense("m::iterate"));
+        auto accepted=f.admit();
+        check(bool(accepted),"implicit field step: "+accepted.error);
+        paired(accepted,"iteration with distinct field");
+      }
+      reject("explicit field template arguments",step+dense("m::iterate<m::Value>"));
+      for (const std::string mode : {"template<>", "extern template"})
+        reject("replaced field step: "+mode,"namespace matcore::mdsl {" + mode +
+               " Value iterate<Value>(Shape,Value,float (&)(float,float) noexcept,Value) noexcept; }\n" +
+               step+dense("m::iterate"));
       reject("local count",step+call("k","step","auto k=n;"));
       reject("effectful step selection",step+"void side();\n"+call("n","(side(),step)"));
       reject("escape",step+call("n")+"auto escape=&step;\n");

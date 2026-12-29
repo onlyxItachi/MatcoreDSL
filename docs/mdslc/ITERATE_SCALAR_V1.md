@@ -70,7 +70,9 @@ internal definition before the final link; the caller sees only the
 ordinary region declaration. See the [two-stage reciprocal example](../../compiler/examples/iterate_library/README.md)
 for a published checkpoint and a second, independently counted stage.
 
-Use the default schedule (`--optimization none`), request
+For a [fixed tensor field](#use-a-fixed-field), use only the default schedule,
+owned inputs and standard lifetimes for the **entire** region. With only
+scalar invariants, use the default schedule (`--optimization none`), request
 [short static expansion](#expand-short-static-steps) or
 [pack independent coordinates](#pack-independent-coordinates). None requests
 [seed loans](#borrow-dense-seeds) automatically. The hybrid default,
@@ -166,8 +168,8 @@ invariant are not interchangeable.
 The **same named step** may instead take its state from a dense FP32 value
 of compile-time rank 1–8 with dynamic extents. Pass the value (for example
 from `read`), **not** a storage view. The step's two parameters and return
-type are still scalar. The second operand is one explicit immutable FP32
-invariant shared by every element. For example, inside a region with two
+type are still scalar. One option is an immutable FP32 invariant shared
+by every element. For example, inside a region with two
 counts, a scalar parameter and a previously read rank-eight tensor:
 
 ```cpp
@@ -193,7 +195,7 @@ before touching the next. The executable uses a Linalg identity map over
 the domain with a scalar SCF carry inside. This is not a tensor copy per
 iteration. No backend or scheduling choice enters the semantic Program.
 
-The site always checks the count, including for empty tensors or an
+After verifying its operands, the site checks the count, including for empty tensors or an
 unused result. The source adapter checks candidate, shape and FP environment.
 Zero steps preserve the seed's bits. An empty domain does not attempt
 `count` trips. In either case the runtime may retain the immutable seed's
@@ -203,11 +205,43 @@ failure there does not erase prior effects. Neither path changes the
 original mathematical value or authorizes a later destructive update.
 
 A transition mixing coordinates (such as a stencil or matrix product),
-a tensor-valued invariant, a changing shape, a step index, early exit, or
+a changing shape, a step index, early exit, or
 an observation *inside* the step is outside this lift. Split a computation
 at an externally required observation using two explicitly counted stages.
 A general tensor backedge will need its own lifetime and failure proof;
 a straight-line last use is insufficient.
+
+### Use a fixed field
+
+A dense seed can also take an immutable FP32 **value of the same shape**
+as its invariant. Pass the result of a read or another expression, not a
+view. The step still takes two floats. At coordinate `p` it receives
+`(previous[p], field[p])` on **every** trip. Nothing reads the field
+again from its original storage. Even if seed and field are the same
+value, only the first argument evolves.
+
+```cpp
+// In the region, after reading alpha and base. screen(x,a) computes
+// x + (a - x*a) with three separately rounded strict operations.
+auto stack = m::iterate(extra, alpha, screen, alpha);
+auto composite = m::iterate(stacks, base, screen, stack);
+```
+
+The [full source](../../compiler/tests/typed_math/iterate_field_user.mdsl)
+publishes and observes the stack before a late background read. An
+overlap can change that read, not the previously bound alpha.
+
+- The rank must match. No implicit broadcast. Statically conflicting
+  axes fail admission. At the iterate site, unequal runtime extents fail
+  with `shape_mismatch` **before** the count check. Equal element counts
+  are insufficient. This holds for zero trips, empty tensors, dead results
+  and even a step that ignores the second argument.
+- Use `--pipeline mlir-native --candidate generated-strict` with baseline
+  shims, `--optimization none` and no lifetime or traversal flags. This
+  restriction includes other recurrences in the same region.
+- This is still an identity-indexed Linalg map with one scalar time loop.
+  It cannot exchange information between coordinates. See the
+  [rank and failure oracle](../../compiler/tests/typed_math/iterate_field_ranks.py).
 
 ## Pack independent coordinates
 

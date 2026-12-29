@@ -10,11 +10,13 @@ import shared
 import unroll_iterate
 import spatial_iterate
 import iterate_loans
+import iterate_field_user
+import iterate_field_ranks
 from iterate_ranks import rank_sweep
 
 b1 = scalar.b1
 check = b1.require
-STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|6square|11squareShift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay|8increase|8decrease|4grow|4step|4gain)ff"
+STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|6square|11squareShift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay|8increase|8decrease|4grow|4step|4gain|6screen|6adjust)ff"
 
 
 def verify_carry(body, recipe, seed, invariant, outputs, tag, *, rank=0, dtype="float"):
@@ -62,7 +64,9 @@ def tensor_flow(fn, bundle, recipe, symbol, ir, linked_ir):
     # Independent spatial coordinates outside, a single strict logical time
     # recurrence inside. No tensor state allocation or write per step.
     spec = int(recipe.split("_")[0])
-    rank = spec >> 8
+    rank = (spec >> 8) & 255
+    field = bool(spec >> 16)
+    check(not field or spec >> 16 == rank, "field rank does not match state")
     structured = (bundle / "tensor.ll.structured.mlir").read_text()
     high = re.search("func.func @" + symbol + r"\(.*?\n  \}", structured, re.S)
     check(high and high[0].count("linalg.generic") == 1 and high[0].count('"parallel"') == rank and
@@ -73,17 +77,30 @@ def tensor_flow(fn, bundle, recipe, symbol, ir, linked_ir):
     step, tail = time.split("scf.yield")
     coords = re.findall(r"scf\.for (%\w+) =", prefix)
     indices = "[" + ", ".join(coords) + "]"
+    dst = "%arg2" if field else "%arg1"
+    # A checked field still binds its shape when the pure step ignores
+    # argument 2. The pinned lowering removes precisely that unused load.
+    pairs = re.findall(r"_(?:add|sub|mul|div)(\d+)_(\d+)", recipe)
+    reads_field = field and any("2" in pair for pair in pairs)
     check(len(coords) == rank and "memref.load %arg0" + indices in prefix and
+          fn[0].count("memref.load") == 1 + reads_field and
+          (not reads_field or "memref.load %arg1" + indices in prefix) and
           "to %arg3 " in step and "memref." not in step and "scf.for" not in step and
-          fn[0].count("memref.store") == 1 and ", %arg1" + indices in tail,
+          fn[0].count("memref.store") == 1 and ", " + dst + indices in tail,
           "wrong indices, trip source or loop storage")
     for module in (ir, linked_ir):
         body = re.search(r"^define internal void @" + symbol + r"\(.*?\n\}", module, re.M | re.S)
         check(body and module.count("call void @" + symbol + "(") == 1, "unreachable dense recipe")
-        params = re.search(r"float (%[\w.-]+), i64 (%[\w.-]+)\)", body[0].splitlines()[0])
-        check(params, "missing lifted invariant or count")
-        invariant, count = params.groups()
+        header = body[0].splitlines()[0]
         seeds = re.findall(r"(%[\w.-]+) = load float,", body[0])
+        if field:
+            params = re.search(r"i64 (%[\w.-]+)\)", header)
+            check(params and len(seeds) == 1 + reads_field, "wrong fixed field loads or count")
+            invariant, count = (seeds.pop() if reads_field else None), params[1]
+        else:
+            params = re.search(r"float (%[\w.-]+), i64 (%[\w.-]+)\)", header)
+            check(params, "missing lifted invariant or count")
+            invariant, count = params.groups()
         stores = re.findall(r"store float (%[\w.-]+),", body[0])
         check(len(seeds) == len(stores) == 1 and
               re.search(r"icmp slt i64 %[\w.-]+, " + re.escape(count) + r"\b", body[0]),
@@ -140,7 +157,8 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
     else:
         check("unrolled_iteration_sites" not in record and "schedule" not in manifest,
               "unsolicited specialization")
-    tags = {int(recipe.split("_")[0]) & 255 for recipe in sites.values()}
+    tags = {(int(recipe.split("_")[0]) & 255, bool(int(recipe.split("_")[0]) >> 16))
+            for recipe in sites.values()}
     loops = (bundle / "tensor.ll.scheduled.mlir").read_text()
     ir = (bundle / "tensor.ll").read_text()
     linked_ir = (bundle / "math.ll").read_text()
@@ -203,7 +221,8 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
     disassembly = b1.objdump(exe if library else bundle / soname)
     linked = b1.calls(disassembly)
     leaf = "__matcore_strict_tensor_v2"
-    for tag, adapter in ((28, "13strictIterate"), (29, "19strictIterateTensor")):
+    for tag, adapter in (((28, False), "13strictIterate"), ((29, False), "19strictIterateTensor"),
+                         ((29, True), "24strictIterateTensorField")):
         checked = [n.removesuffix("@plt") for n in calls if "SessionAbiV2" + adapter + "E" in n]
         check(len(checked) == int(tag in tags) and (not checked or leaf in b1.reachable(linked, checked)),
               "wrong checked route to generated dispatch: " + adapter)
@@ -228,7 +247,9 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
               "rank-eight full sum missing")
         required.add("add")
     check({op for ops in arithmetic.values() for op in ops} == required, "wrong linked scalar arithmetic")
-    if "div" in required:
+    # Require the linked pair for every study that actually contains
+    # the two-op sequence. A division-only step must have no subtraction.
+    if any(re.search(r"_div\d+_\d+_sub", recipe) for recipe in expected.values()):
         check(any(("div", "sub") in zip(ops, ops[1:]) for ops in arithmetic.values()),
               "no linked scalar division followed by subtraction in the same reachable function")
     if sanitized:
@@ -407,6 +428,10 @@ def main():
     shared_recurrence(driver, root, sdk, cases, sanitized)
     unroll_iterate.exercise(driver, root, sdk, sanitized, artifacts)
     iterate_loans.exercise(driver, root, sdk, sanitized)
+    field = iterate_field_user.exercise(driver, root, sdk, sanitized)
+    screen = "197405_mul1_2_sub2_3_add1_4"
+    artifacts(field, sdk, dict.fromkeys((2, 6, 7, 11), screen), sanitized, library=bool(sdk))
+    iterate_field_ranks.exercise(driver, root, sdk, sanitized, artifacts)
     if not sdk:
         refusals(driver, root)
         # Zero-step results can retain another owner of the same storage.

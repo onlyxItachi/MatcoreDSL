@@ -38,7 +38,10 @@ not imply execution support.
    `return m::complete();` with `namespace m = matcore::mdsl;`.
    For [repeated steps](../../../docs/mdslc/ITERATE_SCALAR_V1.md), keep the
    outer graph straight-line. Use `m::iterate(count, seed, step, invariant)`
-   when each coordinate depends only on itself and one shared float. Define
+   when each coordinate depends only on itself and a shared float or a
+   [fixed field](../../../docs/mdslc/ITERATE_SCALAR_V1.md#use-a-fixed-field)
+   of identical shape. A field excludes optimization and lifetime flags
+   throughout that region. Check mismatched axes even at zero trips. Define
    the named `static float step(float, float) noexcept` in the same TU
    with strict arithmetic only. No host callbacks or neighbor reads.
    Split at required observations. Test zero trips (bitwise seed), one,
