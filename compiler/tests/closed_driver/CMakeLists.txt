@@ -366,6 +366,12 @@ if(TARGET mdslc-region)
       add_test(NAME driver.typed_math_iterate_slice_installed_relocated
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/iterate_slice.py"
           --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
+      add_test(NAME driver.typed_math_contract_stream
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/contract_stream.py"
+          --driver "$<TARGET_FILE:mdslc-region>")
+      add_test(NAME driver.typed_math_contract_stream_installed_relocated
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/contract_stream.py"
+          --install-build "${CMAKE_BINARY_DIR}" --cmake "${CMAKE_COMMAND}" --bindir "${CMAKE_INSTALL_BINDIR}")
       add_test(NAME driver.typed_math_iterate
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/iterate.py"
           --driver "$<TARGET_FILE:mdslc-region>")
@@ -391,6 +397,7 @@ if(TARGET mdslc-region)
         driver.typed_math_carry_reductions driver.typed_math_carry_reductions_installed_relocated
         driver.typed_math_iterate driver.typed_math_iterate_installed_relocated
         driver.typed_math_iterate_slice driver.typed_math_iterate_slice_installed_relocated
+        driver.typed_math_contract_stream driver.typed_math_contract_stream_installed_relocated
         driver.typed_math_map_sum driver.typed_math_map_sum_installed_relocated
         driver.typed_math_mapped_input driver.typed_math_mapped_input_installed_relocated
         driver.typed_math_map_pair driver.typed_math_map_pair_installed_relocated
