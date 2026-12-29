@@ -111,6 +111,8 @@ and a [Newton update](../../compiler/tests/typed_math/iterate_tensor.mdsl)
 with overlapping inputs and publications. These test sources need the
 [oracle harness](../../compiler/tests/typed_math/iterate.py); the example
 above under **Try it** is standalone.
+The [standalone exposure example](../../compiler/examples/iterate_exposure/README.md)
+checkpoints a rank-five signal between two gain stages, then sums axis 2.
 
 For every coordinate `p`, `next[p] = step(previous[p], invariant)`.
 Rank, shape and index identity come from the seed. No coordinate reads
