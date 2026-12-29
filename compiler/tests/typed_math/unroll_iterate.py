@@ -112,12 +112,22 @@ def exercise(driver, root, sdk, sanitized, artifacts):
     for key in ("binding_sha256", "object_sha256", "dso_sha256", "region_derivation_sha256"):
         check(identities[0][key] != identities[1][key], "specialization identity collision: " + key)
 
+    # The first seed is used again at zero trips after publication.
+    # Only the fresh read at f8 can feed an expanded borrowed step.
+    from borrow_inputs import check_loans
+    loan = root / "borrowed-literals"
+    b1.cmd([driver, source, *scalar.FLAGS, *OPT, "--borrow-inputs", "-o", loan])
+    check(b1.cmd([loan]) == "iterate literals passed\n", "borrowed expanded step failed")
+    spec = ("8:10", {8: 2}, {10: 1}, 27)
+    owned = check_loans(root / "unrolled", None, *spec, library=False)
+    record, _ = check_loans(loan, owned, *spec, library=False)
+    check(record["unrolled_iteration_sites"] == owned[0]["unrolled_iteration_sites"], "wrong borrowed trips")
     if sdk:
         return
     probe_driver(driver, root, sanitized, artifacts)
     for suffix, option, diagnosis in (
             ("dead", [], "unroll-iterate requires a literal step count"),
-            ("lifetime", ["--retire-temporaries"], "unroll-iterate requires standard tensor lifetimes")):
+            ("lifetime", ["--retire-temporaries"], "unroll-iterate cannot retire temporaries")):
         output = root / ("bad-unroll-" + suffix)
         candidate = root / "ineligible.mdsl"
         candidate.write_text(source.read_text().replace("m::iterate(1,", "m::iterate(9,").replace(

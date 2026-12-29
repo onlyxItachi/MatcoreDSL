@@ -9,6 +9,7 @@ import scalar
 import shared
 import unroll_iterate
 import spatial_iterate
+import iterate_loans
 from iterate_ranks import rank_sweep
 
 b1 = scalar.b1
@@ -390,6 +391,7 @@ def main():
     spatial_iterate.compare(driver, root, sdk, base, spatial, expected)
     shared_recurrence(driver, root, sdk, cases, sanitized)
     unroll_iterate.exercise(driver, root, sdk, sanitized, artifacts)
+    iterate_loans.exercise(driver, root, sdk, sanitized)
     if not sdk:
         refusals(driver, root)
         # Zero-step results can retain another owner of the same storage.
