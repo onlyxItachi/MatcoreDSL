@@ -248,6 +248,10 @@ public:
   // storage. Neither case consumes the seed or exposes a partial result.
   Status strictIterateTensor(Frontier, std::uint64_t spec, const Value &initial,
                              float invariant, std::uint64_t count, Value &out) noexcept;
+  // A live read loan may feed the synchronous lift, never the result slot.
+  // Even a bypass must materialize an owned result for a borrowed seed.
+  Status strictIterateTensorInput(Frontier, std::uint64_t spec, TensorInputV1 initial,
+                                  float invariant, std::uint64_t count, Value &out) noexcept;
   // Guard-only broadcast for an authenticated adjacent, sole RHS use. The
   // compiler keeps both operands live and binds that same like as the next
   // map's lhs. No Value, allocation, candidate invocation or borrowed pointer.

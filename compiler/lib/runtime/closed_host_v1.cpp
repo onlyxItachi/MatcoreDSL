@@ -1333,6 +1333,11 @@ Status SessionAbiV2::invokeStrictScalar(Frontier f, std::uint64_t spec, float x,
 
 Status SessionAbiV2::strictIterateTensor(Frontier f, std::uint64_t spec, const Value &initial,
                                          float invariant, std::uint64_t count, Value &out) noexcept {
+  return strictIterateTensorInput(f, spec, TensorInputV1{&initial}, invariant, count, out);
+}
+
+Status SessionAbiV2::strictIterateTensorInput(Frontier f, std::uint64_t spec, TensorInputV1 initial,
+                                              float invariant, std::uint64_t count, Value &out) noexcept {
   if (!begin(f)) return status_;
   ActiveCall active(*this);
   candidate_report_ = {f, options_.candidate, Implementation::none, Numeric::strict_f32};
@@ -1341,7 +1346,8 @@ Status SessionAbiV2::strictIterateTensor(Frontier f, std::uint64_t spec, const V
     return fail(code, f);
   };
   const TensorSignature sig(spec);
-  if (!sig.tensorIterationValid() || !initial.valid() || &out == &initial)
+  if (!sig.tensorIterationValid() || !initial.valid(this, status_.publications) ||
+      &out == initial.owner())
     return reject(Code::invalid_value);
   if (initial.rank() != sig.rank) return reject(Code::shape_mismatch);
   // The trip count is independent of cardinality. Even an empty domain
@@ -1362,19 +1368,25 @@ Status SessionAbiV2::strictIterateTensor(Frontier f, std::uint64_t spec, const V
   std::size_t elements = 0;
   auto code = rankedExtent(sig.rank, dims.data(), elements);
   if (code != Code::ok) return reject(code);
-  if (elements != initial.storage_->elements.size()) return reject(Code::invalid_value);
+  const auto available = initial.borrowed_ ? initial.loan_->count_
+                                           : initial.owned_->storage_->elements.size();
+  if (elements != available) return reject(Code::invalid_value);
   Value result;
-  if (count && elements) {
+  const bool execute = count && elements;
+  if (execute || initial.borrowed_) {
     code = allocateRanked(sig.rank, dims.data(), elements, result);
     if (code != Code::ok) return reject(code);
   }
   ScopedFp fp;
   if (!fp.valid()) return reject(Code::unsupported_fp_environment);
-  if (!count || !elements) {
-    // No element executes a step. Retain the immutable snapshot, including
-    // its full logical shape, without forming strides for a huge empty value.
+  if (!execute) {
+    // Only an immutable owner can be retained. Copy a nonempty loan bit for
+    // bit before any later publication; an empty loan needs just its shape.
     candidate_report_.actual = count ? Implementation::empty_output : Implementation::zero_iterations;
-    result = initial;
+    if (const auto *owner = initial.owner())
+      result = *owner;
+    else if (elements)
+      std::memcpy(result.storage_->elements.data(), initial.data(), elements * sizeof(float));
   } else {
     candidate_report_.actual = Implementation::generated_strict_tensor_iterate;
     candidate_report_.invocation_attempted = true;
