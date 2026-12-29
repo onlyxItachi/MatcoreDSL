@@ -40,6 +40,12 @@ count. Incomplete jobs without an end are counted separately, never estimated.
   `first_dispatch_s`: first-attempt job creation minus run creation. These
   job sums overlap; neither dependency delays, retry decisions nor time before
   workflow creation can be isolated from this data.
+- Completed rows without steps are not timed. GitHub may give skipped jobs
+  negative one-second intervals and cancelled-before-start jobs plausible
+  positive intervals. Count those as `skipped_jobs` and `unmeasured_jobs`
+  respectively. A success without steps is inconsistent. For a routed run
+  with placeholders, inspect the actual integration verdict, expected matrix
+  and hygiene finish separately; the generic all-listed metric stays null.
 - Setup, configure, build and test use exact step labels. Test steps can
   compile fixtures. Explicit combined steps (including the ASan rebuild,
   OpenBLAS provider and Windows configure/build/tests) are mixed. Other
