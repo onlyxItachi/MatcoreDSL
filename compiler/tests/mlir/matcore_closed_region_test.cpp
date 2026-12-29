@@ -244,6 +244,33 @@ void checkIteration(mlir::MLIRContext &context) {
   steps[0].elementwise = cr::ElementwiseKind::Sub;
   check(cr::verifyProgram(rational, error) && !cr::verifyModuleMatchesProgram(rational, math, error),
         "valid sub cannot replace an authenticated div");
+
+  auto lifted = p;
+  auto &chain = lifted.regions.front().body;
+  chain[3].lhs = 1;
+  chain[4] = publish(13, 1);
+  auto dense = cr::buildModule(lifted, context);
+  check(dense && cr::verifyModuleMatchesProgram(lifted, *dense.module, error),
+        "dense chained state pairing: " + dense.error);
+  if (!dense) return;
+  auto module = *dense.module;
+  auto text = cr::printModule(module);
+  auto again = mlir::parseSourceString<mlir::ModuleOp>(text, &context);
+  check(again && cr::verifyModuleMatchesProgram(lifted, *again, error) &&
+        text.find("ordered_state_recurrence_per_element") != std::string::npos,
+        "dense iteration must preserve the pointwise contract");
+  reject(lifted, module, [](mlir::ModuleOp c) {
+    auto *outer = all(c, "iterate").back();
+    outer->getResult(0).setType(mlir::RankedTensorType::get(
+        {7, 3}, mlir::Float32Type::get(c.getContext())));
+  }, "invented shape at a zero-trip dead result");
+  reject(lifted, module, [&](mlir::ModuleOp c) {
+    all(c, "iterate").back()->setAttr("obligations", op->getAttr("obligations"));
+  }, "scalar obligations on a dense step");
+  reject(lifted, module, [](mlir::ModuleOp c) {
+    auto *outer = all(c, "iterate").front();
+    outer->setOperand(3, outer->getOperand(2));
+  }, "dense state as a scalar invariant");
 }
 
 // Both operators are valid with either RHS. Self-consistency therefore

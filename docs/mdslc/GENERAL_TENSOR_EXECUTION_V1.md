@@ -14,6 +14,11 @@ reads with R=1..8 compile-time axes and dynamically checked extents. R=0
 storage snapshots are distinct from ordinary f32 SSA. R=2 retains the matrix
 value. This is neither a strided-view API nor runtime-dynamic rank.
 
+A [scalar step can evolve each coordinate](ITERATE_SCALAR_V1.md#lift-a-scalar-step-over-tensor-state)
+with the original dynamic shape and an explicit invariant. It changes no
+other coordinate. Use the baseline generated-strict route without the
+optional lifetime and scheduling policies below.
+
 The executable graph needs at least one supported mathematical operation.
 Reads, publications and observations alone do not qualify. An otherwise
 legacy GEMM-only graph cannot acquire vector I/O by adding a vector
@@ -408,7 +413,7 @@ Replace the source path in the command above with any of:
 
 [Admission review](agent-reports/general-tensor-admission-v1.md) ·
 [Runtime review](agent-reports/general-tensor-runtime-v1.md).
-CTest: `general_(unavailable|strong_slot)|native_(general|map_sum|map_pair|map_chain|root_maps|scalar_chain|project_chain|bridge|retirement|borrow_inputs|carry_reductions)_proposal|typed_math_(axis|closure|general|reuse|shared|map_sum|map_pair|map_chain|root_maps|scalar_chain|project_chain|bridge|retirement|borrow_inputs|carry_reductions)`.
+CTest: `general_(unavailable|strong_slot)|native_(general|map_sum|map_pair|map_chain|root_maps|scalar_chain|project_chain|bridge|retirement|borrow_inputs|iterate|carry_reductions)_proposal|typed_math_(axis|closure|general|reuse|shared|map_sum|map_pair|map_chain|root_maps|scalar_chain|project_chain|bridge|retirement|borrow_inputs|iterate|carry_reductions)`.
 Independent programs exercise ranks 4, 5, 6 and 8, not all signatures. Tests
 check source and installed paths, sealed recipe substitutions, executable
 edges, numerical oracles, aliases and failure prefixes. No new accelerator,

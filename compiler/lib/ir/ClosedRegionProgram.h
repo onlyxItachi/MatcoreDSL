@@ -112,7 +112,9 @@ struct Operation {
   // f32 representation without arithmetic or a control-flow branch.
   Id on_true = 0;
   Id on_false = 0;
-  // Iterate only: lhs = seed, rhs = invariant, result = final scalar.
+  // Iterate only: lhs = scalar or dense seed, rhs = common scalar invariant.
+  // The same scalar SSA body applies to each state element independently.
+  // The result preserves every seed extent, with no cross-element edges.
   // Both operands are evaluated even at zero, which forwards the seed bits.
   std::optional<Iteration> iteration;
 };

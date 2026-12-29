@@ -34,8 +34,8 @@ void require(bool ok, const std::string &message) {
   if (!ok) throw std::runtime_error(message);
 }
 
-// Independent of the issuer's recipe keys. Each fixture has two same-ABI
-// bodies; even a dead result must select the right one at its own frontier.
+// Independent of issuer keys. Even an unused result must select the right
+// step at its own frontier.
 using Dispatch = std::map<std::uint64_t,llvm::StringRef>;
 constexpr auto square="__mdsl_tensor_body_28_mul1_1_add3_2";
 constexpr auto affine="__mdsl_tensor_body_28_mul1_2_add3_2";
@@ -43,8 +43,10 @@ constexpr auto settle="__mdsl_tensor_body_28_div2_1_sub1_3";
 constexpr auto rescale="__mdsl_tensor_body_28_div1_2_sub3_2";
 const Dispatch products={{3,square},{7,square},{10,affine},{13,square},{16,affine}};
 const Dispatch divisions={{3,settle},{6,rescale},{9,settle}};
+constexpr auto newton="__mdsl_tensor_body_797_mul1_1_sub3_2_add1_1_div4_5_sub1_6";
+const Dispatch grids={{3,newton},{7,newton},{10,newton}};
 
-void checkDispatch(const std::string &ir,const Dispatch &expected) {
+void checkDispatch(const std::string &ir,const Dispatch &expected, bool dense) {
   llvm::LLVMContext ctx;
   llvm::SMDiagnostic diag;
   auto module=llvm::parseAssemblyString(ir,diag,ctx);
@@ -80,17 +82,29 @@ void checkDispatch(const std::string &ir,const Dispatch &expected) {
           op && op->getOpcode()==llvm::Instruction::And)
         return self(self,op->getOperand(0),slot,equal) ||
                self(self,op->getOperand(1),slot,equal);
+      // Slot 0 is the frontier, not a pointer. Here it requests the
+      // distinct-input/output comparison rather than a null check.
+      if (slot==0) {
+        auto *neg=llvm::dyn_cast<llvm::BinaryOperator>(v);
+        if (!neg || neg->getOpcode()!=llvm::Instruction::Xor ||
+            !llvm::isa<llvm::ConstantInt>(neg->getOperand(1)) ||
+            !llvm::cast<llvm::ConstantInt>(neg->getOperand(1))->isOne()) return false;
+        auto *eq=llvm::dyn_cast<llvm::ICmpInst>(neg->getOperand(0));
+        return eq && eq->getPredicate()==llvm::CmpInst::ICMP_EQ &&
+               eq->getOperand(0)==fn->getArg(2) && eq->getOperand(1)==fn->getArg(4);
+      }
       auto *cmp=llvm::dyn_cast<llvm::ICmpInst>(v);
       if (!cmp || cmp->getPredicate()!=(equal ? llvm::CmpInst::ICMP_EQ : llvm::CmpInst::ICMP_NE) ||
           cmp->getOperand(0)!=fn->getArg(slot)) return false;
       auto *other=cmp->getOperand(1);
       if (slot!=1) return llvm::isa<llvm::ConstantPointerNull>(other);
       auto *tag=llvm::dyn_cast<llvm::ConstantInt>(other);
-      return tag && tag->equalsInt(28);
+      return tag && tag->equalsInt(dense ? 797 : 28);
     };
     for (unsigned slot : {1u,2u,3u,4u,5u,6u,8u})
-      require(guards(guards,branch->getCondition(),slot,slot==1 || slot==3 || slot==6 || slot==8),
+      require(guards(guards,branch->getCondition(),slot,slot==1 || slot==3 || (!dense && slot==6) || slot==8),
               "missing required iteration guard for slot "+std::to_string(slot));
+    if (dense) require(guards(guards,branch->getCondition(),0,false), "unguarded state mutation");
     auto *apply=branch->getSuccessor(0);
     require(returns(apply,1),"successful dispatch must return success");
     llvm::CallInst *body=nullptr;
@@ -105,22 +119,44 @@ void checkDispatch(const std::string &ir,const Dispatch &expected) {
     }
     auto *callee=body ? body->getCalledFunction() : nullptr;
     require(callee && callee->hasInternalLinkage() && !callee->isDeclaration() &&
-            body->arg_size()==3 && callee->getName()==step->second,
+            body->arg_size()==(dense ? 20u : 3u) && callee->getName()==step->second,
             "wrong step at frontier "+std::to_string(f));
     auto loadFrom=[&](unsigned arg,unsigned slot) {
       auto *value=llvm::dyn_cast<llvm::LoadInst>(body->getArgOperand(arg));
       return value && value->getParent()==apply && value->getPointerOperand()==fn->getArg(slot);
     };
+    if (dense) {
+      // Two flattened rank-three memrefs (9 arguments each). The invariant
+      // and *one* count follow. Check actual uses, not just matching types.
+      require(!output && body->getArgOperand(0)==fn->getArg(2) &&
+              body->getArgOperand(1)==fn->getArg(2) && body->getArgOperand(9)==fn->getArg(4) &&
+              body->getArgOperand(10)==fn->getArg(4) && body->getArgOperand(18)==fn->getArg(7) &&
+              loadFrom(19,6), "wrong tensor recurrence ABI slots");
+      for (unsigned axis=0;axis<3;++axis) {
+        auto *dim=llvm::dyn_cast<llvm::LoadInst>(body->getArgOperand(3+axis));
+        require(dim && dim->getParent()==apply && dim==body->getArgOperand(12+axis),
+                "unpaired recurrence extents");
+        auto *from=dim->getPointerOperand();
+        if (axis==0 && from==fn->getArg(5)) continue;
+        auto *gep=llvm::dyn_cast<llvm::GetElementPtrInst>(from);
+        auto *index=gep && gep->getNumIndices()==1 ?
+            llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1)) : nullptr;
+        require(index && index->equalsInt(axis) && gep->getPointerOperand()==fn->getArg(5),
+                "wrong recurrence dimension source");
+      }
+      continue;
+    }
     require(loadFrom(0,2) && body->getArgOperand(1)==fn->getArg(7) && loadFrom(2,5) &&
             output && output->getValueOperand()==body && output->getPointerOperand()==fn->getArg(4),
             "swapped state, invariant, count or output slot");
   }
 }
 
-enum class Arithmetic { Product, Division };
+enum class Arithmetic { Product, Division, Dense };
 void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
   const bool division=arithmetic==Arithmetic::Division;
-  const auto &expected=division ? divisions : products;
+  const bool dense=arithmetic==Arithmetic::Dense;
+  const auto &expected=dense ? grids : division ? divisions : products;
   dr::Staging stage(std::filesystem::temp_directory_path());
   const auto source=stage.path/"recurrences.mdsl";
   std::ifstream input(fixture);
@@ -137,16 +173,17 @@ void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
   const auto opt=cg::ClosedHostOptimization::None;
   auto native=cg::MlirNativeRegion::issue(e,opt,false,error);
   require(bool(native),error);
-  checkDispatch(native->generalLeaf().llvm_ir,expected);
-  ten::Recipe step{ten::abi::tensorSpec(ten::abi::TensorOp::ScalarIterate,0)};
+  checkDispatch(native->generalLeaf().llvm_ir,expected,dense);
+  ten::Recipe step{dense ? ten::abi::tensorSpec(ten::abi::TensorOp::TensorIterate,3)
+                         : ten::abi::tensorSpec(ten::abi::TensorOp::ScalarIterate,0)};
   using K=ten::ScalarStep::Kind;
   if (division) step.steps={{K::Div,2,1},{K::Sub,1,3}};
   else step.steps={{K::Mul,1,1},{K::Add,3,2}};
   require(!ten::shim(step).empty() && ten::shim(step,1).empty() && ten::shim(step,2).empty(),
-          "nonzero tensor loan mask accepted for a scalar recurrence");
+          "nonzero tensor loan mask accepted for a recurrence");
   require(cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error),error);
-  require(e.entryBinding() && e.entryBinding()->iteration_steps.size()==2 &&
-          e.entryBinding()->value_helpers.empty(),"expected two distinct step definitions");
+  require(e.entryBinding() && e.entryBinding()->iteration_steps.size()==(dense ? 1u : 2u) &&
+          e.entryBinding()->value_helpers.empty(),"wrong distinct step definitions");
   mlir::MLIRContext context;
   auto dialects=cpu::RegionStrictOutlineV1::seed(context);
   require(bool(dialects.structured),dialects.error);
@@ -154,47 +191,73 @@ void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
   auto module=mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(), &context);
   require(bool(module),"parse issued recurrence graph");
 
-  for (unsigned change=0;change!=(division ? 8u : 7u);++change) {
+  for (unsigned change=0;change!=(dense ? 6u : division ? 8u : 7u);++change) {
     mlir::OwningOpRef<mlir::ModuleOp> copy=module->clone();
     llvm::SmallVector<mlir::func::CallOp> calls;
     llvm::SmallVector<mlir::scf::ForOp> loops;
     copy->walk([&](mlir::func::CallOp call) {
-      if (call.getCallee().starts_with("__mdsl_native_checked_tensor_28_")) calls.push_back(call);
+      if (call.getCallee().starts_with(dense ? "__mdsl_native_checked_tensor_797_" :
+                                                "__mdsl_native_checked_tensor_28_")) calls.push_back(call);
     });
     copy->walk([&](mlir::scf::ForOp loop){ loops.push_back(loop); });
-    require(calls.size()==expected.size() && loops.size()==2,"wrong checked site or typed body count");
-    // The division fixture's last result is unused. Its count, seed and
-    // invariant must still be checked against the admitted outer graph.
-    auto call=division ? calls.back() : calls[1];
-    auto loop=loops.front();
-    auto params=loop->getBlock()->getArguments();
-    require(call.getNumOperands()==7 && params.size()==3 && loop.getNumRegionIterArgs()==1,
-            "expected explicit count, seed and invariant");
-    auto frontier=call.getOperand(2).getDefiningOp<mlir::arith::ConstantIntOp>();
-    require(frontier && frontier.value()==(division ? 9 : 7),"wrong source frontier for mutation");
-    switch (change) {
-    case 0: call->setOperand(5,call.getOperand(2)); break; // frontier as count
-    case 1: call->setOperand(3,call.getOperand(4)); break; // replace seed
-    case 2: call->setOperand(4,call.getOperand(3)); break; // replace invariant
-    case 3: loop.getInitArgsMutable().assign(mlir::ValueRange{params[1]}); break;
-    case 4: loop.getUpperBoundMutable().set(loop.getStep()); break;
-    case 5: loop.getBody()->getTerminator()->setOperand(0,loop.getRegionIterArgs().front()); break;
-    case 6:
-    case 7: {
-      if (division) {
-        auto *op=change==6 ? &loop.getBody()->front() : loop.getBody()->getTerminator()->getPrevNode();
-        require(op && (change==6 ? mlir::isa<mlir::arith::DivFOp>(op) : mlir::isa<mlir::arith::SubFOp>(op)),
-                "expected division followed by subtraction");
+    if (dense) {
+      require(calls.size()==3 && loops.size()==1 && calls.back().getNumOperands()==7,
+              "wrong dense checked site or typed body count");
+      auto call=calls.back();
+      auto loop=loops.front();
+      auto frontier=call.getOperand(2).getDefiningOp<mlir::arith::ConstantIntOp>();
+      require(frontier && frontier.value()==10 && loop.getNumRegionIterArgs()==1,
+              "expected a checked unused final tensor state");
+      switch (change) {
+      case 0: call->setOperand(5,call.getOperand(2)); break;
+      case 1: call->setOperand(3,calls.front().getOperand(3)); break; // stale original seed
+      case 2: call->setOperand(5,calls.front().getOperand(5)); break; // earlier trip count
+      case 3: loop.getUpperBoundMutable().set(loop.getStep()); break;
+      case 4: loop.getBody()->getTerminator()->setOperand(0,loop.getRegionIterArgs().front()); break;
+      case 5: {
+        auto *op=loop.getBody()->getTerminator()->getPrevNode();
+        require(op && mlir::isa<mlir::arith::SubFOp>(op),"expected final Newton subtraction");
         auto lhs=op->getOperand(0);
         op->setOperand(0,op->getOperand(1));
         op->setOperand(1,lhs);
         break;
       }
-      auto mul=mlir::dyn_cast<mlir::arith::MulFOp>(loop.getBody()->front());
-      require(bool(mul),"expected leading strict product");
-      mul->setOperand(0,params[1]);
-      break;
-    }
+      }
+    } else {
+      require(calls.size()==expected.size() && loops.size()==2,"wrong checked site or typed body count");
+      // The division fixture's last result is unused. Its count, seed and
+      // invariant must still be checked against the admitted outer graph.
+      auto call=division ? calls.back() : calls[1];
+      auto loop=loops.front();
+      auto params=loop->getBlock()->getArguments();
+      require(call.getNumOperands()==7 && params.size()==3 && loop.getNumRegionIterArgs()==1,
+              "expected explicit count, seed and invariant");
+      auto frontier=call.getOperand(2).getDefiningOp<mlir::arith::ConstantIntOp>();
+      require(frontier && frontier.value()==(division ? 9 : 7),"wrong source frontier for mutation");
+      switch (change) {
+      case 0: call->setOperand(5,call.getOperand(2)); break; // frontier as count
+      case 1: call->setOperand(3,call.getOperand(4)); break; // replace seed
+      case 2: call->setOperand(4,call.getOperand(3)); break; // replace invariant
+      case 3: loop.getInitArgsMutable().assign(mlir::ValueRange{params[1]}); break;
+      case 4: loop.getUpperBoundMutable().set(loop.getStep()); break;
+      case 5: loop.getBody()->getTerminator()->setOperand(0,loop.getRegionIterArgs().front()); break;
+      case 6:
+      case 7: {
+        if (division) {
+          auto *op=change==6 ? &loop.getBody()->front() : loop.getBody()->getTerminator()->getPrevNode();
+          require(op && (change==6 ? mlir::isa<mlir::arith::DivFOp>(op) : mlir::isa<mlir::arith::SubFOp>(op)),
+                  "expected division followed by subtraction");
+          auto lhs=op->getOperand(0);
+          op->setOperand(0,op->getOperand(1));
+          op->setOperand(1,lhs);
+          break;
+        }
+        auto mul=mlir::dyn_cast<mlir::arith::MulFOp>(loop.getBody()->front());
+        require(bool(mul),"expected leading strict product");
+        mul->setOperand(0,params[1]);
+        break;
+      }
+      }
     }
     require(mlir::succeeded(mlir::verify(*copy)),"invalid test mutation");
     require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
@@ -209,9 +272,10 @@ void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
 
 int main(int argc, char **argv) {
   try {
-    require(argc==3,"expected product and division iterate fixtures");
+    require(argc==4,"expected product, division and dense iterate fixtures");
     challenge(argv[1],Arithmetic::Product);
     challenge(argv[2],Arithmetic::Division);
+    challenge(argv[3],Arithmetic::Dense);
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n'; return 1;

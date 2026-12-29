@@ -1227,6 +1227,7 @@ Code SessionAbiV2::TensorShape::bind(const TensorSignature &sig, TensorInputV1 x
   case TensorOp::ScalarDiv:
   case TensorOp::ScalarSqrt:
   case TensorOp::ScalarIterate:
+  case TensorOp::TensorIterate:
   case TensorOp::ScalarExp:
     return Code::invalid_value;
   case TensorOp::ReshapeLike: {
@@ -1316,7 +1317,7 @@ Status SessionAbiV2::invokeStrictScalar(Frontier f, std::uint64_t spec, float x,
       host_exp ? Implementation::generated_host_libm_scalar_exp : Implementation::generated_strict_scalar_map;
   candidate_report_.invocation_attempted = true;
   candidate_report_.actual_threads = 1;
-  // Only the Iterate tag assigns the private x_dims slot to a single
+  // Only the ScalarIterate tag assigns the private x_dims slot to a single
   // count; no pointer to a descriptor or user memory crosses the call.
   const auto issued = __matcore_strict_tensor_v2(f, spec, &x, nullptr, &value,
                                                 steps, nullptr, unary ? 0.0F : y, nullptr);
@@ -1325,6 +1326,70 @@ Status SessionAbiV2::invokeStrictScalar(Frontier f, std::uint64_t spec, float x,
   if (!status_) { candidate_report_.code = status_.code; return status_; }
   if (issued != 1 || !unchanged) return reject(Code::candidate_failure);
   out = value;
+  candidate_report_.value_issued = true;
+  return succeed(f);
+#endif
+}
+
+Status SessionAbiV2::strictIterateTensor(Frontier f, std::uint64_t spec, const Value &initial,
+                                         float invariant, std::uint64_t count, Value &out) noexcept {
+  if (!begin(f)) return status_;
+  ActiveCall active(*this);
+  candidate_report_ = {f, options_.candidate, Implementation::none, Numeric::strict_f32};
+  const auto reject = [&](Code code) {
+    candidate_report_.code = code;
+    return fail(code, f);
+  };
+  const TensorSignature sig(spec);
+  if (!sig.tensorIterationValid() || !initial.valid() || &out == &initial)
+    return reject(Code::invalid_value);
+  if (initial.rank() != sig.rank) return reject(Code::shape_mismatch);
+  // The trip count is independent of cardinality. Even an empty domain
+  // must reject a count outside the signed SCF loop's range at this site.
+  if (count > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+    return reject(Code::extent_overflow);
+  if (options_.candidate != Candidate::generated_strict)
+    return reject(Code::candidate_incompatible);
+#if defined(MDSLC_CLOSED_HOST_TESTING)
+  if (test_candidate_) return reject(Code::candidate_incompatible);
+#endif
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+  (void)invariant;
+  return reject(Code::candidate_unavailable);
+#else
+  std::array<std::uint64_t, maxTensorRank> dims{};
+  for (std::uint64_t i = 0; i < sig.rank; ++i) dims[i] = initial.extent(i);
+  std::size_t elements = 0;
+  auto code = rankedExtent(sig.rank, dims.data(), elements);
+  if (code != Code::ok) return reject(code);
+  if (elements != initial.storage_->elements.size()) return reject(Code::invalid_value);
+  Value result;
+  if (count && elements) {
+    code = allocateRanked(sig.rank, dims.data(), elements, result);
+    if (code != Code::ok) return reject(code);
+  }
+  ScopedFp fp;
+  if (!fp.valid()) return reject(Code::unsupported_fp_environment);
+  if (!count || !elements) {
+    // No element executes a step. Retain the immutable snapshot, including
+    // its full logical shape, without forming strides for a huge empty value.
+    candidate_report_.actual = count ? Implementation::empty_output : Implementation::zero_iterations;
+    result = initial;
+  } else {
+    candidate_report_.actual = Implementation::generated_strict_tensor_iterate;
+    candidate_report_.invocation_attempted = true;
+    candidate_report_.actual_threads = 1;
+    // Only TensorIterate uses y_dims for a checked count. Neither the seed
+    // nor the caller's result slot can be the leaf's write destination.
+    if (__matcore_strict_tensor_v2(f, spec, initial.data(), nullptr, result.storage_->elements.data(),
+                                   dims.data(), &count, invariant, nullptr) != 1)
+      code = Code::candidate_failure;
+  }
+  if (!fp.controlsUnchanged()) code = Code::candidate_failure;
+  fp.restore();
+  if (!status_) { candidate_report_.code = status_.code; return status_; }
+  if (code != Code::ok) return reject(code);
+  out = std::move(result);
   candidate_report_.value_issued = true;
   return succeed(f);
 #endif
@@ -2120,6 +2185,8 @@ const char *implementationName(Implementation implementation) noexcept {
   case Implementation::generated_strict_tensor: return "closed.generated.strict_tensor_f32.mlir21.v1";
   case Implementation::generated_host_libm_exp: return "closed.generated.host_libm_exp_f32.mlir21.v1";
   case Implementation::generated_strict_scalar_iterate: return "closed.generated.strict_scalar_iterate_f32.mlir21.v1";
+  case Implementation::generated_strict_tensor_iterate: return "closed.generated.strict_tensor_iterate_f32.mlir21.v1";
+  case Implementation::zero_iterations: return "closed.semantic.zero_iterations.v1";
   case Implementation::generated_strict_scalar_map: return "closed.generated.strict_scalar_map_f32.mlir21.v1";
   case Implementation::generated_host_libm_scalar_exp: return "closed.generated.host_libm_scalar_exp_f32.mlir21.v1";
   case Implementation::empty_maximum: return "closed.semantic.empty_maximum.v1";

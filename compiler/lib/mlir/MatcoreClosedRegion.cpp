@@ -192,6 +192,11 @@ constexpr std::array<llvm::StringLiteral, 4> mapNames{"add", "mul", "sub", "div"
 // In Comparison order. Only not_equal is true on unordered f32 inputs.
 constexpr std::array<llvm::StringLiteral, 6> selectPredicates{"olt", "ole", "oeq", "une", "ogt", "oge"};
 mlir::DictionaryAttr obligations(mlir::Builder &b, llvm::StringRef kind) {
+  if (kind == "iterate_elements")
+    return b.getDictionaryAttr({
+        b.getNamedAttr("runtime_required", strings(b, {"count_in_0_to_int64_max_at_frontier", "rounding_nearest_ties_even", "gradual_underflow"})),
+        b.getNamedAttr("realization_required", strings(b, {"ordered_state_recurrence_per_element", "same_shape", "invariant_unchanged", "zero_trips_preserve_seed_bits", "immutable_result"})),
+        b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
   if (kind == "iterate")
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", strings(b, {"count_in_0_to_int64_max_at_frontier", "rounding_nearest_ties_even", "gradual_underflow"})),
@@ -402,11 +407,11 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
     switch (source.kind) {
     case Operation::Kind::Iterate: {
       auto count = buildDimension(b, source.iteration->count, state);
+      auto seed = state.values.at(source.lhs);
       op = create(b, IterateOp::getOperationName(),
-                  {state.order, count, state.values.at(source.lhs), state.values.at(source.rhs)},
-                  {b.getF32Type(), orderType}, 1);
+                  {state.order, count, seed, state.values.at(source.rhs)}, {seed.getType(), orderType}, 1);
       addNumerics(op, b, source.numerical_profile, &iterationMath);
-      op->setAttr("obligations", obligations(b, "iterate"));
+      op->setAttr("obligations", obligations(b, seed.getType().isF32() ? "iterate" : "iterate_elements"));
       op->setAttr("evidence", b.getStringAttr("required_not_discharged"));
       op->setAttr("failure", b.getStringAttr("ordered_checked_failure_no_write"));
       op->setAttr("value_id", b.getI64IntegerAttr(source.result));
@@ -661,8 +666,9 @@ bool verifyIteration(mlir::Operation *op, const VerifyState &state, std::string 
   llvm::DenseMap<mlir::Value, Id> locals;
   for (unsigned i = 0; i < 2; ++i) {
     auto value = op->getOperand(i + 2);
-    if (!state.values.count(value) || !value.getType().isF32() || !block.getArgument(i).getType().isF32())
-      return fail(error, "iterate seed and invariant must bind dominating f32 scalars");
+    if (!state.values.count(value) || !block.getArgument(i).getType().isF32() ||
+        !(value.getType().isF32() || (i == 0 && tensor(value.getType()))))
+      return fail(error, "iterate requires a dominating f32 state and scalar invariant");
     locals[block.getArgument(i)] = i + 1;
   }
   llvm::SmallVector<llvm::StringRef> allowed{"source", "local_id"};
@@ -862,14 +868,16 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
     }
     if (read || check || arithmetic || publish || observe || iterate) {
       allowed.append({"obligations", "evidence"});
-      const auto kind = iterate ? "iterate" : arithmetic ? arithmetic->obligation(op) : scalarRead ? "read_scalar" : read ? "read" :
+      const auto kind = iterate ? (op->getOperand(2).getType().isF32() ? "iterate" : "iterate_elements")
+                                : arithmetic ? arithmetic->obligation(op) : scalarRead ? "read_scalar" : read ? "read" :
           check ? (vector ? "check_gemv" : "check_gemm") : publish ? "publish" : "observe";
       if (!textIs(op, "evidence", "required_not_discharged") || op->getAttr("obligations") != obligations(b, kind))
         return fail(error, "obligations were dropped, changed or asserted discharged");
     }
     if (read || gemm || arithmetic || iterate) {
       allowed.push_back("value_id");
-      const bool scalarResult = iterate || scalarRead || (arithmetic && arithmetic->scalar(op));
+      const bool scalarResult = (iterate && op->getOperand(2).getType().isF32()) ||
+                                scalarRead || (arithmetic && arithmetic->scalar(op));
       std::int64_t id;
       if (!i64(op->getAttr("value_id"), id) || id <= 0 || !ids.insert(id).second ||
           op->getNumResults() != (gemm ? 1u : 2u) ||
@@ -903,6 +911,8 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
     } else if (iterate) {
       if (op->getResult(1).getType() != orderType)
         return fail(error, "iterate lost its ordered check token");
+      if (op->getResult(0).getType() != op->getOperand(2).getType())
+        return fail(error, "iterate changed the carried state type or shape");
       state.order = op->getResult(1);
     } else if (arithmetic) {
       allowed.push_back("failure");

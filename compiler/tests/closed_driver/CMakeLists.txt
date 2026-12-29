@@ -124,7 +124,8 @@ if(TARGET mdslc-region)
     add_test(NAME frontend.mlir_native_iterate_proposal
       COMMAND matcore_iterate_proposal_test
         "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/iterate.mdsl"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/iterate_division.mdsl")
+        "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/iterate_division.mdsl"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/iterate_tensor.mdsl")
     set_tests_properties(frontend.mlir_native_iterate_proposal PROPERTIES TIMEOUT 180)
     add_test(NAME frontend.mlir_native_borrow_inputs_proposal
       COMMAND matcore_scalar_proposal_test "${CMAKE_CURRENT_SOURCE_DIR}/../typed_math/borrow_masks.mdsl" --borrow)

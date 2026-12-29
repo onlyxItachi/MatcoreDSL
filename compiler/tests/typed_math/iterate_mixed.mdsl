@@ -1,0 +1,136 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Grid = m::tensor_view<float, 8>;
+using Cell = m::tensor_view<float, 0>;
+using m::Shape;
+
+// First age the fractional leakage rate, then hold it fixed while the
+// charges decay independently. Both stages round the loss before subtraction.
+static float decay(float state, float fraction) noexcept {
+  auto loss = m::mul(state, fraction, m::Numerics::strict_f32);
+  return m::sub(state, loss, m::Numerics::strict_f32);
+}
+
+MATCORE_REGION m::Result pipeline(Grid X, Cell Rate, Cell Aged, Grid Y, Cell Total,
+                                  float aging, Shape warmup, Shape steps,
+                                  Shape a, Shape b, Shape c, Shape d,
+                                  Shape e, Shape f, Shape g, Shape h) noexcept {
+  auto charges = m::read(X, a, b, c, d, e, f, g, h);
+  auto initial = m::read(Rate);
+  auto leak = m::iterate(warmup, initial, decay, aging);
+  m::publish(leak, Aged);
+  m::observe(Aged);
+  auto remaining = m::iterate(steps, charges, decay, leak);
+  m::publish(remaining, Y);
+  m::observe(Y);
+  auto total = m::sum(remaining, m::Numerics::strict_f32);
+  m::publish(total, Total);
+  m::observe(Total);
+  return m::complete();
+}
+
+// APPEND_ORACLE
+
+#include <algorithm>
+#include <array>
+
+static unsigned bits(float x) { return std::bit_cast<unsigned>(x); }
+static float reference(float x, float loss, Shape n) {
+  for (Shape i = 0; i < n; ++i) {
+    volatile float next = x - times(x, loss);
+    x = next;
+  }
+  return x;
+}
+
+static void exercise(std::array<Shape, 8> dims, const F &charges, float rate,
+                     Shape warmup, Shape steps, unsigned fault = 0) {
+  const auto [a, b, c, d, e, f, g, h] = dims;
+  const Shape size = charges.size();
+  need(size == a*b*c*d*e*f*g*h, "wrong grid size");
+  // Aged and Total overwrite the same cell as X[0] and Y[0]. Keep that
+  // scalar slot even on empty grids, with a guard on either side.
+  F cells(std::max<Shape>(size, 1) + 2, -97.F);
+  auto *slot = cells.data() + 1;
+  std::copy(charges.begin(), charges.end(), slot);
+  F expected = cells;
+  m::tensor_view<float, 8> x{slot, {a,b,c,d,e,f,g,h}, size, m::Access::read_write};
+  auto y = x;
+  if (fault == 1) x.capacity_elements = 0;
+  if (fault == 7) std::swap(y.extents[0], y.extents[7]);
+  constexpr float aging = 0.25F;
+  constexpr Shape bad = 1ULL << 63;
+  const auto kept = !fault ? 3 : fault == 10 ? 2 : fault >= 6 ? 1 : 0;
+  const float initial = rate;
+  m::Observation aged, grid, sum;
+  {
+    auto result = checked([&] {
+      return pipeline(x, one(&rate, fault != 2), one(slot), y, one(slot, !fault),
+                      aging, fault == 3 ? bad : warmup, fault == 3 || fault == 6 ? bad : steps,
+                      a, b, c, d, e, f, g, h);
+    });
+    if (fault) {
+      auto error = fault == 3 || fault == 6 ? m::Error::extent_overflow :
+                   fault == 7 ? m::Error::shape_mismatch : m::Error::insufficient_capacity;
+      failed(result, fault, error, kept == 2 ? 8 : kept == 1 ? 5 : 0, kept, 17 + fault);
+    } else {
+      done(result, 12, 3);
+      need(result.completed_effect_frontier() == 11, "wrong final effect");
+    }
+    if (kept) aged = result.observation(0);
+    if (kept >= 2) grid = result.observation(1);
+    if (kept == 3) sum = result.observation(2);
+  }
+  need(bits(rate) == bits(initial), "changed rate input");
+  const float leak = kept ? reference(initial, aging, warmup) : 0.F;
+  if (kept) expected[1] = leak;
+  F remaining = charges;
+  float total = 0.F;
+  if (kept >= 2) {
+    for (float &q : remaining) {
+      q = reference(q, leak, steps);
+      total = plus(total, q);
+    }
+    std::copy(remaining.begin(), remaining.end(), expected.begin() + 1);
+  }
+  if (kept == 3) expected[1] = total;
+  for (Shape i = 0; i < cells.size(); ++i)
+    need(same(expected[i], cells[i]), "wrong surviving write or guard");
+  std::fill(cells.begin(), cells.end(), 73.F);
+  if (kept) {
+    observed(aged, leak);
+    if (!warmup) need(bits(*aged.data()) == bits(initial), "scalar seed bits");
+  }
+  if (kept >= 2) {
+    need(grid.valid() && grid.rank() == 8 && (!size || grid.data()), "missing grid");
+    for (unsigned i = 0; i < 8; ++i) need(grid.extent(i) == dims[i], "wrong axis");
+    for (Shape i = 0; i < size; ++i)
+      need(steps ? same(remaining[i], grid.data()[i]) : bits(charges[i]) == bits(grid.data()[i]),
+           "wrong charge or seed bits");
+  }
+  if (kept == 3) observed(sum, total);
+}
+
+int main() {
+  need(!std::fesetenv(FE_DFL_ENV), "reference needs default FP state");
+  const std::array<Shape, 8> dims{2,1,1,1,1,1,1,3};
+  const F charges{0x1p24F, 1.F, -0x1p24F, -0.F, 0.F, std::numeric_limits<float>::denorm_min()};
+  for (auto n : {0, 1, 3})
+    for (auto k : {0, 1, 2, 7}) exercise(dims, charges, 0.375F, n, k);
+  F block(256);
+  for (int i = 0; i < 256; ++i) block[i] = float(i - 127) / 11.F;
+  exercise({2,2,2,2,2,2,2,2}, block, 0.41F, 4, 5);
+  exercise({1,2,1,1,1,3,1,1}, charges, -0.F, 0, 1);
+  exercise(dims, charges, -0.F, 1, 0);
+  const float nan = std::bit_cast<float>(0xffc12345U);
+  exercise({1,1,2,1,3,1,1,1}, {nan,-0.F,0.F,1.F,2.F,3.F}, nan, 0, 0);
+  // Strict loss rounds to 1. A fused subtraction leaves roughly half the charge.
+  const float q = 0x1.000002p0F, r = 0x1.fffffep-1F;
+  need(reference(q, r, 1) == 0x1p-23F && std::fma(-q, r, q) != 0x1p-23F, "FMA control");
+  exercise({1,1,1,1,1,1,1,1}, {q}, r, 0, 1);
+  for (unsigned fault : {1, 2}) exercise(dims, charges, 0.5F, 0, 0, fault);
+  for (unsigned fault : {3, 6, 7, 10}) exercise(dims, charges, 0.5F, 2, 3, fault);
+  for (unsigned fault : {0, 6, 7, 10})
+    exercise({2,1,1,0,1,1,1,3}, {}, 0.5F, 1, (1ULL << 63) - 1, fault);
+  std::puts("iterate mixed passed");
+}

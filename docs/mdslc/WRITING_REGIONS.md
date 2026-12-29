@@ -63,7 +63,7 @@ Name each intermediate once. Use direct calls, one initialized local per
 declaration and exactly that final return. Include at least one supported
 math operation. Keep ordinary C++ loops, branches, helpers, macros,
 callbacks, pointer access, assignments and host arithmetic out of MLIR-native
-regions. For repeated scalar math, see the [experimental recurrence](ITERATE_SCALAR_V1.md):
+regions. For scalar and coordinate-wise updates see [iteration](ITERATE_SCALAR_V1.md):
 a named, statically bound step describes a closed mathematical body, **not**
 a callable host helper. Define the step in the same TU as the region;
 the [separate caller](../../compiler/examples/iterate_library/README.md)
