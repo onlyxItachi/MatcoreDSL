@@ -34,7 +34,7 @@ def receipt(path, **expected):
 
 
 def issue(name, unit, source, out, driver, hashes, run, *, policy, count,
-          fused=None, ordered=None, unrolled=None):
+          fused=None, ordered=None, unrolled=None, vectorized=None):
     unit = out / "source" / unit
     unit.write_bytes(source)
     lib = out / f"lib{name}.so"
@@ -52,7 +52,8 @@ def issue(name, unit, source, out, driver, hashes, run, *, policy, count,
                 compiler_pipeline="mlir-native-v1", candidate="generated-strict",
                 realization="source-general-tensor-strict-f32",
                 optimization=policy,
-                pattern_parameters="none;" + ("unroll-iterate-v1" if unrolled else
+                pattern_parameters="none;" + ("vectorize-iterate-x4-v1" if vectorized else
+                                              "unroll-iterate-v1" if unrolled else
                                               "mapped-sum-input-order-v1" if ordered else "baseline-only"),
                 region_name_hex=name.encode().hex(), target="x86_64-pc-linux-gnu",
                 address_sanitizer="off", provider_sha256="none", accelerator_count="0",
@@ -61,7 +62,9 @@ def issue(name, unit, source, out, driver, hashes, run, *, policy, count,
     require(m.get("fused_map_frontiers") == fused, "wrong fusion coverage")
     require(m.get("mapped_input_frontiers") == ordered, "wrong schedule")
     require(m.get("unrolled_iteration_sites") == unrolled, "wrong iteration count binding")
-    unrelated = {"retired_tensor_handles", "projected_broadcast_frontiers", "borrowed_tensor_reads",
+    require(m.get("vectorized_iteration_sites") == vectorized, "wrong iteration lane binding")
+    unrelated = {"bridged_broadcast_frontiers", "retired_tensor_handles",
+                 "projected_broadcast_frontiers", "borrowed_tensor_reads",
                  "reuse_lhs_frontiers", "carried_reduction_frontiers"}
     require(unrelated.isdisjoint(m), "unexpected optimization in study arm")
     stages = {m[f"stage_{i}_name"]: m[f"stage_{i}_sha256"] for i in range(count)}
@@ -70,6 +73,14 @@ def issue(name, unit, source, out, driver, hashes, run, *, policy, count,
         require(Path(filename).name == filename and sha(bundle / filename) == expected,
                 f"{name}: wrong payload {filename}")
 
+    prefix, sep, suffix = (bundle / "source-pattern.manifest").read_bytes().partition(b"\nbinding_sha256=")
+    parts = (b"matcore-source-mlir-native-general-tensor-binding-v1", prefix + b"\n")
+    identity = hashlib.sha256(b"".join(str(len(s)).encode() + b":" + s for s in parts)).hexdigest()
+    require(sep and m["binding_sha256"] == identity, "wrong source-pattern binding")
+    # All plan fields, including the site ledger and stage identities, must
+    # precede the digest. Only the derived DSO and inspection policy follow.
+    require(suffix.splitlines() == [identity.encode(), *(f"{k}={m[k]}".encode() for k in (
+        "candidate_soname", "dso_sha256", "manifest_authority"))], "unexpected unbound fields")
     adapter = "libmdslc-pattern-" + m["binding_sha256"] + ".so"
     require(m["candidate_soname"] == adapter and sha(bundle / adapter) == m["dso_sha256"],
             "wrong candidate")

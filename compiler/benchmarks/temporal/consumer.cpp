@@ -16,6 +16,7 @@
 #include <iterator>
 #include <link.h>
 #include <sched.h>
+#include <string>
 #include <string_view>
 #include <unistd.h>
 #include <immintrin.h>
@@ -28,6 +29,7 @@ using Ns = long long;
 using SV = std::string_view;
 constexpr float sentinel = -913719.F;
 constexpr auto write = m::Access::read_write;
+constexpr Shape badCount = 1ULL << 63;
 
 #define REQUIRE(expr)                                                          \
   do {                                                                         \
@@ -98,17 +100,27 @@ Stamp elapsed(Stamp t, clockid_t id) {
           clockNs(CLOCK_MONOTONIC) - t.mono, clockNs(id) - t.cpu};
 }
 
-// The same row positions in both studies. Only the first treatment changes.
-#ifdef MDSLC_TEMPORAL_SPECIALIZE
+// Keep the N and F positions of one fixed square for every study.
+#if defined(MDSLC_TEMPORAL_SPECIALIZE) && defined(MDSLC_TEMPORAL_VECTORIZE)
+#error "select one temporal comparison"
+#endif
+#if defined(MDSLC_TEMPORAL_SPECIALIZE) || defined(MDSLC_TEMPORAL_VECTORIZE)
 constexpr char first = 'U';
 constexpr auto firstEntry = advanceU;
 #else
 constexpr char first = 'N';
 constexpr auto firstEntry = advanceN;
 #endif
+#ifdef MDSLC_TEMPORAL_VECTORIZE
+constexpr char second = 'V';
+constexpr auto secondEntry = advanceV;
+#else
+constexpr char second = 'F';
+constexpr auto secondEntry = advanceF;
+#endif
 
 void owners(char **args) {
-  constexpr decltype(firstEntry) entries[]{firstEntry, advanceF, advanceL, advanceR};
+  constexpr decltype(firstEntry) entries[]{firstEntry, secondEntry, advanceL, advanceR};
   void *addresses[4]{};
   for (int index = 0; index < 4; ++index) {
     auto symbol = args[index * 2], expected = args[index * 2 + 1];
@@ -180,10 +192,11 @@ struct Cell {
   Shape4 shape;
   float offset;
   Vec x, original, out, expected;
+  Shape steps;
 
-  Cell(Shape4 dims, Vec values = {}, float bias = -0.5F)
+  Cell(Shape4 dims, Vec values = {}, float bias = -0.5F, Shape iterations = 4)
       : shape(dims), offset(bias), x(dims.n() + 4, sentinel),
-        out(dims.n() + 2, sentinel) {
+        out(dims.n() + 2, sentinel), steps(iterations) {
     if (values.empty()) {
       std::uint32_t seed = 20261217;
       values.resize(dims.n());
@@ -196,9 +209,11 @@ struct Cell {
     // Space for shifted destinations and outer guards.
     std::copy(values.begin(), values.end(), x.begin() + 2);
     original = x;
+    if (steps >= badCount)
+      return; // Required failure, no mathematical result.
     expected = values;
     // Independent, step-major binary64 oracle; round to f32 after each op.
-    for (int step = 0; step < 4; ++step)
+    for (Shape step = 0; step < steps; ++step)
       for (float &v : expected) {
         float square = float(double(v) * v);
         v = float(double(square) + offset);
@@ -209,28 +224,36 @@ struct Cell {
 enum Case { regular, inPlace, ahead, behind, shortX, wrongX, shortY, wrongY, deniedY };
 
 template<char arm>
-void checkLocation(m::SourceLocation loc, bool read) {
+void checkLocation(m::SourceLocation loc, Shape fail) {
   constexpr bool explicitMaps = arm == 'N' || arm == 'F';
-  constexpr auto file = arm == 'N' ? "advanceN.mdsl" : arm == 'F' ? "advanceF.mdsl"
-                        : arm == 'L' ? "advanceL.mdsl" : arm == 'U' ? "advanceU.mdsl"
-                        : "advanceR.mdsl";
-  REQUIRE(loc.file && fs::path(loc.file).filename() == file);
+  const auto source = fs::canonical("/proc/self/exe").parent_path() / "source";
+  REQUIRE(loc.file && fs::path(loc.file) == source / (std::string("advance") + arm + ".mdsl"));
+  if (fail == 2) {
+    REQUIRE((arm == 'V' || arm == 'R') && loc.line == 11 && loc.column == 17);
+    return;
+  }
+  const bool read = fail == 1;
   REQUIRE(loc.line == (explicitMaps ? (read ? 5u : 14u) : (read ? 10u : 12u)));
   REQUIRE(loc.column == (read ? (explicitMaps ? 13u : 15u) : 3u));
 }
 
 // Keep each call edge independently visible at link time.
-template<char arm>
+template<char arm, bool probe = false>
 [[gnu::noinline]] void batch(Cell &cell, Case mode, int count, int trial,
                              const char *label) {
+  static_assert(!probe || arm == 'V' || arm == 'R');
   constexpr bool sdk = arm != 'C' && arm != 'D';
   constexpr Shape publish = arm == 'N' || arm == 'F' ? 10 : 3;
   const bool timed = trial >= 0;
+  REQUIRE(probe ? (!timed && count == 1) : cell.steps == 4);
+  const Shape steps = probe ? cell.steps : 4;
   const bool alias = mode == inPlace || mode == ahead || mode == behind;
   const bool readFault = mode == shortX || mode == wrongX;
+  const bool countFault = !readFault && steps >= badCount;
   const bool writeFault = mode == shortY || mode == wrongY || mode == deniedY;
-  const Shape fail = readFault ? 1 : writeFault ? publish : 0;
-  const auto error = mode == wrongX || mode == wrongY ? m::Error::shape_mismatch
+  const Shape fail = readFault ? 1 : countFault ? 2 : writeFault ? publish : 0;
+  const auto error = countFault ? m::Error::extent_overflow
+                     : mode == wrongX || mode == wrongY ? m::Error::shape_mismatch
                      : mode == deniedY ? m::Error::access_denied
                      : fail ? m::Error::insufficient_capacity : m::Error::ok;
   const auto [a, b, c, d] = cell.shape;
@@ -266,16 +289,16 @@ template<char arm>
   const auto t = timed ? start(CLOCK_THREAD_CPUTIME_ID) : Stamp{};
   for (int i = 0; i < count; ++i) {
     if constexpr (sdk) {
-      constexpr auto entry = arm == first ? firstEntry : arm == 'F' ? advanceF
+      constexpr auto entry = arm == first ? firstEntry : arm == second ? secondEntry
                             : arm == 'L' ? advanceL : advanceR;
-      auto result = entry(x, y, a, b, c, d, cell.offset, 4);
+      auto result = entry(x, y, a, b, c, d, cell.offset, steps);
       REQUIRE(result.ok() == !fail && result.error() == error &&
               result.failed_frontier() == fail);
       REQUIRE(result.completed_frontier() == (fail ? fail - 1 : publish + 2));
       REQUIRE(result.completed_effect_frontier() == (fail ? 0 : publish + 1));
       REQUIRE(result.publication_count() == !fail && result.observation_count() == !fail);
       if (fail)
-        checkLocation<arm>(result.failure_location(), readFault);
+        checkLocation<arm>(result.failure_location(), fail);
       else if (i + 1 == count)
         observed = result.observation(0);
     } else if constexpr (arm == 'C') {
@@ -344,7 +367,7 @@ void run(Cell &cell, char arm, Case mode = regular, int count = 1,
          int trial = -1, const char *label = nullptr) {
   switch (arm) {
   case 'N': return batch<first>(cell, mode, count, trial, label);
-  case 'F': return batch<'F'>(cell, mode, count, trial, label);
+  case 'F': return batch<second>(cell, mode, count, trial, label);
   case 'L': return batch<'L'>(cell, mode, count, trial, label);
   case 'R': return batch<'R'>(cell, mode, count, trial, label);
   case 'C': return batch<'C'>(cell, mode, count, trial, label);
@@ -359,25 +382,79 @@ void countSource() {
   float seed = 2.F, output = sentinel;
   Grid x{&seed, {1, 1, 1, 1}, 1, m::Access::read_only};
   Grid y{&output, {1, 1, 1, 1}, 1, write};
-  constexpr Shape bad = 1ULL << 63;
-  auto fixed = advanceL(x, y, 1, 1, 1, 1, 0.F, bad);
+  auto fixed = advanceL(x, y, 1, 1, 1, 1, 0.F, badCount);
   REQUIRE(fixed && output == 65536.F);
   if constexpr (first == 'U') {
     output = sentinel;
-    auto expanded = advanceU(x, y, 1, 1, 1, 1, 0.F, bad);
+    auto expanded = advanceU(x, y, 1, 1, 1, 1, 0.F, badCount);
     REQUIRE(expanded && output == 65536.F);
   }
   auto one = advanceR(x, y, 1, 1, 1, 1, 0.F, 1);
   REQUIRE(one && output == 4.F);
-  auto invalid = advanceR(x, y, 1, 1, 1, 1, 0.F, bad);
+  auto invalid = advanceR(x, y, 1, 1, 1, 1, 0.F, badCount);
   REQUIRE(!invalid && invalid.error() == m::Error::extent_overflow &&
           invalid.failed_frontier() == 2 && invalid.completed_frontier() == 1 &&
           !invalid.completed_effect_frontier() && !invalid.publication_count() &&
           !invalid.observation_count() && output == 4.F);
+  checkLocation<'R'>(invalid.failure_location(), 2);
   seed = -0.F;
   auto zero = advanceR(x, y, 1, 1, 1, 1, -0.F, 0);
   REQUIRE(zero && std::bit_cast<unsigned>(output) == 0x80000000U);
 }
+
+#ifdef MDSLC_TEMPORAL_VECTORIZE
+// Check-only: use the same result, FP, guard and observation checks as the
+// four-step study. Never send an alternate trip count to a timed batch.
+void probeBoth(Cell &cell, Case mode = regular) {
+  batch<'V', true>(cell, mode, 1, -1, nullptr);
+  batch<'R', true>(cell, mode, 1, -1, nullptr);
+}
+
+void spatialControls() {
+  constexpr unsigned identity[]{0x80000000u, 0u, 0x7fa12345u, 0xffc32109u,
+                                1u, 0x80000001u};
+  for (Shape width : {3, 4, 5, 6, 7}) {
+    const Shape4 dims{1, 2, 3, width};
+    Vec seed(dims.n()), bits(dims.n()), nearOne(dims.n()), tiny(dims.n());
+    for (Shape i = 0; i < dims.n(); ++i) {
+      const float k = float(i + 1);
+      seed[i] = k * 0x1p-6F;
+      // Rotate the six zero-trip representations through every column.
+      bits[i] = std::bit_cast<float>(identity[(i / width + i % width) % std::size(identity)]);
+      nearOne[i] = 1.F + k * 0x1p-23F;
+      tiny[i] = k * 0x1p-74F;
+    }
+    for (Shape steps : {1, 2, 9}) {
+      Cell dynamic(dims, seed, -2.F, steps);
+      for (Case mode : {regular, inPlace, ahead, behind, deniedY})
+        probeBoth(dynamic, mode);
+    }
+    Cell zero(dims, bits, -0.F, 0);
+    for (Case mode : {regular, inPlace, ahead, behind, shortX, deniedY})
+      probeBoth(zero, mode);
+    Cell invalid(dims, seed, -2.F, badCount);
+    // The count check follows a successful read but precedes publication.
+    for (Case mode : {regular, wrongX, deniedY})
+      probeBoth(invalid, mode);
+
+    // For k=1..42 the separately rounded square drops k²*2^-46.
+    // Cancellation exposes that term with FMA in every lane, including tails.
+    Cell contraction(dims, nearOne, -0x1.000004p0F, 1);
+    Cell gradual(dims, tiny, 0x1p-149F, 1);
+    for (Shape i = 0; i < dims.n(); ++i) {
+      REQUIRE(contraction.expected[i] == float(i) * 0x1p-22F);
+      REQUIRE(std::fma(nearOne[i], nearOne[i], contraction.offset) != contraction.expected[i]);
+      REQUIRE(std::bit_cast<unsigned>(gradual.expected[i]) == 2 * (i + 1) * (i + 1) + 1);
+    }
+    probeBoth(contraction);
+    probeBoth(gradual);
+  }
+  Cell empty({2, 0, 3, 5}, {}, -2.F, badCount);
+  Cell noColumns({2, 1, 3, 0}, {}, -2.F, badCount);
+  probeBoth(empty);
+  probeBoth(noColumns);
+}
+#endif
 
 void controls() {
   countSource();
@@ -423,7 +500,8 @@ int main(int argc, char **argv) {
   if (argc != 12 || std::strlen(argv[2]) != 32 ||
       (SV(argv[1]) != "check" && SV(argv[1]) != "measure")) {
     std::fputs("usage: compare check|measure TOKEN32 RUNTIME_PATH "
-               "FIRST_SYMBOL FIRST_PATH F_SYMBOL F_PATH L_SYMBOL L_PATH R_SYMBOL R_PATH\n",
+               "FIRST_SYMBOL FIRST_PATH SECOND_SYMBOL SECOND_PATH "
+               "L_SYMBOL L_PATH R_SYMBOL R_PATH\n",
                stderr);
     return EXIT_FAILURE;
   }
@@ -439,6 +517,10 @@ int main(int argc, char **argv) {
   owners(argv + 4);
   mappings(argv[3]);
 
+#ifdef MDSLC_TEMPORAL_VECTORIZE
+  if (!timed)
+    spatialControls();
+#endif
   const auto startTime = timed ? start(CLOCK_PROCESS_CPUTIME_ID) : Stamp{};
   controls();
   study("small-2x3x4x17", {2, 3, 4, 17}, 32768, timed);
