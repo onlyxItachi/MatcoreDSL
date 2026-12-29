@@ -204,6 +204,146 @@ void checkFieldIteration(const cr::Program &common, mlir::ModuleOp scalarInvaria
         !cr::verifyModuleMatchesProgram(reversed, *forward.module, error),
         "valid equal-typed seed and field bindings are not interchangeable");
 }
+void checkWholeState(mlir::MLIRContext &context) {
+  using K = cr::Operation::Kind;
+  auto p = program();
+  auto &r = p.regions.front();
+  auto loop = operation(K::Iterate, 30);
+  loop.lhs = 10; loop.rhs = 11; loop.result = 12;
+  auto &s = loop.iteration.emplace();
+  s.domain = cr::Iteration::Domain::WholeState;
+  s.count = {cr::Dimension::Kind::ShapeParameter, 0, 1};
+  s.site = {50, 20, 51, 1, 1}; s.yield_site = {65, 1, 66, 1, 1};
+  auto &step = s.body.emplace_back(operation(K::Contract, 55));
+  step.lhs = 1; step.rhs = 2; step.axis = 7; step.axis2 = 1;
+  step.result = s.yield = 3;
+  auto seed = read(10, 1, 2, 4);
+  r.resources[0].type = cr::ValueType::tensor(cr::ElementType::F32, 8);
+  seed.read_extents.resize(8, literal(1));
+  seed.read_extents.back() = {cr::Dimension::Kind::ShapeParameter, 0, 2};
+  r.body = {seed, read(11, 2, 3, 3), read(15, 4, 2, 3), loop, publish(12, 1), read(13, 3, 3, 3)};
+  // A second, dead zero-trip contraction. Its equal operand types permit
+  // semantically distinct but self-consistent changes in binding/order.
+  loop.site = {31, 1, 32, 1, 1}; loop.lhs = 13; loop.result = 14;
+  s.count = literal(0); s.site = {70, 20, 71, 1, 1}; s.yield_site = {85, 1, 86, 1, 1};
+  step.site = {75, 1, 76, 1, 1}; step.lhs = 2; step.rhs = 1; step.axis = 1; step.axis2 = 0;
+  r.body.push_back(loop);
+
+  std::string error;
+  auto built = cr::buildModule(p, context);
+  check(built && cr::verifyModuleMatchesProgram(p, *built.module, error),
+        "whole-state contraction pairs: " + built.error);
+  if (!built) return;
+  auto m = *built.module;
+  auto parsed = mlir::parseSourceString<mlir::ModuleOp>(cr::printModule(m), &context);
+  check(parsed && cr::verifyModuleMatchesProgram(p, *parsed, error), "whole-state round trip");
+  auto loops = all(m, "iterate"), steps = all(m, "step_contract");
+  if (loops.size() != 2 || steps.size() != 2) {
+    check(false, "one contraction per state step, including the unused zero-trip step");
+    return;
+  }
+  mlir::Builder b(&context);
+  for (unsigned i : {0u, 1u}) {
+    auto *outer = loops[i], *inner = steps[i];
+    auto &body = outer->getRegion(0).front();
+    const auto state = outer->getOperand(2).getType();
+    check(body.getArgument(0).getType() == state &&
+          body.getArgument(1).getType() == outer->getOperand(3).getType() &&
+          inner->getOperand(0) == body.getArgument(i) && inner->getOperand(1) == body.getArgument(1 - i) &&
+          inner->getAttr("axis") == b.getI64IntegerAttr(i ? 1 : 7) &&
+          inner->getAttr("axis2") == b.getI64IntegerAttr(i ? 0 : 1) &&
+          inner->getResult(0).getType() == state && outer->getResult(0).getType() == state &&
+          body.back().getOperand(0) == inner->getResult(0),
+          "bind entire operands positionally and preserve exact state type through yield");
+    check(inner->getAttr("initial_accumulator") == b.getStringAttr("positive_zero_f32") &&
+          inner->getAttr("reduction_order") == b.getStringAttr("increasing_k") &&
+          inner->getAttr("multiply_add_contraction") == b.getStringAttr("forbidden") &&
+          !inner->hasAttr("frontier") && !inner->hasAttr("resource_epoch"),
+          "pure contraction has ordered strict math without an independent failure site");
+  }
+  auto *dead = loops.back();
+  auto obligations = dead->getAttrOfType<mlir::DictionaryAttr>("obligations");
+  check(obligations && obligations == loops.front()->getAttr("obligations") &&
+        dead->getAttr("evidence") == b.getStringAttr("required_not_discharged") &&
+        dead->getAttr("resource_epoch") == all(m, "publish").front()->getAttr("output_epoch"),
+        "even the unused zero-trip site retains checked obligations and resource epoch");
+  if (!obligations) return;
+  const auto require = [&](llvm::StringRef key, llvm::StringRef name) {
+    auto items = obligations.getAs<mlir::ArrayAttr>(key);
+    llvm::SmallVector<mlir::Attribute> rest;
+    if (!items) {
+      check(false, "missing whole-state obligation array " + key.str());
+      return;
+    }
+    for (auto item : items)
+      if (item != b.getStringAttr(name)) rest.push_back(item);
+    check(items.size() == rest.size() + 1, "whole-state obligation " + name.str());
+    reject(p, m, [&](mlir::ModuleOp c) {
+      mlir::NamedAttrList changed(obligations);
+      changed.set(key, b.getArrayAttr(rest));
+      all(c, "iterate").back()->setAttr("obligations", changed.getDictionary(&context));
+    }, "removing " + name.str());
+  };
+  require("runtime_required", "square_matrix_matches_state_axis_before_count");
+  require("runtime_required", "count_in_0_to_int64_max_at_frontier");
+  for (auto name : {"whole_previous_state", "same_shape", "invariant_unchanged",
+                    "zero_trips_preserve_seed_bits", "immutable_result"})
+    require("realization_required", name);
+  require("dispatch_retained", "failure_attribution");
+
+  const auto forge = [&](llvm::StringRef key, mlir::Attribute value) {
+    reject(p, m, [&](mlir::ModuleOp c) { all(c, "step_contract").back()->setAttr(key, value); },
+           "forged step " + key.str());
+  };
+  forge("axis", b.getI64IntegerAttr(2));
+  forge("axis2", b.getI64IntegerAttr(1));
+  forge("axis", b.getI32IntegerAttr(1));
+  forge("initial_accumulator", b.getStringAttr("negative_infinity_f32"));
+  forge("reduction_order", b.getStringAttr("reassociation_permitted"));
+  forge("numerical_profile", b.getStringAttr("reassociate_f32"));
+  forge("multiply_add_contraction", b.getStringAttr("permitted"));
+  forge("failure", dead->getAttr("failure"));
+  forge("resource_epoch", dead->getAttr("resource_epoch"));
+  forge("local_id", b.getI64IntegerAttr(14));
+  for (auto index : {0u, 1u})
+    reject(p, m, [index](mlir::ModuleOp c) {
+      auto *math = all(c, "step_contract").back();
+      math->setOperand(index, math->getBlock()->getArgument(index));
+    }, "one role cannot supply both local operands");
+  reject(p, m, [](mlir::ModuleOp c) {
+    auto *math = all(c, "step_contract").front();
+    math->getResult(0).setType(math->getOperand(1).getType());
+  }, "cannot substitute the invariant type on the backedge");
+  reject(p, m, [](mlir::ModuleOp c) {
+    auto *outer = all(c, "iterate").front();
+    auto rectangle = all(c, "read")[2]->getResult(0);
+    outer->setOperand(3, rectangle);
+    outer->getRegion(0).front().getArgument(1).setType(rectangle.getType());
+  }, "dynamic state cannot hide a rectangular invariant even with matching block arguments");
+
+  const auto alternate = [&](auto mutate, const std::string &message) {
+    auto changed = p;
+    auto &other = changed.regions.front().body.back();
+    mutate(other, *other.iteration, other.iteration->body.front());
+    auto result = cr::buildModule(changed, context);
+    check(result && cr::verifyModuleMatchesProgram(changed, *result.module, error),
+          message + " independently pairs: " + result.error);
+    if (result)
+      check(!cr::verifyModuleMatchesProgram(p, *result.module, error) &&
+            !cr::verifyModuleMatchesProgram(changed, m, error),
+            message + " does not pair across Programs");
+  };
+  alternate([](auto &outer, auto &, auto &) { outer.lhs = 11; outer.rhs = 13; }, "swap inputs");
+  alternate([](auto &, auto &, auto &op) { op.lhs = 1; op.rhs = 2; }, "swap local arguments");
+  alternate([](auto &, auto &, auto &op) { op.axis = 0; }, "transpose invariant");
+  alternate([](auto &, auto &, auto &op) { ++op.site.offset; }, "shift step source");
+  alternate([](auto &, auto &body, auto &) { ++body.yield_site.offset; }, "shift yield source");
+  alternate([](auto &, auto &body, auto &op) {
+    body.domain = cr::Iteration::Domain::Pointwise;
+    op.kind = K::ScalarMul; op.axis = 0;
+  }, "pointwise field with identical outer operands");
+}
+
 void checkIteration(mlir::MLIRContext &context) {
   using K = cr::Operation::Kind;
   auto p = program();
@@ -414,6 +554,7 @@ int main() {
   mlir::MLIRContext context;
   cr::registerDialects(context);
   checkIteration(context);
+  checkWholeState(context);
   auto p = program();
   auto built = cr::buildModule(p, context);
   check(static_cast<bool>(built), "static RHS region builds: " + built.error);
