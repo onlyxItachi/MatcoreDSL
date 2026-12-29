@@ -8,9 +8,22 @@
 
 namespace matcore::mdslc::codegen {
 
-// A private lifetime realization, independent of mathematical recipes and
-// hardware. Standard keeps ordinary snapshots. Do not silently combine choices.
-enum class TensorLifetime { Standard, Retire, Borrow };
+// Private storage actions, orthogonal to the mathematical recipe. Each
+// requested action must have a nonempty ledger on the issued success path.
+enum class TensorLifetime { Standard, Retire, Borrow, BorrowAndRetire };
+constexpr bool borrowsInputs(TensorLifetime mode) noexcept {
+  return mode == TensorLifetime::Borrow || mode == TensorLifetime::BorrowAndRetire;
+}
+constexpr bool retiresTemporaries(TensorLifetime mode) noexcept {
+  return mode == TensorLifetime::Retire || mode == TensorLifetime::BorrowAndRetire;
+}
+constexpr TensorLifetime lifetimeFor(bool borrow, bool retire) noexcept {
+  if (borrow) return retire ? TensorLifetime::BorrowAndRetire : TensorLifetime::Borrow;
+  return retire ? TensorLifetime::Retire : TensorLifetime::Standard;
+}
+constexpr bool validLifetime(TensorLifetime mode) noexcept {
+  return mode == TensorLifetime::Standard || borrowsInputs(mode) || retiresTemporaries(mode);
+}
 
 // Private compilation choice, orthogonal to candidate/target selection.
 enum class ClosedHostOptimization {
