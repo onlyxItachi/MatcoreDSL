@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import re
 
+import reuse
 import scalar
 
 b1 = scalar.b1
@@ -76,7 +77,7 @@ def recipe_flow(fn, bundle, recipe, symbol, ir, linked_ir):
 
 
 def exercise(driver, root, sdk, sanitized, artifacts):
-    source = root / "iterate_literals.mdsl"
+    source = reuse.comparison_source(root, "iterate_literals.mdsl")
     source.write_text((scalar.HERE / source.name).read_text().replace(
         '#include "strict_oracle.h"', (scalar.HERE / "strict_oracle.h").read_text()))
     base = {f: f"{28 if i == 0 else 541}_sub2_1_mul1_3_add1_4"
@@ -91,6 +92,8 @@ def exercise(driver, root, sdk, sanitized, artifacts):
         check(b1.cmd([exe]) == "iterate literals passed\n", "nonlinear recurrence oracle failed")
         record = b1.fields(Path(str(exe) + ".mdslc-private") / "source-pattern.manifest")
         identities.append(record)
+    check(identities[0]["source_context_sha256"] == identities[1]["source_context_sha256"],
+          "source-context drift between schedules")
     for key in ("binding_sha256", "object_sha256", "dso_sha256", "region_derivation_sha256"):
         check(identities[0][key] != identities[1][key], "specialization identity collision: " + key)
 

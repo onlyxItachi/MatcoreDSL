@@ -125,6 +125,9 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
     check(sites == expected, f"wrong recurrences {sites}")
     if unrolled:
         ledger = ",".join(f"{site}:{n}" for site, n in sorted(unrolled.items()))
+        bound = (bundle / "source-pattern.manifest").read_text().partition("\nbinding_sha256=")[0]
+        for field in ("optimization", "unrolled_iteration_sites", "pattern_parameters"):
+            check(f"{field}={record[field]}" in bound.splitlines(), "unbound " + field)
         check(record["unrolled_iteration_sites"] == ledger and
               record["pattern_parameters"] == "none;unroll-iterate-v1" and
               manifest["schedule"] == "unroll-iterate-v1", "wrong literal schedule")
