@@ -183,6 +183,37 @@ def compose(driver, root, sdk, sanitized, artifacts):
     b1.cmd([driver, src, *scalar.FLAGS, "-o", out])
     check(b1.cmd([out]) == "coupled composition passed\n", "same state and invariant")
     artifacts(out, sdk, {2: contract(2, 0, 1), 5: "131613_sub1_2"}, sanitized)
+    # A scalar step in the same region blocks this explicit request, even
+    # when preceded by an eligible coupled step.
+    if not sdk:
+        refused = root / "no-partial-carry"
+        b1.cmd([driver, src, *scalar.FLAGS, *carry.OPT, "-o", refused],
+               refuse="iterate currently requires")
+        check(not refused.exists() and not Path(str(refused) + ".mdslc-private").exists(),
+              "issued carry with a pointwise sibling")
+
+    # With two ordinary contract siblings, b=A^(n+1); c=b*(b*A).
+    # Bind all three reductions, including both sites of the shared recipe.
+    text = src.read_text()
+    start = text.index("static float compensate")
+    end = text.index("MATCORE_REGION")
+    text = text[:start] + text[end:]
+    text = text.replace("m::iterate(1, b, compensate, a)", "m::contract<1, 0>(b, a, m::Numerics::strict_f32)")
+    text = text.replace("{0.F,float(n),0.F,0.F}", "{1.F,2.F*float(n)+3.F,0.F,1.F}")
+    text = text[:text.index("  // A=I+N")] + text[text.index("  for (Shape n=0;"):]
+    pair_root = root / "two-folds"
+    pair_root.mkdir()
+    source = reuse.comparison_source(pair_root, "composition.mdsl")
+    source.write_text(text)
+    before = root / "plain"
+    after = root / "carried"
+    for target, flags in ((before, []), (after, carry.OPT)):
+        b1.cmd([driver, source, *scalar.FLAGS, *flags, "-o", target])
+        check(b1.cmd([target]) == "coupled composition passed\n", "coupled and ordinary contracts")
+        artifacts(target, sdk, {2: contract(2, 0, 1)}, sanitized,
+                  carried_from=before if flags else None, extra_folds=(5, 7))
+    bundle = Path(str(after) + ".mdslc-private")
+    carry.arithmetic(bundle, carry.GENERAL, "__mdsl_tensor_body_" + str(0x0102020a), True, True)
 
 
 def sweep(driver, root, sdk, sanitized, artifacts):
