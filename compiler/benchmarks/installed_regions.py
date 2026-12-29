@@ -73,10 +73,14 @@ def issue(name, unit, source, out, driver, hashes, run, *, policy, count,
         require(Path(filename).name == filename and sha(bundle / filename) == expected,
                 f"{name}: wrong payload {filename}")
 
-    prefix, sep, _ = (bundle / "source-pattern.manifest").read_bytes().partition(b"\nbinding_sha256=")
+    prefix, sep, suffix = (bundle / "source-pattern.manifest").read_bytes().partition(b"\nbinding_sha256=")
     parts = (b"matcore-source-mlir-native-general-tensor-binding-v1", prefix + b"\n")
     identity = hashlib.sha256(b"".join(str(len(s)).encode() + b":" + s for s in parts)).hexdigest()
     require(sep and m["binding_sha256"] == identity, "wrong source-pattern binding")
+    # All plan fields, including the site ledger and stage identities, must
+    # precede the digest. Only the derived DSO and inspection policy follow.
+    require(suffix.splitlines() == [identity.encode(), *(f"{k}={m[k]}".encode() for k in (
+        "candidate_soname", "dso_sha256", "manifest_authority"))], "unexpected unbound fields")
     adapter = "libmdslc-pattern-" + m["binding_sha256"] + ".so"
     require(m["candidate_soname"] == adapter and sha(bundle / adapter) == m["dso_sha256"],
             "wrong candidate")
