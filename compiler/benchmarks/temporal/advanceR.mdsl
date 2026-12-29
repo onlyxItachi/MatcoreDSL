@@ -1,0 +1,15 @@
+#include "api.h"
+
+static float squareShift(float state, float offset) noexcept {
+  auto q = m::mul(state, state, m::Numerics::strict_f32);
+  return m::add(q, offset, m::Numerics::strict_f32);
+}
+
+MATCORE_REGION m::Result advanceR(Grid X, Grid Y, Shape a, Shape b,
+                                  Shape c, Shape d, float offset, Shape count) noexcept {
+  auto seed = m::read(X, a, b, c, d);
+  auto result = m::iterate(count, seed, squareShift, offset);
+  m::publish(result, Y);
+  m::observe(Y);
+  return m::complete();
+}
