@@ -16,12 +16,14 @@ value. This is neither a strided-view API nor runtime-dynamic rank.
 
 A [scalar step can evolve each coordinate](ITERATE_SCALAR_V1.md#lift-a-scalar-step-over-tensor-state)
 with the original dynamic shape and an explicit invariant. It changes no
-other coordinate. Use generated-strict with the default schedule or opt in
-to [short static expansion](ITERATE_SCALAR_V1.md#expand-short-static-steps)
-or [independent coordinate packing](ITERATE_SCALAR_V1.md#pack-independent-coordinates).
-Except for [early release with a dense step](ITERATE_SCALAR_V1.md#drop-dead-outer-handles)
-on the default schedule, the other scheduling and lifetime policies below
-exclude iteration.
+other coordinate. Use generated-strict with the default schedule.
+With scalar invariants, see [short expansion](ITERATE_SCALAR_V1.md#expand-short-static-steps),
+[coordinate packing](ITERATE_SCALAR_V1.md#pack-independent-coordinates),
+[borrowing](ITERATE_SCALAR_V1.md#borrow-dense-seeds) and
+[early release](ITERATE_SCALAR_V1.md#drop-dead-outer-handles) for exact
+eligibility. A [coupled contraction](ITERATE_SCALAR_V1.md#couple-coordinates-with-a-contraction)
+instead reads the previous **whole state**. Except for its inner reduction
+schedule below, the remaining policies do not admit iteration.
 
 The executable graph needs at least one supported mathematical operation.
 Reads, publications and observations alone do not qualify. An otherwise
@@ -280,6 +282,9 @@ permission or a change to candidate dispatch.
 
 - Carry the used normal or transposed GEMV body. In general tensor lowering,
   carry each dense contraction, single-axis sum and full **rank-one** sum.
+  An iteration is eligible only if every iteration in the region uses
+  [one whole-state contraction](ITERATE_SCALAR_V1.md#carry-the-inner-reduction).
+  The inner fold, not the time loop, receives the scalar accumulator.
   Deduplicated bodies keep all one-based source sites. The request must
   select at least one eligible operation. A standalone vector sum in the
   fixed vector kit is not promoted. DOT, maxima, higher-rank full sums and

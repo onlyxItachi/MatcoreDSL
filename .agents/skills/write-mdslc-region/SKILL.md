@@ -47,7 +47,9 @@ not imply execution support.
    [coupled step](../../../docs/mdslc/ITERATE_SCALAR_V1.md#couple-coordinates-with-a-contraction)
    instead takes and returns the dense state with one fixed square matrix
    as the second operand. Use a single strict contraction on the first or
-   last state axis. No optimization or lifetime flags. No host callbacks.
+   last state axis. Only when every step is coupled, try
+   [carrying the inner sum](../../../docs/mdslc/ITERATE_SCALAR_V1.md#carry-the-inner-reduction).
+   No lifetime flags for these contractions. No host callbacks.
    Split at required observations. Test zero trips (bitwise seed), one,
    several and invalid counts, including after a publication. Start with
    baseline shims and no other optimization or lifetime flags.
