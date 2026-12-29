@@ -63,6 +63,10 @@ inspection success into the permanent endpoint.
 
 ## Subsequent implementation
 
+The [2026-12-29 owner direction](THREE_LEVEL_INTENT_V1.md) adds algorithmic
+intent and a Beta iteration objective. It does not revoke the qualification
+requirements above or require all Alpha optimization studies to finish first.
+
 The limitations and priorities above describe the December 6 starting point.
 The December 12 owner direction added general composition, installed external
 use and reproducible candidate validation. See the [executable envelope](GENERAL_TENSOR_EXECUTION_V1.md)
