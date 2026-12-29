@@ -138,6 +138,23 @@ static bool denseTensor(const ValueType &type) {
   return type.kind == ValueKind::Tensor && type.element == ElementType::F32 &&
          !type.shape.extents.empty() && type.shape.extents.size() <= maxDenseRank;
 }
+// Match only known axes here. A successful static check is not a proof
+// that the run-time extents agree, not even for an empty domain.
+static bool compatibleAxes(const ValueType &lhs, const ValueType &rhs, std::string &error) {
+  const auto &a = lhs.shape.extents, &b = rhs.shape.extents;
+  if (!denseTensor(rhs) || b.size() != a.size())
+    return fail(error, "wrong arithmetic operand rank or type");
+  for (std::size_t i = 0; i < a.size(); ++i)
+    if (a[i] && b[i] && a[i] != b[i]) return fail(error, "statically incompatible tensor dimensions");
+  return true;
+}
+bool verifyIterationOperands(const ValueType &seed, const ValueType &invariant, std::string &error) {
+  const auto scalar = ValueType::scalar(ElementType::F32);
+  if (seed == scalar)
+    return invariant == scalar || fail(error, "scalar iterate requires a scalar f32 invariant");
+  if (!denseTensor(seed)) return fail(error, "iterate requires a scalar or dense f32 state");
+  return invariant == scalar || compatibleAxes(seed, invariant, error);
+}
 bool selectResultType(const ValueType &lhs, const ValueType &rhs, const ValueType &onTrue,
                       const ValueType &onFalse, ValueType &result, std::string &error) {
   // A dynamic lhs must not hide conflicting known extents in the other
@@ -238,14 +255,7 @@ bool arithmeticResultType(const Operation &op, const ValueType &lhs,
       return fail(error, "unsupported arithmetic tensor rank or operator");
     // DOT is vector-vector only. Maps admit a scalar on the right,
     // never a rank-zero tensor, singleton-axis expansion or an implicit reshape.
-    if (!map || *rhs != scalar) {
-      if (rhs->kind != ValueKind::Tensor || rhs->element != ElementType::F32 ||
-          rhs->shape.extents.size() != rank) return fail(error, "wrong arithmetic operand rank or type");
-      for (std::size_t axis = 0; axis < rank; ++axis) {
-        const auto a = lhs.shape.extents[axis], b = rhs->shape.extents[axis];
-        if (a && b && a != b) return fail(error, "statically incompatible tensor dimensions");
-      }
-    }
+    if ((!map || *rhs != scalar) && !compatibleAxes(lhs, *rhs, error)) return false;
     if (map) result = lhs;
     return true;
   }
@@ -303,11 +313,10 @@ static bool verifyBody(const std::vector<Operation> &body,
     auto knownValue = [&](Id id) { return values.find(id) != values.end(); };
     switch (op.kind) {
     case Operation::Kind::Iterate: {
-      const auto scalar = ValueType::scalar(ElementType::F32);
       if (depth || op.site.file_id != 1 || !op.helper_calls.empty() ||
-          op.resource || hasShape || hasControl || !knownValue(op.lhs) || !knownValue(op.rhs) ||
-          (values.at(op.lhs) != scalar && !denseTensor(values.at(op.lhs))) || values.at(op.rhs) != scalar)
-        return atSite(fail(error, "iterate requires a top-level f32 state and scalar invariant"));
+          op.resource || hasShape || hasControl || !knownValue(op.lhs) || !knownValue(op.rhs))
+        return atSite(fail(error, "iterate requires a top-level state and invariant"));
+      if (!atSite(verifyIterationOperands(values.at(op.lhs), values.at(op.rhs), error))) return false;
       const auto &count = op.iteration->count;
       if (count.kind != Dimension::Kind::Literal && count.kind != Dimension::Kind::ShapeParameter)
         return atSite(fail(error, "iterate count must be a literal or shape parameter"));
