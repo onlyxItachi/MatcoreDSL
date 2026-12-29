@@ -3,11 +3,6 @@
 #include <memory>
 #include <vector>
 
-#ifdef MDSLC_TEMPORAL_VECTORIZE
-// Same source signature as the runtime-count control, separate issued symbol.
-decltype(advanceR) advanceV;
-#endif
-
 using Vec = std::vector<float>;
 
 struct Snapshot {

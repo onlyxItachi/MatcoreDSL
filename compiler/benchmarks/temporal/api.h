@@ -10,3 +10,4 @@ m::Result advanceU(Grid X, Grid Y, Shape a, Shape b, Shape c, Shape d, float off
 m::Result advanceF(Grid X, Grid Y, Shape a, Shape b, Shape c, Shape d, float offset, Shape count) noexcept;
 m::Result advanceL(Grid X, Grid Y, Shape a, Shape b, Shape c, Shape d, float offset, Shape count) noexcept;
 m::Result advanceR(Grid X, Grid Y, Shape a, Shape b, Shape c, Shape d, float offset, Shape count) noexcept;
+m::Result advanceV(Grid X, Grid Y, Shape a, Shape b, Shape c, Shape d, float offset, Shape count) noexcept;
