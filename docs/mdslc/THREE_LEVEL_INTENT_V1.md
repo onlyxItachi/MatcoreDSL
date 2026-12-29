@@ -98,7 +98,9 @@ result   = S(steps)
 
 For the bounded implementation and its distinct support limits, see
 [the named step and its dense lift](ITERATE_SCALAR_V1.md). Elementwise
-state does not require a materialized tensor backedge. The broader
+state does not require a materialized tensor backedge. For an explicitly
+[coupled update](ITERATE_SCALAR_V1.md#couple-coordinates-with-a-contraction),
+the time loop instead carries complete states across contractions. The broader
 examples and original experiment design below still describe direction.
 
 Start with one strict binary32 scalar state, an explicit invariant, and a
