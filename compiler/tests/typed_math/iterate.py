@@ -13,7 +13,7 @@ from iterate_ranks import rank_sweep
 
 b1 = scalar.b1
 check = b1.require
-STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay|8increase|8decrease|4grow|4step|4gain)ff"
+STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|6square|11squareShift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay|8increase|8decrease|4grow|4step|4gain)ff"
 
 
 def verify_carry(body, recipe, seed, invariant, outputs, tag, *, rank=0, dtype="float"):

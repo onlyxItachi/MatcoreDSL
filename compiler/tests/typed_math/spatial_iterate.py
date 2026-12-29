@@ -95,8 +95,9 @@ def flow(fn, recipe, symbol, modules, verify):
         splat = re.search(rf"(%\w+) = insertelement <4 x float> poison, float {invariant}, i32 0\n"
                           r"  (%\w+) = shufflevector <4 x float> \1, <4 x float> poison, "
                           r"<4 x i32> zeroinitializer", body)
-        check(splat, "invariant not broadcast")
-        for dtype, scale in (("float", invariant), ("<4 x float>", splat[2])):
+        uses_invariant = any("2" in op for op in recipe.split("_")[1:])
+        check(bool(splat) == uses_invariant, "unexpected invariant dataflow")
+        for dtype, scale in (("float", invariant), ("<4 x float>", splat[2] if splat else None)):
             loads = re.findall(rf"(%\w+) = load {dtype}, ptr %\w+, align 4\b", body)
             stores = re.findall(rf"store {dtype} (%\w+), ptr %\w+, align 4\b", body)
             check(len(loads) == len(stores) == 1, "wrong lane storage or alignment")

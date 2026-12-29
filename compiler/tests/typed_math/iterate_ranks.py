@@ -23,10 +23,13 @@ static float settle(float s, float c) noexcept {
   auto correction = m::div(c, s, m::Numerics::strict_f32);
   return m::sub(s, correction, m::Numerics::strict_f32);
 }
+static float square(float s, float unused) noexcept {
+  return m::mul(s, s, m::Numerics::strict_f32);
+}
 
 MATCORE_REGION m::Result pipeline(Shape width, Shape n, Shape last, float weight,
                                   float scale, float bias, float target,
-                                  m::Storage matrix, m::Storage output,
+                                  m::Storage matrix, m::Storage output, m::Storage scratch,
                                   $parameters) noexcept {
   $body
   auto gain = m::iterate(1, scale, increase, bias);
@@ -36,6 +39,9 @@ MATCORE_REGION m::Result pipeline(Shape width, Shape n, Shape last, float weight
   auto corrected = m::iterate(last, seed2, settle, target);
   m::publish(corrected, output);
   m::observe(output);
+  auto squared = m::iterate(n, seed2, square, target);
+  m::publish(squared, scratch);
+  m::observe(scratch);
   return m::complete();
 }
 """)
@@ -70,13 +76,15 @@ static void exercise(Shape width, Shape n, Shape last, bool deny = false) {
   }
   m::Storage matrix{cells[2].data()+1, 2, width, 2*width, rw};
   auto output = matrix;
+  F extra(2*width+2, -65.F);
+  m::Storage scratch{extra.data()+1, 2, width, 2*width, rw};
   if (deny) output.access = m::Access::read_only;
   const bool overflow = last >= (1ULL << 63);
-  m::Observation held[11];
+  m::Observation held[12];
   {
     need(!std::feclearexcept(FE_ALL_EXCEPT), "reset reference exceptions");
     auto result = checked([&] {
-      return pipeline(width, n, last, weight, scale, bias, target, matrix, output,
+      return pipeline(width, n, last, weight, scale, bias, target, matrix, output, scratch,
                       $arguments);
     });
     if (overflow) {
@@ -84,8 +92,8 @@ static void exercise(Shape width, Shape n, Shape last, bool deny = false) {
     } else if (deny) {
       failed(result, 41, m::Error::access_denied, 39, 10, $publish_line);
     } else {
-      done(result, 43, 11);
-      need(result.completed_effect_frontier() == 42, "wrong last effect");
+      done(result, 46, 12);
+      need(result.completed_effect_frontier() == 45, "wrong last effect");
     }
     for (Shape i = 0; i < result.observation_count(); ++i) held[i] = result.observation(i);
   }
@@ -108,9 +116,11 @@ static void exercise(Shape width, Shape n, Shape last, bool deny = false) {
     }
     ++site;
   }
-  // All four matrix stages use the original seed but publish over the same cells.
+  // Four matrix stages publish over the same cells. The last still reads the old seed.
   const auto *shifted = observation(9, 2);
   const auto *corrected = overflow || deny ? nullptr : observation(10, 2);
+  const auto *squared = overflow || deny ? nullptr : observation(11, 2);
+  need(extra.front() == -65.F && extra.back() == -65.F, "damaged square guard");
   const float gain = plus(scale, bias);
   for (Shape i = 0; i < 2*width; ++i) {
     const float x = seed(2, i, width, n);
@@ -125,6 +135,11 @@ static void exercise(Shape width, Shape n, Shape last, bool deny = false) {
     }
     need(corrected && !last ? bits(cells[2][i+1]) == bits(x) : same(cells[2][i+1], expected),
          "wrong surviving matrix publication");
+    if (squared) {
+      float acc = x;
+      for (Shape k = 0; k < n; ++k) acc = times(acc, acc);
+      need(bits(squared[i]) == bits(acc) && bits(extra[i+1]) == bits(acc), "wrong square");
+    } else need(extra[i+1] == -65.F, "square published after failure");
   }
 }
 
@@ -169,7 +184,8 @@ def rank_sweep(driver, root, sdk, sanitized, artifacts):
             body.extend([f"auto {value} = m::iterate(n, seed{rank}, {step}, weight);",
                          f"m::publish({value}, {dst});", f"m::observe({dst});"])
 
-    expected.update({36: "28_add1_2", 37: "541_mul1_2_add3_2", 40: "541_div2_1_sub1_3"})
+    expected.update({36: "28_add1_2", 37: "541_mul1_2_add3_2", 40: "541_div2_1_sub1_3",
+                     43: "541_mul1_1"})
     producer = SOURCE.substitute(parameters=",\n                                  ".join(parameters),
                                  body="\n  ".join(body))
     iterate, publish = [next(i for i, line in enumerate(producer.splitlines(), 1) if anchor in line)
