@@ -36,6 +36,7 @@ jobs:
             openblas_enable: "ON"
             openblas_require: "ON"
             mlir_label: Matcore MLIR enabled
+            full_suite_minutes: 180
             mlir_enable: "ON"
             vector_readiness_enable: "OFF"
             default_semantic_pipeline: matcore-mlir
