@@ -88,6 +88,17 @@ def tensor_flow(fn, bundle, recipe, symbol, ir, linked_ir):
         verify_carry(body[0], recipe, seeds[0], invariant, stores, str(spec), rank=rank)
 
 
+def recurrences(lines):
+    seen, sites = set(), {}
+    for line in lines:
+        pair = re.fullmatch(r"frontier=(\d+) signature=(\w+)", line)
+        check(pair and int(pair[1]) not in seen, "duplicate or malformed recipe")
+        seen.add(int(pair[1]))
+        if (int(pair[2].split("_")[0]) & 255) in (28, 29):
+            sites[int(pair[1])] = pair[2]
+    return sites
+
+
 def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline", rank_eight_sum=False):
     record = reuse.checked_binding(exe)
     bundle = Path(str(exe) + ".mdslc-private")
@@ -108,12 +119,7 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
     for key, suffix in (("semantic", ".sites.txt"), ("structured", ".structured.mlir"),
                         ("scheduled", ".scheduled.mlir"), ("llvm", "")):
         check(stages["tensor.ll" + suffix] == manifest[key + "_sha256"], "unbound " + key)
-    sites = {}
-    for line in (bundle / "tensor.ll.sites.txt").read_text().splitlines():
-        pair = re.fullmatch(r"frontier=(\d+) signature=(\w+)", line)
-        check(pair and int(pair[1]) not in sites, "duplicate or malformed recipe")
-        if (int(pair[2].split("_")[0]) & 255) in (28, 29):
-            sites[int(pair[1])] = pair[2]
+    sites = recurrences((bundle / "tensor.ll.sites.txt").read_text().splitlines())
     check(sites == expected, f"wrong recurrences {sites}")
     tags = {int(recipe.split("_")[0]) & 255 for recipe in sites.values()}
     loops = (bundle / "tensor.ll.scheduled.mlir").read_text()
@@ -309,6 +315,13 @@ def refusals(driver, root):
 
 
 def main():
+    # A non-recurrence before an iterate must not hide a frontier collision.
+    try:
+        recurrences(["frontier=2 signature=2053", "frontier=2 signature=28_mul1_2"])
+    except RuntimeError as error:
+        check(str(error) == "duplicate or malformed recipe", "wrong site diagnostic")
+    else:
+        raise RuntimeError("shared frontier accepted across recipes")
     driver, root, sdk = scalar.producer("iterate")
     sanitized = b1.producer_sanitized(b1.cmd([driver, "--version"]))
     sq, affine = "28_mul1_1_add3_2", "28_mul1_2_add3_2"
