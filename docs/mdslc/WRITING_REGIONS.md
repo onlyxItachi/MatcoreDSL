@@ -258,6 +258,10 @@ oracle before measuring performance.
   use a loop accumulator for GEMV or an eligible one-axis dense reduction.
   A fixed vector sum or DOT alone is not eligible. Check
   `carried_reduction_frontiers`. Do not combine with retirement.
+- [`stream-columns`](GENERAL_TENSOR_EXECUTION_V1.md#stream-independent-contraction-columns):
+  traverse contiguous output columns inside each reduction step. Every
+  general contraction needs a free final RHS axis. Compare against the
+  default and carry on the same inputs; do not assume SIMD.
 
 For `fuse-map-sum`, `fuse-map-chain` or `fuse-broadcast-reduction`, try
 [`--mapped-sum-input-order`](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order)
