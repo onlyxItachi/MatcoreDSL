@@ -18,7 +18,8 @@ from run import CELLS, ORDER, require
 from installed_regions import receipt, sha, validate
 
 
-def recover(root, digest, specialized):
+def recover(root, digest, specialized, spatial=False):
+    require(not (specialized and spatial), "choose one study")
     report = root / "report.json"
     require(sha(report) == digest, "wrong report")
     data = json.loads(report.read_text())
@@ -28,16 +29,19 @@ def recover(root, digest, specialized):
     logs = [json.loads(s) for s in log.read_text().splitlines()]
     require(pins[str(log)] == sha(log) and all(row["code"] == 0 for row in logs),
             "incomplete execution")
-    order = [row.replace("N", "U") for row in ORDER] if specialized else ORDER
+    order = ([row.translate(str.maketrans("NF", "UV")) for row in ORDER] if spatial else
+             [row.replace("N", "U") for row in ORDER] if specialized else ORDER)
     owners = []
     for arm in order[0][:4]:
         lib = root / f"libadvance{arm}.so"
         bundle = Path(str(lib) + ".mdslc-private")
-        opts = {"F": "fuse-map-chain", "U": "unroll-iterate"}
+        opts = {"F": "fuse-map-chain", "U": "unroll-iterate", "V": "vectorize-iterate"}
         pattern = receipt(bundle / "source-pattern.manifest",
                           optimization=opts.get(arm, "none"), region_name_hex=("advance" + arm).encode().hex())
         require(pattern.get("unrolled_iteration_sites") == ("2:4" if arm == "U" else None),
                 "wrong specialization")
+        require(pattern.get("vectorized_iteration_sites") == ("2" if arm == "V" else None),
+                "wrong coordinate schedule")
         owner = receipt(bundle / "shared-region.manifest",
                         source_candidate_sha256=pattern["dso_sha256"], library_sha256=pins[str(lib)])
         owners.append((owner["entry"], lib))
@@ -62,11 +66,13 @@ def recover(root, digest, specialized):
     return data, order
 
 
-def summarize(root, digest, specialized):
-    data, order = recover(root, digest, specialized)
+def summarize(root, digest, specialized, spatial=False):
+    data, order = recover(root, digest, specialized, spatial)
     raw = root / "measure.txt"
     summary = {}
     pairs = ("UL", "UF", "RL", "LF", "RF") if specialized else ("LF", "RL", "FN", "LN", "RN", "RF")
+    if spatial:
+        pairs = ("VR", "UL", "RL", "VU")
     for cell, (calls, _) in CELLS.items():
         # validate() already checks every arm, position, count and timing triplet.
         batches = {key: [] for key in order[0]}
@@ -101,7 +107,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--report-sha256", required=True)
-    parser.add_argument("--specialized", action="store_true")
+    study = parser.add_mutually_exclusive_group()
+    study.add_argument("--specialized", action="store_true")
+    study.add_argument("--spatial", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(summarize(args.root.resolve(strict=True), args.report_sha256, args.specialized),
+    print(json.dumps(summarize(args.root.resolve(strict=True), args.report_sha256, args.specialized, args.spatial),
                      indent=2))
