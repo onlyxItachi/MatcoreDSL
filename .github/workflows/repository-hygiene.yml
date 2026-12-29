@@ -3,6 +3,7 @@ name: repository-hygiene
 on:
   push:
   pull_request:
+  merge_group:
 
 permissions:
   contents: read

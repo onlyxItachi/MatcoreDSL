@@ -20,6 +20,7 @@ jobs:
   plan:
     name: Classify checked tree
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       mode: ${{ steps.route.outputs.mode }}
     steps:
@@ -29,6 +30,7 @@ jobs:
           persist-credentials: false
       - name: Exercise routing and measurement controls
         run: |
+          bash tests/check_repository_hygiene.sh
           python3 -IB .github/scripts/test_ci_route.py
           python3 -IB .github/scripts/test_ci_costs.py
       - id: route
@@ -110,10 +112,11 @@ jobs:
       use_pr_head: false
 
   verdict:
-    name: MDSLC ${{ github.event_name }} verdict
+    name: MDSLC ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'integration' || github.event_name }} verdict
     needs: [plan, build-and-test, native, windows, arm, merge-native, merge-windows]
     if: always()
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:

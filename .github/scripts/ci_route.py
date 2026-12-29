@@ -48,7 +48,7 @@ def is_text(blob):
 def prose_only(base, preview):
     # Compare *all* changes against the event base. Disabled renames expose
     # the deletion, not just the possibly allowlisted destination.
-    raw = git("diff-tree", "-rz", "--no-commit-id", "--no-ext-diff",
+    raw = git("diff-tree", "-r", "-z", "--no-commit-id", "--no-ext-diff",
               "--ignore-submodules=none", "--no-abbrev", "--no-renames", base, preview, "--")
     if not raw or not raw.endswith(b"\0"):
         return False
@@ -81,6 +81,12 @@ def classify(event, payload, commit, ref, protected):
             raise ValueError("expected the pull request event's exact merge checkout")
         print(f"base={base} tree={tree(base)} head={head} tree={tree(head)}")
         if tree(head) != merged:
+            # Local reusable workflows come from the caller (the preview),
+            # even in jobs that check out the PR head. Never label a build
+            # with a different recipe as qualification of that head.
+            if git("diff", "--name-only", "-z", "--no-ext-diff", "--no-renames",
+                   "--ignore-submodules=none", head, commit, "--", ".github"):
+                raise ValueError("CI definitions differ: merge the current base into the head first")
             return "both"
         return "prose" if prose_only(base, commit) else "full"
     if event == "push":
