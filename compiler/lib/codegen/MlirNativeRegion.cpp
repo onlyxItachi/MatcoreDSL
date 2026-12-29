@@ -1333,7 +1333,9 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
       if (operation.getCallee()!=loanVariant(tensor::checked(spec), loans.mask(frontier)) || spec.capturesScalar()!=bool(parameter) ||
           args.size()!=(op.kind==Kind::SelectCmp ? 5u : op.kind==Kind::Iterate ? 4u :
                        2u+unsigned(rhs!=0)+unsigned(extra!=0)+unsigned(parameter!=0)) ||
-          (op.kind==Kind::Iterate && (!rhs || extra || parameter || loans.mask(frontier) ||
+          (op.kind==Kind::Iterate && (!rhs || extra || parameter ||
+                                   (loans.mask(frontier) && (loans.mask(frontier)!=1 ||
+                                    !tensor::abi::TensorSignature(spec.spec).tensorIterationValid())) ||
                                    !dimension(args[2],op.iteration->count))) ||
           (extra && args[2]!=issued.at(extra)) ||
           (parameter && args[extra ? 3 : 2]!=issued.at(parameter)) ||
@@ -1579,19 +1581,20 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
   if (!buildGraph(context, e, plan, graph, entry, error)) return false;
   ReadBindings bindings;
   const auto &region = e.program().regions.front();
-  if ((mode != TensorLifetime::Standard || order != MappedSumOrder::Default) &&
-      llvm::any_of(region.body, [](const auto &op) { return op.kind==Kind::Iterate; })) {
-    // A dense lift carries only FP32 inside the checked call. On success
-    // its result owns the backing even at zero trips or on an empty domain.
-    // Only retire outer handles; neither lend nor take their storage.
-    const bool retireLift = mode==TensorLifetime::Retire && order==MappedSumOrder::Default &&
-        plan.optimization()==ClosedHostOptimization::None &&
-        llvm::any_of(region.body, [&](const auto &op) {
-          return op.kind==Kind::Iterate && !scalarResult(op, graph.types);
-        });
-    if (!retireLift) {
-      error = "iterate does not admit this lifetime or traversal; only a dense lift with "
-              "--optimization none supports --retire-temporaries";
+  const bool iterative = llvm::any_of(region.body, [](const auto &op) { return op.kind==Kind::Iterate; });
+  if (iterative && (mode != TensorLifetime::Standard || order != MappedSumOrder::Default)) {
+    // A dense lift reads its seed only within one checked call. On
+    // success it always returns an owner, even for a borrowed seed and
+    // zero trips. Do not infer ownership transfer, or combine policies.
+    const bool retireLift = mode==TensorLifetime::Retire && plan.optimization()==ClosedHostOptimization::None;
+    const bool borrowSeed = mode==TensorLifetime::Borrow &&
+        (plan.optimization()==ClosedHostOptimization::None || isIterationSchedule(plan.optimization()));
+    const bool dense = llvm::any_of(region.body, [&](const auto &op) {
+      return op.kind==Kind::Iterate && !scalarResult(op, graph.types);
+    });
+    if (order!=MappedSumOrder::Default || !dense || (!retireLift && !borrowSeed)) {
+      error = "iterate does not admit this lifetime or traversal; use a dense lift with either "
+              "borrowed seeds or default-schedule retirement";
       return false;
     }
   }
@@ -1656,11 +1659,17 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
   if (borrowsInputs(mode)) {
     if (graph.recipes.empty() || !bindings.empty() || !permissions.empty() ||
         !supportsReadLoans(plan.optimization())) {
-      error = "--borrow-inputs requires general math with none, fuse-map-sum, fuse-map-chain or fuse-broadcast-reduction"; return false;
+      error = "--borrow-inputs requires general math with none, fuse-map-sum, fuse-map-chain, fuse-broadcast-reduction, unroll-iterate or vectorize-iterate"; return false;
     }
     if (!applyLoans(graph, region, plan.tensorFrontiers(), error) ||
         !sourceFrontiers(*graph.module, region, graph.types, {}, error, nullptr, nullptr,
                          plan.tensorFrontiers(), {}, graph.loans)) return false;
+    if (iterative && !llvm::any_of(graph.loans.operands, [&](const auto &item) {
+          return item.second == 1 && region.body.at(item.first-1).kind == Kind::Iterate;
+        })) {
+      error = "--borrow-inputs requires an eligible dense seed in an iterative program";
+      return false;
+    }
   }
   renderEntry(graph, entry);
   if (retiresTemporaries(mode)) {

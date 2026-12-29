@@ -681,7 +681,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
        tiles.pipeline != codegen::ExperimentalCompilerPipeline::MlirNative ||
        policy != codegen::ClosedCpuPolicy::GeneratedStrict ||
        !codegen::supportsReadLoans(optimization)))
-    reject("--borrow-inputs requires CPU-only MLIR-native generated-strict general math with none, fuse-map-sum, fuse-map-chain or fuse-broadcast-reduction");
+    reject("--borrow-inputs requires CPU-only MLIR-native generated-strict general math with none, fuse-map-sum, fuse-map-chain, fuse-broadcast-reduction, unroll-iterate or vectorize-iterate");
   if (!codegen::validLifetime(lifetime)) reject("unknown tensor lifetime request");
   if (codegen::retiresTemporaries(lifetime) && (!general || !installation.accelerators.empty() ||
       tiles.pipeline != codegen::ExperimentalCompilerPipeline::MlirNative))

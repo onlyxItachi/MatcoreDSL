@@ -107,7 +107,7 @@ Invocation parse(int argc, char **argv) {
   const bool tensorOpt = codegen::isGeneralTensorOptimization(args.optimization);
   if (codegen::borrowsInputs(args.lifetime) &&
       (!baselineMath || !codegen::supportsReadLoans(args.optimization)))
-    reject("--borrow-inputs requires baseline MLIR-native generated-strict with none, fuse-map-sum, fuse-map-chain or fuse-broadcast-reduction");
+    reject("--borrow-inputs requires baseline MLIR-native generated-strict with none, fuse-map-sum, fuse-map-chain, fuse-broadcast-reduction, unroll-iterate or vectorize-iterate");
   if (codegen::retiresTemporaries(args.lifetime) && (!baselineMath ||
       (!tensorOpt && args.optimization != codegen::ClosedHostOptimization::None)))
     reject("--retire-temporaries requires baseline MLIR-native generated-strict general tensor math");
