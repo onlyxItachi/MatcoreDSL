@@ -10,8 +10,8 @@ b1 = scalar.b1
 SOURCE = Template("""#include <matcore/region.h>
 namespace m = matcore::mdsl;
 using m::Shape;
-static float adjust(float previous, float offset) noexcept {
-  return m::sub(previous, offset, m::Numerics::strict_f32);
+static float adjust(float previous, float divisor) noexcept {
+  return m::div(previous, divisor, m::Numerics::strict_f32);
 }
 static float square(float previous, float ignored) noexcept {
   return m::mul(previous, previous, m::Numerics::strict_f32);
@@ -36,14 +36,14 @@ static void exercise(Shape n, Shape width, Shape other, Shape last) {
     x[r].assign(size+2, -88.F);
     for (Shape i=0; i<size; ++i) {
       x[r][1+i] = !n && i==1 ? std::bit_cast<float>(0x7fc12345U) : (i ? 1.F : -0.F);
-      c[r].push_back(0.1F * float((i % 13)+r));
+      c[r].push_back(i == 2 ? 0.F : 0.1F * float((i % 13)+r));
     }
     expected[r] = x[r];
     if (!size) continue;
-    // Step-major independent oracle, not a multiplied displacement.
+    // Round each division, including a positive value divided by zero.
     for (Shape t=0; t<n; ++t)
       for (Shape i=0; i<size; ++i) {
-        volatile float v = expected[r][i+1] - c[r][i];
+        volatile float v = expected[r][i+1] / c[r][i];
         expected[r][i+1] = v;
       }
   }
@@ -93,7 +93,7 @@ def exercise(driver, root, sdk, sanitized, artifacts):
             parameters.append(f"m::tensor_view<float,{rank}> {label}{rank}")
             ptr = f"{label}[{rank}].data()" + ("+1" if label == "x" else "")
             arguments.append(f"{{{ptr}, {{{dims}}}, width<<{rank-1}, {mode}}}")
-        sites[len(body)+3] = f"{29 + rank*256 + rank*65536}_sub1_2"
+        sites[len(body)+3] = f"{29 + rank*256 + rank*65536}_div1_2"
         body.extend([f"auto a{rank} = m::read(x{rank}, {dims});",
                      f"auto b{rank} = m::read(c{rank}, {dims});",
                      f"auto y{rank} = m::iterate(n, a{rank}, adjust, b{rank});",
