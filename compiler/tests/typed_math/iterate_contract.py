@@ -166,6 +166,8 @@ int main() {
 
 
 def compose(driver, root, sdk, sanitized, artifacts):
+    root = root / "coupled-compose"
+    root.mkdir()
     src = reuse.comparison_source(root, "iterate_coupled.mdsl")
     src.write_text((scalar.HERE / src.name).read_text())
     out = root / "mixed_contract"
