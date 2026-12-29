@@ -78,8 +78,13 @@ def tensor_flow(fn, bundle, recipe, symbol, ir, linked_ir):
     coords = re.findall(r"scf\.for (%\w+) =", prefix)
     indices = "[" + ", ".join(coords) + "]"
     dst = "%arg2" if field else "%arg1"
+    # A checked field still binds its shape when the pure step ignores
+    # argument 2. The pinned lowering removes precisely that unused load.
+    pairs = re.findall(r"_(?:add|sub|mul|div)(\d+)_(\d+)", recipe)
+    reads_field = field and any("2" in pair for pair in pairs)
     check(len(coords) == rank and "memref.load %arg0" + indices in prefix and
-          (not field or "memref.load %arg1" + indices in prefix) and
+          fn[0].count("memref.load") == 1 + reads_field and
+          (not reads_field or "memref.load %arg1" + indices in prefix) and
           "to %arg3 " in step and "memref." not in step and "scf.for" not in step and
           fn[0].count("memref.store") == 1 and ", " + dst + indices in tail,
           "wrong indices, trip source or loop storage")
@@ -90,8 +95,8 @@ def tensor_flow(fn, bundle, recipe, symbol, ir, linked_ir):
         seeds = re.findall(r"(%[\w.-]+) = load float,", body[0])
         if field:
             params = re.search(r"i64 (%[\w.-]+)\)", header)
-            check(params and len(seeds) == 2, "missing fixed field load or count")
-            invariant, count = seeds.pop(), params[1]
+            check(params and len(seeds) == 1 + reads_field, "wrong fixed field loads or count")
+            invariant, count = (seeds.pop() if reads_field else None), params[1]
         else:
             params = re.search(r"float (%[\w.-]+), i64 (%[\w.-]+)\)", header)
             check(params, "missing lifted invariant or count")
