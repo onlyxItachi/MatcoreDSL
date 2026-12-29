@@ -22,6 +22,7 @@ def recover_trial(root, digest, cells, order, name, verify_arm):
     # installation without rebuilding. Bind the entire original launch,
     # never infer ownership from the new result directory.
     issued = root
+    tokens = set()
     if "preflight" in data:
         original = Path(data["preflight"])
         issued = original.parent
@@ -37,6 +38,7 @@ def recover_trial(root, digest, cells, order, name, verify_arm):
                 all(r["code"] == 0 for r in before) and before[-1]["argv"][4] == "check" and
                 before[-1]["argv"][:5] == logs[0]["argv"][:5] and
                 before[-1]["argv"][6:] == logs[0]["argv"][6:], "wrong preflight")
+        tokens.add(before[-1]["argv"][5])
         logs = before + logs
     owners = []
     for arm in order[0][:4]:
@@ -53,7 +55,6 @@ def recover_trial(root, digest, cells, order, name, verify_arm):
     runtime = Path(logs[0]["argv"][0]).parents[1] / "lib/libmatcore_runtime.so.0"
     require(str(runtime) in pins and data["check"]["mappings"] == data["measure"]["mappings"],
             "runtime drift")
-    tokens = set()
     for mode, row in zip(("check", "measure"), logs[-2:]):
         path = root / (mode + ".txt")
         require(pins[str(path)] == sha(path) and path.read_text() == row["stdout"], "output drift")
