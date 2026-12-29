@@ -12,12 +12,13 @@ from installed_regions import compare, issue, require
 CELLS = {"small-5x9": (8192, "d24d0933beb747d2"), "large-127x33": (32, "d0e35f25afe76177")}
 BLOCK = "RKDMCF KMRFDC MFKCRD FCMDKR CDFRMK DRCKFM".split()
 ORDER = ["RKMFCD", *BLOCK, *reversed(BLOCK)]
+SLICE_ORDER = [row.replace("M", "S") for row in ORDER]
 SEED = {"R": "74ae2e092077f117bc93b8578bf66074cd2c236096a94dd7f7bd044f1fbb65f2",
         "M": "c86ef4f3804dc4be08843bef3ce7ed1f0e68e42ec5884e2b6fc736ecb7898959"}
 
 
 def source(arm):
-    base = "R" if arm in "RK" else "M"
+    base = "R" if arm in "RKS" else "M"
     text = (HERE / f"propagate{base}.mdsl").read_bytes()
     name = f"propagate{base}".encode()
     require(hashlib.sha256(text).hexdigest() == SEED[base] and text.count(name) == 1, "source drift")
@@ -25,9 +26,9 @@ def source(arm):
 
 
 def inspect(arm, lib):
-    dynamic, carry = arm in "RK", arm in "KF"
+    dynamic, carry = arm in "RKS", arm in "KFS"
     sites = [3] if dynamic else [3, 4, 5, 6]
-    recipe = 16908830 if dynamic else 16908810
+    recipe = 16908831 if arm == "S" else 16908830 if dynamic else 16908810
     bundle = Path(str(lib) + ".mdslc-private")
 
     def read(filename):
@@ -45,6 +46,9 @@ def inspect(arm, lib):
             loops.count("arith.mulf") == loops.count("arith.addf") == 1 and
             not re.search(r"alloc|call|fastmath|memref\.copy", loops), "unexpected loop schedule")
 
+    if dynamic:
+        prefix = loops[:loops.index(" to %arg4 ")]
+        require(prefix.count("scf.for ") == (2 if arm == "S" else 1), "wrong time order")
     control = read("region.executable.mlir")
     calls = re.findall(r"call @__mdsl_native_checked_tensor_(\d+)\(%\w+, %arg0, %c(\d+)_i64,", control)
     require(calls == [(str(recipe), str(n)) for n in sites], "wrong checked control")
@@ -63,17 +67,31 @@ def carry_sites(arm):
     return {"K": "3", "F": "3,4,5,6"}.get(arm)
 
 
-def prepare(out, driver, hashes, run):
+def schedule(arm):
+    return "slice-iterate" if arm == "S" else "carry-reductions" if carry_sites(arm) else "none"
+
+
+def prepare(out, driver, hashes, run, *, sliced=False):
     arms = {}
-    for arm in ORDER[0][:4]:
+    for arm in (SLICE_ORDER if sliced else ORDER)[0][:4]:
         name = "propagate" + arm
         sites = carry_sites(arm)
         arms[arm] = issue(name, name + ".mdsl", source(arm), out, driver, hashes, run,
-                          policy="carry-reductions" if sites else "none", count=51, carried=sites)
+                          policy=schedule(arm), count=51, carried=sites,
+                          sliced="3" if arm == "S" else None)
         lib = arms[arm][0]
         inspect(arm, lib)
         require("nextState" not in run(["/usr/bin/nm", "--defined-only", lib]), "C++ step survived")
-    for left, right in ("KR", "FM"):
+    if sliced:
+        k, _, _, a = arms["K"]
+        s, _, _, b = arms["S"]
+        require(a != b, "short storage signature did not reach object")
+        for file in ("tensor.ll.structured.mlir", "region.executable.mlir", "region.control.ll"):
+            full = (Path(str(k) + ".mdslc-private") / file).read_text()
+            row = (Path(str(s) + ".mdslc-private") / file).read_text()
+            require("16908831" in row and "16908830" not in row and
+                    row.replace("16908831", "16908830") == full, "changed semantics " + file)
+    for left, right in (["KR"] if sliced else ["KR", "FM"]):
         _, _, a, x = arms[left]
         _, _, b, y = arms[right]
         changed = {"math.ll", "math.leaves.manifest", "tensor.ll", "tensor.ll.manifest",

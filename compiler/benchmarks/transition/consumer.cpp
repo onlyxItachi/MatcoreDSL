@@ -1,4 +1,4 @@
-// Strict right multiplication, four trips. Only the two recurrent variants
+// Strict right multiplication, four trips. Only the recurrent variants
 // accept other counts. Keep all checked calls at the whole-region boundary.
 #include "client.h"
 #include "../installed_trial.h"
@@ -9,9 +9,18 @@ struct Arm {
   char tag;
   decltype(&propagateR) entry;
 };
-constexpr Arm arms[]{{'R', propagateR}, {'K', propagateK}, {'M', propagateM}, {'F', propagateF}};
+#if defined(STUDY_SLICE)
+constexpr Arm third{'S', propagateS};
+constexpr SV withChecks = "RKSC", dynamic = "RKSCD";
+constexpr SV orders[]{"RKSFCD", "RKDSCF", "KSRFDC", "SFKCRD", "FCSDKR", "CDFRSK", "DRCKFS",
+                      "DRCKFS", "CDFRSK", "FCSDKR", "SFKCRD", "KSRFDC", "RKDSCF"};
+#else
+constexpr Arm third{'M', propagateM};
+constexpr SV withChecks = "RKC", dynamic = "RKCD";
 constexpr SV orders[]{"RKMFCD", "RKDMCF", "KMRFDC", "MFKCRD", "FCMDKR", "CDFRMK", "DRCKFM",
                       "DRCKFM", "CDFRMK", "FCMDKR", "MFKCRD", "KMRFDC", "RKDMCF"};
+#endif
+constexpr Arm arms[]{{'R', propagateR}, {'K', propagateK}, third, {'F', propagateF}};
 constexpr float guard = -10007.25F;
 constexpr Shape high = 1ULL << 63;
 
@@ -153,7 +162,7 @@ void run(const Cell &cell, char tag, Case mode=normal, unsigned reps=1,
   switch (tag) {
     case 'R': return batch<'R'>(cell, mode, reps, trial, name);
     case 'K': return batch<'K'>(cell, mode, reps, trial, name);
-    case 'M': return batch<'M'>(cell, mode, reps, trial, name);
+    case third.tag: return batch<third.tag>(cell, mode, reps, trial, name);
     case 'F': return batch<'F'>(cell, mode, reps, trial, name);
     case 'C': return batch<'C'>(cell, mode, reps, trial, name);
     case 'D': return batch<'D'>(cell, mode, reps, trial, name);
@@ -173,13 +182,13 @@ void controls() {
   REQUIRE(rounding.answer[0] == 0.F && std::fma(rounding.x[1], rounding.a[2], rounding.x[0]) != 0.F);
   REQUIRE(rounding.answer[1] == 0x1p-149F);
   Cell odd(3, 5, 5), even(3, 5, 2), bad(2, 3, high);
-  for (char arm : SV("RKCD")) {
+  for (char arm : dynamic) {
     for (auto p : {&zero, &rounding, &odd, &even}) run(*p, arm);
     if (arm != 'D')
       for (auto mode : {shortX,shortA,denied}) run(bad, arm, mode);
   }
   Cell invalidEmpty(0, 3, high);
-  for (char arm : SV("RKC")) run(invalidEmpty, arm);
+  for (char arm : withChecks) run(invalidEmpty, arm);
   Cell empty(0, 3), none(3, 0), singleton(2, 1);
   singleton.x = {-0.F,0x1p-149F};
   singleton.a = {1.F};

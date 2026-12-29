@@ -35,7 +35,10 @@ def receipt(path, **expected):
 
 def issue(name, unit, source, out, driver, hashes, run, *, policy, count,
           fused=None, ordered=None, unrolled=None, vectorized=None, borrowed=None,
-          carried=None):
+          carried=None, sliced=None):
+    require((sliced is not None) == (policy == "slice-iterate") and
+            (sliced is None or (sliced and not any((fused, ordered, unrolled, vectorized, borrowed, carried)))),
+            "invalid slice request")
     require((carried is not None) == (policy == "carry-reductions") and
             (carried is None or (carried and not any((fused, ordered, unrolled, vectorized, borrowed)))),
             "invalid carry request")
@@ -56,7 +59,8 @@ def issue(name, unit, source, out, driver, hashes, run, *, policy, count,
                 compiler_pipeline="mlir-native-v1", candidate="generated-strict",
                 realization="source-general-tensor-strict-f32",
                 optimization=policy,
-                pattern_parameters="none;" + ("strict-reduction-carry-v1" if carried else
+                pattern_parameters="none;" + ("slice-iterate-right-v1" if sliced else
+                                              "strict-reduction-carry-v1" if carried else
                                               "vectorize-iterate-x4-v1" if vectorized else
                                               "unroll-iterate-v1" if unrolled else
                                               "mapped-sum-input-order-v1" if ordered else "baseline-only"),
@@ -70,6 +74,7 @@ def issue(name, unit, source, out, driver, hashes, run, *, policy, count,
     require(m.get("vectorized_iteration_sites") == vectorized, "wrong iteration lane binding")
     require(m.get("borrowed_tensor_reads") == borrowed, "wrong borrowed reads")
     require(m.get("carried_reduction_frontiers") == carried, "wrong carried reductions")
+    require(m.get("sliced_iteration_sites") == sliced, "wrong row-local coverage")
     unrelated = {"bridged_broadcast_frontiers", "retired_tensor_handles",
                  "projected_broadcast_frontiers", "reuse_lhs_frontiers"}
     require(unrelated.isdisjoint(m), "unexpected optimization in study arm")
