@@ -8,6 +8,7 @@ import reuse
 import scalar
 import shared
 import unroll_iterate
+import spatial_iterate
 from iterate_ranks import rank_sweep
 
 b1 = scalar.b1
@@ -15,7 +16,7 @@ check = b1.require
 STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay|8increase|8decrease|4grow|4step|4gain)ff"
 
 
-def verify_carry(body, recipe, seed, invariant, outputs, tag, *, rank=0):
+def verify_carry(body, recipe, seed, invariant, outputs, tag, *, rank=0, dtype="float"):
     # The pinned MemRef conversion unpacks each dynamic size via a
     # fixed-size integer array in the entry block. Account for each one;
     # neither a scalar recipe nor any loop may allocate state.
@@ -27,10 +28,10 @@ def verify_carry(body, recipe, seed, invariant, outputs, tag, *, rank=0):
                       rf"  %\w+ = load i64, ptr \2, align 4", entry)
     check([int(i) for _, _, i in axes] == list(range(rank)) and
           body.count("alloca") == rank, "unexpected scratch storage: " + recipe)
-    phis = re.findall(r"(%[\w.-]+) = phi float (.*)", body)
-    ops = re.findall(r"(%[\w.-]+) = f(\w+) float (%[\w.-]+), (%[\w.-]+)", body)
+    phis = re.findall(rf"(%[\w.-]+) = phi {dtype} (.*)", body)
+    ops = re.findall(rf"(%[\w.-]+) = f(\w+) {dtype} (%[\w.-]+), (%[\w.-]+)", body)
     check(len(phis) == 1 and "icmp slt i64" in body and
-          re.findall(r"\bf(\w+) float\b", body) == [op[1] for op in ops] and
+          re.findall(rf"\bf(\w+) {dtype}(?=\s)", body) == [op[1] for op in ops] and
           not re.search(r"\b(?:fast|reassoc|contract|afn|arcp|nsz|nnan|ninf|call)\b", body),
           "wrong carry body: " + recipe)
     state, incoming = phis[0]
@@ -101,12 +102,14 @@ def recurrences(lines):
 
 
 def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline", rank_eight_sum=False,
-              unrolled=None):
+              unrolled=None, spatial=False):
     record = reuse.checked_binding(exe)
     bundle = Path(str(exe) + ".mdslc-private")
     check(bytes.fromhex(record["region_name_hex"]).decode() == region and
           record["manifest_authority"] == "inspection_only_never_imported" and
-          record["optimization"] == ("unroll-iterate" if unrolled else "none"), "unexpected region, execution authority or plan")
+          record["optimization"] == ("vectorize-iterate" if spatial else "unroll-iterate" if unrolled else "none"),
+          "unexpected region, execution authority or plan")
+    check(("vectorized_iteration_sites" in record) == spatial, "unexpected spatial site binding")
     stages = {}
     for i in range(int(record["stage_count"])):
         key = f"stage_{i}"
@@ -131,6 +134,8 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
         check(record["unrolled_iteration_sites"] == ledger and
               record["pattern_parameters"] == "none;unroll-iterate-v1" and
               manifest["schedule"] == "unroll-iterate-v1", "wrong literal schedule")
+    elif spatial:
+        spatial_iterate.ledger(bundle, sites, record, manifest)
     else:
         check("unrolled_iteration_sites" not in record and "schedule" not in manifest,
               "unsolicited specialization")
@@ -140,7 +145,7 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
     linked_ir = (bundle / "math.ll").read_text()
     check(not re.search(r"\b(fast|reassoc|contract|afn|arcp|nsz|nnan|ninf)\b", ir),
           "relaxed numerical permissions")
-    if unrolled:
+    if unrolled or spatial:
         for module in ir, linked_ir:
             unroll_iterate.dispatch(module, sites)
     for recipe in set(expected.values()):
@@ -150,7 +155,10 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
             unroll_iterate.recipe_flow(fn, bundle, recipe, symbol, ir, linked_ir)
             continue
         if int(recipe.split("_")[0]) & 255 == 29:
-            tensor_flow(fn, bundle, recipe, symbol, ir, linked_ir)
+            if spatial:
+                spatial_iterate.flow(fn, recipe, symbol, (ir, linked_ir), verify_carry)
+            else:
+                tensor_flow(fn, bundle, recipe, symbol, ir, linked_ir)
             continue
         check(fn and "scf.for" in fn[0] and "iter_args" in fn[0] and "scf.yield" in fn[0] and
               not re.search(r"(?:call|memref|alloc|fastmath)", fn[0]), "not a pure loop: " + recipe)
@@ -211,6 +219,8 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
                   "unexpected contraction or reciprocal: " + line)
             if op := re.search(r"\bv?(add|mul|sub|div)ss\b", line):
                 arithmetic.setdefault(owner, []).append(op[1])
+    if spatial:
+        spatial_iterate.packed(disassembly, selected, expected, sanitized)
     required = {op for recipe in expected.values() for op in re.findall(r"_(add|mul|sub|div)", recipe)}
     if rank_eight_sum:
         check("frontier=9 signature=2053" in (bundle / "tensor.ll.sites.txt").read_text().splitlines(),
@@ -364,7 +374,9 @@ def main():
     b1.cmd([driver, total, *scalar.FLAGS, "-o", exe])
     check(b1.cmd([exe]) == "total = 2\n", "rank-four sum and recurrence failed")
     artifacts(exe, sdk, {3: "28_mul1_2_add1_3"}, sanitized)
-    rank_sweep(driver, root, sdk, sanitized, artifacts)
+    base, spatial, expected = rank_sweep(driver, root, sdk, sanitized, artifacts)
+    artifacts(spatial, sdk, expected, sanitized, spatial=True)
+    spatial_iterate.compare(driver, root, sdk, base, spatial)
     shared_recurrence(driver, root, sdk, cases, sanitized)
     unroll_iterate.exercise(driver, root, sdk, sanitized, artifacts)
     if not sdk:
