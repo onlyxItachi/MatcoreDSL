@@ -35,16 +35,20 @@ full matrix. An unauthenticated checkout cannot earn a verdict.
    schedules. Legacy = one build and test. A push verdict never substitutes.
    Unexpected skips, missing jobs, stale revisions and missing logs are not
    successful qualification. Disclose conditional hardware skips separately.
-3. Only first-attempt PR runs share a per-PR concurrency group. A synchronize
+3. Only the first-attempt PR `qualify` job shares the PR's concurrency
+   group. Its reusable matrix reports individual results. The separate
+   always-run verdict requires a successful call **and** the complete
+   expected result set; it does not hold the group. A synchronize
    can cancel previous work; GitHub does not guarantee arrival order.
    Check the newest run after a rapid update. Reruns are isolated but
    [reuse the original ref and SHA](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
    Re-evaluate the actual merge tree and gates after a retarget or base
    movement. Never infer that a stale green badge tested a new base.
 4. If routing or propagation fails, stop dependent integration. Restore the
-   five workflow files together from the pre-routing revision
+   five original workflow files together from the pre-routing revision
    `53d1fa0324e11612378615879e2f0b089260b9f0` in a reviewed change, preserving
-   later payload fixes. Requalify both events before relying on them.
+   later payload fixes. Retire the added `ci-matrix.yml` with its caller.
+   Requalify both events before relying on them.
    Do not use force pushes or branch-setting overrides to recover CI.
 
 For cost measurement, use the [offline timing audit](agent-reports/ci-costs-v1.md).
@@ -76,3 +80,15 @@ was cancelled. Its required verdict failed, waited 664 s and ran 5 s.
 The replacement's plan was created 671 s after the PR workflow, then
 queued another 37 s. Those are separate delays. This exposed a cost of
 holding a PR concurrency group around an always-run verdict.
+
+The [same two failing timing tests](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52629197976)
+also [failed the nested suite](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52632789143/job/162875081138)
+on #210 (`ecf907dd`). Plan failed at 23:08:22 UTC; the outer
+[verdict](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52632789143/job/162878557588)
+failed before checkout at 23:14:04. Independent hygiene passed, **not** an
+integration success. Its replacement `ee363840`
+[plan](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52633953196/job/162878964685)
+was created at 23:09:09, 1 s after the workflow, while the earlier
+verdict still waited. It then queued 553 s and ran 7 s. This tests
+admission past a pending verdict. The failed child was already terminal:
+it does not measure cancellation of a running build.
