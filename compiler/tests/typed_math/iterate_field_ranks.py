@@ -110,6 +110,11 @@ def exercise(driver, root, sdk, sanitized, artifacts):
     b1.require(b1.cmd([out]) == "field ranks passed\n", "rank oracle")
     artifacts(out, sdk, sites, sanitized)
     if not sdk:
+        hybrid = root / "refused-hybrid"
+        b1.cmd([driver, src, "--region", "pipeline", "-o", hybrid],
+               refuse="iterate requires --pipeline mlir-native --candidate generated-strict; use --optimization none")
+        b1.require(not hybrid.exists() and not Path(str(hybrid) + ".mdslc-private").exists(),
+                   "hybrid field request published an artifact")
         for flag in (["--borrow-inputs"], ["--retire-temporaries"],
                      ["--optimization", "unroll-iterate"], ["--optimization", "vectorize-iterate"]):
             forbidden = root / ("refused-" + flag[-1].lstrip("-"))

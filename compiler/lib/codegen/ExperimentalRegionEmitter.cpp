@@ -54,7 +54,8 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
   if (!evidence.entryBinding()->iteration_steps.empty() &&
       (!native || policy != ClosedCpuPolicy::GeneratedStrict ||
        (optimization != ClosedHostOptimization::None && !isIterationSchedule(optimization)))) {
-    result.error = "iterate requires --pipeline mlir-native --candidate generated-strict --optimization none, unroll-iterate or vectorize-iterate";
+    result.error = "iterate requires --pipeline mlir-native --candidate generated-strict; "
+                   "use --optimization none for all supported steps";
     return result;
   }
   if (!native && order != MappedSumOrder::Default) {

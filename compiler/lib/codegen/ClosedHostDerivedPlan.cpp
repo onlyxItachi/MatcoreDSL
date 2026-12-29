@@ -455,7 +455,7 @@ bool authenticatedSnapshot(
       std::any_of(region.body.begin(), region.body.end(), [](const auto &op) {
         return op.kind == cr::Operation::Kind::Iterate;
       })) {
-    error = "iterate currently requires --optimization none, unroll-iterate or vectorize-iterate"; return false;
+    error = "iterate currently requires --optimization none or an eligible iteration schedule"; return false;
   }
   if (isSourceMathOptimization(optimization)) {
     if (!evidence.entryBinding() || !evidence.entryBinding()->value_helpers.empty()) {
