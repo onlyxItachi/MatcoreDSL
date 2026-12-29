@@ -3,6 +3,116 @@
 
 namespace cr = matcore::mdslc::closed_region;
 
+static bool checkWholeState(cr::Program p) {
+  using K = cr::Operation::Kind;
+  using D = cr::Dimension::Kind;
+  using Domain = cr::Iteration::Domain;
+  auto &r = p.regions.front();
+  r.shape_parameters = {{1, "s", 2}, {2, "m", 3}, {3, "n", 4}, {4, "count", 5}};
+  r.scalar_parameters = {{20, "scalar", 6}};
+  auto &matrix = r.body[0], &seed = r.body[1], &loop = r.body[2];
+  matrix.result = 10; seed.result = 11;
+  loop.kind = K::Iterate; loop.site = {15, 1, 2, 4, 1};
+  loop.lhs = 11; loop.rhs = 10; loop.result = 12;
+  auto &s = loop.iteration.emplace();
+  s.domain = Domain::WholeState;
+  s.site = {1, 10, 1, 2, 1}; s.yield_site = {9, 1, 1, 10, 1};
+  auto &op = s.body.emplace_back();
+  op.kind = K::Contract; op.site = {3, 2, 1, 4, 1}; op.result = s.yield = 3;
+  std::string error;
+  cr::VerifiedProgramTypes types;
+  const auto verify = [&](bool expected) {
+    if (cr::verifyProgram(p, error, &types) != expected) return false;
+    if (!expected) // The reads themselves must not be responsible.
+      return types.regions.empty() && error.starts_with(p.source_identity + ":2:4:");
+    return types.regions.size() == 1 && types.regions[0].size() == 4 &&
+           types.regions[0].at(12) == types.regions[0].at(11);
+  };
+  // The selected state edge, contracted matrix axis and replacement axis
+  // must all agree. Test each known pair with the third extent unknown;
+  // zero is known, and three unknowns refer to independent parameters.
+  const auto dim = [](int size, cr::Id parameter) -> cr::Dimension {
+    if (size < 0) return {D::ShapeParameter, 0, parameter};
+    return {D::Literal, static_cast<unsigned>(size)};
+  };
+  const auto agree = [](int i, int j) { return i < 0 || j < 0 || i == j; };
+  for (unsigned rank = 1; rank <= cr::maxDenseRank; ++rank) {
+    r.resources[1].type = cr::ValueType::tensor(cr::ElementType::F32, rank);
+    seed.read_extents.resize(rank);
+    for (bool left : {false, true}) {
+      for (unsigned axis = 0; axis < rank; ++axis)
+        seed.read_extents[axis] = {D::Literal, axis + 4};
+      const auto edge = left ? 0 : rank - 1;
+      op.lhs = left ? 2 : 1; op.rhs = left ? 1 : 2;
+      for (unsigned k : {0u, 1u}) {
+        op.axis = left ? k : edge; op.axis2 = left ? edge : k;
+        for (int x : {-1, 0, 2, 3})
+          for (int a : {-1, 0, 2, 3})
+            for (int b : {-1, 0, 2, 3}) {
+              seed.read_extents[edge] = dim(x, 1);
+              matrix.read_extents = {dim(a, 2), dim(b, 3)};
+              if (!verify(agree(x, a) && agree(a, b) && agree(b, x))) return false;
+            }
+      }
+    }
+  }
+
+  // Square, equal state and matrix: wrong axes and roles would otherwise
+  // pass ordinary contraction type inference. Even zero checks its body.
+  r.resources[1].type = r.resources[0].type;
+  seed.read_extents = matrix.read_extents = {{D::Literal, 3}, {D::Literal, 3}};
+  op.lhs = 2; op.rhs = 1; op.axis = 1; op.axis2 = 0;
+  if (!verify(true)) return false;
+  for (unsigned rank : {1u, 3u}) {
+    r.resources[0].type = cr::ValueType::tensor(cr::ElementType::F32, rank);
+    matrix.read_extents.assign(rank, {D::Literal, 3});
+    op.axis = 0; // valid contracted axis, but not a matrix
+    if (!verify(false)) return false;
+  }
+  r.resources[0].type = r.resources[1].type;
+  matrix.read_extents = seed.read_extents;
+  op.axis = 1;
+  const auto reject = [&](auto change) {
+    auto bad = p;
+    auto &outer = bad.regions[0].body[2];
+    auto &body = *outer.iteration;
+    change(outer, body, body.body.front());
+    return !cr::verifyProgram(bad, error, &types) && !error.empty() && types.regions.empty();
+  };
+  const auto badStep = [&](auto change) {
+    return reject([&](auto &, auto &, auto &step) { change(step); });
+  };
+  for (auto edge : {&cr::Operation::lhs, &cr::Operation::rhs})
+    if (!reject([&](auto &outer, auto &, auto &) { outer.*edge = 20; })) return false;
+  for (auto kind : {K::ScalarAdd, K::Gemm, K::ElementwiseBinary, K::Publish, K::Iterate})
+    if (!badStep([&](auto &step) { step.kind = kind; })) return false;
+  for (std::uint64_t axis : {2ULL, 1ULL << 32, ~0ULL})
+    if (!badStep([&](auto &step) { step.axis = axis; })) return false;
+  if (!badStep([](auto &step) { step.axis2 = 1; }) ||
+      !badStep([](auto &step) { step.lhs = 1; step.rhs = 2; step.axis = 0; }) ||
+      !badStep([](auto &step) { step.lhs = 1; }) ||
+      !badStep([](auto &step) { step.rhs = 2; }) ||
+      !badStep([](auto &step) { step.rhs = 11; }) ||
+      !badStep([](auto &step) { step.resource = 2; }) ||
+      !badStep([](auto &step) { step.numerical_profile = cr::NumericalProfile::ReassociateF32; }) ||
+      !reject([](auto &, auto &body, auto &) { body.domain = Domain::Pointwise; }) ||
+      !reject([](auto &, auto &body, auto &) { body.domain = static_cast<Domain>(99); }) ||
+      !reject([](auto &, auto &body, auto &) { body.yield = 1; }) ||
+      !reject([](auto &, auto &body, auto &step) {
+        auto next = step;
+        next.rhs = 3; next.result = body.yield = 4;
+        body.body.push_back(next);
+      })) return false;
+  s.count = {D::ShapeParameter, 0, 4};
+  loop.rhs = loop.lhs; // distinct step roles may share an immutable input
+  if (!verify(true)) return false;
+  op.kind = K::ScalarMul; op.axis = 0;
+  s.domain = Domain::Pointwise;
+  if (!verify(true)) return false;
+  s.domain = static_cast<Domain>(99); // cannot fall through to pointwise
+  return verify(false);
+}
+
 static bool checkIteration(cr::Program p) {
   using K = cr::Operation::Kind;
   using D = cr::Dimension::Kind;
@@ -210,6 +320,7 @@ int main() {
   region.body = {read(1, {2, 3}), read(2, {3}), gemv};
   p.regions.push_back(region);
   if (!checkIteration(p)) return 63;
+  if (!checkWholeState(p)) return 64;
   std::string error;
   if (!cr::verifyProgram(p, error)) return 1;
   p.regions[0].body.back().orientation = cr::MatrixOrientation::Transpose;
