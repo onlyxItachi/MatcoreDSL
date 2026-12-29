@@ -124,6 +124,23 @@ as proof. Keep clean validation, Linux tuple checks and Windows archive
 verification. Median setup was less than 1% of median Release or ASan
 occupancy. No pinned Linux image or compiler cache promoted.
 
+**Bounded parallel trial (not hosted).** Local Linux x86-64 HX 370,
+two physical cores (2,3), Clang/MLIR 21.1.8, Debug -O1 ASan+UBSan,
+OpenBLAS off, scalar from the start, CTest 4.3.2. On the same warm
+research build `43cbb1e7`, compare `ctest -R '^driver\.typed_math_(vector|scalar)$'`
+at `-j1` vs `-j2`. AB then BA, exclusive machine phases, no installer.
+Times around CTest: 76.60 → 41.01 s and 40.96 ← 76.29 s. Both exceeded
+the preset 10% elapsed improvement, added 5.2% / 3.9% process CPU
+(limit 15%), no swap change, minimum 6,831 MiB available RAM. All eight
+cases passed; the six bundles' math IR, objects and control IR matched
+across samples. This measures two direct tests, not compiler performance.
+
+On the [#187 sanitizer job](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52405667107/job/162104875036),
+the pair took 64.91 + 60.38 of 8,293 runner-s. Even perfect overlap
+of this pair alone saves at most 60.38 s at fixed durations. The eleven
+non-serial typed-math directs totalled 681.26 s (ideal two-worker saving
+at most 4.1% of that job). Timing a larger group needs its own evidence.
+
 **Parallelism decision.** Do not split the in-place schedule change
 or run all installed tests in parallel. Installation updates shared
 build manifests and some clients deliberately replace archive members.
