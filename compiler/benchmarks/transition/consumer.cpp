@@ -9,18 +9,25 @@ struct Arm {
   char tag;
   decltype(&propagateR) entry;
 };
-#if defined(STUDY_SLICE)
-constexpr Arm third{'S', propagateS};
+#if defined(STUDY_STREAM) && defined(STUDY_SLICE)
+#error "Select only one transition study"
+#elif defined(STUDY_STREAM)
+constexpr Arm third{'T', propagateT}, fourth{'S', propagateS};
+constexpr SV withChecks = "RKTSC", dynamic = "RKTSCD";
+constexpr SV orders[]{"RKTSCD", "RKDTCS", "KTRSDC", "TSKCRD", "SCTDKR", "CDSRTK", "DRCKST",
+                      "DRCKST", "CDSRTK", "SCTDKR", "TSKCRD", "KTRSDC", "RKDTCS"};
+#elif defined(STUDY_SLICE)
+constexpr Arm third{'S', propagateS}, fourth{'F', propagateF};
 constexpr SV withChecks = "RKSC", dynamic = "RKSCD";
 constexpr SV orders[]{"RKSFCD", "RKDSCF", "KSRFDC", "SFKCRD", "FCSDKR", "CDFRSK", "DRCKFS",
                       "DRCKFS", "CDFRSK", "FCSDKR", "SFKCRD", "KSRFDC", "RKDSCF"};
 #else
-constexpr Arm third{'M', propagateM};
+constexpr Arm third{'M', propagateM}, fourth{'F', propagateF};
 constexpr SV withChecks = "RKC", dynamic = "RKCD";
 constexpr SV orders[]{"RKMFCD", "RKDMCF", "KMRFDC", "MFKCRD", "FCMDKR", "CDFRMK", "DRCKFM",
                       "DRCKFM", "CDFRMK", "FCMDKR", "MFKCRD", "KMRFDC", "RKDMCF"};
 #endif
-constexpr Arm arms[]{{'R', propagateR}, {'K', propagateK}, third, {'F', propagateF}};
+constexpr Arm arms[]{{'R', propagateR}, {'K', propagateK}, third, fourth};
 constexpr float guard = -10007.25F;
 constexpr Shape high = 1ULL << 63;
 
@@ -163,7 +170,7 @@ void run(const Cell &cell, char tag, Case mode=normal, unsigned reps=1,
     case 'R': return batch<'R'>(cell, mode, reps, trial, name);
     case 'K': return batch<'K'>(cell, mode, reps, trial, name);
     case third.tag: return batch<third.tag>(cell, mode, reps, trial, name);
-    case 'F': return batch<'F'>(cell, mode, reps, trial, name);
+    case fourth.tag: return batch<fourth.tag>(cell, mode, reps, trial, name);
     case 'C': return batch<'C'>(cell, mode, reps, trial, name);
     case 'D': return batch<'D'>(cell, mode, reps, trial, name);
     default: std::abort();
