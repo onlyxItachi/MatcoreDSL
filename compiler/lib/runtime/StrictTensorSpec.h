@@ -13,7 +13,8 @@ enum class TensorOp : std::uint8_t {
   SwapAxes = 13, ReshapeLike = 14, SelectCmp = 15,
   ScalarSub = 16, ScalarDiv = 17, ScalarSqrt = 18, ScalarExp = 19,
   MappedSum = 20, MappedSumAxis = 21, MapPair = 22,
-  ProjectedMapPair = 23, ProjectedMappedSum = 24, ProjectedMappedSumAxis = 25
+  ProjectedMapPair = 23, ProjectedMappedSum = 24, ProjectedMappedSumAxis = 25,
+  ScalarIterate = 28
 };
 inline constexpr std::uint64_t maxTensorRank = 8;
 
@@ -46,6 +47,11 @@ struct TensorSignature {
 
   // SSA scalars have neither tensor descriptors nor axis fields. Keep
   // these signatures disjoint from all tensor operations and rank-zero views.
+  // A recurrence additionally takes one checked u64 count. Never admit it
+  // through the ordinary (count-less) scalar-map or dense tensor interfaces.
+  constexpr bool iterationValid() const noexcept {
+    return op == TensorOp::ScalarIterate && !rank && !rhs_rank && !axis && !axis2;
+  }
   constexpr bool scalarValid() const noexcept {
     return !rank && !rhs_rank && !axis && !axis2 &&
            (op == TensorOp::ScalarSub || op == TensorOp::ScalarDiv ||
@@ -137,6 +143,7 @@ struct TensorSignature {
     case TensorOp::ScalarSub:
     case TensorOp::ScalarDiv:
     case TensorOp::ScalarSqrt:
+    case TensorOp::ScalarIterate:
     case TensorOp::ScalarExp:
       return false;
     }

@@ -3,6 +3,7 @@
 #include "../mlir/MatcoreCpuGemmCandidate.h"
 #include "../runtime/StrictTensorSpec.h"
 #include <algorithm>
+#include <compare>
 #include <map>
 #include <vector>
 
@@ -16,6 +17,16 @@ namespace abi = runtime::closed_host_v1;
 // a capability to the runtime. Source signatures retain their reserved bits.
 enum class Destination { Fresh, LastLhs, LastSelf };
 inline constexpr unsigned maxMapPrefix = 6;
+// A derived key, not another program or a host-provided recipe. The verifier
+// numbers state/invariant 1/2, then each definition in order. All are live,
+// so the last definition must be the yielded result. Count and f32 operands
+// are actual arguments, not values baked into the key.
+struct ScalarStep {
+  enum class Kind { Add, Mul };
+  Kind kind;
+  cr::Id lhs, rhs;
+  auto operator<=>(const ScalarStep &) const = default;
+};
 struct Recipe {
   std::uint64_t spec;
   Destination dst = Destination::Fresh;
@@ -25,6 +36,7 @@ struct Recipe {
   // Operand order of each binary map AFTER the first. Encode the all-PP
   // case as empty to retain one canonical name for the existing bodies.
   std::vector<MapInputs> tail{};
+  std::vector<ScalarStep> steps{};
   bool capturesScalar() const {
     return std::find(tail.begin(),tail.end(),MapInputs::PS)!=tail.end();
   }
@@ -34,6 +46,7 @@ struct Recipe {
   bool operator<(const Recipe &r) const {
     if (spec!=r.spec) return spec<r.spec;
     if (dst!=r.dst) return dst<r.dst;
+    if (steps!=r.steps) return steps<r.steps;
     return prefix!=r.prefix ? prefix<r.prefix : tail<r.tail;
   }
   std::string suffix() const {
@@ -46,6 +59,10 @@ struct Recipe {
     if (!tail.empty()) {
       result+="_args";
       for (auto pair:tail) result+=std::to_string(static_cast<unsigned>(pair));
+    }
+    for (auto s:steps) {
+      result+=s.kind==ScalarStep::Kind::Add ? "_add" : "_mul";
+      result+=std::to_string(s.lhs)+"_"+std::to_string(s.rhs);
     }
     return result;
   }

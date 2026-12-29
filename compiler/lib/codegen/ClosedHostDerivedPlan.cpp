@@ -286,6 +286,7 @@ bool legacyOptimizationBody(const std::vector<cr::Operation> &body) {
     case cr::Operation::Kind::Sum:
     case cr::Operation::Kind::Gemv:
     case cr::Operation::Kind::Dot:
+    case cr::Operation::Kind::Iterate:
     case cr::Operation::Kind::ScalarMul:
     case cr::Operation::Kind::ScalarAdd:
     case cr::Operation::Kind::ReadScalar:
@@ -317,6 +318,12 @@ bool authenticatedSnapshot(
   if (!frontend::verifyClosedRegionMatchesEvidence(evidence, *witness.module, error))
     return false;
   const auto &region = program.regions.front();
+  if (optimization != ClosedHostOptimization::None &&
+      std::any_of(region.body.begin(), region.body.end(), [](const auto &op) {
+        return op.kind == cr::Operation::Kind::Iterate;
+      })) {
+    error = "iterate currently requires --optimization none"; return false;
+  }
   if (isSourceMathOptimization(optimization)) {
     if (!evidence.entryBinding() || !evidence.entryBinding()->value_helpers.empty()) {
       error = std::string(closedHostOptimizationName(optimization)) +
@@ -388,6 +395,7 @@ public:
       case cr::Operation::Kind::Sum:
       case cr::Operation::Kind::Gemv:
       case cr::Operation::Kind::Dot:
+      case cr::Operation::Kind::Iterate:
       case cr::Operation::Kind::ScalarMul:
       case cr::Operation::Kind::ScalarAdd: // never selected: envelope checked before derivation
       case cr::Operation::Kind::ReadScalar:
@@ -435,6 +443,7 @@ void countUses(const std::vector<cr::Operation> &body, UseCounts &uses) {
     case cr::Operation::Kind::Gemm:
     case cr::Operation::Kind::Gemv:
     case cr::Operation::Kind::Dot:
+    case cr::Operation::Kind::Iterate:
     case cr::Operation::Kind::ScalarMul:
     case cr::Operation::Kind::ScalarAdd:
       ++uses[operation.lhs];

@@ -74,7 +74,18 @@ ADMISSION_OP(PublishOp, "publish");
 ADMISSION_OP(ObserveOp, "observe");
 ADMISSION_OP(ShapeIfOp, "shape_if");
 ADMISSION_OP(DimOp, "dim");
+ADMISSION_OP(StepMulOp, "step_mul");
+ADMISSION_OP(StepAddOp, "step_add");
 #undef ADMISSION_OP
+class IterateOp : public mlir::Op<IterateOp, mlir::OpTrait::NOperands<4>::Impl,
+                                  mlir::OpTrait::NResults<2>::Impl,
+                                  mlir::OpTrait::OneRegion,
+                                  mlir::OpTrait::IsIsolatedFromAbove> {
+public:
+  using Op::Op;
+  static llvm::StringRef getOperationName() { return "mdsl_admission.iterate"; }
+  static llvm::ArrayRef<llvm::StringRef> getAttributeNames() { return {}; }
+};
 class YieldOp : public mlir::Op<YieldOp, mlir::OpTrait::OneOperand,
                                 mlir::OpTrait::ZeroResults,
                                 mlir::OpTrait::ZeroRegions,
@@ -91,7 +102,7 @@ public:
     addOperations<BeginOp, ReadOp, ReadScalarOp, CheckOp, GemmOp, CheckGemvOp, GemvOp, PublishOp, ObserveOp,
                   ShapeIfOp, DimOp, YieldOp, DotOp, ScalarMulOp, ScalarAddOp, PublishScalarOp, ElementwiseBinaryOp,
                   SumOp, ReduceAxisOp, MaxOp, MaxAxisOp, ExpOp, BroadcastOp, ContractOp, SqrtOp,
-                  SwapAxesOp, ReshapeLikeOp, SelectCmpOp>();
+                  SwapAxesOp, ReshapeLikeOp, SelectCmpOp, IterateOp, StepMulOp, StepAddOp>();
   }
   static llvm::StringRef getDialectNamespace() { return "mdsl_admission"; }
 };
@@ -145,6 +156,7 @@ struct Arithmetic {
     return name.drop_front(llvm::StringRef("mdsl_admission.").size());
   }
 };
+const Arithmetic iterationMath{Operation::Kind::Iterate, IterateOp::getOperationName()};
 const Arithmetic arithmeticOps[] = {
     {Operation::Kind::Dot, DotOp::getOperationName()},
     {Operation::Kind::ScalarMul, ScalarMulOp::getOperationName()},
@@ -176,6 +188,11 @@ constexpr std::array<llvm::StringLiteral, 4> mapNames{"add", "mul", "sub", "div"
 // In Comparison order. Only not_equal is true on unordered f32 inputs.
 constexpr std::array<llvm::StringLiteral, 6> selectPredicates{"olt", "ole", "oeq", "une", "ogt", "oge"};
 mlir::DictionaryAttr obligations(mlir::Builder &b, llvm::StringRef kind) {
+  if (kind == "iterate")
+    return b.getDictionaryAttr({
+        b.getNamedAttr("runtime_required", strings(b, {"count_in_0_to_int64_max_at_frontier", "rounding_nearest_ties_even", "gradual_underflow"})),
+        b.getNamedAttr("realization_required", strings(b, {"ordered_state_recurrence", "invariant_unchanged", "zero_trips_preserve_seed_bits"})),
+        b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
   if (kind == "read_scalar")
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", strings(b, {"rank_zero_f32_view_compatible", "declared_capacity_at_least_one", "read_access"})),
@@ -335,6 +352,26 @@ mlir::Type witnessType(mlir::OpBuilder &b, const ValueType &type) {
     shape.push_back(extent ? static_cast<std::int64_t>(*extent) : dynamic);
   return mlir::RankedTensorType::get(shape, b.getF32Type());
 }
+void buildIterationBody(mlir::OpBuilder &b, mlir::Operation *op, const Iteration &iteration) {
+  op->setAttr("step_definition", sourceAttr(b, iteration.site));
+  mlir::OpBuilder::InsertionGuard guard(b);
+  auto *block = b.createBlock(&op->getRegion(0));
+  // Positional binding is (previous state, invariant), never an outer lookup.
+  std::map<Id, mlir::Value> locals;
+  locals[1] = block->addArgument(b.getF32Type(), b.getUnknownLoc());
+  locals[2] = block->addArgument(b.getF32Type(), b.getUnknownLoc());
+  for (const auto &step : iteration.body) {
+    auto name = step.kind == Operation::Kind::ScalarMul ? StepMulOp::getOperationName()
+                                                        : StepAddOp::getOperationName();
+    auto *math = create(b, name, {locals.at(step.lhs), locals.at(step.rhs)}, b.getF32Type());
+    math->setAttr("source", sourceAttr(b, step.site));
+    math->setAttr("local_id", b.getI64IntegerAttr(step.result));
+    addNumerics(math, b, step.numerical_profile, &arithmeticOp(step.kind));
+    locals[step.result] = math->getResult(0);
+  }
+  auto *yield = create(b, YieldOp::getOperationName(), locals.at(iteration.yield), {});
+  yield->setAttr("source", sourceAttr(b, iteration.yield_site));
+}
 void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
                BuildState &state, const std::string &prefix) {
   const auto orderType = mdsl::RegionOrderType::get(b.getContext());
@@ -343,6 +380,21 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
     const std::string path = prefix + "." + std::to_string(i);
     mlir::Operation *op = nullptr;
     switch (source.kind) {
+    case Operation::Kind::Iterate: {
+      auto count = buildDimension(b, source.iteration->count, state);
+      op = create(b, IterateOp::getOperationName(),
+                  {state.order, count, state.values.at(source.lhs), state.values.at(source.rhs)},
+                  {b.getF32Type(), orderType}, 1);
+      addNumerics(op, b, source.numerical_profile, &iterationMath);
+      op->setAttr("obligations", obligations(b, "iterate"));
+      op->setAttr("evidence", b.getStringAttr("required_not_discharged"));
+      op->setAttr("failure", b.getStringAttr("ordered_checked_failure_no_write"));
+      op->setAttr("value_id", b.getI64IntegerAttr(source.result));
+      buildIterationBody(b, op, *source.iteration);
+      state.values[source.result] = op->getResult(0);
+      state.order = op->getResult(1);
+      break;
+    }
     case Operation::Kind::ReadScalar:
     case Operation::Kind::Read: {
       const bool scalar = source.kind == Operation::Kind::ReadScalar;
@@ -510,22 +562,30 @@ bool i64(mlir::Attribute attr, std::int64_t &value) {
   value = integer.getInt();
   return true;
 }
-bool sourceValid(mlir::Attribute attr, const std::vector<SourceFile> &files) {
+bool sourceValid(mlir::Attribute attr, const std::vector<SourceFile> &files, SourceSite *out = nullptr) {
   auto dict = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(attr);
   std::int64_t file, offset, length, line, column;
-  return dict && dict.size() == 5 && i64(dict.get("file_id"), file) && file > 0 &&
-         i64(dict.get("offset"), offset) &&
-         i64(dict.get("length"), length) && i64(dict.get("line"), line) &&
-         i64(dict.get("column"), column) && offset >= 0 && length > 0 &&
-         line > 0 && column > 0 && length <= maximum - offset &&
-         siteValid({static_cast<std::uint64_t>(offset), static_cast<std::uint64_t>(length),
-                    static_cast<std::uint64_t>(line), static_cast<std::uint64_t>(column),
-                    static_cast<Id>(file)}, files);
+  if (!dict || dict.size() != 5 || !i64(dict.get("file_id"), file) || file <= 0 ||
+      !i64(dict.get("offset"), offset) || !i64(dict.get("length"), length) ||
+      !i64(dict.get("line"), line) || !i64(dict.get("column"), column) ||
+      offset < 0 || length <= 0 || line <= 0 || column <= 0 || length > maximum - offset)
+    return false;
+  SourceSite site{static_cast<std::uint64_t>(offset), static_cast<std::uint64_t>(length),
+                  static_cast<std::uint64_t>(line), static_cast<std::uint64_t>(column),
+                  static_cast<Id>(file)};
+  if (!siteValid(site, files)) return false;
+  if (out) *out = site;
+  return true;
 }
 bool tensor(mlir::Type type) {
   auto ranked = mlir::dyn_cast<mlir::RankedTensorType>(type);
   return ranked && ranked.getRank() >= 1 && ranked.getRank() <= maxDenseRank &&
          ranked.getElementType().isF32() && !ranked.getEncoding();
+}
+void allowNumerics(llvm::SmallVectorImpl<llvm::StringRef> &allowed) {
+  allowed.append({"numerical_profile", "accumulator", "reduction_order", "multiply_add_contraction",
+                  "operation_boundary_rounding", "cross_operation_reassociation", "special_values",
+                  "signed_zero", "nan_payload", "fp_status_traps"});
 }
 bool numericsValid(mlir::Operation *op, const Arithmetic *math) {
   const bool libm = math && math->kind == Operation::Kind::Exp;
@@ -558,6 +618,59 @@ struct VerifyState {
   llvm::DenseMap<mlir::Value, unsigned> resource_ranks;
   llvm::DenseSet<mlir::Value> values;
 };
+bool verifyIteration(mlir::Operation *op, const VerifyState &state, std::string &error) {
+  const auto &files = *state.source_files;
+  Iteration iteration;
+  SourceSite call;
+  if (!mlir::isa<IterateOp>(op) || op->getNumOperands() != 4 || op->getNumRegions() != 1 ||
+      !op->getRegion(0).hasOneBlock() || !sourceValid(op->getAttr("source"), files, &call) ||
+      call.file_id != 1 || !sourceValid(op->getAttr("step_definition"), files, &iteration.site) ||
+      !numericsValid(op, &iterationMath) || !textIs(op, "failure", "ordered_checked_failure_no_write"))
+    return fail(error, "invalid iterate structure, source or checked numerical contract");
+  auto count = op->getOperand(1);
+  auto parameter = mlir::dyn_cast<mlir::BlockArgument>(count);
+  // The enclosing function's i64 arguments are verified Shape parameters.
+  // Other i64 producers (notably value dimensions) are not legal counts.
+  if (!count.getType().isSignlessInteger(64) ||
+      (!(parameter && parameter.getOwner() == op->getBlock()) &&
+       !count.getDefiningOp<mlir::arith::ConstantIntOp>()))
+    return fail(error, "iterate count must be a nonnegative literal or shape parameter");
+  auto &block = op->getRegion(0).front();
+  if (block.empty() || block.getNumArguments() != 2)
+    return fail(error, "iterate requires an isolated step with two arguments");
+  llvm::DenseMap<mlir::Value, Id> locals;
+  for (unsigned i = 0; i < 2; ++i) {
+    auto value = op->getOperand(i + 2);
+    if (!state.values.count(value) || !value.getType().isF32() || !block.getArgument(i).getType().isF32())
+      return fail(error, "iterate seed and invariant must bind dominating f32 scalars");
+    locals[block.getArgument(i)] = i + 1;
+  }
+  llvm::SmallVector<llvm::StringRef> allowed{"source", "local_id"};
+  allowNumerics(allowed);
+  for (auto &step : block.without_terminator()) {
+    if (iteration.body.size() >= maxIterationBodyOps ||
+        !mlir::isa<StepMulOp, StepAddOp>(step) || step.getNumOperands() != 2 ||
+        step.getNumResults() != 1 || !step.getResult(0).getType().isF32() || step.getNumRegions())
+      return fail(error, "expected bounded pure binary f32 steps");
+    auto &math = iteration.body.emplace_back();
+    math.kind = mlir::isa<StepMulOp>(step) ? Operation::Kind::ScalarMul : Operation::Kind::ScalarAdd;
+    std::int64_t id;
+    if (!attrsAre(&step, allowed, error) || !numericsValid(&step, &arithmeticOp(math.kind)) ||
+        !sourceValid(step.getAttr("source"), files, &math.site) ||
+        !i64(step.getAttr("local_id"), id) || id <= 0)
+      return fail(error, "invalid iterate step identity or numerical contract");
+    math.lhs = locals.lookup(step.getOperand(0));
+    math.rhs = locals.lookup(step.getOperand(1));
+    math.result = static_cast<Id>(id);
+    locals[step.getResult(0)] = math.result;
+  }
+  auto &yield = block.back();
+  if (!mlir::isa<YieldOp>(yield) || yield.getNumOperands() != 1 ||
+      !attrsAre(&yield, {"source"}, error) || !sourceValid(yield.getAttr("source"), files, &iteration.yield_site))
+    return fail(error, "iterate step lacks a typed yield and source");
+  iteration.yield = locals.lookup(yield.getOperand(0));
+  return detail::verifyIterationBody(iteration, files, error);
+}
 std::int64_t knownExtent(mlir::Value value) {
   if (auto constant = value.getDefiningOp<mlir::arith::ConstantIntOp>())
     return constant.value();
@@ -636,7 +749,8 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
                check = name == CheckOp::getOperationName() || name == CheckGemvOp::getOperationName(),
                gemm = name == GemmOp::getOperationName() || name == GemvOp::getOperationName(), publish = scalarPublish || name == PublishOp::getOperationName(),
                observe = name == ObserveOp::getOperationName(), shapeIf = name == ShapeIfOp::getOperationName();
-    if ((!read && !check && !gemm && !arithmetic && !publish && !observe && !shapeIf) ||
+    const bool iterate = name == IterateOp::getOperationName();
+    if ((!read && !check && !gemm && !arithmetic && !publish && !observe && !shapeIf && !iterate) ||
         op->getNumOperands() == 0 || op->getOperand(0) != state.order)
       return fail(error, "unknown operation or broken ordered effect chain");
     if (pendingCheck && !gemm)
@@ -650,11 +764,18 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
       return fail(error, "missing source/frontier identity");
     if (!frontiers.insert(frontier.getValue().str()).second)
       return fail(error, "duplicate source-effect frontier identity");
-    if (!shapeIf && op->getNumRegions())
+    if (!shapeIf && !iterate && op->getNumRegions())
       return fail(error, "unexpected nested region");
     if (!publish && !shapeIf && !textIs(op, "resource_epoch", state.epoch))
       return fail(error, "stale or forged resource epoch");
     llvm::SmallVector<llvm::StringRef> allowed{"source", "helper_calls", "frontier", "resource_epoch"};
+    if (iterate) {
+      allowed.append({"step_definition", "failure"});
+      allowNumerics(allowed);
+      if (branch || !calls.empty())
+        return fail(error, "iterate must be a top-level operation outside helpers");
+      if (!verifyIteration(op, state, error)) return false;
+    }
     Operation math;
     if (arithmetic) math.kind = arithmetic->kind;
     if (check || gemm || arithmetic) {
@@ -666,10 +787,7 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
         return fail(error, "math lost operand values or numerical contract");
       if (arithmetic && arithmetic->scalarInput(op) && !calls.empty())
         return fail(error, "scalar elementwise operations require a region");
-      for (auto attr : {"numerical_profile", "accumulator", "reduction_order", "multiply_add_contraction",
-                        "operation_boundary_rounding", "cross_operation_reassociation", "special_values",
-                        "signed_zero", "nan_payload", "fp_status_traps"})
-        allowed.push_back(attr);
+      allowNumerics(allowed);
       if (vector) {
         allowed.push_back("matrix_orientation");
         if (!textIs(op, "numerical_profile", "strict_f32") ||
@@ -718,16 +836,16 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
           return fail(error, "resource effect lacks its required dense row-major f32 view contract");
       }
     }
-    if (read || check || arithmetic || publish || observe) {
+    if (read || check || arithmetic || publish || observe || iterate) {
       allowed.append({"obligations", "evidence"});
-      const auto kind = arithmetic ? arithmetic->obligation(op) : scalarRead ? "read_scalar" : read ? "read" :
+      const auto kind = iterate ? "iterate" : arithmetic ? arithmetic->obligation(op) : scalarRead ? "read_scalar" : read ? "read" :
           check ? (vector ? "check_gemv" : "check_gemm") : publish ? "publish" : "observe";
       if (!textIs(op, "evidence", "required_not_discharged") || op->getAttr("obligations") != obligations(b, kind))
         return fail(error, "obligations were dropped, changed or asserted discharged");
     }
-    if (read || gemm || arithmetic) {
+    if (read || gemm || arithmetic || iterate) {
       allowed.push_back("value_id");
-      const bool scalarResult = scalarRead || (arithmetic && arithmetic->scalar(op));
+      const bool scalarResult = iterate || scalarRead || (arithmetic && arithmetic->scalar(op));
       std::int64_t id;
       if (!i64(op->getAttr("value_id"), id) || id <= 0 || !ids.insert(id).second ||
           op->getNumResults() != (gemm ? 1u : 2u) ||
@@ -757,6 +875,10 @@ bool verifyBlock(mlir::Block &block, VerifyState &state, std::set<Id> &ids,
         if (!extentProduct(semanticType(type).shape, error))
           return false;
       }
+      state.order = op->getResult(1);
+    } else if (iterate) {
+      if (op->getResult(1).getType() != orderType)
+        return fail(error, "iterate lost its ordered check token");
       state.order = op->getResult(1);
     } else if (arithmetic) {
       allowed.push_back("failure");

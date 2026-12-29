@@ -177,6 +177,30 @@ static void scalarRefusals(float *data) {
   reject(tensorSpec(Op::Div, 4));
   reject(tensorSpec(Op::Sum, 1));
   reject(tensorSpec(Op::Exp, 1));
+  const auto loop = tensorSpec(Op::ScalarIterate, 0);
+  check(h::TensorSignature(loop).iterationValid() && !h::TensorSignature(loop).scalarValid() &&
+        !h::TensorSignature(loop).valid(), "count is mandatory; no rank-zero view or simple map");
+  reject(loop);
+  for (unsigned bit : {8, 16, 24, 32, 40, 63})
+    check(!h::TensorSignature(loop | (U{1} << bit)).iterationValid(), "no hidden recurrence fields");
+  auto fail = [](U trips, Code expected, h::Candidate candidate = forced) {
+    Session s({candidate});
+    float published = 0, dst = -13;
+    h::RankedResourceView sink{&published, 0, nullptr, 1, h::Access::read_write};
+    check(bool(s.publishScalar(1, 42, sink)), "publish before count check");
+    const auto status = s.strictIterate(2, 2, 3, trips, dst);
+    check(status.code == expected && status.failed_frontier == 2 && status.completed_frontier == 1 &&
+          status.completed_effect_frontier == 1 && !s.candidateReport().invocation_attempted &&
+          !s.candidateReport().value_issued && !s.allocationAttemptsForTesting() && dst == -13 &&
+          !s.publishScalar(3, dst, sink) && published == 42, "iteration refusal preserves prefix and result");
+  };
+  fail(U{1} << 63, Code::extent_overflow);
+  fail(UINT64_MAX, Code::extent_overflow, h::Candidate::automatic);
+  fail(0, Code::candidate_incompatible, h::Candidate::generated_reassociate);
+  fail(1, Code::candidate_incompatible, h::Candidate::automatic);
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+  fail(0, Code::candidate_unavailable);
+#endif
   auto zero = snapshot({}, data), x = snapshot({2}, data);
   for (auto op : {Op::ScalarSub, Op::ScalarDiv, Op::ScalarSqrt, Op::ScalarExp}) {
     const auto spec = tensorSpec(op, 0);
@@ -563,6 +587,7 @@ struct Expected {
   const Value *on_true = nullptr;
   const Value *on_false = nullptr;
   const float *scalar_slot = nullptr;
+  U trips = 0;
 };
 static Expected expected;
 static unsigned calls;
@@ -575,7 +600,8 @@ extern "C" std::uint32_t __matcore_strict_tensor_v2(
   const h::TensorSignature sig(spec);
   if (expected.scalar_slot) {
     const bool unary = sig.op == Op::ScalarSqrt || sig.op == Op::ScalarExp;
-    check(sig.scalarValid() && a && !b && !lhs && !rhs && !extra && out && a != out &&
+    const bool scalarInputs = sig.iterationValid() ? lhs && *lhs == expected.trips : sig.scalarValid() && !lhs;
+    check(scalarInputs && a && !b && !rhs && !extra && out && a != out &&
           a != expected.scalar_slot && out != expected.scalar_slot &&
           std::bit_cast<unsigned>(*a) == 0x80000000u &&
           std::bit_cast<unsigned>(scalar) == (unary ? 0u : 0x80000001u),
@@ -965,7 +991,8 @@ static void scalarMaps() {
   const int rounding = std::fegetround();
   check(rounding != -1 && !std::fesetround(FE_DOWNWARD), "set caller rounding for scalar maps");
   const auto prior = closed_fp_fixture::snapshot();
-  for (auto op : {Op::ScalarSub, Op::ScalarDiv, Op::ScalarSqrt, Op::ScalarExp}) {
+  for (auto op : {Op::ScalarSub, Op::ScalarDiv, Op::ScalarSqrt, Op::ScalarExp, Op::ScalarIterate}) {
+    const bool loop = op == Op::ScalarIterate;
     const bool host = op == Op::ScalarExp;
     for (unsigned mode = 0; mode < 5; ++mode) {
       Session s({forced});
@@ -979,7 +1006,10 @@ static void scalarMaps() {
       if (mode == 4) expected.reenter = &s;
       const auto before = calls;
       errno = EDOM;
-      const auto status = s.strictScalarMap(2, expected.spec, slot, std::bit_cast<float>(0x80000001u), slot);
+      expected.trips = mode == 0 ? 0 : mode == 4 ? INT64_MAX : 17;
+      const float y = std::bit_cast<float>(0x80000001u);
+      const auto status = loop ? s.strictIterate(2, slot, y, expected.trips, slot)
+                               : s.strictScalarMap(2, expected.spec, slot, y, slot);
       const auto report = s.candidateReport();
       const auto code = !mode ? Code::ok : mode == 4 ? Code::reentrant_use : Code::candidate_failure;
       check((!host || errno == EDOM) && status.code == code && calls == before + 1 &&
@@ -987,7 +1017,8 @@ static void scalarMaps() {
             status.completed_effect_frontier == 1 && status.publications == 1 &&
             report.code == code && report.frontier == 2 && report.actual_threads == 1 &&
             report.invocation_attempted && report.value_issued == !mode &&
-            report.actual == (host ? I::generated_host_libm_scalar_exp : I::generated_strict_scalar_map) &&
+            report.actual == (loop ? I::generated_strict_scalar_iterate :
+                              host ? I::generated_host_libm_scalar_exp : I::generated_strict_scalar_map) &&
             report.numeric == (host ? h::Numeric::host_libm_f32 : h::Numeric::strict_f32),
             "single scalar attempt, exact profile and effect prefix, caller controls restored");
       if (!mode) check(slot == -813 && status.completed_frontier == 2 && !status.failed_frontier,

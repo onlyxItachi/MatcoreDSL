@@ -34,6 +34,7 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/SHA256.h"
+#include <array>
 #include <iterator>
 #include <limits>
 #include <set>
@@ -45,7 +46,7 @@ using Sig = abi::TensorSignature;
 static_assert(cr::maxDenseRank == abi::maxTensorRank);
 
 bool operation(K k) {
-  return k == K::ElementwiseBinary || k == K::Sum || k == K::ReduceAxis ||
+  return k == K::Iterate || k == K::ElementwiseBinary || k == K::Sum || k == K::ReduceAxis ||
          k == K::Max || k == K::MaxAxis || k == K::Exp || k == K::Sqrt || k == K::Broadcast ||
          k == K::SelectCmp || k == K::SwapAxes || k == K::ReshapeLike || k == K::Contract;
 }
@@ -61,6 +62,7 @@ bool required(const cr::Region &region, const cr::RegionValueTypes &types) {
 
 std::uint64_t signature(const cr::Operation &op, const cr::RegionValueTypes &types) {
   if (types.at(op.lhs).kind==cr::ValueKind::Scalar) {
+    if (op.kind==K::Iterate) return abi::tensorSpec(T::ScalarIterate,0);
     if (op.kind==K::Sqrt) return abi::tensorSpec(T::ScalarSqrt,0);
     if (op.kind==K::Exp) return abi::tensorSpec(T::ScalarExp,0);
     if (op.kind!=K::ElementwiseBinary) return 0;
@@ -187,6 +189,9 @@ std::string shim(const Recipe &recipe) {
   const auto spec=recipe.spec;
   const bool take=recipe.dst!=Destination::Fresh;
   Sig s(spec);
+  if (s.iterationValid())
+    return "int "+bridge(recipe)+"(mch::Session *session,std::uint64_t f,float x,float y,"
+           "std::uint64_t count,float *out) noexcept {return session->strictIterate(f,x,y,count,*out)?1:0;}\n";
   if (s.scalarValid()) {
     const bool pair=scalarBinary(s);
     return "int "+bridge(recipe)+"(mch::Session *session,std::uint64_t f,float x,"+
@@ -288,6 +293,50 @@ static mlir::Value mapProducer(mlir::OpBuilder &b, mlir::Location loc, Sig s, bo
 
 // Single operations use memory DPS. A fused chain stays tensor-typed
 // through fusion; only its final checked destination is materialized.
+// Only compiler-issued, pure step arithmetic lives inside the loop. No
+// session call, allocation, hidden initial value or effect token per trip.
+static bool seedIteration(mlir::ModuleOp module, const Recipe &recipe) {
+  if (recipe.dst!=Destination::Fresh || !recipe.prefix.empty() || !recipe.tail.empty() ||
+      recipe.steps.empty() || recipe.steps.size()>cr::maxIterationBodyOps) return false;
+  std::array<bool,cr::maxIterationBodyOps+3> live{};
+  unsigned result=recipe.steps.size()+2;
+  live[result]=true;
+  for (const auto &s : llvm::reverse(recipe.steps)) {
+    if (!live[result] || !s.lhs || !s.rhs || s.lhs>=result || s.rhs>=result ||
+        (s.kind!=ScalarStep::Kind::Add && s.kind!=ScalarStep::Kind::Mul)) return false;
+    live[s.lhs]=live[s.rhs]=true;
+    --result;
+  }
+  if (!live[1]) return false;
+  auto *ctx=module.getContext();
+  ctx->getOrLoadDialect<mlir::scf::SCFDialect>();
+  mlir::OpBuilder b(ctx);
+  auto loc=b.getUnknownLoc();
+  auto f32=b.getF32Type();
+  auto fn=mlir::func::FuncOp::create(loc,name(recipe),
+                                     b.getFunctionType({f32,f32,b.getI64Type()},{f32}));
+  module.push_back(fn);
+  auto *entry=fn.addEntryBlock();
+  b.setInsertionPointToStart(entry);
+  auto zero=mlir::arith::ConstantOp::create(b,loc,b.getI64IntegerAttr(0));
+  auto one=mlir::arith::ConstantOp::create(b,loc,b.getI64IntegerAttr(1));
+  auto loop=mlir::scf::ForOp::create(b,loc,zero,entry->getArgument(2),one,
+      mlir::ValueRange{entry->getArgument(0)},
+      [&](mlir::OpBuilder &body,mlir::Location at,mlir::Value,mlir::ValueRange carried) {
+        llvm::SmallVector<mlir::Value> values{mlir::Value{},carried.front(),entry->getArgument(1)};
+        for (const auto &s : recipe.steps) {
+          auto x=values[s.lhs], y=values[s.rhs];
+          if (s.kind==ScalarStep::Kind::Add)
+            values.push_back(mlir::arith::AddFOp::create(body,at,x,y));
+          else
+            values.push_back(mlir::arith::MulFOp::create(body,at,x,y));
+        }
+        mlir::scf::YieldOp::create(body,at,mlir::ValueRange{values.back()});
+      });
+  mlir::func::ReturnOp::create(b,loc,loop.getResults());
+  return true;
+}
+
 bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
   auto *ctx=module.getContext();
   ctx->getOrLoadDialect<mlir::math::MathDialect>();
@@ -305,6 +354,13 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
       if (!site || !frontiers.insert(site).second) {
         error="invalid or duplicate tensor frontier"; return false;
       }
+    if (s.iterationValid()) {
+      if (sites.empty() || !seedIteration(module,spec)) {
+        error="invalid scalar recurrence signature or step"; return false;
+      }
+      continue;
+    }
+    if (!spec.steps.empty()) { error="recurrence attached to non-iterate body"; return false; }
     if (!validOperands(spec)) { error="invalid strict map chain operands"; return false; }
     if (!spec.prefix.empty() &&
         (!s.fusedMap() || spec.dst!=Destination::Fresh || spec.prefix.size()>maxMapPrefix ||
@@ -450,6 +506,7 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
           case T::ScalarSub:
           case T::ScalarDiv:
           case T::ScalarSqrt:
+          case T::ScalarIterate:
           case T::ScalarExp: llvm_unreachable("scalar arithmetic is not a tensor indexing map");
           case T::SelectCmp: {
             using P=mlir::arith::CmpFPredicate;
@@ -976,7 +1033,7 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,bool inputOr
     Sig s(spec.spec);
     auto *kernel=m.getFunction(name(spec));
     if (!kernel || kernel->isDeclaration() ||
-        !(s.scalarValid() ? kernel->getReturnType()->isFloatTy() : kernel->getReturnType()->isVoidTy()))
+        !((s.scalarValid() || s.iterationValid()) ? kernel->getReturnType()->isFloatTy() : kernel->getReturnType()->isVoidTy()))
       return false;
     kernel->setLinkage(llvm::GlobalValue::InternalLinkage);
     if (s.fusedMap() && !detail::mappedArithmetic(*kernel,spec,inputOrder && inputOrderEligible(spec))) return false;
@@ -1001,13 +1058,20 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,bool inputOr
     const bool choose=s.op==T::SelectCmp;
     auto *extra=fn->getArg(8);
     valid=b.CreateAnd(valid,choose ? b.CreateIsNotNull(extra) : b.CreateIsNull(extra));
+    if (s.iterationValid()) {
+      // The issuer and Session agree that only this tag uses x_dims as
+      // a pointer to one checked u64 trip count. No descriptor expansion.
+      for (unsigned i : {2u,4u,5u}) valid=b.CreateAnd(valid,b.CreateIsNotNull(fn->getArg(i)));
+      for (unsigned i : {3u,6u}) valid=b.CreateAnd(valid,b.CreateIsNull(fn->getArg(i)));
+    }
     b.CreateCondBr(valid,apply,invalid);
     b.SetInsertPoint(apply);
-    if (s.scalarValid()) {
+    if (s.scalarValid() || s.iterationValid()) {
       // The private scalar adapter owns both slots. Keep actual arithmetic
       // in typed f32 SSA, with no descriptor or rank-zero tensor fiction.
       List operands{b.CreateLoad(b.getFloatTy(),fn->getArg(2))};
-      if (scalarBinary(s)) operands.push_back(fn->getArg(7));
+      if (scalarBinary(s) || s.iterationValid()) operands.push_back(fn->getArg(7));
+      if (s.iterationValid()) operands.push_back(b.CreateLoad(i64,fn->getArg(5)));
       if (kernel->arg_size()!=operands.size()) return false;
       b.CreateStore(b.CreateCall(kernel,operands),fn->getArg(4));
       b.CreateRet(b.getInt32(1));
@@ -1196,7 +1260,10 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     return llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(s)),true);
   };
   const bool libm=llvm::any_of(recipes,[](const auto &r){return hostExp(Sig(r.first.spec));});
-  const bool scalarMap=llvm::any_of(recipes,[](const auto &r){return Sig(r.first.spec).scalarValid();});
+  const bool scalarMap=llvm::any_of(recipes,[](const auto &r){
+    const Sig s(r.first.spec);
+    return s.scalarValid() || s.iterationValid();
+  });
   a.manifest=std::string("schema=matcore-general-tensor-v1\nprofile=")+
     (libm ? "strict_f32+explicit_host_libm_f32_exp" : "strict_f32")+"\nstorage="+
     (scalarMap ? "checked_scalar_ssa_and_optional_memref_dps" : "checked_memref_dps")+

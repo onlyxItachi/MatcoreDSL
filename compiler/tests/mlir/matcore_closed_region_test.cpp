@@ -90,6 +90,130 @@ void modelReject(cr::Program p, const std::function<void(cr::Program &)> &mutati
   std::string error;
   check(!cr::verifyProgram(p, error) && !error.empty(), message);
 }
+void checkIteration(mlir::MLIRContext &context) {
+  using K = cr::Operation::Kind;
+  auto p = program();
+  auto &r = p.regions.front();
+  r.resources[4].type = cr::ValueType::tensor(cr::ElementType::F32, 0);
+  r.scalar_parameters = {{11, "seed", 8}, {12, "invariant", 9}};
+  auto loop = operation(K::Iterate, 31);
+  loop.lhs = 11; loop.rhs = 12; loop.result = 13;
+  auto &s = loop.iteration.emplace();
+  s.count = {cr::Dimension::Kind::ShapeParameter, 0, 1};
+  s.site = {50, 20, 51, 1, 1};
+  s.yield_site = {66, 1, 67, 1, 1};
+  auto mul = operation(K::ScalarMul, 52), add = operation(K::ScalarAdd, 57);
+  mul.lhs = mul.rhs = 1; mul.result = 3;
+  add.lhs = 3; add.rhs = 2; add.result = 4;
+  s.body = {mul, add}; s.yield = 4;
+  auto second = read(2, 2, 2, 3);
+  second.read_extents[0] = {cr::Dimension::Kind::ValueRows, 0, 1};
+  auto store = publish(13, 5);
+  store.kind = K::PublishScalar;
+  r.body = {read(1, 1, 2, 3), second, publish(1, 1), loop, store};
+  s.count = literal(0);
+  loop.site.offset = 33; loop.lhs = 13; loop.result = 14;
+  r.body.push_back(loop);
+  std::string error;
+  auto built = cr::buildModule(p, context);
+  check(built && cr::verifyModuleMatchesProgram(p, *built.module, error), "iteration pairs: " + built.error);
+  if (!built) return;
+  auto m = *built.module;
+  auto printed = cr::printModule(m);
+  auto parsed = mlir::parseSourceString<mlir::ModuleOp>(printed, &context);
+  check(parsed && cr::verifyModuleMatchesProgram(p, *parsed, error), "isolated recurrence round trips exactly");
+  auto loops = all(m, "iterate");
+  check(loops.size() == 2 && all(m, "step_mul").size() == 2 && all(m, "step_add").size() == 2 &&
+        all(m, "yield").size() == 2 && printed.find("zero_trips_preserve_seed_bits") != std::string::npos &&
+        printed.find("count_in_0_to_int64_max_at_frontier") != std::string::npos,
+        "both steps survive even with a zero count and unused result");
+  if (loops.size() != 2) return;
+  auto *op = loops.front();
+  auto *before = all(m, "publish").front(), *after = all(m, "publish_scalar").front();
+  auto &body = op->getRegion(0).front();
+  check(op->getOperand(0) == before->getResult(0) && op->getOperand(1) == op->getBlock()->getArgument(5) &&
+        op->getOperand(2) == op->getBlock()->getArgument(8) && op->getOperand(3) == op->getBlock()->getArgument(9) &&
+        after->getOperand(0) == op->getResult(1) && after->getOperand(2) == op->getResult(0) &&
+        before->getAttr("output_epoch") == op->getAttr("resource_epoch") &&
+        op->getAttr("resource_epoch") == after->getAttr("input_epoch"),
+        "one check binds count, seed and invariant without advancing the resource epoch");
+  check(body.front().getOperand(0) == body.getArgument(0) && body.front().getOperand(1) == body.getArgument(0) &&
+        body.back().getOperand(0) == all(m, "step_add").front()->getResult(0) &&
+        all(m, "step_add").front()->getOperand(1) == body.getArgument(1) &&
+        !body.front().hasAttr("frontier") && !body.front().hasAttr("resource_epoch"),
+        "pure local square and add use the state and invariant arguments, yielding one f32");
+  for (auto key : {"step_definition", "obligations", "evidence", "failure", "numerical_profile", "resource_epoch"})
+    reject(p, m, [&](mlir::ModuleOp c) { all(c, "iterate").front()->removeAttr(key); },
+           std::string("iterate requires ") + key);
+  for (auto key : {"source", "local_id", "multiply_add_contraction", "operation_boundary_rounding"})
+    reject(p, m, [&](mlir::ModuleOp c) { all(c, "step_mul").back()->removeAttr(key); },
+           std::string("even a zero-trip body requires ") + key);
+  reject(p, m, [](mlir::ModuleOp c) {
+    all(c, "iterate").front()->setOperand(1, all(c, "dim").front()->getResult(0));
+  }, "value dimension cannot supply an iteration count");
+  reject(p, m, [](mlir::ModuleOp c) {
+    all(c, "iterate").front()->setOperand(2, all(c, "read").front()->getResult(0));
+  }, "tensor cannot replace a scalar seed");
+  reject(p, m, [](mlir::ModuleOp c) {
+    all(c, "step_mul").front()->setOperand(0, all(c, "iterate").front()->getOperand(2));
+  }, "step cannot capture the initial seed instead of using the current state");
+  reject(p, m, [](mlir::ModuleOp c) {
+    auto *mul = all(c, "step_mul").front();
+    mul->setOperand(0, mul->getBlock()->getArgument(1));
+    mul->setOperand(1, mul->getBlock()->getArgument(1));
+  }, "step cannot discard its incoming state");
+  reject(p, m, [](mlir::ModuleOp c) {
+    all(c, "step_add").front()->setAttr("local_id", all(c, "step_mul").front()->getAttr("local_id"));
+  }, "local IDs must exactly match canonical definitions");
+  reject(p, m, [](mlir::ModuleOp c) {
+    all(c, "step_mul").front()->setAttr("frontier", all(c, "iterate").front()->getAttr("frontier"));
+  }, "no repeated failure site inside a pure step");
+  reject(p, m, [](mlir::ModuleOp c) {
+    all(c, "step_mul").front()->setAttr("source", all(c, "iterate").front()->getAttr("source"));
+  }, "body source must remain inside the definition");
+  reject(p, m, [](mlir::ModuleOp c) {
+    all(c, "yield").front()->setOperand(0, all(c, "step_mul").front()->getResult(0));
+  }, "yield cannot strand dead arithmetic");
+  reject(p, m, [](mlir::ModuleOp c) {
+    auto *yield = all(c, "yield").back();
+    yield->setOperand(0, yield->getBlock()->getArgument(0));
+  }, "zero trips cannot bypass structural yield verification");
+  reject(p, m, [](mlir::ModuleOp c) {
+    all(c, "step_mul").front()->eraseOperand(1);
+  }, "malformed inner arity rejected before access");
+  reject(p, m, [](mlir::ModuleOp c) {
+    all(c, "iterate").front()->eraseOperand(3);
+  }, "malformed outer arity rejected before access");
+  const auto unpaired = [&](auto mutate, const std::string &message) {
+    reject(p, m, [&](mlir::ModuleOp c) {
+      mutate(c);
+      check(cr::verifyModule(c, error), message + " is independently well-typed");
+    }, message, false);
+  };
+  unpaired([](mlir::ModuleOp c) {
+    auto *op = all(c, "iterate").front();
+    op->setOperand(1, op->getBlock()->getArgument(6));
+  }, "alternate shape parameter");
+  unpaired([](mlir::ModuleOp c) {
+    auto *op = all(c, "iterate").front();
+    auto seed = op->getOperand(2);
+    op->setOperand(2, op->getOperand(3));
+    op->setOperand(3, seed);
+  }, "swapped seed and invariant");
+  unpaired([](mlir::ModuleOp c) {
+    auto *mul = all(c, "step_mul").back();
+    mul->setOperand(1, mul->getBlock()->getArgument(1));
+  }, "stale body even at zero trips");
+  unpaired([](mlir::ModuleOp c) {
+    all(c, "yield").front()->setAttr("source", all(c, "step_add").front()->getAttr("source"));
+  }, "stale yield source identity");
+  unpaired([](mlir::ModuleOp c) {
+    auto *dead = all(c, "iterate").back();
+    dead->getResult(1).replaceAllUsesWith(dead->getOperand(0));
+    dead->erase();
+  }, "elision of dead iteration and its required check");
+}
+
 // Both operators are valid with either RHS. Self-consistency therefore
 // cannot substitute for pairing against the original semantic record.
 void checkMapPairing(const cr::Program &p, mlir::ModuleOp original) {
@@ -112,6 +236,7 @@ void checkMapPairing(const cr::Program &p, mlir::ModuleOp original) {
 int main() {
   mlir::MLIRContext context;
   cr::registerDialects(context);
+  checkIteration(context);
   auto p = program();
   auto built = cr::buildModule(p, context);
   check(static_cast<bool>(built), "static RHS region builds: " + built.error);

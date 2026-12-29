@@ -94,6 +94,71 @@ int main(int argc, char **argv) {
                     snapshot->arguments().end(),
             "public admission freezes original main source without an inspection prelude");
     }
+    {
+      const std::string strict = "m::Numerics::strict_f32";
+      const std::string header = preamble + "namespace m=matcore::mdsl;\n";
+      const std::string step = "static float step(float x,float c) noexcept {"
+          "auto v=m::mul(x,x,m::Numerics::strict_f32);return m::add(v,c,m::Numerics::strict_f32);}\n";
+      const auto call = [](const std::string &count, const std::string &body = "step",
+                           const std::string &extra = "") {
+        return "MATCORE_REGION Result region(float x,float c,Shape n,tensor_view<float,0> out) noexcept {" +
+            extra + "auto r=m::iterate(" + count + ",x," + body + ",c);"
+            "publish(r,out);return complete();}\n";
+      };
+      for (const auto &count : {"0", "n", "9223372036854775807ULL"}) {
+        Fixture f(argv[1],argv[2],include,header+step+call(count));
+        auto accepted=f.admit();
+        check(bool(accepted),"closed step with count "+std::string(count)+": "+accepted.error);
+        paired(accepted,"ordered iteration");
+      }
+      auto reject = [&](std::string label,const std::string &source) {
+        Fixture f(argv[1],argv[2],include,header+source);
+        auto bad=f.admit();
+        check(bad.syntax_valid && !bad,"valid C++ outside step envelope: "+label+": "+bad.error);
+      };
+      for (const auto &count : {"-1", "9223372036854775808ULL", "true", "1.0", "+n", "n+1"})
+        reject(count, step+call(count));
+      reject("local count",step+call("k","step","auto k=n;"));
+      reject("effectful step selection",step+"void side();\n"+call("n","(side(),step)"));
+      reject("escape",step+call("n")+"auto escape=&step;\n");
+      reject("unused escape",step+call("n")+"static void unused() { auto p=&step; (void)p; }\n");
+      reject("non-type template argument",step+call("n")+
+             "template<auto F> struct Keep {}; using Leak=Keep<&step>;\n");
+      // Lookup is deferred until instantiation. The host wrapper can disappear
+      // before IR emission; the C++ admission decision must still account for it.
+      reject("deferred host use through generic lambda",
+             std::string("struct Arg { operator float() const { return 1.f; } };\n")
+             + "static auto later=[](auto a){ return step(a,a); };\n"
+             + step+call("n")+"static float unused(){ return later(Arg{}); }\n");
+      reject("using declaration",step+call("n")+"namespace alias { using ::step; }\n");
+      reject("linker name",step+call("n")+
+             "extern \"C\" float _ZL4stepff(float,float) noexcept;\n");
+      reject("C variable linker name",step+call("n")+"extern \"C\" int _ZL4stepff;\n");
+      reject("global linker name",step+call("n")+"extern int _ZL4stepff;\n");
+      {
+        Fixture f(argv[1],argv[2],include,header+step+call("n")+
+            "extern \"C\" float other(float,float);\nnamespace imported { using ::other; }\n"
+            "static auto twice=[](auto x){ return imported::other(x,x); };\n"
+            "float unrelated(float a){return twice(a);}\n");
+        auto accepted=f.admit();
+        check(bool(accepted),"unrelated host function and lambda: "+accepted.error);
+      }
+      reject("overload",step+"float step(int,int);\n"+call("n"));
+      reject("redeclared step","static float step(float,float) noexcept;\n"+step+call("n"));
+      reject("public helper",step.substr(7)+call("n"));
+      reject("explicit function reference",step+call("n","*(&step)"));
+      const auto body = [&](const std::string &code) {
+        return "static float step(float x,float c) noexcept {" + code + "}\n"+call("0");
+      };
+      reject("host call at zero","void bad();\n"+body("bad();return m::add(x,c,"+strict+");"));
+      reject("capture","float g;\n"+body("return m::add(x,g,"+strict+");"));
+      reject("hidden conversion","struct C { operator float() const; };\n"+body("return m::add(x,C{},"+strict+");"));
+      reject("dead operation",body("auto d=m::mul(x,c,"+strict+");return m::add(x,c,"+strict+");"));
+      reject("loop-invariant yield",body("return m::add(c,c,"+strict+");"));
+      reject("unsupported arithmetic",body("return m::div(x,c,"+strict+");"));
+      reject("unqualified call",body("return add(x,c,"+strict+");"));
+      reject("recurse",body("return m::iterate(1,x,step,c);"));
+    }
     const std::string vectorSignature =
         "MATCORE_REGION Result region(Storage A, tensor_view<float,1> X, tensor_view<float,1> Y,"
         " Shape m, Shape k) noexcept {";

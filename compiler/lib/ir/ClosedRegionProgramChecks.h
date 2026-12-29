@@ -11,6 +11,8 @@ bool digest(const std::string &value);
 bool filesValid(const std::vector<SourceFile> &files, const std::string &main_path,
                 const std::string &main_digest);
 bool siteValid(const SourceSite &site, const std::vector<SourceFile> &files);
+bool verifyIterationBody(const Iteration &iteration, const std::vector<SourceFile> &files,
+                         std::string &error);
 bool extentProduct(const TensorShape &shape, std::string &error);
 bool selectResultType(const ValueType &lhs, const ValueType &rhs, const ValueType &onTrue,
                       const ValueType &onFalse, ValueType &result, std::string &error);
