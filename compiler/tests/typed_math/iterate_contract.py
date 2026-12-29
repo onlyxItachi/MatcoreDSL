@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 from string import Template
 
+import carry_reductions as carry
 import iterate_contract_user
 import reuse
 import scalar
@@ -16,7 +17,7 @@ def contract(rank, right, matrix_axis):
     return str(30 | (rank << 8) | (2 << 16) | (right << 24) | (matrix_axis << 32))
 
 
-def flow(fn, bundle, recipe, symbol, *modules):
+def flow(fn, bundle, recipe, symbol, *modules, carrying):
     rank = (int(recipe) >> 8) & 255
     structured = (bundle / "tensor.ll.structured.mlir").read_text()
     high = re.search("func.func @" + symbol + r"\(.*?\n  \}", structured, re.S)
@@ -25,26 +26,34 @@ def flow(fn, bundle, recipe, symbol, *modules):
           high[0].count('"parallel"') == rank and high[0].count('"reduction"') == 1 and
           high[0].index("scf.for") < high[0].index("linalg.fill") < high[0].index("linalg.generic"),
           "whole state lost its enclosing loop or per-trip initialization: " + recipe)
-    check(fn and fn[0].count("scf.for") == 2*rank + 2 and
+    check(fn and fn[0].count("scf.for") == (rank+2 if carrying else 2*rank+2) and
+          fn[0].count("iter_args") == (2 if carrying else 1) and
           "to %arg4 " in fn[0].partition("iter_args")[0] and
           not re.search(r"alloc|call|fastmath|memref\.copy", fn[0]),
           "unexpected transition realization: " + recipe)
+    if carrying:
+        # Require the actual phi, seed, linked arithmetic and single store.
+        carry.arithmetic(bundle, carry.GENERAL, symbol, True, True)
     for module in modules:
         body = re.search(r"^define internal void @" + symbol + r"\(.*?\n\}", module, re.M | re.S)
         check(body and module.count("call void @" + symbol + "(") == 1,
               "missing or disconnected whole-state kernel")
         ops = re.findall(r"(%[\w.-]+) = f(\w+) float (%[\w.-]+), (%[\w.-]+)", body[0])
         check([op[1] for op in ops] == ["mul", "add"] and ops[1][3] == ops[0][0] and
-              f"store float {ops[1][0]}," in body[0] and
+              (carrying or f"store float {ops[1][0]}," in body[0]) and
               not re.search(r"\b(fast|reassoc|contract|afn|arcp|nsz|nnan|ninf|call)\b", body[0]),
               "step is not an ordered product followed by accumulation: " + recipe)
 
 
 def transport(driver, root, sdk, sanitized, artifacts):
-    output = iterate_contract_user.exercise(driver, root, sdk, sanitized)
+    source = iterate_contract_user.inputs(root, sdk)
+    output = iterate_contract_user.exercise(driver, root, sdk, sanitized, source=source)
     sites = {4: contract(3, 0, 0), 5: contract(3, 1, 0), 9: contract(3, 1, 1),
              10: contract(3, 0, 1), 14: contract(3, 0, 0)}
     artifacts(output, sdk, sites, sanitized, library=bool(sdk))
+    active = iterate_contract_user.exercise(driver, root, sdk, sanitized, source=source,
+                                            policy=carry.OPT[1])
+    artifacts(active, sdk, sites, sanitized, library=bool(sdk), carried_from=output)
     if not sdk:
         # Probe the issued dispatcher directly; this test link has no
         # authority to replace the separately exercised region route.
@@ -207,6 +216,10 @@ def sweep(driver, root, sdk, sanitized, artifacts):
     b1.cmd([driver, src, *scalar.FLAGS, "-o", out])
     check(b1.cmd([out]) == "coupled ranks passed\n", "coupled contracts")
     artifacts(out, sdk, sites, sanitized)
+    active = root / "coupled-carried"
+    b1.cmd([driver, src, *scalar.FLAGS, *carry.OPT, "-o", active])
+    check(b1.cmd([active]) == "coupled ranks passed\n", "carried coupled contracts")
+    artifacts(active, sdk, sites, sanitized, carried_from=out)
     if not sdk:
         for flag in (["--borrow-inputs"], ["--retire-temporaries"],
                      ["--optimization", "unroll-iterate"], ["--optimization", "vectorize-iterate"]):

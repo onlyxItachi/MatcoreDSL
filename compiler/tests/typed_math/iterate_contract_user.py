@@ -10,7 +10,7 @@ import shared
 b1 = scalar.b1
 
 
-def exercise(driver, root, sdk, sanitized):
+def inputs(root, sdk):
     root = root / "grid transport"
     root.mkdir()
     source = reuse.comparison_source(root, "iterate_contract_user.mdsl")
@@ -20,13 +20,21 @@ def exercise(driver, root, sdk, sanitized):
     producer = (scalar.HERE / source.name).read_text()
     source.write_text(producer if sdk else producer + "\n" + caller.read_text())
 
-    app = root / "transport"
-    output = root / "libtransport.so" if sdk else app
+    return source
+
+
+def exercise(driver, root, sdk, sanitized, *, source=None, policy="none"):
+    source = source or inputs(root, sdk)
+    root = source.parent.parent
+    caller = source.with_suffix(".cpp")
+    label = "transport" if policy == "none" else "carried"
+    app = root / label
+    output = root / ("lib" + label + ".so") if sdk else app
     flags = ["--shared-region"] if sdk else []
-    b1.cmd([driver, source, *scalar.FLAGS, "--optimization", "none", *flags, "-o", output])
+    b1.cmd([driver, source, *scalar.FLAGS, "--optimization", policy, *flags, "-o", output])
     bundle = Path(str(output) + ".mdslc-private")
     record = reuse.checked_binding(output)
-    b1.require(record["optimization"] == "none", "unexpected transport schedule")
+    b1.require(record["optimization"] == policy, "unexpected transport schedule")
     if sdk:
         receipt = b1.fields(bundle / "shared-region.manifest")
         b1.require(receipt["library_sha256"] == b1.sha(output) and
@@ -36,7 +44,7 @@ def exercise(driver, root, sdk, sanitized):
                  "-ffp-model=strict", "-ffp-contract=off", "-I", sdk / "include"]
         if sanitized:
             clang.append("-fsanitize=address,undefined")
-        obj = root / "caller.o"
+        obj = root / (label + ".o")
         b1.cmd([*clang, "-c", caller, "-o", obj])
         b1.cmd([*clang, obj, output, "-Xlinker", "-rpath", "-Xlinker", root, "-o", app])
         shared.check_owners(app, sdk, [output])

@@ -13,6 +13,7 @@ import iterate_loans
 import iterate_field_user
 import iterate_field_ranks
 import iterate_contract
+import carry_reductions as carry
 from iterate_ranks import rank_sweep
 
 b1 = scalar.b1
@@ -122,12 +123,15 @@ def recurrences(lines):
 
 
 def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline", rank_eight_sum=False,
-              unrolled=None, spatial=False, other=None):
+              unrolled=None, spatial=False, other=None, carried_from=None, extra_folds=()):
     record = reuse.checked_binding(exe)
+    carrying = carried_from is not None
     bundle = Path(str(exe) + ".mdslc-private")
     check(bytes.fromhex(record["region_name_hex"]).decode() == region and
           record["manifest_authority"] == "inspection_only_never_imported" and
-          record["optimization"] == ("vectorize-iterate" if spatial else "unroll-iterate" if unrolled else "none"),
+          record["optimization"] == (
+              carry.OPT[1] if carrying else
+              "vectorize-iterate" if spatial else "unroll-iterate" if unrolled else "none"),
           "unexpected region, execution authority or plan")
     check(("vectorized_iteration_sites" in record) == spatial, "unexpected spatial site binding")
     stages = {}
@@ -146,7 +150,14 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
         check(stages["tensor.ll" + suffix] == manifest[key + "_sha256"], "unbound " + key)
     sites = recurrences((bundle / "tensor.ll.sites.txt").read_text().splitlines())
     check(sites == expected, f"wrong recurrences {sites}")
-    if unrolled:
+    if carrying:
+        check(not (unrolled or spatial) and "unrolled_iteration_sites" not in record and
+              record["pattern_parameters"] == "none;strict-reduction-carry-v1", "mixed iteration policy")
+        frontiers = sorted([*sites, *extra_folds])
+        before = carry.binding(carried_from, (), True, sanitized)
+        after = carry.binding(exe, frontiers, True, sanitized)
+        carry.matched_stages(before, after, [carry.GENERAL])
+    elif unrolled:
         ledger = ",".join(f"{site}:{n}" for site, n in sorted(unrolled.items()))
         bound = (bundle / "source-pattern.manifest").read_text().partition("\nbinding_sha256=")[0]
         for field in ("optimization", "unrolled_iteration_sites", "pattern_parameters"):
@@ -159,6 +170,8 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
     else:
         check("unrolled_iteration_sites" not in record and "schedule" not in manifest,
               "unsolicited specialization")
+    if not carrying:
+        check(carry.KEY not in record, "unexpected carried reduction")
     tags = {(int(recipe.split("_")[0]) & 255, bool(int(recipe.split("_")[0]) >> 16))
             for recipe in sites.values()}
     loops = (bundle / "tensor.ll.scheduled.mlir").read_text()
@@ -176,7 +189,7 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
             unroll_iterate.recipe_flow(fn, bundle, recipe, symbol, ir, linked_ir)
             continue
         if int(recipe.split("_")[0]) & 255 == 30:
-            iterate_contract.flow(fn, bundle, recipe, symbol, ir, linked_ir)
+            iterate_contract.flow(fn, bundle, recipe, symbol, ir, linked_ir, carrying=carrying)
             continue
         if int(recipe.split("_")[0]) & 255 == 29:
             if spatial:
