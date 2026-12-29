@@ -1437,7 +1437,10 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   for (const auto &[spec,sites] : recipes)
     for (auto site:sites) a.semantic_ir += "frontier="+std::to_string(site)+" signature="+spec.suffix()+"\n";
   a.structured_ir=cr::printModule(actual);
-  if (schedule!=OutlineSchedule::Default && llvm::any_of(recipes,[](const auto &r) {
+  // Time expansion is attached to individual recipes, not to the
+  // traversal enum. A sibling can request it even when this site does not.
+  const bool expands=llvm::any_of(recipes,[](const auto &r){return r.first.unrolled;});
+  if ((schedule!=OutlineSchedule::Default || expands) && llvm::any_of(recipes,[](const auto &r) {
         Sig s(r.first.spec);
         return s.tensorIterationValid() && s.rhs_rank;
       }))
@@ -1450,7 +1453,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     const bool incompatible=llvm::any_of(recipes,[](const auto &r) {
       return r.first.dst!=Destination::Fresh || Sig(r.first.spec).projected() || r.second.empty();
     });
-    if (spatial && (paired || incompatible || llvm::any_of(recipes,[](const auto &r){return r.first.unrolled;})))
+    if (spatial && (paired || incompatible || expands))
       return fail("vectorize-iterate requires fresh standalone recipes and general trip counts");
     if (carry && (paired || incompatible))
       return fail("carry-reductions requires fresh standalone recipes with source sites");
@@ -1476,15 +1479,13 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     }
     if (!changed || mlir::failed(mlir::verify(actual))) return fail("missing or invalid coordinate vectorization");
   }
-  bool unrolled=false;
   for (const auto &[recipe,sites]:recipes) {
     if (!recipe.unrolled) continue;
     auto fn=actual.lookupSymbol<mlir::func::FuncOp>(name(recipe));
     if (carry || inputOrder || paired || !fn || sites.empty() || !unrollIteration(fn,recipe))
       return fail("unroll-iterate did not preserve strict step dependencies");
-    unrolled=true;
   }
-  if (unrolled && mlir::failed(mlir::verify(actual))) return fail("invalid unrolled tensor outline");
+  if (expands && mlir::failed(mlir::verify(actual))) return fail("invalid unrolled tensor outline");
   if (inputOrder) {
     bool changed=false;
     for (const auto &[recipe,sites] : recipes) {
@@ -1559,7 +1560,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     "\naddress_sanitizer="+(sanitized ? "function_attributes" : "off")+
     "\nsemantic_sha256="+digest(a.semantic_ir)+"\nstructured_sha256="+digest(a.structured_ir)+
     (spatial ? "\nschedule=vectorize-iterate-x4-v1" : "")+
-    (unrolled ? "\nschedule=unroll-iterate-v1" : "")+
+    (expands ? "\nschedule=unroll-iterate-v1" : "")+
     (carry ? "\nschedule=general-reduction-carry-v1" : "")+
     (inputOrder ? "\nschedule=mapped-sum-input-order-v1" : "")+
     (paired ? "\nfused_sha256="+digest(a.bufferized_ir) : "")+
