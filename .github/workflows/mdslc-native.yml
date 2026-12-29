@@ -24,10 +24,10 @@ jobs:
   clang-21-release:
     name: Clang 21.1.8 Release (${{ matrix.openblas_label }}, ${{ matrix.mlir_label }})
     runs-on: ubuntu-24.04
-    # Native runs 49002257880 and 49003568766 reached the 90-minute cap
-    # during the production rebuild and test 410/416 respectively. Leave
-    # room for the added tensor cases and the separate production build.
-    timeout-minutes: 135
+    # Scalar MLIR Release runs the full ranked suite. Job 161582296067
+    # reached 135 minutes mid-test (451/457), before its production build.
+    # Keep the existing job window for other schedules and non-MLIR builds.
+    timeout-minutes: ${{ matrix.full_suite_minutes || 135 }}
     strategy:
       fail-fast: false
       matrix:
@@ -50,6 +50,7 @@ jobs:
             openblas_enable: "OFF"
             openblas_require: "OFF"
             mlir_label: Matcore MLIR enabled
+            full_suite_minutes: 180
             mlir_enable: "ON"
             vector_readiness_enable: "ON"
             spirv_issuer_enable: "ON"
@@ -281,10 +282,10 @@ jobs:
           grep -Fx "Total Tests: 2" build-mdslc/experimental-package-test-list.txt
           if [[ "${{ matrix.mlir_enable }}" == "ON" ]]; then
             expected_candidates=12
-            expected_region_tests=52
+            expected_region_tests=53
             if [[ "${{ matrix.openblas_require }}" == "ON" ]]; then
               expected_candidates=13
-              expected_region_tests=54
+              expected_region_tests=55
             fi
             ctest --test-dir build-mdslc -N -R '^closed_candidates\.' \
               | tee build-mdslc/closed-candidate-test-list.txt
@@ -576,7 +577,7 @@ jobs:
           sanitizer_tests="${sanitizer_tests}|${region_tests}|${forwarding_tests}|${fused_pair_tests}|${fused_pair_source_tests}|${gpu_fused_frontier_tests}|${source_pattern_tests}|${ranked_math_units}"
           ctest --test-dir build-mdslc-asan-ubsan -N -R "${sanitizer_tests}" \
             | tee build-mdslc-asan-ubsan/focused-test-list.txt
-          grep -Fx "Total Tests: 258" \
+          grep -Fx "Total Tests: 259" \
             build-mdslc-asan-ubsan/focused-test-list.txt
           ctest --test-dir build-mdslc-asan-ubsan --output-on-failure -j1 \
             -R "${sanitizer_tests}"

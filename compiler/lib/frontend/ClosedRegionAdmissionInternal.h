@@ -31,6 +31,10 @@ const char *experimentalRegionStorageHeaderSource();
 bool authenticateExperimentalRegionHeaders(
     clang::ASTContext &, clang::FileManager &, const ExperimentalRegionHeaders &,
     ClosedRegionASTPolicy &, std::string &error);
+bool authenticateProgramDeclarations(
+    clang::ASTContext &, const clang::Decl *, clang::FileManager &,
+    const ExperimentalRegionHeaders &, ClosedRegionASTPolicy &,
+    const std::string &input, std::string &error);
 bool sameClosedRegionEntryBinding(const ClosedRegionEntryBinding &,
                                  const ClosedRegionEntryBinding &);
 clang::FileID authenticateClosedRegionHeader(clang::ASTContext &context,
