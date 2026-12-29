@@ -21,7 +21,12 @@ def order(receipt, streamed):
     bundle = receipt[0]
     scf = (bundle / "tensor.ll.scheduled.mlir").read_text()
     for module in ("tensor.ll", "math.ll"):
-        unroll_iterate.dispatch((bundle / module).read_text(), STEPS, PROJECTION)
+        ir = (bundle / module).read_text()
+        unroll_iterate.dispatch(ir, STEPS, PROJECTION)
+        projection = carry.body(ir, "__mdsl_tensor_body_" + PROJECTION[3], llvm=True)
+        ops = re.findall(r"(%[\w.-]+) = f(\w+) float (%[\w.-]+), (%[\w.-]+)", projection)
+        check([op[1] for op in ops] == ["mul", "add"] and ops[1][3] == ops[0][0] and
+              f"store float {ops[1][0]}," in projection, "projection product disconnected")
     # Match the actual subscripts, not just loop counts. Free dimensions
     # are always in mathematical lhs/rhs order; K remains increasing.
     for site, recipe in {**PROJECTION, **STEPS}.items():
@@ -89,7 +94,9 @@ def compare(driver, root, sdk, sanitized):
 
 def main():
     driver, root, sdk = scalar.producer("contract_stream")
-    compare(driver, root, sdk, b1.producer_sanitized(b1.cmd([driver, "--version"])))
+    sanitized = b1.producer_sanitized(b1.cmd([driver, "--version"]))
+    compare(driver, root, sdk, sanitized)
+    iterate_contract.sweep(driver, root, sdk, sanitized, iterate.artifacts, streamed=True)
     print("strict contraction stream and checked traversal passed")
 
 

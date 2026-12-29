@@ -11,6 +11,30 @@ check = b1.require
 OPT = ["--optimization", "unroll-iterate"]
 
 
+def whole_dispatch(blocks, start, key):
+    # A count-bearing contraction branches before accessing optional scratch.
+    read = re.fullmatch(
+        r"  (%\d+) = load i64, ptr %6, align 4\n"
+        r"  (%\d+) = icmp eq i64 \1, 1\n"
+        r"  (%\d+) = icmp eq ptr %8, null\n"
+        r"  (%\d+) = icmp eq i1 \2, \3\n"
+        r"  (%\d+) = icmp sgt i64 \1, 0\n"
+        r"  (%\d+) = and i1 \4, \5\n"
+        r"  br i1 \6, label %(\w+), label %invalid\n", blocks[start])
+    check(read, "missing trip count or single-trip guard")
+    pick = re.fullmatch(rf"  br i1 {read[2]}, label %(\w+), label %(\w+)\n", blocks[read[7]])
+    check(pick, "missing single-trip bypass")
+    apply, scratch = blocks[pick[1]], blocks[pick[2]]
+    spare = re.match(r"  (%\d+) = getelementptr ptr, ptr %8, i64 2\n  (%\d+) = load ptr, ptr \1,", scratch)
+    check(spare and all(f"icmp ne ptr {spare[2]}, {p}\n" in scratch for p in ("null", "%2", "%3", "%4"))
+          and scratch.endswith(f", label %{pick[1]}, label %invalid\n"), "unguarded spare")
+    phi = re.match(rf"  (%\d+) = phi ptr \[ %4, %{read[7]} \], \[ {spare[2]}, %{pick[2]} \]\n", apply)
+    calls = re.findall(r"  call void @(\w+)\(([^\n]+)\)", apply)
+    check(phi and len(calls) == 1 and calls[0][0] == "__mdsl_tensor_body_" + key and
+          f"ptr {phi[1]}, ptr {phi[1]}, i64 0," in calls[0][1] and
+          calls[0][1].endswith("i64 " + read[1]), "wrong spare, count or transition target")
+
+
 def dispatch(ir, sites, other=None):
     other = other or {}
     check(sites.keys().isdisjoint(other), "frontier collision")
@@ -35,6 +59,9 @@ def dispatch(ir, sites, other=None):
         check(edge and f"icmp eq i64 %1, {tag}\n" in test and
               f"icmp ne ptr %{slot}, null" in test and
               not re.search(r"\b(load|store|call)\b", test), "unguarded access")
+        if int(tag) & 255 in (30, 31):
+            whole_dispatch(blocks, edge[1], key)
+            continue
         if "_u" not in key:
             # A rank/type tag alone does not distinguish same-rank recurrences.
             apply = blocks[edge[1]]

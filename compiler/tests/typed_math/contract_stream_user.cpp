@@ -163,6 +163,7 @@ int main() {
     run({13, 7, 2, 17}, n, 6 - n);
     run({1, 1, 3, 1}, n, n);
   }
+  for (Shape c : {3, 4, 5, 8, 9, 32, 33, 35}) run({9, 3, 2, c}, 2, 3);
   run({.k = 0}, 0, 0);
   run({.k = 0}, 3, 2);
   constexpr Shape high = 1ULL << 63;

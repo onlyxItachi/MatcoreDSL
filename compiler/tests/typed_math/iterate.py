@@ -19,7 +19,7 @@ from iterate_ranks import rank_sweep
 b1 = scalar.b1
 check = b1.require
 STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|6square|11squareShift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay|8increase|8decrease|4grow|4step|4gain|6screen|6adjust|10compensate)ff"
-STEP_SYMBOL += r"|_ZL(?:8moveRows|11moveColumns|9valueRows|12valueColumns|9propagate|6relay[1-8]|3mix|7adjoint)N"
+STEP_SYMBOL += r"|_ZL(?:8moveRows|11moveColumns|9valueRows|12valueColumns|9propagate|6filter|6relay[1-8]|3mix|7adjoint)N"
 
 
 def verify_carry(body, recipe, seed, invariant, outputs, tag, *, rank=0, dtype="float"):
@@ -199,7 +199,7 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
     linked_ir = (bundle / "math.ll").read_text()
     check(not re.search(r"\b(fast|reassoc|contract|afn|arcp|nsz|nnan|ninf)\b", ir),
           "relaxed numerical permissions")
-    if unrolled or spatial or streamed:
+    if unrolled or spatial:
         for module in ir, linked_ir:
             unroll_iterate.dispatch(module, sites, other)
     for recipe in set(expected.values()):
