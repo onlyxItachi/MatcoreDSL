@@ -58,8 +58,9 @@ when at least one fused sum drops a non-final axis.
 
 With iteration, [retirement alone](ITERATE_SCALAR_V1.md#drop-dead-outer-handles)
 is available at producer compilation for a region containing a dense step
-under the default schedule. Do not combine it with expansion or packing, or
-borrow any inputs in an iterative program.
+under the default schedule. Alternatively, [borrow eligible seeds](ITERATE_SCALAR_V1.md#borrow-dense-seeds)
+with the default schedule, expansion or packing. Do not combine these
+lifetime flags for iteration.
 
 For general tensor code **without iteration**, select lifetime options at
 **producer** compilation. [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)

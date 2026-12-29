@@ -72,10 +72,33 @@ for a published checkpoint and a second, independently counted stage.
 
 Use the default schedule (`--optimization none`), request
 [short static expansion](#expand-short-static-steps) or
-[pack independent coordinates](#pack-independent-coordinates). None enables
-borrowing, including for otherwise eligible reads elsewhere in this
-region. The hybrid default, other optimization policies, destructive
+[pack independent coordinates](#pack-independent-coordinates). None requests
+[seed loans](#borrow-dense-seeds) automatically. The hybrid default,
+other optimization policies, destructive
 last-use updates and alternate traversal do not gain iteration authority.
+
+### Borrow dense seeds
+
+Add `--borrow-inputs` to any of these three schedules only if **at least
+one** recurrence directly uses an [eligible tensor read](GENERAL_TENSOR_EXECUTION_V1.md#borrow-inputs)
+as its seed. The same all-use rule applies to other tensor reads in that
+region. A loan elsewhere cannot qualify a recurrence whose seed must
+remain owned. Do not combine with retirement or alternate traversal.
+
+For example, build [this producer](../../compiler/tests/typed_math/iterate_loans.mdsl)
+with `--region pipeline --shared-region --pipeline mlir-native --candidate
+generated-strict --borrow-inputs`. Expect `borrowed_tensor_reads=1:3,6:7`.
+The read at 2 must survive publication at 4 for use at 8. It keeps its
+snapshot even when the caller supplies separate descriptors. The read at
+6 sees any overlapping writes. Observations and step results always own
+their data; a loan never becomes scratch or escapes to the caller.
+
+A positive, nonempty step reads the validated seed into a fresh output
+calculation. With zero steps a borrowed seed needs a bitwise copy into
+an owner at the iterate site. An empty domain needs only the owned shape.
+Removing a read-time allocation can move a resource failure; checks,
+publication order and sticky failure do not move. See the [adapter](agent-reports/iterate-borrow-runtime-v1.md)
+and [external alias controls](agent-reports/iterations-seed-epochs.md).
 
 ### Drop dead outer handles
 
@@ -83,8 +106,8 @@ With **at least one dense lift**, `--optimization none` and default
 traversal, `--retire-temporaries` can release dead owning tensor handles
 on checked success edges throughout the region. This includes a mixed
 scalar and dense program. The compiler rejects the request if there is
-no early retirement. It does not combine it with short static expansion
-or enable it for a scalar-only recurrence.
+no early retirement. It does not combine with any other lifetime or
+iteration policy and is unavailable for a scalar-only recurrence.
 
 The inner loop carries FP32, never an owning tensor slot. At zero or on
 an empty domain the result takes its own reference to the seed **before**
@@ -191,8 +214,8 @@ a straight-line last use is insufficient.
 Use `--optimization vectorize-iterate` **instead of** time expansion.
 This explicit Linux x86-64 schedule requires at least one dense step.
 It applies to all dense recurrences in the region, including runtime
-counts. Scalar siblings keep their scalar loops. Use the normal lifetime
-policy; do not combine this with loans, retirement or other schedules.
+counts. Scalar siblings keep their scalar loops. Use the default lifetime policy
+or [borrow dense seeds](#borrow-dense-seeds). No retirement or other schedule.
 
 For a contiguous last extent N, process the first `N - N % 4` entries
 of **each row** as independent packs of four FP32 states. Carry the four
