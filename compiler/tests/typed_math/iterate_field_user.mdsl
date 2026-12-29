@@ -1,0 +1,30 @@
+#include "iterate_field_user.h"
+
+// Composite a white layer of opacity a over intensity x, per pixel and band.
+static float screen(float x, float a) noexcept {
+  auto covered = m::mul(x, a, m::Numerics::strict_f32);
+  auto increment = m::sub(a, covered, m::Numerics::strict_f32);
+  return m::add(x, increment, m::Numerics::strict_f32);
+}
+
+// Stack 1+extra layers first. Apply whole stacks to the late background,
+// then individual layers using the pre-checkpoint opacity. The unused trial
+// with a different field must still check its shape and count.
+MATCORE_REGION
+m::Result pipeline(Image opacity, Image checkpoint, Image background, Image output, Image probe,
+                   Shape h, Shape w, Shape c, Shape bh, Shape bw, Shape bc,
+                   Shape ph, Shape pw, Shape pc, Shape extra, Shape stacks,
+                   Shape singles, Shape trial) noexcept {
+  auto alpha = m::read(opacity, h, w, c);
+  auto stack = m::iterate(extra, alpha, screen, alpha);
+  m::publish(stack, checkpoint);
+  m::observe(checkpoint);
+  auto base = m::read(background, bh, bw, bc);
+  auto composite = m::iterate(stacks, base, screen, stack);
+  auto image = m::iterate(singles, composite, screen, alpha);
+  m::publish(image, output);
+  m::observe(output);
+  auto test = m::read(probe, ph, pw, pc);
+  auto unused = m::iterate(trial, image, screen, test);
+  return m::complete();
+}
