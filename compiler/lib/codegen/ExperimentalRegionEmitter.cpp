@@ -53,7 +53,8 @@ ExperimentalRegionEmissionResult emitExperimentalRegion(
   }
   if (!evidence.entryBinding()->iteration_steps.empty() &&
       (!native || policy != ClosedCpuPolicy::GeneratedStrict ||
-       (optimization != ClosedHostOptimization::None && !isIterationSchedule(optimization)))) {
+       (optimization != ClosedHostOptimization::None && !isIterationSchedule(optimization) &&
+        optimization != ClosedHostOptimization::CarryReductions))) {
     result.error = "iterate requires --pipeline mlir-native --candidate generated-strict; "
                    "use --optimization none for all supported steps";
     return result;

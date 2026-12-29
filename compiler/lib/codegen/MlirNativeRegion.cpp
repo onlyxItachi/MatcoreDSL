@@ -1588,10 +1588,14 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
   ReadBindings bindings;
   const auto &region = e.program().regions.front();
   const bool iterative = llvm::any_of(region.body, [](const auto &op) { return op.kind==Kind::Iterate; });
-  if (iterative && (mode != TensorLifetime::Standard || order != MappedSumOrder::Default ||
-                    plan.optimization()!=ClosedHostOptimization::None) &&
-      llvm::any_of(region.body, [&](const auto &op) {
-        return op.kind==Kind::Iterate && !tensor::scalarValue(graph.types,op.rhs);
+  if (iterative && llvm::any_of(region.body, [&](const auto &op) {
+        if (op.kind!=Kind::Iterate) return false;
+        if (plan.optimization()==ClosedHostOptimization::CarryReductions)
+          return mode!=TensorLifetime::Standard || order!=MappedSumOrder::Default ||
+                 !op.iteration || op.iteration->domain!=cr::Iteration::Domain::WholeState;
+        return !tensor::scalarValue(graph.types,op.rhs) &&
+               (mode!=TensorLifetime::Standard || order!=MappedSumOrder::Default ||
+                plan.optimization()!=ClosedHostOptimization::None);
       })) {
     error = "iterate with a tensor invariant requires the default schedule and owned inputs";
     return false;

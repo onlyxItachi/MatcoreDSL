@@ -452,8 +452,13 @@ bool authenticatedSnapshot(
   const auto &region = program.regions.front();
   if (optimization != ClosedHostOptimization::None &&
       !isIterationSchedule(optimization) &&
-      std::any_of(region.body.begin(), region.body.end(), [](const auto &op) {
-        return op.kind == cr::Operation::Kind::Iterate;
+      std::any_of(region.body.begin(), region.body.end(), [&](const auto &op) {
+        if (op.kind != cr::Operation::Kind::Iterate) return false;
+        // Carry is a reduction policy, not a general iteration schedule.
+        // Do not grant its eligibility to a pointwise sibling.
+        return optimization != ClosedHostOptimization::CarryReductions ||
+               lifetime != TensorLifetime::Standard || !op.iteration ||
+               op.iteration->domain != cr::Iteration::Domain::WholeState;
       })) {
     error = "iterate currently requires --optimization none or an eligible iteration schedule"; return false;
   }

@@ -18,6 +18,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Utils/Utils.h"
 #include "mlir/IR/AffineMap.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Verifier.h"
@@ -441,6 +442,12 @@ static void emitContract(mlir::OpBuilder &b, mlir::Location loc, Sig s,
       });
 }
 
+static Sig transitionSignature(Sig s) {
+  assert(s.contractIterationValid());
+  return Sig(s.axis ? abi::tensorSpec(T::Contract,s.rank,2,s.rank-1,s.axis2)
+                    : abi::tensorSpec(T::Contract,2,s.rank,s.axis2,0));
+}
+
 // The previous state is a whole tensor, not the scalar at one coordinate.
 // Select which of the two fresh destinations receives the FIRST update by
 // parity. Swap the roles on every edge; the last update always lands in out.
@@ -474,10 +481,7 @@ static bool seedContractIteration(mlir::ModuleOp module,const Recipe &recipe) {
   mlir::scf::ForOp::create(b,loc,zero,count,one,mlir::ValueRange{seed,first,second},
       [&](mlir::OpBuilder &body,mlir::Location l,mlir::Value,mlir::ValueRange args) {
         auto prev=args[0], dst=args[1], next=args[2];
-        if (s.axis==0)
-          emitContract(body,l,Sig(abi::tensorSpec(T::Contract,2,s.rank,s.axis2,0)),matrix,prev,dst);
-        else
-          emitContract(body,l,Sig(abi::tensorSpec(T::Contract,s.rank,2,s.rank-1,s.axis2)),prev,matrix,dst);
+        emitContract(body,l,transitionSignature(s),s.axis ? prev : matrix,s.axis ? matrix : prev,dst);
         mlir::scf::YieldOp::create(body,l,mlir::ValueRange{dst,next,dst});
       });
   mlir::func::ReturnOp::create(b,loc);
@@ -1539,8 +1543,9 @@ bool inputOrderEligible(const Recipe &recipe) {
 
 bool carryEligible(const Recipe &recipe) {
   Sig s(recipe.spec);
-  return recipe.dst==Destination::Fresh && s.valid() &&
-         (s.op==T::Contract || s.op==T::SumAxis || (s.op==T::Sum && s.rank==1));
+  if (recipe.dst!=Destination::Fresh) return false;
+  if (s.contractIterationValid()) return true;
+  return s.valid() && (s.op==T::Contract || s.op==T::SumAxis || (s.op==T::Sum && s.rank==1));
 }
 
 // Match physical axes against the already checked dense recipe. The sole
@@ -1553,6 +1558,53 @@ static bool carryFold(mlir::func::FuncOp fn, Sig s, std::string &error) {
   if (s.op==T::Contract)
     for (unsigned i=0; i<s.rhs_rank; ++i) rhs.push_back(i==s.axis2 ? k : free++);
   return cpu_candidate::carryStrictReduction(fn,lhs,rhs,error);
+}
+
+static bool lowerLinalgLoops(mlir::ModuleOp module, bool expandMetadata=false) {
+  mlir::PassManager loops(module.getContext());
+  loops.addNestedPass<mlir::func::FuncOp>(mlir::createConvertLinalgToLoopsPass());
+  if (expandMetadata) loops.addPass(mlir::memref::createExpandStridedMetadataPass());
+  loops.addPass(mlir::createLowerAffinePass());
+  return mlir::succeeded(loops.run(module));
+}
+
+// The source-paired outline fixes the full time loop and its exact rotation.
+// Lift just the verified transition into the same three-port scope used for
+// a standalone contraction. There is no new ABI or call at runtime. The
+// matrix and seed can alias. The private allocation protocol guarantees a
+// disjoint current destination, not pairwise noalias on the carried tuple.
+static bool carryTransition(mlir::func::FuncOp fn, Sig s, std::string &error) {
+  auto times=fn.front().getOps<mlir::scf::ForOp>();
+  if (!llvm::hasSingleElement(times)) return false;
+  auto time=*times.begin();
+  auto args=time.getRegionIterArgs();
+  if (args.size()!=3) return false;
+  auto fixed=fn.getArgument(1), prev=args[0], dst=args[1];
+  mlir::Value ports[]{s.axis ? prev : fixed,s.axis ? fixed : prev,dst};
+  mlir::IRRewriter rw(fn.getContext());
+  auto loc=time.getLoc();
+  mlir::OwningOpRef<mlir::ModuleOp> isolated=mlir::ModuleOp::create(loc);
+  auto step=mlir::func::FuncOp::create(loc,"transition",
+      rw.getFunctionType({ports[0].getType(),ports[1].getType(),dst.getType()},{}));
+  isolated->push_back(step);
+  auto *entry=step.addEntryBlock();
+  mlir::IRMapping mapping;
+  mapping.map(ports,entry->getArguments());
+  rw.setInsertionPointToStart(entry);
+  // Clone the actual body, not a new contraction derived from its tag.
+  for (auto &op:time.getBody()->without_terminator()) rw.clone(op,mapping);
+  mlir::func::ReturnOp::create(rw,loc);
+  if (mlir::failed(mlir::verify(*isolated)) || !lowerLinalgLoops(*isolated) ||
+      !carryFold(step,transitionSignature(s),error)) return false;
+
+  // Preserve the original init arguments, count and scf.yield. The checked
+  // block writes a full result even for a length-zero reduction, never
+  // seeding the accumulator from a previous trip's destination.
+  auto *yield=time.getBody()->getTerminator();
+  while (auto *op=yield->getPrevNode()) rw.eraseOp(op);
+  rw.eraseOp(step.front().getTerminator());
+  rw.inlineBlockBefore(&step.front(),yield,ports);
+  return mlir::succeeded(mlir::verify(fn));
 }
 
 cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes,bool sanitized,OutlineSchedule schedule) {
@@ -1576,11 +1628,13 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   // Time expansion is attached to individual recipes, not to the
   // traversal enum. A sibling can request it even when this site does not.
   const bool expands=llvm::any_of(recipes,[](const auto &r){return r.first.unrolled;});
-  if ((schedule!=OutlineSchedule::Default || expands) && llvm::any_of(recipes,[](const auto &r) {
+  if ((schedule!=OutlineSchedule::Default || expands) && llvm::any_of(recipes,[&](const auto &r) {
         Sig s(r.first.spec);
-        return (s.tensorIterationValid() && s.rhs_rank) || s.contractIterationValid();
+        if (s.contractIterationValid()) return !carry || expands;
+        if (carry && (s.iterationValid() || s.tensorIterationValid())) return true;
+        return s.tensorIterationValid() && s.rhs_rank;
       }))
-    return fail("tensor iteration with a field requires the default schedule");
+    return fail("tensor iteration with a field requires the default schedule; only whole-state steps allow carry");
   const bool paired=llvm::any_of(recipes,[](const auto &r){return Sig(r.first.spec).fusedMap();});
   // Neither alternate traversal grants a last-use destination or a
   // standalone broadcast projection. A projection folded into a map
@@ -1635,16 +1689,25 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   }
   mlir::OpBuilder b(ctx);
   actual->setAttr("llvm.target_triple",b.getStringAttr(cpu_candidate::kCpuTargetV1));
-  mlir::PassManager loops(ctx);
-  loops.addNestedPass<mlir::func::FuncOp>(mlir::createConvertLinalgToLoopsPass());
-  if (llvm::any_of(recipes,[](const auto &r){return Sig(r.first.spec).op==T::ReshapeLike;}))
-    loops.addPass(mlir::memref::createExpandStridedMetadataPass());
-  loops.addPass(mlir::createLowerAffinePass());
-  if(mlir::failed(loops.run(actual))) return fail("upstream tensor iteration lowering failed");
   bool carried=false;
+  if (carry) {
+    for (const auto &[recipe,sites] : recipes) {
+      Sig s(recipe.spec);
+      if (!s.contractIterationValid()) continue;
+      auto fn=actual.lookupSymbol<mlir::func::FuncOp>(name(recipe));
+      if (!fn || sites.empty() || !carryTransition(fn,s,a.error)) {
+        if (a.error.empty()) return fail("could not carry the checked contraction inside iteration");
+        return a;
+      }
+      carried=true;
+    }
+  }
+  if (!lowerLinalgLoops(actual,llvm::any_of(recipes,[](const auto &r){
+        return Sig(r.first.spec).op==T::ReshapeLike;
+      }))) return fail("upstream tensor iteration lowering failed");
   for (const auto &r : recipes) {
     Sig s(r.first.spec);
-    if (carry && carryEligible(r.first)) {
+    if (carry && !s.contractIterationValid() && carryEligible(r.first)) {
       auto body=actual.lookupSymbol<mlir::func::FuncOp>(name(r.first));
       if (!body) return fail("carried reduction body not found");
       if (!carryFold(body,s,a.error)) return a;
