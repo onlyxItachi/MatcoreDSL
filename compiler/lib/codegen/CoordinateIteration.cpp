@@ -12,6 +12,7 @@
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Vector/Transforms/LoweringPatterns.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -30,7 +31,8 @@ bool affineTime(IRRewriter &b, For full, Value count, Value steps) {
   auto loops=full.getBody()->getOps<scf::ForOp>();
   if (!llvm::hasSingleElement(loops)) return false;
   auto loop=*loops.begin();
-  if (loop.getUpperBound()!=count || !loop.getInductionVar().use_empty() ||
+  if (!matchPattern(loop.getLowerBound(),m_Zero()) || !matchPattern(loop.getStep(),m_One()) ||
+      loop.getUpperBound()!=count || !loop.getInductionVar().use_empty() ||
       loop.getNumRegionIterArgs()!=1) return false;
   b.setInsertionPoint(loop);
   auto time=For::create(b,loop.getLoc(),ValueRange{},b.getConstantAffineMap(0),
@@ -88,12 +90,7 @@ bool bound(For loop, Value n, AffineMap map) {
 } // namespace
 
 bool vectorizeCoordinates(func::FuncOp fn,const Recipe &recipe,std::string &error) {
-  auto fail=[&](const char *why){
-    error="vectorize-iterate: "; error+=why;
-    llvm::raw_string_ostream os(error);
-    os << "\n" << *fn.getOperation();
-    return false;
-  };
+  auto fail=[&](const char *why){error="vectorize-iterate: "; error+=why; return false;};
   const unsigned rank=abi::TensorSignature(recipe.spec).rank;
   auto *ctx=fn.getContext();
   ctx->getOrLoadDialect<affine::AffineDialect>();

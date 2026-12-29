@@ -1182,7 +1182,34 @@ bool detail::mappedArithmetic(llvm::Function &kernel,const Recipe &recipe,bool i
 }
 
 namespace {
-bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,bool inputOrder) {
+// The packed access spans four lanes, but the storage contract only
+// promises float alignment. Do not strengthen it for odd-length rows.
+// MemRef descriptor scratch (integer sizes and strides) is not payload.
+bool coordinateAccesses(llvm::Function &fn) {
+  for (auto &arg:fn.args()) if (arg.getType()->isPointerTy()) {
+    if (auto a=arg.getParamAlign(); a && a->value()>alignof(float)) return false;
+  }
+  auto *f32=llvm::Type::getFloatTy(fn.getContext());
+  auto *packed=llvm::FixedVectorType::get(f32,4);
+  unsigned loads[2]{},stores[2]{};
+  auto account=[&](auto *op, llvm::Type *type, unsigned *counts) {
+    if (!type->getScalarType()->isFloatTy()) return true;
+    if ((type!=f32 && type!=packed) || !op->isSimple() ||
+        op->getAlign().value()>alignof(float)) return false;
+    ++counts[type==packed];
+    return true;
+  };
+  for (auto &block:fn) for (auto &op:block) {
+    if (auto *r=llvm::dyn_cast<llvm::LoadInst>(&op))
+      if (!account(r,r->getType(),loads)) return false;
+    if (auto *w=llvm::dyn_cast<llvm::StoreInst>(&op))
+      if (!account(w,w->getValueOperand()->getType(),stores)) return false;
+  }
+  return loads[0]==1 && loads[1]==1 && stores[0]==1 && stores[1]==1;
+}
+
+bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,OutlineSchedule schedule) {
+  const bool inputOrder=schedule==OutlineSchedule::Input;
   auto &ctx=m.getContext();
   llvm::IRBuilder<> b(ctx);
   auto i64=b.getInt64Ty();
@@ -1202,6 +1229,8 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,bool inputOr
         !((s.scalarValid() || s.iterationValid()) ? kernel->getReturnType()->isFloatTy() : kernel->getReturnType()->isVoidTy()))
       return false;
     kernel->setLinkage(llvm::GlobalValue::InternalLinkage);
+    if (schedule==OutlineSchedule::VectorizeIterate && s.tensorIterationValid() &&
+        !coordinateAccesses(*kernel)) return false;
     if (s.fusedMap() && !detail::mappedArithmetic(*kernel,spec,inputOrder && inputOrderEligible(spec))) return false;
     if (maximum(s)) {
       if (!orderMaximum(*kernel,full(s)?s.rank:1)) return false;
@@ -1485,7 +1514,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   llvm::LLVMContext lc;
   auto obj=mlir::translateModuleToLLVMIR(actual,lc);
   if(!obj || obj->getTargetTriple().str()!=cpu_candidate::kCpuTargetV1 ||
-     !dispatch(*obj,recipes,sanitized,inputOrder)) return fail("invalid strict tensor ABI or lowered effects");
+     !dispatch(*obj,recipes,sanitized,schedule)) return fail("invalid strict tensor ABI or lowered effects");
   { llvm::raw_string_ostream os(a.llvm_ir); obj->print(os,nullptr); }
   auto digest=[](const std::string &s) {
     return llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(s)),true);
