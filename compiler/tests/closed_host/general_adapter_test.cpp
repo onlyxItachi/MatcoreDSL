@@ -40,6 +40,7 @@ static_assert(tensorSpec(Op::ScalarSub, 0) == 16 && tensorSpec(Op::ScalarDiv, 0)
               tensorSpec(Op::ScalarSqrt, 0) == 18 && tensorSpec(Op::ScalarExp, 0) == 19);
 static_assert(tensorSpec(Op::ScalarIterate, 0) == 28 && tensorSpec(Op::TensorIterate, 8) == 0x081D);
 static_assert(tensorSpec(Op::TensorIterate, 4, 4) == 0x04041D);
+static_assert(tensorSpec(Op::ContractIterate, 8, 2, 1, 1) == 0x010102081EULL);
 static_assert(!tensorSpec(Op::Add, 257)); // no spill into the next byte
 static_assert(tensorSpec(Op::MappedSum, 1, 1, 0, U(Op::Mul)) == 0x0200010114ULL);
 static_assert(tensorSpec(Op::MappedSumAxis, 8, 8, 7, U(Op::Div)) == 0x0407080815ULL);
@@ -405,6 +406,76 @@ static void fieldIterationRefusals(const Value &x, const Value &empty, float *da
         map.strictTensor(1, spec, x, &v, 0, &out, nullptr).code == Code::invalid_value &&
         take.consumeTensor(1, spec, v, &x, 0, out).code == Code::invalid_value &&
         v.data() == saved && !out.valid(), "field cannot be in-place, scalar, count-less or consuming");
+}
+
+static void contractIterationRefusals(float *data) {
+  for (U byte = 0; byte < 256; ++byte) {
+    const h::TensorSignature sig(tensorSpec(Op::ContractIterate, byte, 2));
+    check(sig.contractIterationValid() == (byte >= 1 && byte <= 8) &&
+          !sig.valid() && !sig.tensorIterationValid() && !sig.scalarValid() && !sig.iterationValid() &&
+          h::TensorSignature(tensorSpec(Op::ContractIterate, 3, byte)).contractIterationValid() == (byte == 2) &&
+          h::TensorSignature(tensorSpec(Op::ContractIterate, 3, 2, byte)).contractIterationValid() == (byte < 2) &&
+          h::TensorSignature(tensorSpec(Op::ContractIterate, 3, 2, 1, byte)).contractIterationValid() == (byte < 2),
+          "only state ranks 1..8, matrix invariant and two binary axes");
+  }
+  constexpr U left = tensorSpec(Op::ContractIterate, 3, 2);
+  constexpr U right = tensorSpec(Op::ContractIterate, 3, 2, 1, 1);
+  constexpr U square = tensorSpec(Op::ContractIterate, 2, 2);
+  const auto x = snapshot({2, 1, 3}, data), empty = snapshot({2, 0, 3});
+  auto a = snapshot({2, 2}, data);
+  const auto b = snapshot({3, 3}, data);
+  auto reject = [&](U tag, const Value &seed, const Value &matrix, U count, Code code,
+                    h::Candidate candidate = forced) {
+    Session s({candidate});
+    Value out = x;
+    float published = 0;
+    h::RankedResourceView sink{&published, 0, nullptr, 1, h::Access::read_write};
+    check(bool(s.publishScalar(1, 42, sink)), "publication before contraction iteration");
+    const auto status = s.strictIterateContract(2, tag, seed, matrix, count, out);
+    check(status.code == code && status.failed_frontier == 2 && status.completed_frontier == 1 &&
+          status.completed_effect_frontier == 1 && !s.strictIterateContract(3, left, x, a, 1, out) &&
+          s.candidateReport().frontier == 2 && s.candidateReport().code == code &&
+          !s.candidateReport().invocation_attempted && !s.candidateReport().value_issued &&
+          !s.allocationAttemptsForTesting() && out.data() == x.data() &&
+          !s.publishScalar(4, -1, sink) && published == 42, "sticky contraction guard precedence");
+  };
+  for (unsigned bit = 33; bit < 64; ++bit)
+    reject(right | (U{1} << bit), x, b, 0, Code::invalid_value);
+  reject(tensorSpec(Op::ContractIterate, 3, 2, 2), x, a, 1, Code::invalid_value);
+  reject(tensorSpec(Op::TensorIterate, 2, 2), a, a, 1, Code::invalid_value);
+  reject(tensorSpec(Op::Contract, 3, 2), x, a, 0, Code::invalid_value);
+  reject(left, {}, a, 0, Code::invalid_value);
+  reject(left, a, {}, UINT64_MAX, Code::invalid_value);
+  reject(left, a, a, 0, Code::shape_mismatch);
+  reject(left, x, snapshot({2, 1, 2}, data), 0, Code::shape_mismatch);
+  reject(left, x, b, UINT64_MAX, Code::shape_mismatch);
+  reject(right, x, a, 0, Code::shape_mismatch);
+  reject(left, empty, snapshot({2, 3}, data), 0, Code::shape_mismatch);
+  reject(right, empty, snapshot({2, 3}, data), UINT64_MAX, Code::shape_mismatch);
+  reject(left, snapshot({0, 1, 1}), snapshot({0, 2}), 1, Code::shape_mismatch);
+  reject(left, x, a, U{1} << 63, Code::extent_overflow);
+  reject(right, empty, b, UINT64_MAX, Code::extent_overflow, h::Candidate::automatic);
+  reject(left, x, a, 0, Code::candidate_incompatible, h::Candidate::automatic);
+  reject(right, empty, b, 1, Code::candidate_incompatible, h::Candidate::generated_reassociate);
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+  reject(left, x, a, 1, Code::candidate_unavailable);
+  reject(left, x, a, 0, Code::candidate_unavailable);
+  reject(right, empty, b, 1, Code::candidate_unavailable);
+#endif
+  Session seed({forced}), matrix({forced}), field({forced}), scalar({forced}), map({forced}),
+          take({forced}), injected({forced});
+  injected.configureForTesting({0, [](h::detail::CandidateInput, h::detail::CandidateInput,
+                                      h::detail::CandidateOutput, void *) -> Code { std::abort(); }});
+  Value out, alias = a;
+  const auto *saved = a.data();
+  check(seed.strictIterateContract(1, square, a, alias, 0, a).code == Code::invalid_value &&
+        matrix.strictIterateContract(1, left, x, a, 1, a).code == Code::invalid_value &&
+        field.strictIterateTensorField(1, square, a, a, 1, out).code == Code::invalid_value &&
+        scalar.strictIterateTensorInput(1, left, Input{&x}, 1, 0, out).code == Code::invalid_value &&
+        map.strictTensor(1, left, x, &a, 0, &out, nullptr).code == Code::invalid_value &&
+        take.consumeTensor(1, square, a, &a, 0, out).code == Code::invalid_value &&
+        injected.strictIterateContract(1, left, x, a, 1, out).code == Code::candidate_incompatible &&
+        a.data() == saved && !out.valid(), "no in-place, callback, field or ordinary map substitution");
 }
 
 static void consumeRefusals(float *data) {
@@ -838,16 +909,20 @@ struct Expected {
   const float *scalar_slot = nullptr;
   U trips = 0;
   const LoanProbe *loan = nullptr;
+  const float *contract_output = nullptr;
 };
 static Expected expected;
 static unsigned calls;
 extern "C" std::uint32_t __matcore_strict_tensor_v2(
     U f, U spec, const float *a, const float *b, float *out,
-    const U *lhs, const U *rhs, float scalar, const float *const *extra) noexcept {
+    const U *lhs, const U *rhs, float scalar, const h::TensorExtraV2 *bundle) noexcept {
   ++calls;
   check(f == expected.frontier && spec == expected.spec &&
         std::fegetround() == FE_TONEAREST, "exact site, signature and FP controls");
   const h::TensorSignature sig(spec);
+  const auto *extra = bundle ? bundle->inputs : nullptr;
+  check(!bundle || sig.contractIterationValid() || !bundle->scratch,
+        "only contraction iteration can receive writable scratch");
   if (const auto *probe = expected.loan; probe && !sig.tensorIterationValid()) {
     check(a == probe->x && b == probe->y && a && b && lhs && rhs && out &&
           out != a && out != b && sig.rank == sig.rhs_rank,
@@ -875,6 +950,24 @@ extern "C" std::uint32_t __matcore_strict_tensor_v2(
           std::bit_cast<unsigned>(scalar) == (unary ? 0u : 0x80000001u),
           "two scalar inputs or a canonical unary +0, no descriptors, isolated scratch");
     std::feraiseexcept(FE_INVALID | FE_INEXACT);
+  } else if (sig.contractIterationValid()) {
+    check(expected.lhs && expected.rhs && !expected.loan && expected.unissued &&
+          expected.unissued->valid() && expected.unissued->data() != out &&
+          expected.unissued->data()[0] == 2 &&
+          a && b && b == expected.rhs->data() && b != out && out && lhs &&
+          rhs && *rhs == expected.trips && *rhs != 0 && std::bit_cast<unsigned>(scalar) == 0,
+          "contraction: two immutable owners, seed dimensions, count and positive zero");
+    if (*rhs > 1) {
+      check(bundle && !extra[0] && !extra[1] && bundle->scratch && bundle->scratch != a &&
+            bundle->scratch != b && bundle->scratch != out &&
+            bundle->scratch != expected.unissued->data(), "independent recurrence scratch");
+      U elements = 1;
+      for (U i = 0; i < sig.rank; ++i) elements *= expected.lhs->extent(i);
+      bundle->scratch[0] = 111;
+      bundle->scratch[elements - 1] = 222;
+    } else check(!bundle, "one-step contraction needs no scratch");
+    expected.contract_output = out;
+    std::feraiseexcept(FE_DIVBYZERO | FE_INEXACT);
   } else if (sig.tensorIterationValid()) {
     check((expected.lhs || expected.loan) && expected.unissued && expected.unissued->valid() &&
           expected.unissued->data() != out && expected.unissued->data()[0] == 2 &&
@@ -912,14 +1005,15 @@ extern "C" std::uint32_t __matcore_strict_tensor_v2(
     inspect(expected.lhs, a, lhs, false);
     if (sig.tensorIterationValid()) {
       if (sig.rhs_rank) inspect(expected.rhs, b, lhs, false); // shared shape, rhs is only the count
-    } else inspect(expected.rhs, b, rhs, sig.op == Op::ReshapeLike);
+    } else if (!sig.contractIterationValid()) inspect(expected.rhs, b, rhs, sig.op == Op::ReshapeLike);
   }
   if (sig.op == Op::SelectCmp) {
     check(extra && expected.on_true && expected.on_false, "selection requires two additional arms");
     inspect(expected.on_true, extra[0], lhs, false);
     inspect(expected.on_false, extra[1], lhs, false);
     std::feraiseexcept(FE_INVALID);
-  } else check(!extra, "non-selection and consuming leaves never receive extra input authority");
+  } else if (!sig.contractIterationValid())
+    check(!extra, "non-selection and consuming leaves never receive extra input authority");
   out[0] = -813;
   if (expected.consumed) std::feraiseexcept(FE_INEXACT);
   if (expected.reenter) check(!expected.reenter->complete(f + 1), "reentry rejected");
@@ -1689,13 +1783,16 @@ static void scalarMaps() {
 static void tensorIterationBypasses() {
   const auto before = calls;
   const auto prior = closed_fp_fixture::snapshot();
-  auto bypass = [&](std::initializer_list<U> dims, U trips, float *data, bool field) {
-    const U spec = tensorSpec(Op::TensorIterate, dims.size(), field ? dims.size() : 0);
+  auto bypass = [&](std::initializer_list<U> dims, U trips, float *data, bool field,
+                    const Value *matrix = nullptr) {
+    const U spec = matrix ? tensorSpec(Op::ContractIterate, dims.size(), 2, 1)
+                          : tensorSpec(Op::TensorIterate, dims.size(), field ? dims.size() : 0);
     Value held;
     {
       const auto seed = snapshot(dims, data);
       const auto invariant = field ? snapshot(dims, data) : Value{};
       auto invoke = [&](Session &s, Value &out) {
+        if (matrix) return s.strictIterateContract(1, spec, seed, *matrix, trips, out);
         return field ? s.strictIterateTensorField(1, spec, seed, invariant, trips, out)
                      : s.strictIterateTensor(1, spec, seed, -0.F, trips, out);
       };
@@ -1736,6 +1833,12 @@ static void tensorIterationBypasses() {
     bypass({INT64_MAX, INT64_MAX, 0}, 0, nullptr, field);
     bypass({INT64_MAX, INT64_MAX, 0}, INT64_MAX, nullptr, field);
   }
+  const auto matrix = snapshot({2, 2}, data), zero = snapshot({0, 0});
+  data[0] = -0.F;
+  data[1] = std::bit_cast<float>(0x7fa12345u);
+  bypass({2}, 0, data, false, &matrix);
+  bypass({INT64_MAX, INT64_MAX, 0, 2}, INT64_MAX, nullptr, false, &matrix);
+  bypass({INT64_MAX, INT64_MAX, 0}, INT64_MAX, nullptr, false, &zero);
 
   Session s({forced});
   Loan loan;
@@ -1751,6 +1854,13 @@ static void tensorIterationBypasses() {
                                         Input{&live}, 3, 0, out).code == Code::invalid_value &&
         !out.valid() && !scalar.allocationAttemptsForTesting() && calls == before,
         "a loan and scalar cannot authorize a field tag");
+  Session contract({forced});
+  Loan borrowed;
+  check(contract.borrow(1, {data, 2, 2, 4}, 2, 2, borrowed) &&
+        contract.strictTensorInputs(2, tensorSpec(Op::ContractIterate, 2, 2),
+                                    Input{&borrowed}, Input{&matrix}, 0, &out, nullptr).code ==
+            Code::invalid_value && !out.valid() && !contract.allocationAttemptsForTesting() &&
+        calls == before, "a live loan cannot enter a whole-state recurrence");
 }
 
 static void tensorIterationLoans() {
@@ -1829,16 +1939,20 @@ static void tensorIterationExecution(float *data) {
   const auto seed = snapshot({2, 1, 2, 1, 3, 1, 2, 1}, data);
   float values[24] = {7};
   const auto field = snapshot({2, 1, 2, 1, 3, 1, 2, 1}, values);
+  const auto matrix = snapshot({2, 2}, values);
   const auto old = snapshot({1}, data);
   const int rounding = std::fegetround();
   check(rounding != -1 && !std::fesetround(FE_DOWNWARD), "set caller rounding for tensor iteration");
   const auto prior = closed_fp_fixture::snapshot();
   enum class Fault { none, allocation, capture, refused, unexpected, controls, reentry };
-  enum class Form { scalar, loan, distinctField, sameField };
+  enum class Form { scalar, loan, distinctField, sameField, contract };
   auto exercise = [&](Form form, Fault fault, unsigned allocation = 0) {
     const bool borrow = form == Form::loan;
-    const Value *rhs = form == Form::distinctField ? &field : form == Form::sameField ? &seed : nullptr;
-    const U spec = tensorSpec(Op::TensorIterate, 8, rhs ? 8 : 0);
+    const bool contract = form == Form::contract;
+    const Value *rhs = contract ? &matrix : form == Form::distinctField ? &field :
+                       form == Form::sameField ? &seed : nullptr;
+    const U spec = contract ? tensorSpec(Op::ContractIterate, 8, 2, 0, 1)
+                            : tensorSpec(Op::TensorIterate, 8, rhs ? 8 : 0);
     Session s({forced});
     s.configureForTesting({allocation});
     float published = 0;
@@ -1865,22 +1979,26 @@ static void tensorIterationExecution(float *data) {
     if (fault == Fault::capture) failCapture = 1;
     const auto before = calls;
     const float invariant = std::bit_cast<float>(0x80000001u);
-    const auto status = rhs ? s.strictIterateTensorField(f, spec, seed, *rhs, expected.trips, out)
+    const auto status = contract ? s.strictIterateContract(f, spec, seed, matrix, expected.trips, out)
+        : rhs ? s.strictIterateTensorField(f, spec, seed, *rhs, expected.trips, out)
         : borrow ? s.strictIterateTensorInput(f, spec, Input{&loan}, invariant, expected.trips, out)
                  : s.strictIterateTensor(f, spec, seed, invariant, expected.trips, out);
     const auto report = s.candidateReport();
     check(!failCapture && status.code == code && status.completed_effect_frontier == 1 &&
           status.publications == 1 && report.frontier == f && report.code == code &&
           report.requested == forced && report.numeric == h::Numeric::strict_f32 &&
-          report.actual == (invoke ? I::generated_strict_tensor_iterate : I::none) &&
+          report.actual == (!invoke ? I::none : contract ? I::generated_strict_contract_iterate
+                                                        : I::generated_strict_tensor_iterate) &&
           report.invocation_attempted == invoke && report.actual_threads == unsigned(invoke) &&
           report.value_issued == success && calls == before + invoke &&
-          s.allocationAttemptsForTesting() == (allocation ? allocation : 3u) &&
+          s.allocationAttemptsForTesting() == (allocation ? allocation : contract ? 6u : 3u) &&
+          matrix.data()[0] == 7 &&
           seed.data()[0] == 2 && field.data()[0] == 7 && old.data()[0] == 2 && data[0] == 2 &&
           closed_fp_fixture::snapshot() == prior, "checked tensor iteration, isolated scratch and FP scope");
     if (success) {
       expectShape(out, {2, 1, 2, 1, 3, 1, 2, 1});
       check(status.completed_frontier == f && !status.failed_frontier &&
+            (!contract || out.data() == expected.contract_output) &&
             out.data() != seed.data() && out.data() != old.data() && out.data()[0] == -813 &&
             bool(s.complete(f + 1)), "one owned result issued only after successful completion");
     } else {
@@ -1891,12 +2009,47 @@ static void tensorIterationExecution(float *data) {
             "failed tensor iteration discards partial writes and keeps the prior prefix");
     }
   };
-  for (auto form : {Form::scalar, Form::loan, Form::distinctField, Form::sameField}) {
-    for (unsigned i = 1; i <= 3; ++i) exercise(form, Fault::allocation, i);
+  for (auto form : {Form::scalar, Form::loan, Form::distinctField, Form::sameField, Form::contract}) {
+    for (unsigned i = 1; i <= (form == Form::contract ? 6u : 3u); ++i)
+      exercise(form, Fault::allocation, i);
     for (auto fault : {Fault::none, Fault::capture, Fault::refused, Fault::unexpected,
                        Fault::controls, Fault::reentry}) exercise(form, fault);
   }
   check(!std::fesetround(rounding), "restore caller rounding after tensor iteration");
+}
+
+static void contractIterationDestinations(float *data) {
+  const auto matrix = snapshot({2, 2}, data);
+  const auto prior = closed_fp_fixture::snapshot();
+  for (U side : {0u, 1u}) {
+    for (U axis : {0u, 1u}) {
+      for (U count : {1u, 2u, 3u}) {
+        auto run = [&](const Value &seed) {
+          const auto before = calls;
+          Session s({forced});
+          // A distinct output slot can already share the seed's storage.
+          Value out = seed;
+          const U spec = tensorSpec(Op::ContractIterate, seed.rank(), 2, side, axis);
+          const U allocations = count == 1 ? 2 : 4;
+          s.configureForTesting({allocations + 1});
+          expected = {1, spec, &seed, &matrix};
+          expected.trips = count;
+          expected.unissued = &out;
+          check(s.strictIterateContract(1, spec, seed, matrix, count, out) &&
+                calls == before + 1 && s.allocationAttemptsForTesting() == allocations &&
+                out.data() == expected.contract_output && out.data()[0] == -813 &&
+                out.rank() == seed.rank() && seed.data()[0] == 2 && matrix.data()[0] == 2 &&
+                closed_fp_fixture::snapshot() == prior && s.complete(2),
+                "only the final-state buffer escapes, even with identical owners");
+          for (U i = 0; i < seed.rank(); ++i)
+            check(out.extent(i) == seed.extent(i), "contraction preserves state axes");
+        };
+        run(matrix);
+        run(snapshot({2}, data));
+        run(side ? snapshot({3, 2}, data) : snapshot({2, 3}, data));
+      }
+    }
+  }
 }
 
 static void consumeMaps(float *data) {
@@ -2214,6 +2367,7 @@ int main() {
   scalarRefusals(data);
   tensorIterationRefusals(x, empty, data);
   fieldIterationRefusals(x, empty, data);
+  contractIterationRefusals(data);
   consumeRefusals(data);
   projectionRefusals(data);
   scalarRhsGuardRefusals(x, empty, data);
@@ -2240,6 +2394,7 @@ int main() {
   tensorIterationBypasses();
   tensorIterationLoans();
   tensorIterationExecution(data);
+  contractIterationDestinations(data);
   selections(data);
   emptyCases(empty);
   faults(x);
