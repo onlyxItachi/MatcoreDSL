@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#179](https://github.com/onlyxItachi/MatcoreDSL/pull/179),
-normal merge `a4ebf0a52cc21a8a1ec57c269a4159effc742d5b`.
+Latest canonical engineering checkpoint: [#180](https://github.com/onlyxItachi/MatcoreDSL/pull/180),
+normal merge `c826fc815fbf9bb1bbc349b2c0e3479fb284510c`.
 
 ## Architecture
 
@@ -24,7 +24,7 @@ normal merge `a4ebf0a52cc21a8a1ec57c269a4159effc742d5b`.
 
 ## Material change
 
-[Mapped sums](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order) can opt into dense input traversal on a non-final axis. Each destination still receives the same ordered terms. The schedule is distinct from combining maps or permitting reassociation.
+[Program units](MULTI_SOURCE_PROGRAMS_V1.md) now authenticate owning declarations even in utility TUs without direct region calls. This closes a demonstrated consumer/producer mismatch; it is not a general C++ ODR checker.
 
 ## Unsupported or unproven
 
@@ -35,4 +35,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Verify every owning declaration in ordinary multi-source program units. An unissued consumer can still disagree with the generated producer about an object passed across their boundary.
+Reconcile the controlled CPU studies with this baseline before selecting an optimization. Kernel, private allocation and whole-region costs answer different questions.
