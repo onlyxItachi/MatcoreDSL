@@ -9,6 +9,7 @@ import scalar
 import shared
 import unroll_iterate
 import spatial_iterate
+import iterate_loans
 from iterate_ranks import rank_sweep
 
 b1 = scalar.b1
@@ -353,6 +354,21 @@ def refusals(driver, root):
         check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),
               "refused iteration published an artifact")
 
+    # The charge seed is used after publication of the scalar leak. Even a
+    # valid, unrelated loan cannot qualify the iterative plan in its place.
+    mixed = (scalar.HERE / "iterate_mixed.mdsl").read_text().partition("// APPEND_ORACLE")[0]
+    extra = ("auto again = m::read(X, a, b, c, d, e, f, g, h);\n  "
+             "auto aux = m::sum(again, m::Numerics::strict_f32);\n  ")
+    for suffix, insert, diagnostic in (
+            ("stale", "", "requires a read-only general tensor input"),
+            ("unrelated", extra, "requires an eligible dense seed")):
+        probe = root / (suffix + ".mdsl")
+        probe.write_text(mixed.replace("auto total =", insert + "auto total ="))
+        output = root / ("bad-seed-" + suffix)
+        b1.cmd([driver, probe, *scalar.FLAGS, "--borrow-inputs", "-o", output], refuse=diagnostic)
+        check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),
+              "iterative plan without a borrowed seed escaped")
+
 
 def main():
     # A non-recurrence before an iterate must not hide a frontier collision.
@@ -390,6 +406,7 @@ def main():
     spatial_iterate.compare(driver, root, sdk, base, spatial, expected)
     shared_recurrence(driver, root, sdk, cases, sanitized)
     unroll_iterate.exercise(driver, root, sdk, sanitized, artifacts)
+    iterate_loans.exercise(driver, root, sdk, sanitized)
     if not sdk:
         refusals(driver, root)
         # Zero-step results can retain another owner of the same storage.

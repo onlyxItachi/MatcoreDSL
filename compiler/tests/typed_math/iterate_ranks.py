@@ -66,7 +66,7 @@ static float seed(unsigned rank, Shape i, Shape width, Shape n) {
   return float(1000 * rank + i);
 }
 
-static void exercise(Shape width, Shape n, Shape last, bool deny = false) {
+static void exercise(Shape width, Shape n, Shape last, bool deny = false, bool denySeed = false) {
   constexpr float weight = 0.1F;
   constexpr auto rw = m::Access::read_write;
   F cells[9];
@@ -87,6 +87,15 @@ static void exercise(Shape width, Shape n, Shape last, bool deny = false) {
       return pipeline(width, n, last, weight, scale, bias, target, matrix, output, scratch,
                       $arguments);
     });
+    if (denySeed) {
+      failed(result, 3, m::Error::access_denied, 0, 0, $seed_publish_line);
+      // The successful recurrence must not write its caller seed, even transiently
+      // as scratch. Failed publication exposes both a four-wide group and its tail.
+      need(cells[1].front() == -97.F && cells[1].back() == -97.F, "damaged seed guard");
+      for (Shape i = 0; i < width; ++i)
+        need(bits(cells[1][i+1]) == bits(seed(1, i, width, n)), "mutated borrowed seed");
+      return;
+    }
     if (overflow) {
       failed(result, 40, m::Error::extent_overflow, 39, 10, $iterate_line);
     } else if (deny) {
@@ -159,6 +168,7 @@ int main() {
   exercise(0, 0, high, true);
   exercise(9, 2, high, true);
   exercise(9, 2, 1, true);
+  exercise(5, 2, 0, false, true);
   std::puts("iterate ranks passed");
 }
 """)
@@ -170,7 +180,8 @@ def rank_sweep(driver, root, sdk, sanitized, artifacts):
         view = f"grid{rank}"
         dims = ", ".join(["2"] * (rank - 1) + ["width"])
         parameters.append(f"m::tensor_view<float,{rank}> {view}")
-        arguments.append(f"{{cells[{rank}].data()+1, {{{dims}}}, elements({rank}, width), rw}}")
+        access = "denySeed ? m::Access::read_only : rw" if rank == 1 else "rw"
+        arguments.append(f"{{cells[{rank}].data()+1, {{{dims}}}, elements({rank}, width), {access}}}")
         src = "matrix" if rank == 2 else view
         body.append(f"auto seed{rank} = m::read({src}, {dims});")
         # All rank-two descriptors cover the same cells. Reuse the original
@@ -188,10 +199,10 @@ def rank_sweep(driver, root, sdk, sanitized, artifacts):
                      43: "541_mul1_1"})
     producer = SOURCE.substitute(parameters=",\n                                  ".join(parameters),
                                  body="\n  ".join(body))
-    iterate, publish = [next(i for i, line in enumerate(producer.splitlines(), 1) if anchor in line)
-                        for anchor in ("auto corrected =", "m::publish(corrected,")]
+    iterate, publish, seed_publish = [next(i for i, line in enumerate(producer.splitlines(), 1) if anchor in line)
+                        for anchor in ("auto corrected =", "m::publish(corrected,", "m::publish(increase1,")]
     caller = ORACLE.substitute(arguments=",\n                      ".join(arguments),
-                               iterate_line=iterate, publish_line=publish)
+                               iterate_line=iterate, publish_line=publish, seed_publish_line=seed_publish)
     root = root / "rank-sweep"
     root.mkdir()
     source = reuse.comparison_source(root, "iterate_ranks.mdsl")

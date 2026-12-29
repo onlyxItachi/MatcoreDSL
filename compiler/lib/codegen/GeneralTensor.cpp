@@ -204,7 +204,11 @@ std::string shim(const Recipe &recipe, unsigned mask) {
   const auto spec=recipe.spec;
   const bool take=recipe.dst!=Destination::Fresh;
   Sig s(spec);
-  if (mask && (s.iterationValid() || s.tensorIterationValid() || s.scalarValid())) return {};
+  if (mask && (mask & ~loanableInputs(recipe))) return {};
+  if (s.tensorIterationValid() && mask)
+    return "void *"+bridge(recipe)+"_borrow_1(mch::Session *session,std::uint64_t f,const mch::ReadLoanV1 *x,"
+           "float invariant,std::uint64_t count,mch::Value *out) noexcept {return session->strictIterateTensorInput(f,"+
+           std::to_string(spec)+"ULL,mch::TensorInputV1{x},invariant,count,*out)?out:nullptr;}\n";
   if (s.tensorIterationValid())
     return "void *"+bridge(recipe)+"(mch::Session *session,std::uint64_t f,const mch::Value *x,"
            "float invariant,std::uint64_t count,mch::Value *out) noexcept {return session->strictIterateTensor(f,"+
@@ -219,7 +223,6 @@ std::string shim(const Recipe &recipe, unsigned mask) {
            std::to_string(spec)+"ULL,x,"+(pair ? "y" : "0.0F")+",*out)?1:0;}\n";
   }
   const bool scalar = full(s), select = s.op==T::SelectCmp;
-  if (mask && (mask & ~loanableInputs(recipe))) return {};
   auto param = [&](unsigned bit, const char *v) {
     return std::string(mask & bit ? "const mch::ReadLoanV1 *" : "const mch::Value *") + v + ",";
   };
@@ -291,8 +294,28 @@ static bool validPrefix(const Recipe &r) {
       llvm::all_of(r.prefix,[](T op){return Sig::mapCode(static_cast<unsigned>(op));}));
 }
 
+static bool validIterationStep(const Recipe &recipe) {
+  if (recipe.projectedLhs || recipe.dst!=Destination::Fresh || !recipe.prefix.empty() || !recipe.tail.empty() ||
+      recipe.unrolled>maxUnrolledIterations ||
+      recipe.steps.empty() || recipe.steps.size()>cr::maxIterationBodyOps) return false;
+  std::array<bool,cr::maxIterationBodyOps+3> live{};
+  unsigned result=recipe.steps.size()+2;
+  live[result]=true;
+  for (const auto &s : llvm::reverse(recipe.steps)) {
+    if (!live[result] || !s.lhs || !s.rhs || s.lhs>=result || s.rhs>=result ||
+        !binaryMap(s.kind)) return false;
+    live[s.lhs]=live[s.rhs]=true;
+    --result;
+  }
+  return live[1];
+}
+
 unsigned loanableInputs(const Recipe &recipe) {
   Sig s(recipe.spec);
+  // The seed is the only read-only tensor. The scalar and the count
+  // are independent checked arguments, not implicit storage operands.
+  if (s.tensorIterationValid()) return validIterationStep(recipe) ? 1U : 0U;
+  if (!recipe.steps.empty() || recipe.unrolled) return 0;
   // A bridge has distinct shape adapters. Its two dense roots
   // can be borrowed, never the aligned tensor or the scalar.
   if (s.bridged())
@@ -371,19 +394,7 @@ static mlir::Value mapProducer(mlir::OpBuilder &b, mlir::Location loc, Sig s, bo
 // Only compiler-issued, pure step arithmetic lives inside the loop. No
 // session call, allocation, hidden initial value or effect token per trip.
 static bool seedIteration(mlir::ModuleOp module, const Recipe &recipe) {
-  if (recipe.projectedLhs || recipe.dst!=Destination::Fresh || !recipe.prefix.empty() || !recipe.tail.empty() ||
-      recipe.unrolled>maxUnrolledIterations ||
-      recipe.steps.empty() || recipe.steps.size()>cr::maxIterationBodyOps) return false;
-  std::array<bool,cr::maxIterationBodyOps+3> live{};
-  unsigned result=recipe.steps.size()+2;
-  live[result]=true;
-  for (const auto &s : llvm::reverse(recipe.steps)) {
-    if (!live[result] || !s.lhs || !s.rhs || s.lhs>=result || s.rhs>=result ||
-        !binaryMap(s.kind)) return false;
-    live[s.lhs]=live[s.rhs]=true;
-    --result;
-  }
-  if (!live[1]) return false;
+  if (!validIterationStep(recipe)) return false;
   auto *ctx=module.getContext();
   ctx->getOrLoadDialect<mlir::scf::SCFDialect>();
   mlir::OpBuilder b(ctx);

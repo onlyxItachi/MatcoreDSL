@@ -300,7 +300,9 @@ permission or a change to candidate dispatch.
 ## Borrow inputs
 
 Add `--borrow-inputs` once to a CPU-only scalar MLIR-native `generated-strict`
-executable or `--shared-region` build. Use baseline shims and
+executable or `--shared-region` build. Use baseline shims. **With iteration**,
+see [dense seed requirements](ITERATE_SCALAR_V1.md#borrow-dense-seeds) for
+accepted schedules and exclusions. **Without iteration**, select
 `--optimization none` (default), `fuse-map-sum`, `fuse-map-chain` or
 `fuse-broadcast-reduction`. All three fusion options also accept
 [`--mapped-sum-input-order`](#traverse-a-mapped-sum-in-input-order) for a

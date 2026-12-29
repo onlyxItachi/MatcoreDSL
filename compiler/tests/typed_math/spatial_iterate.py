@@ -45,12 +45,26 @@ def compare(driver, root, sdk, base, spatial, expected):
         check(str(error) == "wrong generic body or runtime count", "wrong dispatch rejection")
     else:
         raise RuntimeError("swapped dense iteration sites accepted")
+    # The rank-two seed crosses a publication. Only the other ranks
+    # have a single eligible read, immediately followed by the lift.
+    from borrow_inputs import check_loans
+    ranks = {1: 1, **{4*r: r for r in range(3, 9)}}
+    masks = {i + 1: 1 for i in ranks}
+    coverage = ",".join(f"{i}:{i+1}" for i in ranks)
+    owned = check_loans(spatial, None, coverage, ranks, masks, 46, library=False)
+    seed = spatial.parent / "borrowed-sweep"
+    source = base.parent / "inputs/iterate_ranks.mdsl"
+    b1.cmd([driver, source, *scalar.FLAGS, "--optimization", "vectorize-iterate", "--borrow-inputs", "-o", seed])
+    check(b1.cmd([seed]) == "iterate ranks passed\n", "borrowed rank sweep failed")
+    record, _ = check_loans(seed, owned, coverage, ranks, masks, 46, library=False)
+    check(record["vectorized_iteration_sites"] == b["vectorized_iteration_sites"], "changed packed sites")
     if sdk:
         return
     for name, file, flags, diagnostic in (
         ("scalar", "iterate", [], "vectorize-iterate requires at least one dense iteration"),
-        ("retire", "iterate_ranks", ["--retire-temporaries"], "vectorize-iterate requires standard tensor lifetimes"),
-        ("borrow", "iterate_ranks", ["--borrow-inputs"], "--borrow-inputs requires"),
+        ("retire", "iterate_ranks", ["--retire-temporaries"], "vectorize-iterate cannot retire temporaries"),
+        ("borrow-retire", "iterate_ranks", ["--borrow-inputs", "--retire-temporaries"],
+             "vectorize-iterate cannot retire temporaries"),
     ):
         target = root / ("bad-spatial-" + name)
         source = root if name == "scalar" else base.parent / "inputs"

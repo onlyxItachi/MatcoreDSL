@@ -43,12 +43,12 @@ constexpr bool fusesTensorMap(ClosedHostOptimization opt) noexcept {
   return opt == ClosedHostOptimization::FuseMapSum || opt == ClosedHostOptimization::FuseMapChain ||
          opt == ClosedHostOptimization::FuseBroadcastReduction;
 }
-// Ownership-changing policies and a loan are mutually exclusive.
-constexpr bool supportsReadLoans(ClosedHostOptimization opt) noexcept {
-  return opt == ClosedHostOptimization::None || fusesTensorMap(opt);
-}
 constexpr bool isIterationSchedule(ClosedHostOptimization opt) noexcept {
   return opt == ClosedHostOptimization::UnrollIterate || opt == ClosedHostOptimization::VectorizeIterate;
+}
+// Both iteration schedules read only the seed and return an owner.
+constexpr bool supportsReadLoans(ClosedHostOptimization opt) noexcept {
+  return opt == ClosedHostOptimization::None || fusesTensorMap(opt) || isIterationSchedule(opt);
 }
 constexpr bool isGeneralTensorOptimization(ClosedHostOptimization optimization) noexcept {
   return reusesLastUse(optimization) || projectsBroadcast(optimization) ||

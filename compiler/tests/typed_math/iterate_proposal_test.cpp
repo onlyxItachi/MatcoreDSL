@@ -217,7 +217,7 @@ void challengeCoordinates(const fe::AuthenticatedClosedRegionEvidence &e,
           "accepted a packed private leaf as the authenticated control graph");
   require(!cg::MlirNativeRegion::issue(e,opt,false,error,cpu::StrictGemmScheduleV1::ScalarMNK,
           {},cg::ClosedCpuPolicy::GeneratedStrict,cg::TensorLifetime::Retire) &&
-          error=="vectorize-iterate requires standard tensor lifetimes",
+          error=="vectorize-iterate cannot retire temporaries",
           "coordinate vectorization admitted retirement: "+error);
 }
 
@@ -242,9 +242,39 @@ void challengeRetirement(const fe::AuthenticatedClosedRegionEvidence &e,
   require(!cg::verifyMlirNativeRegionProposal(e,opt,retired->structuredRegion(),error) &&
           !cg::verifyMlirNativeRegionProposal(e,opt,standard.structuredRegion(),error,Life::Retire),
           "scope cleanup and retirement proposals were interchangeable");
-  for (auto mode : {Life::Borrow,Life::BorrowAndRetire})
-    require(!issue(mode) && error.find("iterate")!=std::string::npos,
-            "dense iteration did not veto borrowing: "+error);
+  auto borrowed=issue(Life::Borrow);
+  require(bool(borrowed),error);
+  require(borrowed->borrowedReads()=="1:3,6:7" && borrowed->retiredHandles().empty() &&
+          borrowed->tensorLifetime()==Life::Borrow && borrowed->mathLLVM()==standard.mathLLVM() &&
+          borrowed->identity()!=standard.identity(),"wrong Newton seed loan or changed math");
+  require(cg::verifyMlirNativeRegionProposal(e,opt,borrowed->structuredRegion(),error,Life::Borrow),error);
+  require(!cg::verifyMlirNativeRegionProposal(e,opt,standard.structuredRegion(),error,Life::Borrow) &&
+          !cg::verifyMlirNativeRegionProposal(e,opt,borrowed->structuredRegion(),error),
+          "loan and owned seed proposals were interchangeable");
+  for (unsigned change=0;change!=4;++change) {
+    auto copy=mlir::parseSourceString<mlir::ModuleOp>(borrowed->structuredRegion(),&context);
+    require(bool(copy),"parse borrowed Newton graph");
+    auto control=copy->lookupSymbol<mlir::func::FuncOp>("__mdsl_native_control_v1");
+    llvm::SmallVector<mlir::func::CallOp> steps;
+    control.walk([&](mlir::func::CallOp call) {
+      if (call.getCallee().starts_with("__mdsl_native_checked_tensor_797_")) steps.push_back(call);
+    });
+    require(steps.size()==3 && steps[0].getCallee()==steps[1].getCallee() &&
+            steps[0].getCallee().ends_with("_borrow_1") && !steps[2].getCallee().ends_with("_borrow_1"),
+            "expected shared Newton payload with two seed adapters");
+    switch (change) {
+    case 0: steps[1]->setOperand(3,steps[0].getOperand(3)); break; // stale epoch
+    case 1: steps[0].setCallee(steps[2].getCallee()); break; // reinterpret loan as owner
+    case 2: steps[2].setCallee(steps[0].getCallee()); break; // reinterpret owner as loan
+    case 3: steps[1]->setOperand(5,steps[0].getOperand(5)); break; // reuse wrong count
+    }
+    require(mlir::succeeded(mlir::verify(*copy)),"ill-typed loan change");
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error,Life::Borrow) &&
+            error.starts_with("MLIR-native source frontier verification failed:"),
+            "frontier check missed changed seed, lifetime adapter or count: "+error);
+  }
+  require(!issue(Life::BorrowAndRetire) && error.find("iterate")!=std::string::npos,
+          "accepted combined seed borrowing and retirement");
   require(!issue(Life::Retire,cg::MappedSumOrder::Input),"accepted alternate traversal with retirement");
 
   auto module=mlir::parseSourceString<mlir::ModuleOp>(retired->structuredRegion(),&context);
@@ -341,7 +371,7 @@ void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
     checkDispatch(native->generalLeaf().llvm_ir,grids,true,{{3,3},{10,3}});
     require(!cg::MlirNativeRegion::issue(e,opt,false,error,cpu::StrictGemmScheduleV1::ScalarMNK,
             {},cg::ClosedCpuPolicy::GeneratedStrict,cg::TensorLifetime::Retire) &&
-            error=="unroll-iterate requires standard tensor lifetimes",
+            error=="unroll-iterate cannot retire temporaries",
             "literal specialization did not veto retirement: "+error);
     return;
   }
@@ -351,8 +381,13 @@ void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
   using K=ten::ScalarStep::Kind;
   if (division) step.steps={{K::Div,2,1},{K::Sub,1,3}};
   else step.steps={{K::Mul,1,1},{K::Add,3,2}};
-  require(!ten::shim(step).empty() && ten::shim(step,1).empty() && ten::shim(step,2).empty(),
-          "nonzero tensor loan mask accepted for a recurrence");
+  require(!ten::shim(step).empty() && ten::loanableInputs(step)==unsigned(dense) &&
+          ten::shim(step,1).empty()!=dense && ten::shim(step,2).empty() && ten::shim(step,3).empty(),
+          "only the dense seed may borrow");
+  auto forged=step;
+  forged.steps.front().lhs=3;
+  require(!ten::loanableInputs(forged) && ten::shim(forged,1).empty(),
+          "malformed step was eligible for borrowing");
   require(cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error),error);
   require(e.entryBinding() && e.entryBinding()->iteration_steps.size()==(dense ? 1u : 2u) &&
           e.entryBinding()->value_helpers.empty(),"wrong distinct step definitions");

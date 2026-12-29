@@ -209,8 +209,8 @@ bool deriveTensorFrontiers(const closed_region::Program &program, const closed_r
     return false;
   }
   if (optimization == ClosedHostOptimization::VectorizeIterate) {
-    if (lifetime != TensorLifetime::Standard) {
-      error = "vectorize-iterate requires standard tensor lifetimes";
+    if (retiresTemporaries(lifetime)) {
+      error = "vectorize-iterate cannot retire temporaries";
       return false;
     }
     // Checked dense steps have one identity-indexed state, an invariant
@@ -229,8 +229,8 @@ bool deriveTensorFrontiers(const closed_region::Program &program, const closed_r
       return false;
     }
   } else if (optimization == ClosedHostOptimization::UnrollIterate) {
-    if (lifetime != TensorLifetime::Standard) {
-      error = "unroll-iterate requires standard tensor lifetimes";
+    if (retiresTemporaries(lifetime)) {
+      error = "unroll-iterate cannot retire temporaries";
       return false;
     }
     for (std::size_t i = 0; i < region.body.size(); ++i) {

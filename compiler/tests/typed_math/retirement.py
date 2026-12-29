@@ -296,11 +296,19 @@ def exposed_state(driver, root, sdk):
     for name in ("tensor.ll", "tensor.ll.manifest", "tensor.ll.sites.txt",
                  "tensor.ll.structured.mlir", "tensor.ll.scheduled.mlir"):
         check(b1.sha(before / name) == b1.sha(after / name), "retirement changed math: " + name)
-    for extra in ([], [FLAG]):
-        output = work / "no-loan.so"
-        b1.cmd([*entry, "--borrow-inputs", *extra, "-o", output], refuse="iterate does not admit")
-        check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),
-              "iteration received a loan or left artifacts")
+    # Both time steps have the same body. Only the first starts at a read.
+    from borrow_inputs import check_loans
+    loan = work / "libexposure.so"
+    b1.cmd([*entry, "--borrow-inputs", "-o", loan])
+    iterate.shared_caller(loan, producer.parent / "main.cpp", sdk, {2: step, 5: step}, sanitized,
+                          region="exposure", stdout="PASS: exposure\n", fp_mode="-ffp-model=strict")
+    spec = ("1:2", {1: 5}, {2: 1}, 8)
+    owned = check_loans(work / "standard/libexposure.so", None, *spec, library=True)
+    check_loans(loan, owned, *spec, library=True)
+    output = work / "no-combination.so"
+    b1.cmd([*entry, "--borrow-inputs", FLAG, "-o", output], refuse="iterate does not admit")
+    check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),
+          "combined lifetime policy accepted or left artifacts")
 
 
 def main():
