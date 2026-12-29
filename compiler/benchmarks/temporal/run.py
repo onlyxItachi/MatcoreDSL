@@ -43,6 +43,12 @@ def prepare(out, driver, hashes, run):
             require(sites == ["frontier=2 signature=1053_mul1_1_add3_2"] and
                     loops.count("scf.for ") == 5 and loops.count("iter_args") == 1 and
                     arithmetic == ["mulf", "addf"], "missing coordinate recurrence")
+            control = (bundle / "region.control.ll").read_text()
+            bound = "4" if tag == "L" else "%8"
+            calls = re.findall(r"call ptr @__mdsl_native_tensor_1053_mul1_1_add3_2"
+                               r"\(ptr %0, i64 2, ptr %\d+, float %7, i64 ([%\d]+), ptr %10\)",
+                               control)
+            require(calls == [bound], f"wrong count source in {tag}")
             symbols = run(["/usr/bin/nm", "--defined-only", library])
             require("squareShift" not in symbols, "C++ step survived")
         elif fused:
@@ -55,6 +61,8 @@ def prepare(out, driver, hashes, run):
         ir = (bundle / "math.ll").read_text()
         require(not re.search(r"\b(?:fast|reassoc|contract|afn|arcp|nsz|nnan|ninf)\b", ir),
                 "relaxed FP permissions")
+    require(arms["L"][2]["tensor.ll"] == arms["R"][2]["tensor.ll"],
+            "literal/runtime control changed the private math body")
     return arms
 
 
