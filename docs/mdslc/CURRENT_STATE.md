@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#182](https://github.com/onlyxItachi/MatcoreDSL/pull/182),
-normal merge `f4229ff7d41d9f1b9fb0f9e9f993cc7d5fa4e9bd`.
+Latest canonical engineering checkpoint: [#183](https://github.com/onlyxItachi/MatcoreDSL/pull/183),
+normal merge `64400b7e20e69f49393694f3f4e22ec4c375cd0e`.
 
 ## Architecture
 
@@ -24,7 +24,7 @@ normal merge `f4229ff7d41d9f1b9fb0f9e9f993cc7d5fa4e9bd`.
 
 ## Material change
 
-The required OpenBLAS Release job has the same 180-minute full-suite window as its no-provider counterpart. Individual test limits and all mandatory selections are unchanged.
+[Three levels of intent](THREE_LEVEL_INTENT_V1.md) distinguish mathematical values, algorithmic state over time and future workload objectives. Iteration is a Beta objective, not execution authority for callbacks.
 
 ## Unsupported or unproven
 
@@ -35,4 +35,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Record [the owner’s three levels of intent](https://github.com/onlyxItachi/MatcoreDSL/pull/183) before changing semantic control flow: a recurrence is not an implied device schedule.
+Validate the documented SDK workflow with ordinary independent clients before introducing control flow into their programs.
