@@ -101,13 +101,14 @@ Stamp elapsed(Stamp t, clockid_t id) {
 // The same row positions in both studies. Only the first treatment changes.
 #ifdef MDSLC_TEMPORAL_SPECIALIZE
 constexpr char first = 'U';
+constexpr auto firstEntry = advanceU;
 #else
 constexpr char first = 'N';
+constexpr auto firstEntry = advanceN;
 #endif
-constexpr auto firstEntry = first == 'U' ? advanceU : advanceN;
 
 void owners(char **args) {
-  constexpr decltype(&advanceN) entries[]{firstEntry, advanceF, advanceL, advanceR};
+  constexpr decltype(firstEntry) entries[]{firstEntry, advanceF, advanceL, advanceR};
   void *addresses[4]{};
   for (int index = 0; index < 4; ++index) {
     auto symbol = args[index * 2], expected = args[index * 2 + 1];
@@ -352,8 +353,8 @@ void run(Cell &cell, char arm, Case mode = regular, int count = 1,
   }
 }
 
-// The timed cells cannot detect an R hardwired to four or an L using
-// its (or U's) unused caller count. Probe those source bindings outside all batches.
+// Detect a runtime site hardwired to four or either literal site wired
+// to its unused caller count outside timed batches.
 void countSource() {
   float seed = 2.F, output = sentinel;
   Grid x{&seed, {1, 1, 1, 1}, 1, m::Access::read_only};
