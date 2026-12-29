@@ -58,9 +58,54 @@ static bool checkIteration(cr::Program p) {
     if (!cr::verifyProgram(lifted, error, &types) ||
         types.regions[0].at(14) != types.regions[0].at(13) ||
         types.regions[0].at(14).shape.extents.size() != rank) return false;
-    ops[1].rhs = 13; // scalar invariant, never a second dense state
-    if (cr::verifyProgram(lifted, error, &types) || !types.regions.empty()) return false;
+    ops[1].rhs = 13; // one immutable value in two distinct roles
+    if (!cr::verifyProgram(lifted, error, &types) ||
+        types.regions[0].at(14) != types.regions[0].at(13)) return false;
+
+    // A distinct field can refine a dynamic axis at runtime but must not
+    // refine the static result. The opposite binding must keep its own type.
+    if (rank > 1) ops[0].read_extents.back() = {D::Literal, 2};
+    auto field = ops[0];
+    field.result = 15;
+    field.read_extents.front() = {D::Literal, 3};
+    ops.pop_back(); // unused zero-trip result still requires all checks
+    ops.insert(ops.begin() + 1, field);
+    for (bool reverse : {false, true}) {
+      ops[2].lhs = reverse ? 15 : 13;
+      ops[2].rhs = reverse ? 13 : 15;
+      if (!cr::verifyProgram(lifted, error, &types) || types.regions[0].size() != 5 ||
+          types.regions[0].at(14) != types.regions[0].at(ops[2].lhs) ||
+          types.regions[0].at(14) == types.regions[0].at(ops[2].rhs)) return false;
+    }
+    // Equal element counts (in particular two empty domains) cannot
+    // establish axis equality. Try every axis, including the known zero.
+    if (rank > 1) ops[1].read_extents.back() = {D::Literal, 0};
+    ops[0].read_extents = ops[1].read_extents;
+    if (!cr::verifyProgram(lifted, error, &types)) return false;
+    for (unsigned axis = 0; axis < rank; ++axis) {
+      ++ops[1].read_extents[axis].literal;
+      if (cr::verifyProgram(lifted, error, &types) || error.empty() || !types.regions.empty())
+        return false;
+      --ops[1].read_extents[axis].literal;
+    }
   }
+  // Isolate the iterate check: both reads must independently type-check.
+  const auto badField = [&](std::initializer_list<cr::Dimension> extents) {
+    auto pair = p;
+    auto &region = pair.regions.front();
+    region.resources[1].type = cr::ValueType::tensor(cr::ElementType::F32, extents.size());
+    auto &ops = region.body;
+    ops = {tensor, tensor, loop};
+    ops[0].read_extents = {{D::Literal, 2}, {D::Literal, 3}};
+    ops[1].resource = 2; ops[1].result = 15; ops[1].read_extents = extents;
+    ops[2].lhs = ops[2].rhs = 13;
+    if (!cr::verifyProgram(pair, error, &types)) return false;
+    ops[2].rhs = 15;
+    return !cr::verifyProgram(pair, error, &types) && !error.empty() && types.regions.empty();
+  };
+  if (!badField({{D::Literal, 6}}) ||
+      !badField({{D::Literal, 3}, {D::Literal, 2}}) ||
+      !badField({{D::ShapeParameter, 0, 1}, {D::Literal, 1}})) return false;
   for (auto count : {cr::Dimension{D::Literal, 0x8000000000000000ULL},
                      cr::Dimension{D::Literal, 2, 1}, cr::Dimension{D::Literal, 1, 0, 1},
                      cr::Dimension{D::ShapeParameter, 0, 2}, cr::Dimension{D::ShapeParameter, 1, 1},
