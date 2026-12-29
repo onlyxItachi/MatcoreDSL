@@ -54,6 +54,11 @@ scalar or dense steps with at least one literal count in 1…8.
 All three fusion policies also accept [input-order traversal](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order)
 when at least one fused sum drops a non-final axis.
 
+With iteration, [retirement alone](ITERATE_SCALAR_V1.md#drop-dead-outer-handles)
+is available at producer compilation for a region containing a dense step
+under the default schedule. Do not combine it with explicit expansion or
+borrow any inputs in an iterative program.
+
 For general tensor code **without iteration**, select lifetime options at
 **producer** compilation. [`--retire-temporaries`](GENERAL_TENSOR_EXECUTION_V1.md#early-release-of-dead-private-handles)
 can shorten private handle lifetimes except with carry.

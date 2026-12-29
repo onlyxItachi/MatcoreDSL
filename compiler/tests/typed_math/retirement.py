@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 
 import scalar
+import iterate
 import map_sum
 import reuse
 
@@ -249,6 +250,59 @@ int main() {
         control_edges(exe, record, frontier, early)
 
 
+def mixed_state(driver, root, sdk):
+    # The rate is itself a scalar recurrence. The sum at site 9 loads a
+    # scalar result before dropping the last owning tensor slot.
+    source = root / "iterate_mixed.mdsl"
+    text = (scalar.HERE / source.name).read_text()
+    source.write_text(text.replace("// APPEND_ORACLE", (scalar.HERE / "strict_oracle.h").read_text()))
+    exe = root / "mixed-lifetime"
+    b1.cmd([driver, source, *scalar.FLAGS, FLAG, "-o", exe])
+    check(b1.cmd([exe]) == "iterate mixed passed\n", "mixed time oracle failed")
+    sanitized = b1.producer_sanitized(b1.cmd([driver, "--version"]))
+    iterate.artifacts(exe, sdk, {3: "28_mul1_2_sub1_3", 6: "2077_mul1_2_sub1_3"},
+                      sanitized, rank_eight_sum=True)
+    control_edges(exe, reuse.checked_binding(exe), 11, "6:1,9:6")
+
+
+def exposed_state(driver, root, sdk):
+    # The observation must survive both checkpoint reuse and early
+    # retirement. The second call can fail after the observation. It can
+    # also return the same backing through a different owning handle.
+    source = scalar.HERE.parents[1] / "examples" / "iterate_exposure"
+    work = root / "exposure"
+    work.mkdir()
+    producer = reuse.comparison_source(work, "exposure.mdsl")
+    for name in ("api.h", producer.name, "main.cpp"):
+        (producer.parent / name).write_bytes((source / name).read_bytes())
+    sanitized = b1.producer_sanitized(b1.cmd([driver, "--version"]))
+    entry = [driver, producer, "--region", "exposure", *scalar.FLAGS[2:], "--shared-region"]
+    step = "1309_mul1_2_add1_3"
+    runs = []
+    for mode, flags, expected in (("standard", [], ""), ("retire", [FLAG], "2:1,5:2,6:5")):
+        dest = work / mode
+        dest.mkdir()
+        lib = dest / "libexposure.so"
+        b1.cmd([*entry, *flags, "-o", lib])
+        iterate.shared_caller(lib, producer.parent / "main.cpp", sdk, {2: step, 5: step}, sanitized,
+                              region="exposure", stdout="PASS: exposure\n", fp_mode="-ffp-model=strict")
+        record = reuse.checked_binding(lib)
+        control_edges(lib, record, 7, expected, shared=True)
+        runs.append((record, Path(str(lib) + ".mdslc-private")))
+    (standard, before), (retired, after) = runs
+    check(standard["source_context_sha256"] == retired["source_context_sha256"] and
+          all(standard[k] != retired[k] for k in ("binding_sha256", "region_derivation_sha256")),
+          "retirement changed the input identity or failed to bind a new route")
+    for name in ("tensor.ll", "tensor.ll.manifest", "tensor.ll.sites.txt",
+                 "tensor.ll.structured.mlir", "tensor.ll.scheduled.mlir"):
+        check(b1.sha(before / name) == b1.sha(after / name), "retirement changed math: " + name)
+    for extra in ([], [FLAG]):
+        output = work / "no-loan.so"
+        b1.cmd([*entry, "--borrow-inputs", *extra, "-o", output], refuse="iterate does not admit")
+        check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),
+              "iteration received a loan or left artifacts")
+
+
 def main():
     driver, root, sdk = scalar.producer("retirement")
     out = root / "refused"
@@ -284,6 +338,8 @@ int main() {{ float x=1; return !pipeline({{&x,{{{dims}}},1}}); }}
     payloads(driver, root)
     mixed_payload(driver, root)
     mapped(driver, root, sdk)
+    exposed_state(driver, root, sdk)
+    mixed_state(driver, root, sdk)
     print("Success-edge tensor retirement passed")
 
 

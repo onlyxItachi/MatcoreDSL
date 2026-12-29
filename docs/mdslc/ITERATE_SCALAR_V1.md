@@ -71,10 +71,28 @@ ordinary region declaration. See the [two-stage reciprocal example](../../compil
 for a published checkpoint and a second, independently counted stage.
 
 Use the default schedule (`--optimization none`) or explicitly request
-[short static expansion](#expand-short-static-steps). The hybrid default,
-input borrowing (`--borrow-inputs`), early retirement, other optimization
-policies and alternate traversal do not gain iteration authority. This
-also excludes borrowing a tensor read feeding a sum before a scalar step.
+[short static expansion](#expand-short-static-steps). Neither enables
+borrowing, including for otherwise eligible reads elsewhere in this
+region. The hybrid default, other optimization policies, destructive
+last-use updates and alternate traversal do not gain iteration authority.
+
+### Drop dead outer handles
+
+With **at least one dense lift**, `--optimization none` and default
+traversal, `--retire-temporaries` can release dead owning tensor handles
+on checked success edges throughout the region. This includes a mixed
+scalar and dense program. The compiler rejects the request if there is
+no early retirement. It does not combine it with short static expansion
+or enable it for a scalar-only recurrence.
+
+The inner loop carries FP32, never an owning tensor slot. At zero or on
+an empty domain the result takes its own reference to the seed **before**
+the seed handle can be dropped. That need not free the backing. Publication
+does not imply last use. In the [exposure example](../../compiler/examples/iterate_exposure/README.md)
+the first result must outlive its publication and observation: the second
+call still needs it. The release ledger reads `2:1,5:2,6:5` (after successful
+operation : producing operation). Read the [payload study](../performance/cpu/temporal-lifetime-20261229.md)
+for the difference between peak and cumulative storage.
 
 ## Expand short static steps
 
@@ -140,6 +158,8 @@ and a [Newton update](../../compiler/tests/typed_math/iterate_tensor.mdsl)
 with overlapping inputs and publications. These test sources need the
 [oracle harness](../../compiler/tests/typed_math/iterate.py); the example
 above under **Try it** is standalone.
+The [standalone exposure example](../../compiler/examples/iterate_exposure/README.md)
+checkpoints a rank-five signal between two gain stages, then sums axis 2.
 
 For every coordinate `p`, `next[p] = step(previous[p], invariant)`.
 Rank, shape and index identity come from the seed. No coordinate reads

@@ -7,6 +7,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "llvm/ADT/StringRef.h"
@@ -196,6 +197,88 @@ void checkDispatch(const std::string &ir,const Dispatch &expected, bool dense,
   }
 }
 
+void challengeRetirement(const fe::AuthenticatedClosedRegionEvidence &e,
+                         const cg::MlirNativeRegion &standard, mlir::MLIRContext &context) {
+  using Life=cg::TensorLifetime;
+  const auto opt=cg::ClosedHostOptimization::None;
+  auto witness=cr::buildModule(e.program(),context);
+  require(bool(witness),witness.error);
+  std::string error;
+  auto issue=[&](Life lifetime,cg::MappedSumOrder order=cg::MappedSumOrder::Default) {
+    return cg::MlirNativeRegion::issue(e,opt,false,error,cpu::StrictGemmScheduleV1::ScalarMNK,
+                                      {},cg::ClosedCpuPolicy::GeneratedStrict,lifetime,order);
+  };
+  auto retired=issue(Life::Retire);
+  require(bool(retired),error);
+  // The f7 result is still the seed at f10, even though f10's result is dead.
+  require(standard.tensorLifetime()==Life::Standard && retired->tensorLifetime()==Life::Retire &&
+          retired->retiredHandles()=="3:1,4:3,7:6" && standard.identity()!=retired->identity() &&
+          standard.mathLLVM()==retired->mathLLVM(),"wrong Newton lifetime plan or changed math");
+  require(cg::verifyMlirNativeRegionProposal(e,opt,retired->structuredRegion(),error,Life::Retire),error);
+  require(!cg::verifyMlirNativeRegionProposal(e,opt,retired->structuredRegion(),error) &&
+          !cg::verifyMlirNativeRegionProposal(e,opt,standard.structuredRegion(),error,Life::Retire),
+          "scope cleanup and retirement proposals were interchangeable");
+  for (auto mode : {Life::Borrow,Life::BorrowAndRetire})
+    require(!issue(mode) && error.find("iterate")!=std::string::npos,
+            "dense iteration did not veto borrowing: "+error);
+  require(!issue(Life::Retire,cg::MappedSumOrder::Input),"accepted alternate traversal with retirement");
+
+  auto module=mlir::parseSourceString<mlir::ModuleOp>(retired->structuredRegion(),&context);
+  require(bool(module),"parse retired Newton graph");
+  require(!fe::verifyClosedRegionMatchesEvidence(e,*module,error),"retired graph replaced source witness");
+  for (unsigned change=0;change!=7;++change) {
+    mlir::OwningOpRef<mlir::ModuleOp> copy=module->clone();
+    auto control=copy->lookupSymbol<mlir::func::FuncOp>("__mdsl_native_control_v1");
+    require(control && control.getNumArguments()>10,"missing Newton entry parameters");
+    llvm::SmallVector<mlir::func::CallOp> steps, resets, publishes;
+    control.walk([&](mlir::func::CallOp call) {
+      if (call.getCallee().starts_with("__mdsl_native_checked_tensor_797_")) steps.push_back(call);
+      if (call.getCallee()=="__mdsl_native_retire_v1") resets.push_back(call);
+      if (call.getCallee()=="__mdsl_native_publish_vector_v1") publishes.push_back(call);
+    });
+    require(steps.size()==3 && resets.size()==3 && publishes.size()==2,"wrong Newton frontier count");
+    // The direct source parameters n, k and last follow session, X, Target,
+    // A, B and three dimensions. Sharing a step must not share its count.
+    for (unsigned i=0;i<3;++i)
+      require(steps[i].getNumOperands()==7 && steps[i].getOperand(5)==control.getArgument(8+i),
+              "wrong Newton count binding");
+    auto follows=[](mlir::func::CallOp reset,mlir::func::CallOp checked,mlir::Value owner) {
+      auto branch=mlir::dyn_cast<mlir::cf::CondBranchOp>(checked->getBlock()->getTerminator());
+      return branch && &branch.getTrueDest()->front()==reset.getOperation() &&
+             reset.getNumOperands()==1 && reset.getOperand(0)==owner;
+    };
+    auto first=resets.front();
+    require(follows(first,steps[0],steps[0].getOperand(3)) &&
+            follows(resets[1],publishes[0],publishes[0].getOperand(2)) &&
+            follows(resets[2],steps[1],steps[1].getOperand(3)) &&
+            steps[2].getOperand(3)==publishes[1].getOperand(2),
+            "wrong Newton owner or retirement success edge");
+    switch (change) {
+    case 0: first.erase(); break;
+    case 1: {
+      mlir::OpBuilder b(first.getOperation());
+      b.clone(*first.getOperation());
+      break;
+    }
+    case 2: // After the f3 call but before the success/failure split.
+      first->moveBefore(steps[0]->getBlock()->getTerminator()); break;
+    case 3: first->moveBefore(resets[1].getOperation()); break; // delayed past publication
+    case 4: first->setOperand(0,resets[1].getOperand(0)); break; // still needed by f4
+    case 5: steps[2]->setOperand(3,steps[1].getOperand(3)); break; // late read used after retirement
+    case 6: steps[2]->setOperand(5,steps[1].getOperand(5)); break; // k instead of last
+    }
+    const auto probe="Newton lifetime mutation "+std::to_string(change);
+    require(mlir::succeeded(mlir::verify(*copy)),"ill-typed "+probe);
+    const bool accepted=cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error,Life::Retire);
+    require(!accepted && error.starts_with("MLIR-native source frontier verification failed:"),
+            "frontier check missed "+probe+": "+error);
+    if (change==5)
+      require(error.find("private tensor retirement")!=std::string::npos,
+              "liveness missed the stale seed until its consumer: "+error);
+  }
+  require(fe::verifyClosedRegionMatchesEvidence(e,*witness.module,error),error);
+}
+
 enum class Arithmetic { Product, Division, Dense, LiteralDense };
 void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
   const bool division=arithmetic==Arithmetic::Division;
@@ -232,6 +315,10 @@ void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
   if (literalDense) {
     require(cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error),error);
     checkDispatch(native->generalLeaf().llvm_ir,grids,true,{{3,3},{10,3}});
+    require(!cg::MlirNativeRegion::issue(e,opt,false,error,cpu::StrictGemmScheduleV1::ScalarMNK,
+            {},cg::ClosedCpuPolicy::GeneratedStrict,cg::TensorLifetime::Retire) &&
+            error=="unroll-iterate requires standard tensor lifetimes",
+            "literal specialization did not veto retirement: "+error);
     return;
   }
   checkDispatch(native->generalLeaf().llvm_ir,expected,dense);
@@ -249,6 +336,7 @@ void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
   auto dialects=cpu::RegionStrictOutlineV1::seed(context);
   require(bool(dialects.structured),dialects.error);
   context.loadDialect<mlir::cf::ControlFlowDialect,mlir::LLVM::LLVMDialect,mlir::scf::SCFDialect>();
+  if (dense) challengeRetirement(e,*native,context);
   // This very same step is also used at zero and a dynamic count. Only
   // f13 may use the literal copy. Reject a different yet well-typed caller.
   if (arithmetic==Arithmetic::Product) {
