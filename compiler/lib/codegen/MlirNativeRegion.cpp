@@ -1598,6 +1598,18 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
   const auto &permissions = plan.forwardedReads();
   if (!sourceFrontiers(*graph.module, region, graph.types, permissions, error, &bindings, nullptr,
                        plan.tensorFrontiers())) return false;
+  if (plan.optimization() == ClosedHostOptimization::VectorizeIterate) {
+    // Bodies may be shared by multiple sites. Require exactly the planned
+    // dense lifts, not just a recipe with an iteration-shaped signature.
+    std::vector<std::uint64_t> sites;
+    for (const auto &[recipe, users] : graph.recipes)
+      if (tensor::abi::TensorSignature(recipe.spec).tensorIterationValid())
+        sites.insert(sites.end(),users.begin(),users.end());
+    llvm::sort(sites);
+    if (sites.empty() || sites != plan.tensorFrontiers().vectorized) {
+      error = "vectorize-iterate dense site mismatch"; return false;
+    }
+  }
   if (order != MappedSumOrder::Default) {
     if (order != MappedSumOrder::Input || !fusesTensorMap(plan.optimization())) {
       error = "--mapped-sum-input-order requires fuse-map-sum, fuse-map-chain or fuse-broadcast-reduction";
@@ -1932,8 +1944,9 @@ std::shared_ptr<const MlirNativeRegion> MlirNativeRegion::issue(
         auto fn=*transported->getOps<mlir::func::FuncOp>().begin();
         fn->moveBefore(kernels->getBody(),kernels->getBody()->end());
       }
-      using Schedule = tensor::FoldSchedule;
-      const auto traversal = graph.carry_tensor ? Schedule::Carry :
+      using Schedule = tensor::OutlineSchedule;
+      const auto traversal = optimization == ClosedHostOptimization::VectorizeIterate ?
+          Schedule::VectorizeIterate : graph.carry_tensor ? Schedule::Carry :
           graph.mapped_input.empty() ? Schedule::Default : Schedule::Input;
       result->general_leaf_=tensor::lower(*kernels,graph.recipes,sanitized,traversal);
       if(!result->general_leaf_) {error=result->general_leaf_.error; return {};}

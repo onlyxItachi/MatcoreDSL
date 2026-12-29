@@ -1367,12 +1367,14 @@ static bool carryFold(mlir::func::FuncOp fn, Sig s, std::string &error) {
   return cpu_candidate::carryStrictReduction(fn,lhs,rhs,error);
 }
 
-cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes,bool sanitized,FoldSchedule schedule) {
+cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes,bool sanitized,OutlineSchedule schedule) {
   cpu_candidate::GemmArtifactV1 a;
   auto fail=[&](const char *error) { a.error=error; return a; };
-  const bool carry=schedule==FoldSchedule::Carry;
-  const bool inputOrder=schedule==FoldSchedule::Input;
-  if (!carry && !inputOrder && schedule!=FoldSchedule::Default) return fail("unknown tensor fold schedule");
+  const bool carry=schedule==OutlineSchedule::Carry;
+  const bool inputOrder=schedule==OutlineSchedule::Input;
+  const bool spatial=schedule==OutlineSchedule::VectorizeIterate;
+  if (!carry && !inputOrder && !spatial && schedule!=OutlineSchedule::Default)
+    return fail("unknown tensor outline schedule");
   auto *ctx=actual.getContext();
   if(recipes.empty() || mlir::failed(mlir::verify(actual))) return fail("invalid tensor outline");
   // The only producer is the native graph. Rebuild the prescribed structured
@@ -1387,10 +1389,12 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   // Neither alternate traversal grants a last-use destination or a
   // standalone broadcast projection. A projection folded into a map
   // chain has its own checked fused signature and a fresh destination.
-  if (carry || inputOrder) {
+  if (carry || inputOrder || spatial) {
     const bool incompatible=llvm::any_of(recipes,[](const auto &r) {
       return r.first.dst!=Destination::Fresh || Sig(r.first.spec).projected() || r.second.empty();
     });
+    if (spatial && (paired || incompatible || llvm::any_of(recipes,[](const auto &r){return r.first.unrolled;})))
+      return fail("vectorize-iterate requires fresh standalone recipes and general trip counts");
     if (carry && (paired || incompatible))
       return fail("carry-reductions requires fresh standalone recipes with source sites");
     if (inputOrder && incompatible)
@@ -1404,6 +1408,17 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     if (mlir::failed(mlir::verify(actual))) return fail("invalid fused tensor outline");
   }
   a.bufferized_ir=paired ? cr::printModule(actual) : a.structured_ir;
+  if (spatial) {
+    bool changed=false;
+    for (const auto &[recipe,sites] : recipes) {
+      if (!Sig(recipe.spec).tensorIterationValid()) continue;
+      auto fn=actual.lookupSymbol<mlir::func::FuncOp>(name(recipe));
+      if (!fn || sites.empty()) return fail("missing dense iteration");
+      if (!vectorizeCoordinates(fn,recipe,a.error)) return a;
+      changed=true;
+    }
+    if (!changed || mlir::failed(mlir::verify(actual))) return fail("missing or invalid coordinate vectorization");
+  }
   bool unrolled=false;
   for (const auto &[recipe,sites]:recipes) {
     if (!recipe.unrolled) continue;
@@ -1451,6 +1466,13 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   a.scheduled_ir=cr::printModule(actual);
   mlir::PassManager pm(ctx);
   pm.addPass(mlir::createSCFToControlFlowPass());
+  if (spatial) {
+    mlir::ConvertVectorToLLVMPassOptions options;
+    options.force32BitVectorIndices=false;
+    options.useVectorAlignment=false;
+    options.reassociateFPReductions=false;
+    pm.addPass(mlir::createConvertVectorToLLVMPass(options));
+  }
   pm.addPass(mlir::createConvertMathToLLVMPass());
   pm.addPass(mlir::createArithToLLVMConversionPass());
   pm.addPass(mlir::createFinalizeMemRefToLLVMConversionPass());
@@ -1479,6 +1501,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     "\ntoolchain=21.1.8\ntarget="+std::string(cpu_candidate::kCpuTargetV1)+
     "\naddress_sanitizer="+(sanitized ? "function_attributes" : "off")+
     "\nsemantic_sha256="+digest(a.semantic_ir)+"\nstructured_sha256="+digest(a.structured_ir)+
+    (spatial ? "\nschedule=vectorize-iterate-x4-v1" : "")+
     (unrolled ? "\nschedule=unroll-iterate-v1" : "")+
     (carry ? "\nschedule=general-reduction-carry-v1" : "")+
     (inputOrder ? "\nschedule=mapped-sum-input-order-v1" : "")+

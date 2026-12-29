@@ -30,7 +30,7 @@ constexpr bool validLifetime(TensorLifetime mode) noexcept {
 enum class ClosedHostOptimization {
   None, PublicationReadForwarding, StrictFusedPair, ReuseLastUse, ProjectBroadcast,
   ProjectThenReuse, FuseMapSum, CarryReductions, FuseMapChain, FuseBroadcastReduction,
-  UnrollIterate
+  UnrollIterate, VectorizeIterate
 };
 const char *closedHostOptimizationName(ClosedHostOptimization) noexcept;
 constexpr bool projectsBroadcast(ClosedHostOptimization opt) noexcept {
@@ -47,9 +47,12 @@ constexpr bool fusesTensorMap(ClosedHostOptimization opt) noexcept {
 constexpr bool supportsReadLoans(ClosedHostOptimization opt) noexcept {
   return opt == ClosedHostOptimization::None || fusesTensorMap(opt);
 }
+constexpr bool isIterationSchedule(ClosedHostOptimization opt) noexcept {
+  return opt == ClosedHostOptimization::UnrollIterate || opt == ClosedHostOptimization::VectorizeIterate;
+}
 constexpr bool isGeneralTensorOptimization(ClosedHostOptimization optimization) noexcept {
   return reusesLastUse(optimization) || projectsBroadcast(optimization) ||
-         fusesTensorMap(optimization) || optimization == ClosedHostOptimization::UnrollIterate;
+         fusesTensorMap(optimization) || isIterationSchedule(optimization);
 }
 
 // A schedule over strict GEMV bodies does not require a general tensor kit.
@@ -67,7 +70,7 @@ inline constexpr unsigned maxUnrolledIterations = 8;
 // Ordered one-based sites of an already verified straight-line Program.
 // Projection and fusion record the guarded producer; reuse the consuming map.
 struct TensorFrontiers {
-  std::vector<std::uint64_t> projected, consumed, mapped, bridged;
+  std::vector<std::uint64_t> projected, consumed, mapped, bridged, vectorized;
   std::map<std::uint64_t, unsigned> unrolled; // selected site -> source trip count
   bool bridges(std::uint64_t frontier) const;
   bool projects(std::uint64_t frontier) const;
