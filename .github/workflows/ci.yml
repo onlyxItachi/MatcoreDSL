@@ -10,118 +10,31 @@ on:
 permissions:
   contents: read
 
-# Do not group by branch or base: every member of a stack can share one.
-# Replays and non-PR runs have their own group, even while pending.
-concurrency:
-  group: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.event.pull_request.number && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}-{1}', github.run_id, github.run_attempt) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.event.action == 'synchronize' }}
-
 jobs:
-  plan:
-    name: Classify checked tree
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      mode: ${{ steps.route.outputs.mode }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - name: Exercise routing and measurement controls
-        run: |
-          bash tests/check_repository_hygiene.sh
-          python3 -IB .github/scripts/test_ci_route.py
-          python3 -IB .github/scripts/test_ci_costs.py
-      - id: route
-        run: python3 -IB .github/scripts/ci_route.py plan
-
-  build-and-test:
-    needs: plan
-    if: needs.plan.outputs.mode != 'prose' && needs.plan.outputs.mode != 'branch'
-    runs-on: ubuntu-24.04
-
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Record legacy checkout
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          git log -1 --format='checked=%H tree=%T'
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            ccache \
-            clang \
-            cmake \
-            libcurl4-openssl-dev \
-            libedit-dev \
-            libmlir-18-dev \
-            libzstd-dev \
-            llvm-18-dev \
-            mlir-18-tools \
-            nanobind-dev \
-            ninja-build \
-            python3-dev \
-            python3-numpy \
-            robin-map-dev
-
-      - name: Configure
-        run: cmake -B build -G Ninja
-
-      - name: Build
-        run: ninja -C build
-
-      - name: Test
-        run: python3 tests/test_matmul.py
-
-  native:
-    needs: plan
-    if: needs.plan.outputs.mode != 'prose' && needs.plan.outputs.mode != 'branch'
-    uses: ./.github/workflows/mdslc-native.yml
-    with:
-      use_pr_head: ${{ github.event_name == 'pull_request' }}
-
-  windows:
-    needs: plan
-    if: needs.plan.outputs.mode != 'prose' && needs.plan.outputs.mode != 'branch'
-    uses: ./.github/workflows/mdslc-windows.yml
-    with:
-      use_pr_head: ${{ github.event_name == 'pull_request' }}
-
-  arm:
-    needs: plan
-    if: needs.plan.outputs.mode == 'full' || needs.plan.outputs.mode == 'both'
-    uses: ./.github/workflows/mdslc-arm64.yml
-
-  merge-native:
-    needs: plan
-    if: needs.plan.outputs.mode == 'both'
-    uses: ./.github/workflows/mdslc-native.yml
-    with:
-      use_pr_head: false
-
-  merge-windows:
-    needs: plan
-    if: needs.plan.outputs.mode == 'both'
-    uses: ./.github/workflows/mdslc-windows.yml
-    with:
-      use_pr_head: false
+  # Only the cancellable work holds the group. An older verdict may need
+  # a runner after supersession; it must not hold back the new revision.
+  qualify:
+    # Do not group by branch or base: every member of a stack can share one.
+    # Replays and non-PR runs have their own group, even while pending.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.event.pull_request.number && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.event.action == 'synchronize' }}
+    uses: ./.github/workflows/ci-matrix.yml
 
   verdict:
     name: MDSLC ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'integration' || github.event_name }} verdict
-    needs: [plan, build-and-test, native, windows, arm, merge-native, merge-windows]
+    needs: qualify
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - name: Reject a failed, skipped or superseded suite before checkout
+        if: needs.qualify.result != 'success' || !needs.qualify.outputs.results
+        run: exit 1
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Require the complete selected matrix
         env:
-          RESULTS: ${{ toJSON(needs) }}
+          RESULTS: ${{ needs.qualify.outputs.results }}
         run: python3 -IB .github/scripts/ci_route.py verdict
