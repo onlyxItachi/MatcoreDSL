@@ -18,7 +18,9 @@ A [scalar step can evolve each coordinate](ITERATE_SCALAR_V1.md#lift-a-scalar-st
 with the original dynamic shape and an explicit invariant. It changes no
 other coordinate. Use generated-strict with the default schedule or opt in
 to [short static expansion](ITERATE_SCALAR_V1.md#expand-short-static-steps).
-The other scheduling and lifetime policies below exclude iteration.
+Except for [early release with a dense step](ITERATE_SCALAR_V1.md#drop-dead-outer-handles)
+on the default schedule, the other scheduling and lifetime policies below
+exclude iteration.
 
 The executable graph needs at least one supported mathematical operation.
 Reads, publications and observations alone do not qualify. An otherwise
