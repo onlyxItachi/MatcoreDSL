@@ -179,6 +179,8 @@ def compare(description, here, sources, prepare, cells, order, prefix, *, runtim
     sources = [here / n for n in ("api.h", "client.h", "consumer.cpp", "direct.cpp",
                                   "checked.cpp", "run.py", *sources)]
     sources.append(Path(__file__).resolve())
+    if runtime_arg:
+        sources.append(Path(__file__).resolve().with_name("installed_trial.h"))
     if allow_openblas and args.openblas:
         provider = args.openblas.resolve(strict=True)
         require(provider.is_file() and provider.name.startswith("libopenblas"), "not an OpenBLAS library")
