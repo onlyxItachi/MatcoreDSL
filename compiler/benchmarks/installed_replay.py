@@ -18,9 +18,29 @@ def recover_trial(root, digest, cells, order, name, verify_arm):
     logs = [json.loads(s) for s in log.read_text().splitlines()]
     require(pins[str(log)] == sha(log) and all(row["code"] == 0 for row in logs),
             "incomplete execution")
+    # A bounded local timing-only study may use a previously checked
+    # installation without rebuilding. Bind the entire original launch,
+    # never infer ownership from the new result directory.
+    issued = root
+    if "preflight" in data:
+        original = Path(data["preflight"])
+        issued = original.parent
+        require(pins[str(original)] == sha(original) and issued != root and
+                original.name == "report.json" and len(logs) == 2, "invalid paired trial")
+        base = json.loads(original.read_text())
+        require(set(base) == {"check", "files", "environment", "cpu"} and
+                all(data[k] == base[k] for k in ("check", "environment", "cpu")) and
+                all(pins[k] == v for k, v in base["files"].items()), "changed preflight")
+        previous = issued / "log.jsonl"
+        before = [json.loads(row) for row in previous.read_text().splitlines()]
+        require(base["files"][str(previous)] == sha(previous) and
+                all(r["code"] == 0 for r in before) and before[-1]["argv"][4] == "check" and
+                before[-1]["argv"][:5] == logs[0]["argv"][:5] and
+                before[-1]["argv"][6:] == logs[0]["argv"][6:], "wrong preflight")
+        logs = before + logs
     owners = []
     for arm in order[0][:4]:
-        lib = root / f"lib{name}{arm}.so"
+        lib = issued / f"lib{name}{arm}.so"
         bundle = Path(str(lib) + ".mdslc-private")
         pattern = receipt(bundle / "source-pattern.manifest",
                           region_name_hex=(name + arm).encode().hex())
@@ -40,7 +60,7 @@ def recover_trial(root, digest, cells, order, name, verify_arm):
         token = row["argv"][5]
         require(re.fullmatch("[0-9a-f]{32}", token) and token not in tokens, "invalid run token")
         tokens.add(token)
-        app = root / "compare"
+        app = issued / "compare"
         require(row["argv"] == ["/usr/bin/taskset", "-c", cpu, str(app), mode, token, str(runtime),
                                 *(str(arg) for pair in owners for arg in pair)], "wrong launch")
         require(data[mode] == validate(row["stdout"].splitlines(), owners, cpu, token,
