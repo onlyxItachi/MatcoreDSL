@@ -30,7 +30,7 @@ constexpr bool validLifetime(TensorLifetime mode) noexcept {
 enum class ClosedHostOptimization {
   None, PublicationReadForwarding, StrictFusedPair, ReuseLastUse, ProjectBroadcast,
   ProjectThenReuse, FuseMapSum, CarryReductions, FuseMapChain, FuseBroadcastReduction,
-  UnrollIterate, VectorizeIterate
+  UnrollIterate, VectorizeIterate, SliceIterate
 };
 const char *closedHostOptimizationName(ClosedHostOptimization) noexcept;
 constexpr bool projectsBroadcast(ClosedHostOptimization opt) noexcept {
@@ -43,12 +43,15 @@ constexpr bool fusesTensorMap(ClosedHostOptimization opt) noexcept {
   return opt == ClosedHostOptimization::FuseMapSum || opt == ClosedHostOptimization::FuseMapChain ||
          opt == ClosedHostOptimization::FuseBroadcastReduction;
 }
-constexpr bool isIterationSchedule(ClosedHostOptimization opt) noexcept {
+constexpr bool isCoordinateSchedule(ClosedHostOptimization opt) noexcept {
   return opt == ClosedHostOptimization::UnrollIterate || opt == ClosedHostOptimization::VectorizeIterate;
 }
-// Both iteration schedules read only the seed and return an owner.
+constexpr bool isIterationSchedule(ClosedHostOptimization opt) noexcept {
+  return isCoordinateSchedule(opt) || opt == ClosedHostOptimization::SliceIterate;
+}
+// Whole-state schedules do not admit seed loans.
 constexpr bool supportsReadLoans(ClosedHostOptimization opt) noexcept {
-  return opt == ClosedHostOptimization::None || fusesTensorMap(opt) || isIterationSchedule(opt);
+  return opt == ClosedHostOptimization::None || fusesTensorMap(opt) || isCoordinateSchedule(opt);
 }
 constexpr bool isGeneralTensorOptimization(ClosedHostOptimization optimization) noexcept {
   return reusesLastUse(optimization) || projectsBroadcast(optimization) ||
@@ -70,7 +73,7 @@ inline constexpr unsigned maxUnrolledIterations = 8;
 // Ordered one-based sites of an already verified straight-line Program.
 // Projection and fusion record the guarded producer; reuse the consuming map.
 struct TensorFrontiers {
-  std::vector<std::uint64_t> projected, consumed, mapped, bridged, vectorized;
+  std::vector<std::uint64_t> projected, consumed, mapped, bridged, vectorized, sliced;
   std::map<std::uint64_t, unsigned> unrolled; // selected site -> source trip count
   bool bridges(std::uint64_t frontier) const;
   bool projects(std::uint64_t frontier) const;
