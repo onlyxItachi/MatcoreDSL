@@ -49,3 +49,30 @@ full matrix. An unauthenticated checkout cannot earn a verdict.
 
 For cost measurement, use the [offline timing audit](agent-reports/ci-costs-v1.md).
 Its completion time is not proof of the expected suite or checkout.
+
+## Observed pilot, not a billing estimate
+
+Same repository, different revisions and queues. Job times below are in
+seconds; **runner** is summed start-to-end occupancy, **queue** sums
+creation-to-start waits, and **PR gate** spans first PR workflow creation
+to the last selected PR job (including independent hygiene). Job waits
+overlap. The gate excludes push checks and human review.
+
+| Stacked docs PR / tested tree | Push + PR jobs executed | Runner | Queue | PR gate |
+| --- | ---: | ---: | ---: | ---: |
+| [#183](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52387479041), `27d722cd` | 11 + 12 | 59,273 | 1,033 | 7,432 |
+| [#209](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52628676498), `080dec16` | 3 + 3 | 50 | 3,464 | 1,151 |
+
+Before: H `2a687a01`, B `7263eb7b`, tested M `a418c944`. After: H
+`667dc460`, B `4c9ab870`, M `c45d2356`. In each case H and M have the
+same tree; the old PR later targeted a different equal-tree base. The new
+[push](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52628668603)
+and PR both verified the plan, verdict and hygiene. Twelve intentional
+empty placeholders were not executions. Neither head had retries.
+The workload and service conditions differ: no fixed speedup implied.
+
+The [older revision](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52628594069)
+was cancelled. Its required verdict failed, waited 664 s and ran 5 s.
+The replacement's plan was created 671 s after the PR workflow, then
+queued another 37 s. Those are separate delays. This exposed a cost of
+holding a PR concurrency group around an always-run verdict.
