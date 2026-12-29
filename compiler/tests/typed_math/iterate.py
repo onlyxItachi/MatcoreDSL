@@ -7,11 +7,12 @@ from pathlib import Path
 import reuse
 import scalar
 import shared
+import unroll_iterate
 from iterate_ranks import rank_sweep
 
 b1 = scalar.b1
 check = b1.require
-STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay|8increase|8decrease)ff"
+STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay|8increase|8decrease|4grow|4step)ff"
 
 
 def verify_carry(body, recipe, seed, invariant, outputs, tag, *, rank=0):
@@ -99,12 +100,13 @@ def recurrences(lines):
     return sites
 
 
-def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline", rank_eight_sum=False):
+def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline", rank_eight_sum=False,
+              unrolled=None):
     record = reuse.checked_binding(exe)
     bundle = Path(str(exe) + ".mdslc-private")
     check(bytes.fromhex(record["region_name_hex"]).decode() == region and
           record["manifest_authority"] == "inspection_only_never_imported" and
-          record["optimization"] == "none", "unexpected region, execution authority or plan")
+          record["optimization"] == ("unroll-iterate" if unrolled else "none"), "unexpected region, execution authority or plan")
     stages = {}
     for i in range(int(record["stage_count"])):
         key = f"stage_{i}"
@@ -121,15 +123,29 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
         check(stages["tensor.ll" + suffix] == manifest[key + "_sha256"], "unbound " + key)
     sites = recurrences((bundle / "tensor.ll.sites.txt").read_text().splitlines())
     check(sites == expected, f"wrong recurrences {sites}")
+    if unrolled:
+        ledger = ",".join(f"{site}:{n}" for site, n in sorted(unrolled.items()))
+        check(record["unrolled_iteration_sites"] == ledger and
+              record["pattern_parameters"] == "none;unroll-iterate-v1" and
+              manifest["schedule"] == "unroll-iterate-v1", "wrong literal schedule")
+    else:
+        check("unrolled_iteration_sites" not in record and "schedule" not in manifest,
+              "unsolicited specialization")
     tags = {int(recipe.split("_")[0]) & 255 for recipe in sites.values()}
     loops = (bundle / "tensor.ll.scheduled.mlir").read_text()
     ir = (bundle / "tensor.ll").read_text()
     linked_ir = (bundle / "math.ll").read_text()
     check(not re.search(r"\b(fast|reassoc|contract|afn|arcp|nsz|nnan|ninf)\b", ir),
           "relaxed numerical permissions")
+    if unrolled:
+        for module in ir, linked_ir:
+            unroll_iterate.dispatch(module, sites)
     for recipe in set(expected.values()):
         symbol = "__mdsl_tensor_body_" + recipe
         fn = re.search("func.func @" + symbol + r"\(.*?\n  \}", loops, re.S)
+        if "_u" in recipe:
+            unroll_iterate.recipe_flow(fn, bundle, recipe, symbol, ir, linked_ir)
+            continue
         if int(recipe.split("_")[0]) & 255 == 29:
             tensor_flow(fn, bundle, recipe, symbol, ir, linked_ir)
             continue
@@ -347,6 +363,7 @@ def main():
     artifacts(exe, sdk, {3: "28_mul1_2_add1_3"}, sanitized)
     rank_sweep(driver, root, sdk, sanitized, artifacts)
     shared_recurrence(driver, root, sdk, cases, sanitized)
+    unroll_iterate.exercise(driver, root, sdk, sanitized, artifacts)
     if not sdk:
         refusals(driver, root)
         # Zero-step results can retain another owner of the same storage.
