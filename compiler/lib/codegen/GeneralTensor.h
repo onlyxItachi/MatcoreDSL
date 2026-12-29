@@ -90,7 +90,9 @@ namespace detail {
 bool orderedMappedLoops(mlir::func::FuncOp, const Recipe &, bool input_order = false);
 bool mappedArithmetic(llvm::Function &, const Recipe &, bool input_order = false);
 }
-std::string shim(const Recipe &recipe);
+// Physical operand positions which can read either a loan or an owner.
+unsigned loanableInputs(const Recipe &);
+std::string shim(const Recipe &recipe, unsigned borrowed_inputs = 0);
 cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp, const Recipes &, bool sanitized,
                                    FoldSchedule schedule = FoldSchedule::Default);
 } // namespace matcore::mdslc::codegen::tensor

@@ -532,6 +532,27 @@ Code validate(RankedResourceView v, bool write, std::size_t &elements) noexcept 
   return code != Code::ok ? code : validateRange(v.data, v.capacity_elements, v.access, write, elements);
 }
 
+// Requested shape always precedes descriptor validation, for both snapshots
+// and loans. Do not inspect extents behind a mismatched descriptor rank.
+Code requestedShape(ResourceView view, std::uint64_t rows, std::uint64_t columns) noexcept {
+  std::size_t count = 0;
+  const auto code = extent(rows, columns, count);
+  if (code != Code::ok) return code;
+  return view.rows == rows && view.columns == columns ? Code::ok : Code::shape_mismatch;
+}
+Code requestedShape(RankedResourceView view, std::uint64_t rank,
+                    const std::uint64_t *dims) noexcept {
+  std::size_t count = 0;
+  auto code = rankedExtent(rank, dims, count);
+  if (code != Code::ok) return code;
+  if (view.rank != rank) return Code::shape_mismatch;
+  code = extentArray(rank, view.extents);
+  if (code != Code::ok) return code;
+  for (std::uint64_t i = 0; i < rank; ++i)
+    if (dims[i] != view.extents[i]) return Code::shape_mismatch;
+  return Code::ok;
+}
+
 // Full thread controls AND sticky status; distinct from the old runtime's
 // intentionally control-only helper. Restoration failure cannot return normally.
 using ScopedFp = platform::ClosedFpEnvironmentV1;
@@ -673,14 +694,8 @@ Status SessionAbiV2::readRanked(Frontier frontier, RankedResourceView view,
                                 Value &result) noexcept {
   if (!begin(frontier)) return status_;
   ActiveCall active(*this);
-  std::size_t count = 0;
-  auto code = rankedExtent(rank, dims, count);
+  auto code = requestedShape(view, rank, dims);
   if (code != Code::ok) return fail(code, frontier);
-  if (view.rank != rank) return fail(Code::shape_mismatch, frontier);
-  code = extentArray(rank, view.extents);
-  if (code != Code::ok) return fail(code, frontier);
-  for (std::uint64_t i = 0; i < rank; ++i)
-    if (dims[i] != view.extents[i]) return fail(Code::shape_mismatch, frontier);
   Value value;
   code = snapshotRanked(view, value);
   if (code != Code::ok) return fail(code, frontier);
@@ -705,16 +720,58 @@ Status SessionAbiV2::read(Frontier frontier, ResourceView view,
                      Value &result) noexcept {
   if (!begin(frontier)) return status_;
   ActiveCall active(*this);
-  std::size_t count = 0;
-  const auto requested = extent(rows, columns, count);
+  const auto requested = requestedShape(view, rows, columns);
   if (requested != Code::ok) return fail(requested, frontier);
-  if (view.rows != rows || view.columns != columns)
-    return fail(Code::shape_mismatch, frontier);
   Value storage;
   const auto code = snapshot(view, storage);
   if (code != Code::ok) return fail(code, frontier);
   result = std::move(storage);
   return succeed(frontier);
+}
+Status SessionAbiV2::borrow(Frontier f, ResourceView view, std::uint64_t rows,
+                            std::uint64_t columns, ReadLoanV1 &result) noexcept {
+  if (!begin(f)) return status_;
+  ActiveCall active(*this);
+  auto code = requestedShape(view, rows, columns);
+  if (code != Code::ok) return fail(code, f);
+  std::size_t count = 0;
+  code = validate(view, false, count);
+  if (code != Code::ok) return fail(code, f);
+  const std::uint64_t dims[] = {rows, columns};
+  return issueLoan(f, view.data, count, 2, dims, result);
+}
+Status SessionAbiV2::borrowRanked(Frontier f, RankedResourceView view,
+                                  std::uint64_t rank, const std::uint64_t *dims,
+                                  ReadLoanV1 &result) noexcept {
+  if (!begin(f)) return status_;
+  ActiveCall active(*this);
+  if (!rank || rank > maxTensorRank) return fail(Code::invalid_value, f);
+  auto code = requestedShape(view, rank, dims);
+  if (code != Code::ok) return fail(code, f);
+  std::size_t count = 0;
+  code = validate(view, false, count);
+  if (code != Code::ok) return fail(code, f);
+  return issueLoan(f, view.data, count, rank, dims, result);
+}
+Status SessionAbiV2::issueLoan(Frontier f, const float *data, std::size_t count,
+                               std::uint64_t rank, const std::uint64_t *dims,
+                               ReadLoanV1 &result) noexcept {
+  static_assert(std::extent_v<decltype(result.dims_)> == maxTensorRank);
+  if (result.issuer_) return fail(Code::invalid_value, f);
+  if (options_.candidate != Candidate::generated_strict)
+    return fail(Code::candidate_incompatible, f);
+#if !defined(MDSLC_CLOSED_HOST_SOURCE_GENERAL)
+  (void)data; (void)count; (void)rank; (void)dims;
+  return fail(Code::candidate_unavailable, f);
+#else
+  result.issuer_ = this;
+  result.publications_ = status_.publications;
+  result.rank_ = rank;
+  std::copy_n(dims, rank, result.dims_);
+  result.count_ = count;
+  result.data_ = data;
+  return succeed(f);
+#endif
 }
 Status SessionAbiV2::readForwarded(Frontier frontier, ResourceView view,
                                 std::uint64_t rows, std::uint64_t columns,
@@ -722,10 +779,8 @@ Status SessionAbiV2::readForwarded(Frontier frontier, ResourceView view,
   if (!begin(frontier)) return status_;
   ActiveCall active(*this);
   std::size_t count = 0;
-  const auto requested = extent(rows, columns, count);
+  const auto requested = requestedShape(view, rows, columns);
   if (requested != Code::ok) return fail(requested, frontier);
-  if (view.rows != rows || view.columns != columns)
-    return fail(Code::shape_mismatch, frontier);
   const auto code = validate(view, false, count);
   if (code != Code::ok) return fail(code, frontier);
   // These are compiler-realization sanity checks, not substitutes for the
@@ -1078,20 +1133,39 @@ Status SessionAbiV2::sumRank3(Frontier f,const Value &x,Numeric n,float &out) no
 Status SessionAbiV2::matrixSum(Frontier f,const Value &x,Numeric n,float &out) noexcept {
   return checkedScalar<Implementation::matrix_sum>(f,n,out,0,0,&x,nullptr);
 }
-namespace {
-struct TensorShape {
+// A borrowed pointer is usable only within this synchronous invocation and
+// before *any* publication, including an empty or scalar one. Every successful
+// publish increments publications, bounded by strictly increasing frontiers.
+bool TensorInputV1::valid(const Session *session, std::uint64_t publications) const noexcept {
+  if (!borrowed_) return owned_ && owned_->valid();
+  return loan_ && loan_->issuer_ == session && loan_->publications_ == publications &&
+         loan_->rank_ && loan_->rank_ <= maxTensorRank && (!loan_->count_ || loan_->data_);
+}
+std::uint64_t TensorInputV1::rank() const noexcept {
+  return borrowed_ ? loan_->rank_ : owned_->rank();
+}
+std::uint64_t TensorInputV1::extent(std::uint64_t axis) const noexcept {
+  return borrowed_ ? loan_->dims_[axis] : owned_->extent(axis);
+}
+const float *TensorInputV1::data() const noexcept {
+  return borrowed_ ? loan_->data_ : owned_->data();
+}
+
+struct SessionAbiV2::TensorShape {
   std::array<std::uint64_t, maxTensorRank> lhs{}, rhs{}, output{};
   std::uint64_t rank = 0;
+  Code bind(const TensorSignature &, TensorInputV1 x, TensorInputV1 y) noexcept;
 };
 
 // Signature validation bounds every index and the number of surviving axes.
 // Validate logical dimensions even if the element count happens to be zero.
-Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
-                     TensorShape &shape) noexcept {
-  if (x.rank() != sig.rank || (y && y->rank() != sig.rhs_rank))
+Code SessionAbiV2::TensorShape::bind(const TensorSignature &sig, TensorInputV1 x,
+                                     TensorInputV1 y) noexcept {
+  auto &shape = *this;
+  if (x.rank() != sig.rank || (y.present() && y.rank() != sig.rhs_rank))
     return Code::shape_mismatch;
   for (std::uint64_t i = 0; i < sig.rank; ++i) shape.lhs[i] = x.extent(i);
-  for (std::uint64_t i = 0; i < sig.rhs_rank; ++i) shape.rhs[i] = y->extent(i);
+  for (std::uint64_t i = 0; i < sig.rhs_rank; ++i) shape.rhs[i] = y.extent(i);
   const auto matches = [](const auto &small, std::uint64_t small_rank,
                           const auto &large, std::uint64_t offset) {
     // The producer and all projected consumers enforce the same exact
@@ -1106,7 +1180,7 @@ Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
     if (sig.projectedFusion())
       return matches(shape.rhs, sig.rhs_rank, shape.lhs, sig.projection_axis);
     if (sig.projected()) return matches(shape.rhs, sig.rhs_rank, shape.lhs, sig.axis);
-    return !y || shape.lhs == shape.rhs;
+    return !y.present() || shape.lhs == shape.rhs;
   };
   if (sig.mappedSum() && !mapMatches()) return Code::shape_mismatch;
   switch (sig.op) {
@@ -1175,6 +1249,7 @@ Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
   return Code::ok;
 }
 
+namespace {
 // Host expf may signal range errors through errno as well as FP status.
 // Preserve the caller's errno even on a failed validation after invocation.
 struct RestoreExpErrno {
@@ -1247,21 +1322,27 @@ Status SessionAbiV2::invokeStrictScalar(Frontier f, std::uint64_t spec, float x,
 
 Status SessionAbiV2::checkBroadcast(Frontier f, std::uint64_t spec,
                                     const Value &small, const Value &like) noexcept {
-  return checkTensorProducer(f, spec, small, &like, /*broadcast=*/true);
+  return checkTensorProducer(f, spec, TensorInputV1{&small}, TensorInputV1{&like},
+                             ProducerGuard::Broadcast);
 }
 
 Status SessionAbiV2::checkMap(Frontier f, std::uint64_t spec,
                               const Value &x, const Value &y) noexcept {
-  return checkTensorProducer(f, spec, x, &y, /*broadcast=*/false);
+  return checkMapInputs(f, spec, TensorInputV1{&x}, TensorInputV1{&y});
+}
+
+Status SessionAbiV2::checkMapInputs(Frontier f, std::uint64_t spec,
+                                    TensorInputV1 x, TensorInputV1 y) noexcept {
+  return checkTensorProducer(f, spec, x, y, ProducerGuard::Map);
 }
 
 Status SessionAbiV2::checkScalarRhsMap(Frontier f, std::uint64_t spec,
                                        const Value &x) noexcept {
-  return checkTensorProducer(f, spec, x, nullptr, /*broadcast=*/false);
+  return checkTensorProducer(f, spec, TensorInputV1{&x}, {}, ProducerGuard::ScalarRhsMap);
 }
 
 Status SessionAbiV2::checkTensorProducer(Frontier f, std::uint64_t spec,
-                                         const Value &x, const Value *y, bool broadcast) noexcept {
+                                         TensorInputV1 x, TensorInputV1 y, ProducerGuard guard) noexcept {
   if (!begin(f)) return status_;
   ActiveCall active(*this);
   candidate_report_ = {f, options_.candidate, Implementation::none, Numeric::strict_f32};
@@ -1270,13 +1351,17 @@ Status SessionAbiV2::checkTensorProducer(Frontier f, std::uint64_t spec,
     return fail(code, f);
   };
   const TensorSignature sig(spec);
-  const bool matches = broadcast ? sig.op == TensorOp::Broadcast
-                                 : sig.binaryMap() && !sig.projected();
-  if (!matches || !sig.valid() || (y != nullptr) != (sig.rhs_rank != 0) ||
-      !x.valid() || (y && !y->valid()))
+  const bool matches = guard == ProducerGuard::Broadcast
+      ? sig.op == TensorOp::Broadcast
+      : sig.binaryMap() && !sig.projected() &&
+        ((guard == ProducerGuard::Map && sig.rhs_rank != 0) ||
+         (guard == ProducerGuard::ScalarRhsMap && sig.rhs_rank == 0));
+  if (!matches || !sig.valid() || y.present() != (sig.rhs_rank != 0) ||
+      !x.valid(this, status_.publications) ||
+      (y.present() && !y.valid(this, status_.publications)))
     return reject(Code::invalid_value);
   TensorShape shape;
-  auto code = bindTensorShape(sig, x, y, shape);
+  auto code = shape.bind(sig, x, y);
   if (code != Code::ok) return reject(code);
   if (options_.candidate != Candidate::generated_strict)
     return reject(Code::candidate_incompatible);
@@ -1305,6 +1390,14 @@ Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x
                                   const Value *y, float scalar_rhs, Value *out,
                                   float *scalar_out, const Value *on_true,
                                   const Value *on_false) noexcept {
+  return strictTensorInputs(f, spec, TensorInputV1{&x}, TensorInputV1{y}, scalar_rhs,
+                            out, scalar_out, TensorInputV1{on_true}, TensorInputV1{on_false});
+}
+
+Status SessionAbiV2::strictTensorInputs(Frontier f, std::uint64_t spec, TensorInputV1 x,
+                                        TensorInputV1 y, float scalar_rhs, Value *out,
+                                        float *scalar_out, TensorInputV1 on_true,
+                                        TensorInputV1 on_false) noexcept {
   const TensorSignature sig(spec);
   const bool host_exp = sig.op == TensorOp::Exp;
   RestoreExpErrno restore_errno(host_exp);
@@ -1319,22 +1412,24 @@ Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x
   const bool scalar = sig.op == TensorOp::Sum || sig.op == TensorOp::Max ||
                       sig.op == TensorOp::MappedSum || sig.op == TensorOp::ProjectedMappedSum;
   const bool select = sig.op == TensorOp::SelectCmp;
-  if (!sig.valid() || (y != nullptr) != (sig.rhs_rank != 0) ||
-      ((sig.projected() || sig.fusedMap()) && (out == &x || out == y)) ||
-      (on_true != nullptr) != select || (on_false != nullptr) != select ||
-      (select && (!on_true->valid() || !on_false->valid())) ||
+  const auto epoch = status_.publications;
+  if (!sig.valid() || y.present() != (sig.rhs_rank != 0) ||
+      ((sig.projected() || sig.projectedFusion()) && (x.borrowed_ || y.borrowed_)) ||
+      ((sig.projected() || sig.fusedMap()) && out && (out == x.owner() || out == y.owner())) ||
+      on_true.present() != select || on_false.present() != select ||
+      (select && (!on_true.valid(this, epoch) || !on_false.valid(this, epoch))) ||
       (scalar_out != nullptr) != scalar || (out != nullptr) == scalar ||
-      !x.valid() || (y && !y->valid()))
+      !x.valid(this, epoch) || (y.present() && !y.valid(this, epoch)))
     return reject(Code::invalid_value);
   TensorShape shape;
-  auto code = bindTensorShape(sig, x, y, shape);
+  auto code = shape.bind(sig, x, y);
   if (code != Code::ok) return reject(code);
   // Both arms are eager operands, even for empty domains or constant masks.
   if (select) {
-    for (const auto *arm : {on_true, on_false}) {
-      if (arm->rank() != shape.rank) return reject(Code::shape_mismatch);
+    for (const auto arm : {on_true, on_false}) {
+      if (arm.rank() != shape.rank) return reject(Code::shape_mismatch);
       for (std::uint64_t i = 0; i < shape.rank; ++i)
-        if (arm->extent(i) != shape.output[i]) return reject(Code::shape_mismatch);
+        if (arm.extent(i) != shape.output[i]) return reject(Code::shape_mismatch);
     }
   }
   if (options_.candidate != Candidate::generated_strict)
@@ -1361,7 +1456,7 @@ Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x
   if (!fp.valid()) return reject(Code::unsupported_fp_environment);
   if (!count) {
     candidate_report_.actual = Implementation::empty_output;
-  } else if (x.storage_->elements.empty()) {
+  } else if (x.borrowed_ ? x.loan_->count_ == 0 : x.owned_->storage_->elements.empty()) {
     // Only a reduction with K=0 can have a nonempty result from empty x.
     // Sums and contractions keep the value-initialized positive zero.
     if (sig.op == TensorOp::Max || sig.op == TensorOp::MaxAxis) {
@@ -1377,13 +1472,13 @@ Status SessionAbiV2::strictTensor(Frontier f, std::uint64_t spec, const Value &x
     candidate_report_.invocation_attempted = true;
     candidate_report_.actual_threads = 1;
     // ReshapeLike receives the shape witness, never its element buffer.
-    const auto *rhs = y && sig.op != TensorOp::ReshapeLike ? y->data() : nullptr;
-    const float *const arms[] = {select ? on_true->data() : nullptr,
-                                 select ? on_false->data() : nullptr};
+    const auto *rhs = y.present() && sig.op != TensorOp::ReshapeLike ? y.data() : nullptr;
+    const float *const arms[] = {select ? on_true.data() : nullptr,
+                                 select ? on_false.data() : nullptr};
     if (__matcore_strict_tensor_v2(
             f, spec, x.data(), rhs,
             scalar ? &reduced : owned.storage_->elements.data(), shape.lhs.data(),
-            y ? shape.rhs.data() : nullptr, scalar_rhs, select ? arms : nullptr) != 1)
+            y.present() ? shape.rhs.data() : nullptr, scalar_rhs, select ? arms : nullptr) != 1)
       code = Code::candidate_failure;
   }
   if (!fp.controlsUnchanged()) code = Code::candidate_failure;
@@ -1412,7 +1507,7 @@ Status SessionAbiV2::consumeTensor(Frontier f, std::uint64_t spec, Value &x,
       x.storage_->references.load(std::memory_order_acquire) != 1)
     return reject(Code::invalid_value);
   TensorShape shape;
-  auto code = bindTensorShape(sig, x, y, shape);
+  auto code = shape.bind(sig, TensorInputV1{&x}, TensorInputV1{y});
   if (code != Code::ok) return reject(code);
   if (options_.candidate != Candidate::generated_strict)
     return reject(Code::candidate_incompatible);

@@ -21,6 +21,7 @@
 
 namespace dr = matcore::mdslc::driver;
 namespace cg = matcore::mdslc::codegen;
+namespace ten = cg::tensor;
 namespace cpu = matcore::mdslc::cpu_candidate;
 namespace cr = matcore::mdslc::closed_region;
 namespace fe = matcore::mdslc::frontend;
@@ -91,6 +92,10 @@ void challenge(const std::filesystem::path &fixture) {
   auto native=cg::MlirNativeRegion::issue(e,opt,false,error);
   require(bool(native),error);
   checkDispatch(native->generalLeaf().llvm_ir);
+  ten::Recipe step{ten::abi::tensorSpec(ten::abi::TensorOp::ScalarIterate,0)};
+  step.steps={{ten::ScalarStep::Kind::Mul,1,1},{ten::ScalarStep::Kind::Add,3,2}};
+  require(!ten::shim(step).empty() && ten::shim(step,1).empty() && ten::shim(step,2).empty(),
+          "nonzero tensor loan mask accepted for a scalar recurrence");
   require(cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error),error);
   require(e.entryBinding() && e.entryBinding()->iteration_steps.size()==2 &&
           e.entryBinding()->value_helpers.empty(),"expected two distinct step definitions");

@@ -212,9 +212,9 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   const auto &e = *input.evidence;
   std::string error;
   const auto opt = (mode=="--map-chain" || mode=="--root-maps" || mode=="--scalar-chain" ||
-                    mode=="--map-pair" || mode=="--project-chain") ? cg::ClosedHostOptimization::FuseMapChain :
+                    mode=="--map-pair" || mode=="--project-chain" || mode=="--loan-chain") ? cg::ClosedHostOptimization::FuseMapChain :
                    mode=="--reuse" ? cg::ClosedHostOptimization::ReuseLastUse :
-                   (mode=="--map-sum" || mode=="--retire") ? cg::ClosedHostOptimization::FuseMapSum :
+                   (mode=="--map-sum" || mode=="--retire" || mode=="--borrow") ? cg::ClosedHostOptimization::FuseMapSum :
                    mode=="--project" ? cg::ClosedHostOptimization::ProjectBroadcast :
                                        cg::ClosedHostOptimization::None;
   auto native = cg::MlirNativeRegion::issue(e,opt,false,error);
@@ -228,15 +228,104 @@ void run(const std::filesystem::path &source, const std::string &mode) {
   if (mode=="--reindex") context.getOrLoadDialect<mlir::memref::MemRefDialect>();
   auto graph = mlir::parseSourceString<mlir::ModuleOp>(native->structuredRegion(),&context);
   require(bool(graph),"could not parse actual scalar region");
+  if (mode=="--borrow" || mode=="--loan-chain") {
+    const bool chain=mode=="--loan-chain";
+    using Life = cg::TensorLifetime;
+    const auto policy=cg::ClosedCpuPolicy::GeneratedStrict;
+    auto issued=cg::MlirNativeRegion::issue(e,opt,false,error,cpu::StrictGemmScheduleV1::ScalarMNK,
+                                          {},policy,Life::Borrow);
+    require(bool(issued),error);
+    require(issued->borrowedReads()==(chain ? "1:6,2:8,15:19,20:23" : "1:6") && native->borrowedReads().empty() &&
+            issued->retiredHandles().empty() && issued->identity()!=native->identity(),
+            "mapped operand must live through the actual reduction");
+    require(cg::verifyMlirNativeRegionProposal(e,opt,issued->structuredRegion(),error,Life::Borrow),error);
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,issued->structuredRegion(),error) &&
+            !cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error,Life::Borrow) &&
+            !cg::verifyMlirNativeRegionProposal(e,opt,issued->structuredRegion(),error,Life::Retire),
+            "borrowing is not a snapshot or a slot retirement");
+    if (chain) {
+      for (unsigned variant=0; variant<2; ++variant) {
+        auto copy=mlir::parseSourceString<mlir::ModuleOp>(issued->structuredRegion(),&context);
+        require(bool(copy),"cannot parse borrowed map chain");
+        llvm::SmallVector<mlir::func::CallOp> calls;
+        copy->walk([&](mlir::func::CallOp call) { calls.push_back(call); });
+        require(calls.size()==28 && calls[5].getCallee().ends_with("_borrow_1") &&
+                calls[7].getCallee().ends_with("_borrow_2") &&
+                calls[15].getCallee().ends_with("_borrow_2") &&
+                calls[16].getOperand(3)==calls[16].getOperand(4),"unexpected map-chain realization");
+        if (!variant) {
+          // Same pair recipe and pointer ABI, opposite physical owners.
+          auto mask=calls[5].getCalleeAttr();
+          calls[5].setCalleeAttr(calls[7].getCalleeAttr());
+          calls[7].setCalleeAttr(mask);
+        } else {
+          // The f15 loan is live but not the f17 shape witness.
+          calls[16]->setOperand(3,calls[15].getOperand(4));
+        }
+        require(mlir::succeeded(mlir::verify(*copy)),"invalid chain mutation");
+        require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error,Life::Borrow) &&
+                error.find("source frontier")!=std::string::npos,"accepted wrong map loan: "+error);
+      }
+      return;
+    }
+    // All three subtractions use one function and opaque pointer arguments.
+    // Only source-derived bindings distinguish their permitted adapters.
+    for (unsigned variant=0;variant!=6;++variant) {
+      auto copy=mlir::parseSourceString<mlir::ModuleOp>(issued->structuredRegion(),&context);
+      require(bool(copy),"cannot parse borrowed graph");
+      llvm::SmallVector<mlir::func::CallOp> apps;
+      copy->walk([&](mlir::func::CallOp call) { apps.push_back(call); });
+      require(apps.size()==8 && apps[1].getCallee().ends_with("_borrow_3") &&
+              apps[2].getCallee().ends_with("_borrow_2") && !apps[3].getCallee().contains("borrow") &&
+              apps[4].getCallee().ends_with("_borrow_2") && apps[5].getCallee().ends_with("_borrow_2"),
+              "lost per-call realization");
+      switch (variant) {
+      case 0: apps[1].setCallee(apps[3].getCallee()); break;
+      case 1: apps[3].setCallee(apps[2].getCallee()); break;
+      case 2: apps[4]->setOperand(4,apps[4].getOperand(3)); break;
+      case 3: apps[5]->setOperand(4,apps[5].getOperand(3)); break;
+      case 4: apps[2]->setOperand(3,apps[2].getOperand(4)); break;
+      case 5: {
+        // A type-correct pointer use outside the proven adapters invalidates
+        // the loan even if its result is otherwise dead.
+        mlir::OpBuilder b(apps[1].getOperation());
+        auto loan=apps[1].getOperand(3);
+        mlir::LLVM::ICmpOp::create(b,apps[1].getLoc(),mlir::LLVM::ICmpPredicate::ne,loan,loan);
+        break;
+      }
+      }
+      require(mlir::succeeded(mlir::verify(*copy)),"invalid mutation");
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error,Life::Borrow) &&
+              error.find("source frontier")!=std::string::npos,"borrowed binding accepted: "+error);
+    }
+    if (sdk.accelerators.empty()) {
+      dr::Staging fixture(std::filesystem::temp_directory_path());
+      dr::SourcePatternBundle bundle(fixture.path/"program");
+      const auto stage=fixture.path/"helper";
+      std::filesystem::create_directory(stage);
+      auto instance=dr::SourcePatternInstance::issue(sdk,bundle,e,"pipeline",policy,opt,
+          {0,0,dr::SourcePatternRealizationV1::ScalarMNK,cg::ExperimentalCompilerPipeline::MlirNative},Life::Borrow);
+      auto inputs=instance.compilerInputs(stage,e);
+      require(inputs.tensor_lifetime==Life::Borrow,"issuer lost borrowed read");
+      for (auto other : {Life::Retire,Life::Standard}) {
+        inputs.tensor_lifetime=other;
+        auto rejected=cg::compileExperimentalRegionToLLVM(e,inputs,policy,opt);
+        require(!rejected && rejected.error=="source-pattern private tensor lifetimes differ from the requested controls" &&
+                !std::filesystem::exists(stage/"region-helper.cpp"),
+                "mismatched loan binding was not refused before emission");
+      }
+    }
+    return;
+  }
   if (mode=="--retire") {
     auto retired=cg::MlirNativeRegion::issue(e,opt,false,error,cpu::StrictGemmScheduleV1::ScalarMNK,
-        {},cg::ClosedCpuPolicy::GeneratedStrict,true);
+        {},cg::ClosedCpuPolicy::GeneratedStrict,cg::TensorLifetime::Retire);
     require(bool(retired),error);
     require(native->retiredHandles().empty() && retired->retiredHandles()=="6:5,10:9,13:12,18:1,18:2" &&
             native->mathLLVM()==retired->mathLLVM(),"retirement changed the leaf or its operand lifetimes");
-    require(cg::verifyMlirNativeRegionProposal(e,opt,retired->structuredRegion(),error,true),error);
+    require(cg::verifyMlirNativeRegionProposal(e,opt,retired->structuredRegion(),error,cg::TensorLifetime::Retire),error);
     require(!cg::verifyMlirNativeRegionProposal(e,opt,retired->structuredRegion(),error) &&
-            !cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error,true),
+            !cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error,cg::TensorLifetime::Retire),
             "retirement and scope-cleanup proposals are not interchangeable");
     // A real issuer with lifetime shortening cannot be re-presented to
     // compileRegion as an ordinary lexical-scope instance.
@@ -247,10 +336,10 @@ void run(const std::filesystem::path &source, const std::string &mode) {
       std::filesystem::create_directory(stage);
       const auto policy=cg::ClosedCpuPolicy::GeneratedStrict;
       auto instance=dr::SourcePatternInstance::issue(sdk,bundle,e,"pipeline",policy,opt,
-          {0,0,dr::SourcePatternRealizationV1::ScalarMNK,cg::ExperimentalCompilerPipeline::MlirNative},true);
+          {0,0,dr::SourcePatternRealizationV1::ScalarMNK,cg::ExperimentalCompilerPipeline::MlirNative},cg::TensorLifetime::Retire);
       auto inputs=instance.compilerInputs(stage,e);
-      require(inputs.retire_temporaries,"issuer lost the lifetime request");
-      inputs.retire_temporaries=false;
+      require(inputs.tensor_lifetime == cg::TensorLifetime::Retire,"issuer lost the lifetime request");
+      inputs.tensor_lifetime=cg::TensorLifetime::Standard;
       auto rejected=cg::compileExperimentalRegionToLLVM(e,inputs,policy,opt);
       require(!rejected && rejected.error=="source-pattern private tensor lifetimes differ from the requested controls" &&
               !std::filesystem::exists(stage/"region-helper.cpp"),
@@ -284,7 +373,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
       }
       }
       require(mlir::succeeded(mlir::verify(*copy)),"malformed retirement probe");
-      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error,true) &&
+      require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error,cg::TensorLifetime::Retire) &&
               error.find("source frontier")!=std::string::npos,
               "a valid but unsafe lifetime graph passed source verification: "+error);
     }
@@ -339,7 +428,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
     constexpr auto policy=cg::ClosedCpuPolicy::GeneratedStrict;
     auto issue=[&](Order order) {
       return cg::MlirNativeRegion::issue(e,opt,false,error,cpu::StrictGemmScheduleV1::ScalarMNK,
-          {},policy,false,order);
+          {},policy,cg::TensorLifetime::Standard,order);
     };
     require(!issue(static_cast<Order>(7)),"unknown traversal accepted");
     auto ordered=issue(Order::Input);
@@ -352,7 +441,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
             ordered->generalLeaf().bufferized_ir==native->generalLeaf().bufferized_ir &&
             ordered->mathLLVM()!=native->mathLLVM() && ordered->identity()!=native->identity(),
             "mapped input order did not isolate the eligible folds");
-    require(cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error,false,Order::Input),error);
+    require(cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error,cg::TensorLifetime::Standard,Order::Input),error);
     checkProjectedStages(native->generalLeaf(),context,false);
     checkProjectedStages(ordered->generalLeaf(),context,true);
     require(!cg::emitExperimentalRegion(e,policy,opt,ordered.get()) &&
@@ -367,7 +456,7 @@ void run(const std::filesystem::path &source, const std::string &mode) {
         std::filesystem::create_directory(stage);
         auto instance=dr::SourcePatternInstance::issue(sdk,bundle,e,"pipeline",policy,opt,
             {0,0,dr::SourcePatternRealizationV1::ScalarMNK,cg::ExperimentalCompilerPipeline::MlirNative},
-            false,expected);
+            cg::TensorLifetime::Standard,expected);
         auto inputs=instance.compilerInputs(stage,e);
         require(inputs.mapped_sum_order==expected,"issuer lost mapped traversal");
         inputs.mapped_sum_order=expected==Order::Default ? Order::Input : Order::Default;
@@ -984,11 +1073,13 @@ int main(int argc, char **argv) {
                                  std::string(argv[2])=="--matrix" || std::string(argv[2])=="--dense" ||
                                  std::string(argv[2])=="--snapshot" || std::string(argv[2])=="--view2" ||
                                  std::string(argv[2])=="--reuse" || std::string(argv[2])=="--project" ||
-                                 std::string(argv[2])=="--retire" || std::string(argv[2])=="--project-chain" ||
+                                 std::string(argv[2])=="--retire" || std::string(argv[2])=="--borrow" || std::string(argv[2])=="--project-chain" ||
                                  std::string(argv[2])=="--map-sum" || std::string(argv[2])=="--map-pair" ||
                                  std::string(argv[2])=="--scalar-chain" || std::string(argv[2])=="--root-maps" || std::string(argv[2])=="--map-chain" || std::string(argv[2])=="--general"))) return 2;
     const auto source=std::filesystem::absolute(argv[1]);
     run(source,argc==3 ? argv[2] : "");
+    if (argc==3 && std::string(argv[2])=="--borrow")
+      run(source.parent_path()/"borrow_chain.mdsl","--loan-chain");
     if (argc==3 && std::string(argv[2])=="--general")
       run(source.parent_path()/"general_unseen_reindex.mdsl","--reindex");
     if (argc==3 && std::string(argv[2])=="--general")

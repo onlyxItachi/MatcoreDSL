@@ -19,7 +19,7 @@ struct Invocation {
   bool mlir_native = false;
   bool native_shims_seen = false;
   bool optimize_native_shims = false;
-  bool retire_temporaries = false;
+  codegen::TensorLifetime lifetime = codegen::TensorLifetime::Standard;
   codegen::MappedSumOrder mapped_sum_order = codegen::MappedSumOrder::Default;
   unsigned candidate_count = 0;
   std::optional<OutputTileRequest> output_tiles;
@@ -35,9 +35,13 @@ Invocation parse(int argc, char **argv) {
     if (argument == "-o") { if (!args.output.empty()) reject("duplicate -o"); args.output = value(); }
     else if (argument == "--region") { if (!args.region.empty()) reject("duplicate --region"); args.region = value(); }
     else if (argument == "-c") args.compile_only = true;
-    else if (argument == "--retire-temporaries") {
-      if (args.retire_temporaries) reject("duplicate --retire-temporaries");
-      args.retire_temporaries = true;
+    else if (argument == "--retire-temporaries" || argument == "--borrow-inputs") {
+      const auto choice = argument == "--retire-temporaries" ? codegen::TensorLifetime::Retire
+                                                            : codegen::TensorLifetime::Borrow;
+      if (args.lifetime == choice) reject("duplicate " + std::string(argument));
+      if (args.lifetime != codegen::TensorLifetime::Standard)
+        reject("--borrow-inputs does not combine with --retire-temporaries");
+      args.lifetime = choice;
     }
     else if (argument == "--mapped-sum-input-order") {
       if (args.mapped_sum_order != codegen::MappedSumOrder::Default)
@@ -102,7 +106,10 @@ Invocation parse(int argc, char **argv) {
     reject("--mapped-sum-input-order requires --optimization fuse-map-sum or fuse-map-chain "
            "with baseline MLIR-native generated-strict, no tiles and no -c");
   const bool tensorOpt = codegen::isGeneralTensorOptimization(args.optimization);
-  if (args.retire_temporaries && (!baselineMath ||
+  if (args.lifetime == codegen::TensorLifetime::Borrow &&
+      (!baselineMath || !codegen::supportsReadLoans(args.optimization)))
+    reject("--borrow-inputs requires baseline MLIR-native generated-strict with none, fuse-map-sum or fuse-map-chain");
+  if (args.lifetime == codegen::TensorLifetime::Retire && (!baselineMath ||
       (!tensorOpt && args.optimization != codegen::ClosedHostOptimization::None)))
     reject("--retire-temporaries requires baseline MLIR-native generated-strict general tensor math");
   const bool sourceMathOpt = codegen::isSourceMathOptimization(args.optimization);
@@ -151,6 +158,7 @@ int run(int argc, char **argv) {
         << "  --optimization " << optimizationUsage() << "  (default none)\n"
         << "  --mapped-sum-input-order  (fused sums over non-final axes; "
            "requires fuse-map-sum or fuse-map-chain)\n"
+        << "  --borrow-inputs  (general MLIR-native; checked reads ending before any write)\n"
         << "  --retire-temporaries  (general tensor MLIR-native; release dead private handles)\n"
         << "  --native-shims baseline|optimized  (MLIR-native only)\n"
         << "  --gemm-output-tiles M,N | --gemm-output-tiles-peel-n M,N  (eligible GEMMs only)\n"
@@ -194,11 +202,11 @@ int run(int argc, char **argv) {
   if (args.output_tiles)
     source_pattern.emplace(SourcePatternInstance::issue(installation, *bundle,
         *admitted.evidence, args.region, args.policy, args.optimization,
-        *args.output_tiles, args.retire_temporaries, args.mapped_sum_order));
+        *args.output_tiles, args.lifetime, args.mapped_sum_order));
   auto compiler_inputs = source_pattern ? source_pattern->compilerInputs(staging.path / "helper", *admitted.evidence)
                                        : installation.compilerInputs(staging.path / "helper");
   compiler_inputs.optimize_native_shims = args.optimize_native_shims;
-  compiler_inputs.retire_temporaries = args.retire_temporaries;
+  compiler_inputs.tensor_lifetime = args.lifetime;
   auto compilation = codegen::compileExperimentalRegionToLLVM(*admitted.evidence,
       compiler_inputs, args.policy, args.optimization);
   if (!compilation) {
