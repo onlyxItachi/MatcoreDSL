@@ -84,8 +84,11 @@ def classify(event, payload, commit, ref, protected):
             return "both"
         return "prose" if prose_only(base, commit) else "full"
     if event == "push":
-        if (protected == "false" and FEATURE.fullmatch(ref) and not payload.get("deleted", True)
-                and ref != "refs/heads/" + payload["repository"]["default_branch"]):
+        default = payload.get("repository", {}).get("default_branch")
+        if (protected == "false" and FEATURE.fullmatch(ref)
+                and payload.get("deleted") is False and payload.get("after") == commit
+                and payload.get("ref") == ref and isinstance(default, str) and default.strip()
+                and ref != "refs/heads/" + default):
             return "branch"
         return "post"
     if event in ("workflow_dispatch", "merge_group"):
@@ -119,7 +122,7 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["plan"]:
         mode = classify(event, json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()),
                         os.environ["GITHUB_SHA"], os.environ["GITHUB_REF"],
-                        os.environ["GITHUB_REF_PROTECTED"])
+                        os.environ.get("GITHUB_REF_PROTECTED"))
         print("route=" + mode)
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
             print("mode=" + mode, file=out)

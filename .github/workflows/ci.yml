@@ -2,16 +2,51 @@ name: ci
 
 on:
   push:
-    branches:
-      - main
   pull_request:
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+  merge_group:
+
+permissions:
+  contents: read
+
+# Do not group by branch or base: every member of a stack can share one.
+# Replays and non-PR runs have their own group, even while pending.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.event.pull_request.number && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.event.action == 'synchronize' }}
 
 jobs:
+  plan:
+    name: Classify checked tree
+    runs-on: ubuntu-24.04
+    outputs:
+      mode: ${{ steps.route.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exercise routing and measurement controls
+        run: |
+          python3 -IB .github/scripts/test_ci_route.py
+          python3 -IB .github/scripts/test_ci_costs.py
+      - id: route
+        run: python3 -IB .github/scripts/ci_route.py plan
+
   build-and-test:
+    needs: plan
+    if: needs.plan.outputs.mode != 'prose' && needs.plan.outputs.mode != 'branch'
     runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record legacy checkout
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git log -1 --format='checked=%H tree=%T'
 
       - name: Install system dependencies
         run: |
@@ -40,3 +75,50 @@ jobs:
 
       - name: Test
         run: python3 tests/test_matmul.py
+
+  native:
+    needs: plan
+    if: needs.plan.outputs.mode != 'prose' && needs.plan.outputs.mode != 'branch'
+    uses: ./.github/workflows/mdslc-native.yml
+    with:
+      use_pr_head: ${{ github.event_name == 'pull_request' }}
+
+  windows:
+    needs: plan
+    if: needs.plan.outputs.mode != 'prose' && needs.plan.outputs.mode != 'branch'
+    uses: ./.github/workflows/mdslc-windows.yml
+    with:
+      use_pr_head: ${{ github.event_name == 'pull_request' }}
+
+  arm:
+    needs: plan
+    if: needs.plan.outputs.mode == 'full' || needs.plan.outputs.mode == 'both'
+    uses: ./.github/workflows/mdslc-arm64.yml
+
+  merge-native:
+    needs: plan
+    if: needs.plan.outputs.mode == 'both'
+    uses: ./.github/workflows/mdslc-native.yml
+    with:
+      use_pr_head: false
+
+  merge-windows:
+    needs: plan
+    if: needs.plan.outputs.mode == 'both'
+    uses: ./.github/workflows/mdslc-windows.yml
+    with:
+      use_pr_head: false
+
+  verdict:
+    name: MDSLC ${{ github.event_name }} verdict
+    needs: [plan, build-and-test, native, windows, arm, merge-native, merge-windows]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require the complete selected matrix
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: python3 -IB .github/scripts/ci_route.py verdict

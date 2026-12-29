@@ -1,18 +1,12 @@
 name: mdslc-native
 
 on:
-  push:
-    paths:
-      - ".github/workflows/mdslc-native.yml"
-      - "AGENTS.md"
-      - "compiler/**"
-      - "docs/mdslc/**"
-  pull_request:
-    paths:
-      - ".github/workflows/mdslc-native.yml"
-      - "AGENTS.md"
-      - "compiler/**"
-      - "docs/mdslc/**"
+  workflow_call:
+    inputs:
+      use_pr_head:
+        required: true
+        type: boolean
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -84,6 +78,16 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checked commit and record tree
+        shell: bash
+        env:
+          EXPECTED: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git log -1 --format='checked=%H tree=%T'
 
       - name: Add the official LLVM 21 repository
         run: |
@@ -366,6 +370,16 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checked commit and record tree
+        shell: bash
+        env:
+          EXPECTED: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git log -1 --format='checked=%H tree=%T'
 
       - name: Add the official LLVM 21 repository
         run: |
@@ -471,6 +485,16 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checked commit and record tree
+        shell: bash
+        env:
+          EXPECTED: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git log -1 --format='checked=%H tree=%T'
 
       - name: Add the official LLVM 21 repository
         run: |
@@ -633,6 +657,16 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checked commit and record tree
+        shell: bash
+        env:
+          EXPECTED: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git log -1 --format='checked=%H tree=%T'
 
       - name: Add the official LLVM 21 repository
         run: |
