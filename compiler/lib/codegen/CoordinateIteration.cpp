@@ -4,7 +4,8 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
-#include "mlir/Dialect/Linalg/Transforms/Transforms.h"
+#include "mlir/Dialect/Linalg/Passes.h"
+#include "mlir/Pass/PassManager.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
@@ -100,17 +101,21 @@ bool vectorizeCoordinates(func::FuncOp fn,const Recipe &recipe,std::string &erro
   ctx->getOrLoadDialect<vector::VectorDialect>();
   auto maps=fn.front().getOps<linalg::GenericOp>();
   if (!rank || !llvm::hasSingleElement(maps)) return fail("expected the dense step map");
-  auto map=*maps.begin();
-  IRRewriter b(map);
-  auto loops=linalg::linalgOpToAffineLoops(b,map);
-  if (failed(loops) || loops->size()!=rank) return fail("cannot expose spatial axes");
-  b.eraseOp(map);
+  // Use the pass (including folding the identity affine.apply indices
+  // and dead output load), not just the raw loop construction helper.
+  auto pm=PassManager::on<func::FuncOp>(ctx);
+  pm.addPass(createConvertLinalgToAffineLoopsPass());
+  if (failed(pm.run(fn))) return fail("cannot expose spatial axes");
+  SmallVector<For> loops;
+  fn.walk<WalkOrder::PreOrder>([&](For loop){loops.push_back(loop);});
+  if (loops.size()!=rank) return fail("expected one spatial loop per axis");
+  IRRewriter b(ctx);
   auto loc=fn.getLoc();
   SmallVector<Value> coords;
   For tail;
   Value n;
-  for (auto [axis, op]:llvm::enumerate(*loops)) {
-    tail=dyn_cast<For>(op);
+  for (auto [axis, loop]:llvm::enumerate(loops)) {
+    tail=loop;
     if (!tail || tail.getStepAsInt()!=1 || !llvm::hasSingleElement(tail.getUpperBoundOperands()))
       return fail("expected one unit-stride axis");
     n=tail.getUpperBoundOperands().front();
