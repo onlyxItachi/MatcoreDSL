@@ -106,6 +106,14 @@ def measure(run, jobs, seen_jobs):
                          and all(s[4] in ("skipped", "success") for s in steps))
         created = stamp(created)
         require(created >= origin, f"job predates run: {jid}")
+        # GitHub supplies start/end times even when no runner acquired
+        # the job. Conditional reusable calls can end *before* creation.
+        # Do not repair those timestamps or guess their runner/queue cost.
+        if status == "completed" and not steps:
+            require(outcome and outcome != "success", f"success without execution: {jid}")
+            totals["skipped_jobs" if outcome == "skipped" else "unmeasured_jobs"] += 1
+            complete = False
+            continue
         if start is not None and stamp(start) < created:
             # filter=all can reissue a prior successful row under a fresh ID.
             prior = earlier.get(name)
