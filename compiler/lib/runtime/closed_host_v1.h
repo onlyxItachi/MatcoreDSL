@@ -35,7 +35,7 @@ enum class Implementation : std::uint8_t {
   generated_host_libm_exp = 38, empty_maximum = 39,
   generated_strict_scalar_map = 40, generated_host_libm_scalar_exp = 41,
   generated_strict_scalar_iterate = 42, generated_strict_tensor_iterate = 43,
-  zero_iterations = 44
+  zero_iterations = 44, generated_strict_contract_iterate = 45
 };
 enum class MatrixOrientation : std::uint8_t { Normal, Transpose };
 struct Options { Candidate candidate = Candidate::native_strict; };
@@ -256,6 +256,11 @@ public:
   // the same immutable value, but neither may be the output slot.
   Status strictIterateTensorField(Frontier, std::uint64_t spec, const Value &initial,
                                   const Value &invariant, std::uint64_t count, Value &out) noexcept;
+  // Whole-state backedge. Both inputs are immutable owners, possibly the
+  // same value. The square matrix must preserve the selected state edge
+  // even at zero trips. Neither input slot can be the result slot.
+  Status strictIterateContract(Frontier, std::uint64_t spec, const Value &initial,
+                               const Value &matrix, std::uint64_t count, Value &out) noexcept;
   // Guard-only broadcast for an authenticated adjacent, sole RHS use. The
   // compiler keeps both operands live and binds that same like as the next
   // map's lhs. No Value, allocation, candidate invocation or borrowed pointer.
@@ -354,7 +359,8 @@ private:
   struct ActiveCall;
   Status invokeStrictScalar(Frontier, std::uint64_t spec, float x, float y,
                             const std::uint64_t *steps, float &out) noexcept;
-  Status invokeTensorIteration(Frontier, std::uint64_t spec, TensorInputV1 initial,
+  enum class IterationBody { Pointwise, Contract };
+  Status invokeTensorIteration(IterationBody, Frontier, std::uint64_t spec, TensorInputV1 initial,
                                float scalar, const Value *field, std::uint64_t count,
                                Value &out) noexcept;
   struct TensorShape;
