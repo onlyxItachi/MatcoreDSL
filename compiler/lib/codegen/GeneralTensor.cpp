@@ -82,9 +82,23 @@ std::uint64_t signature(const cr::Operation &op, const cr::RegionValueTypes &typ
     if (op.elementwise==cr::ElementwiseKind::Div) return abi::tensorSpec(T::ScalarDiv,0);
     return 0;
   }
-  if (op.kind==K::Iterate)
-    return abi::tensorSpec(T::TensorIterate,types.at(op.lhs).shape.extents.size(),
-                           types.at(op.rhs).shape.extents.size());
+  if (op.kind==K::Iterate) {
+    const auto rank=types.at(op.lhs).shape.extents.size();
+    const auto rhs=types.at(op.rhs).shape.extents.size();
+    if (!op.iteration) return 0;
+    if (op.iteration->domain==cr::Iteration::Domain::WholeState) {
+      if (op.iteration->body.size()!=1 || op.iteration->yield!=3 || !rank || rhs!=2) return 0;
+      const auto &step=op.iteration->body.front();
+      if (step.kind!=K::Contract || step.result!=3 ||
+          step.numerical_profile!=cr::NumericalProfile::StrictF32) return 0;
+      if (step.lhs==2 && step.rhs==1 && step.axis2==0 && step.axis<2)
+        return abi::tensorSpec(T::ContractIterate,rank,rhs,0,step.axis);
+      if (step.lhs==1 && step.rhs==2 && step.axis==rank-1 && step.axis2<2)
+        return abi::tensorSpec(T::ContractIterate,rank,rhs,1,step.axis2);
+      return 0;
+    }
+    return abi::tensorSpec(T::TensorIterate,rank,rhs);
+  }
   T kind;
   switch (op.kind) {
   case K::SelectCmp: {
@@ -206,10 +220,12 @@ std::string shim(const Recipe &recipe, unsigned mask) {
   const bool take=recipe.dst!=Destination::Fresh;
   Sig s(spec);
   if (mask && (mask & ~loanableInputs(recipe))) return {};
-  if (s.tensorIterationValid() && s.rhs_rank)
+  if ((s.tensorIterationValid() && s.rhs_rank) || s.contractIterationValid()) {
+    const auto method=s.contractIterationValid() ? "strictIterateContract" : "strictIterateTensorField";
     return "void *"+bridge(recipe)+"(mch::Session *session,std::uint64_t f,const mch::Value *x,"
-           "const mch::Value *field,std::uint64_t count,mch::Value *out) noexcept {return session->strictIterateTensorField(f,"+
-           std::to_string(spec)+"ULL,*x,*field,count,*out)?out:nullptr;}\n";
+           "const mch::Value *field,std::uint64_t count,mch::Value *out) noexcept {return session->"+
+           method+"(f,"+std::to_string(spec)+"ULL,*x,*field,count,*out)?out:nullptr;}\n";
+  }
   if (s.tensorIterationValid() && mask)
     return "void *"+bridge(recipe)+"_borrow_1(mch::Session *session,std::uint64_t f,const mch::ReadLoanV1 *x,"
            "float invariant,std::uint64_t count,mch::Value *out) noexcept {return session->strictIterateTensorInput(f,"+
@@ -393,6 +409,81 @@ static mlir::Value mapProducer(mlir::OpBuilder &b, mlir::Location loc, Sig s, bo
   return map->getResult(0);
 }
 
+// A standalone contraction and a whole-state step share this strict
+// destination-passing operation. Each invocation starts at +0. In particular,
+// an old state retained in a recycled destination is never an accumulator.
+static void emitContract(mlir::OpBuilder &b, mlir::Location loc, Sig s,
+                         mlir::Value lhs, mlir::Value rhs, mlir::Value dst) {
+  assert(s.valid() && s.op==T::Contract);
+  const auto rank=outputRank(s);
+  auto zero=mlir::arith::ConstantOp::create(b,loc,b.getF32FloatAttr(0.0F));
+  mlir::linalg::FillOp::create(b,loc,mlir::ValueRange{zero},mlir::ValueRange{dst});
+  // Surviving lhs axes precede surviving rhs axes. Both selected
+  // input axes use the one innermost, increasing reduction dimension.
+  unsigned free=0;
+  auto input=[&](unsigned n,unsigned axis) {
+    llvm::SmallVector<mlir::AffineExpr> indices;
+    for (unsigned i=0;i<n;++i)
+      indices.push_back(b.getAffineDimExpr(i==axis ? rank : free++));
+    return mlir::AffineMap::get(rank+1,0,indices,b.getContext());
+  };
+  llvm::SmallVector<mlir::AffineMap> maps{input(s.rank,s.axis),input(s.rhs_rank,s.axis2),
+      b.getMultiDimIdentityMap(rank+1).getSliceMap(0,rank)};
+  using It=mlir::utils::IteratorType;
+  llvm::SmallVector<It> iters(rank,It::parallel);
+  iters.push_back(It::reduction);
+  mlir::linalg::GenericOp::create(b,loc,mlir::TypeRange{},mlir::ValueRange{lhs,rhs},
+      mlir::ValueRange{dst},maps,iters,"","",
+      [](mlir::OpBuilder &at,mlir::Location l,mlir::ValueRange args) {
+        auto p=mlir::arith::MulFOp::create(at,l,args[0],args[1]);
+        auto a=mlir::arith::AddFOp::create(at,l,args[2],p);
+        mlir::linalg::YieldOp::create(at,l,mlir::ValueRange{a});
+      });
+}
+
+// The previous state is a whole tensor, not the scalar at one coordinate.
+// Select which of the two fresh destinations receives the FIRST update by
+// parity. Swap the roles on every edge; the last update always lands in out.
+static bool seedContractIteration(mlir::ModuleOp module,const Recipe &recipe) {
+  const Sig s(recipe.spec);
+  if (!s.contractIterationValid() || recipe.unrolled || recipe.projectedLhs ||
+      !recipe.steps.empty() || !recipe.prefix.empty() || !recipe.tail.empty() ||
+      recipe.dst!=Destination::Fresh) return false;
+  auto *ctx=module.getContext();
+  ctx->getOrLoadDialect<mlir::scf::SCFDialect>();
+  mlir::OpBuilder b(ctx);
+  auto loc=b.getUnknownLoc();
+  auto storage=[&](unsigned rank) {
+    return mlir::MemRefType::get(llvm::SmallVector<int64_t>(rank,mlir::ShapedType::kDynamic),
+                                b.getF32Type());
+  };
+  const auto state=storage(s.rank);
+  auto fn=mlir::func::FuncOp::create(loc,name(recipe),
+      b.getFunctionType({state,storage(2),state,state,b.getI64Type()},{}));
+  module.push_back(fn);
+  auto *entry=fn.addEntryBlock();
+  b.setInsertionPointToStart(entry);
+  auto seed=entry->getArgument(0), matrix=entry->getArgument(1);
+  auto out=entry->getArgument(2), scratch=entry->getArgument(3), count=entry->getArgument(4);
+  auto zero=mlir::arith::ConstantOp::create(b,loc,b.getI64IntegerAttr(0));
+  auto one=mlir::arith::ConstantOp::create(b,loc,b.getI64IntegerAttr(1));
+  auto bit=mlir::arith::AndIOp::create(b,loc,count,one);
+  auto odd=mlir::arith::CmpIOp::create(b,loc,mlir::arith::CmpIPredicate::ne,bit,zero);
+  auto first=mlir::arith::SelectOp::create(b,loc,odd,out,scratch);
+  auto second=mlir::arith::SelectOp::create(b,loc,odd,scratch,out);
+  mlir::scf::ForOp::create(b,loc,zero,count,one,mlir::ValueRange{seed,first,second},
+      [&](mlir::OpBuilder &body,mlir::Location l,mlir::Value,mlir::ValueRange args) {
+        auto prev=args[0], dst=args[1], next=args[2];
+        if (s.axis==0)
+          emitContract(body,l,Sig(abi::tensorSpec(T::Contract,2,s.rank,s.axis2,0)),matrix,prev,dst);
+        else
+          emitContract(body,l,Sig(abi::tensorSpec(T::Contract,s.rank,2,s.rank-1,s.axis2)),prev,matrix,dst);
+        mlir::scf::YieldOp::create(body,l,mlir::ValueRange{dst,next,dst});
+      });
+  mlir::func::ReturnOp::create(b,loc);
+  return true;
+}
+
 // Single operations use memory DPS. A fused chain stays tensor-typed
 // through fusion; only its final checked destination is materialized.
 // Only compiler-issued, pure step arithmetic lives inside the loop. No
@@ -467,6 +558,12 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
       if (!site || !frontiers.insert(site).second) {
         error="invalid or duplicate tensor frontier"; return false;
       }
+    if (s.contractIterationValid()) {
+      if (sites.empty() || !seedContractIteration(module,spec)) {
+        error="invalid whole-state contraction recipe"; return false;
+      }
+      continue;
+    }
     if (s.iterationValid() || s.tensorIterationValid()) {
       if (sites.empty() || !seedIteration(module,spec)) {
         error="invalid recurrence signature or step"; return false;
@@ -532,6 +629,11 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
       paramsIn=paramsIn.drop_back();
     }
     mlir::Value dst=paramsIn.back();
+    if (s.op==T::Contract) {
+      emitContract(b,loc,s,paramsIn[0],paramsIn[1],dst);
+      mlir::func::ReturnOp::create(b,loc);
+      continue;
+    }
     if (s.op==T::SwapAxes) {
       llvm::SmallVector<int64_t> perm;
       for (unsigned i=0;i<rank;++i) perm.push_back(i);
@@ -588,8 +690,7 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
       auto fill=mlir::linalg::FillOp::create(b,loc,mlir::ValueRange{identity},mlir::ValueRange{dst});
       if (pair) dst=fill->getResult(0);
     }
-    // Preserve free-axis order. A contraction has one common, innermost
-    // reduction dimension. A full sum visits input axes in row-major order.
+    // A full sum visits input axes in row-major order.
     unsigned loops=rank+(reduction(s) ? (full(s) ? s.rank : 1) : 0);
     llvm::SmallVector<It> iters(loops,It::parallel);
     for (unsigned i=rank;i<loops;++i) iters[i]=It::reduction;
@@ -608,7 +709,7 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
     if (pair && inputs.size()==2) maps.push_back(maps.front());
     if (second && !pair) map(s.rhs_rank,[&](unsigned i) -> unsigned {
       if (s.projected()) return i+s.axis;
-      return s.op==T::Contract ? (i==s.axis2 ? rank : free++) : i;
+      return i;
     });
     // True/false operands and output have the same identity maps.
     for (unsigned i=0;i<(choose ? 3u : 1u);++i)
@@ -624,6 +725,8 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
           case T::ScalarSub:
           case T::ScalarDiv:
           case T::ScalarSqrt:
+          case T::Contract:
+          case T::ContractIterate:
           case T::TensorIterate:
           case T::ScalarIterate:
           case T::ScalarExp: llvm_unreachable("scalar arithmetic is not a tensor indexing map");
@@ -645,7 +748,6 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
             z=reverse ? mapElement(op,at,l,other,z) : mapElement(op,at,l,z,other);
             break;
           }
-          case T::Contract: z=mlir::arith::MulFOp::create(at,l,z,rhs()); break;
           case T::Exp: z=mlir::math::ExpOp::create(at,l,z); break;
           case T::Max:
           case T::MaxAxis:
@@ -1272,23 +1374,49 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,OutlineSched
     }
     const bool choose=s.op==T::SelectCmp;
     auto *extra=fn->getArg(8);
-    valid=b.CreateAnd(valid,(choose || s.bridged()) ? b.CreateIsNotNull(extra) : b.CreateIsNull(extra));
+    const bool whole=s.contractIterationValid();
+    if (!whole)
+      valid=b.CreateAnd(valid,(choose || s.bridged()) ? b.CreateIsNotNull(extra) : b.CreateIsNull(extra));
     if (s.iterationValid()) {
       // The issuer and Session agree that only this tag uses x_dims as
       // a pointer to one checked u64 trip count. No descriptor expansion.
       for (unsigned i : {2u,4u,5u}) valid=b.CreateAnd(valid,b.CreateIsNotNull(fn->getArg(i)));
       for (unsigned i : {3u,6u}) valid=b.CreateAnd(valid,b.CreateIsNull(fn->getArg(i)));
     }
-    if (s.tensorIterationValid()) {
-      // Both dense inputs use the one checked shape. y_dims is a
-      // single checked count, never a second array of extents.
+    if (s.tensorIterationValid() || whole) {
+      // y_dims is a single checked count, never a second array of
+      // extents. Derive the field or square matrix from the state shape.
       for (unsigned i : {2u,4u,5u,6u}) valid=b.CreateAnd(valid,b.CreateIsNotNull(fn->getArg(i)));
       valid=b.CreateAnd(valid,s.rhs_rank ? b.CreateIsNotNull(fn->getArg(3)) : b.CreateIsNull(fn->getArg(3)));
       relation(2,4,false);
       if (s.rhs_rank) relation(3,4,false); // x and y may coincide; neither is scratch.
     }
-    llvm::Value *trips=nullptr;
-    if (spec.unrolled) {
+    llvm::Value *trips=nullptr,*scratch=nullptr;
+    if (whole) {
+      // Zero and empty bypass the leaf in Session. One trip needs no
+      // second allocation: the alternate descriptor is never consumed.
+      auto *read=block("count"), *pick=block("buffers"), *pair=block("scratch");
+      b.CreateCondBr(valid,read,invalid);
+      b.SetInsertPoint(read);
+      trips=b.CreateLoad(i64,fn->getArg(6));
+      auto *single=b.CreateICmpEQ(trips,b.getInt64(1));
+      auto *layout=b.CreateICmpEQ(single,b.CreateIsNull(extra));
+      b.CreateCondBr(b.CreateAnd(layout,b.CreateICmpSGT(trips,b.getInt64(0))),pick,invalid);
+      b.SetInsertPoint(pick);
+      b.CreateCondBr(single,apply,pair);
+      b.SetInsertPoint(pair);
+      auto slot=[&](unsigned i){return b.CreateLoad(ptr,b.CreateGEP(ptr,extra,b.getInt64(i)));};
+      auto *spare=slot(2);
+      auto *ok=b.CreateAnd(b.CreateIsNull(slot(0)),b.CreateIsNull(slot(1)));
+      ok=b.CreateAnd(ok,b.CreateIsNotNull(spare));
+      for (unsigned i : {2u,3u,4u}) ok=b.CreateAnd(ok,b.CreateICmpNE(spare,fn->getArg(i)));
+      b.CreateCondBr(ok,apply,invalid);
+      b.SetInsertPoint(apply);
+      auto *selected=b.CreatePHI(ptr,2);
+      selected->addIncoming(fn->getArg(4),pick);
+      selected->addIncoming(spare,pair);
+      scratch=selected;
+    } else if (spec.unrolled) {
       if (!s.iterationValid() && !s.tensorIterationValid()) return false;
       auto *guard=block("literal");
       b.CreateCondBr(valid,guard,invalid);
@@ -1298,8 +1426,10 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,OutlineSched
       trips=b.CreateLoad(i64,fn->getArg(s.iterationValid() ? 5 : 6));
       valid=b.CreateICmpEQ(trips,b.getInt64(spec.unrolled));
     }
-    b.CreateCondBr(valid,apply,invalid);
-    b.SetInsertPoint(apply);
+    if (!whole) {
+      b.CreateCondBr(valid,apply,invalid);
+      b.SetInsertPoint(apply);
+    }
     if (s.scalarValid() || s.iterationValid()) {
       // The private scalar adapter owns both slots. Keep actual arithmetic
       // in typed f32 SSA, with no descriptor or rank-zero tensor fiction.
@@ -1318,10 +1448,13 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,OutlineSched
       return result;
     };
     auto x=dimensions(5,s.rank);
-    auto y=dimensions(6,s.tensorIterationValid() ? 0 : s.rhs_rank);
+    auto y=dimensions(6,(s.tensorIterationValid() || whole) ? 0 : s.rhs_rank);
     List args,dst;
     if (!take) expand(b,args,fn->getArg(2),x);
-    if (s.tensorIterationValid() && s.rhs_rank) expand(b,args,fn->getArg(3),x);
+    if (whole) {
+      auto *edge=s.axis ? x.back() : x.front();
+      expand(b,args,fn->getArg(3),List{edge,edge});
+    } else if (s.tensorIterationValid() && s.rhs_rank) expand(b,args,fn->getArg(3),x);
     if ((choose || s.op==T::Contract || binary(s) || s.fusedMap()) && !self) {
       if (s.rhs_rank) expand(b,args,fn->getArg(3),y);
       else args.push_back(fn->getArg(7));
@@ -1356,7 +1489,10 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,OutlineSched
     }
     if (dst.size()!=outputRank(s)) return false;
     expand(b,args,fn->getArg(4),dst);
-    if (s.tensorIterationValid()) {
+    if (whole) {
+      expand(b,args,scratch,x);
+      args.push_back(trips);
+    } else if (s.tensorIterationValid()) {
       if (!s.rhs_rank) args.push_back(fn->getArg(7));
       args.push_back(trips ? trips : b.CreateLoad(i64,fn->getArg(6)));
     }
@@ -1442,7 +1578,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   const bool expands=llvm::any_of(recipes,[](const auto &r){return r.first.unrolled;});
   if ((schedule!=OutlineSchedule::Default || expands) && llvm::any_of(recipes,[](const auto &r) {
         Sig s(r.first.spec);
-        return s.tensorIterationValid() && s.rhs_rank;
+        return (s.tensorIterationValid() && s.rhs_rank) || s.contractIterationValid();
       }))
     return fail("tensor iteration with a field requires the default schedule");
   const bool paired=llvm::any_of(recipes,[](const auto &r){return Sig(r.first.spec).fusedMap();});
