@@ -1,5 +1,6 @@
 // Test-only link against the issued tensor.ll. Session normally supplies
 // matching counts, so a missing literal guard is invisible to region callers.
+#include "../../lib/runtime/StrictTensorSpec.h"
 #include <array>
 #include <bit>
 #include <cinttypes>
@@ -7,9 +8,10 @@
 #include <cstdlib>
 
 using U64 = std::uint64_t;
+using Extra = matcore::mdslc::runtime::closed_host_v1::TensorExtraV2;
 extern "C" std::uint32_t __matcore_strict_tensor_v2(
     U64 site, U64 spec, const float *x, const float *y, float *out,
-    const U64 *x_dims, const U64 *y_dims, float c, const float *const *extra) noexcept;
+    const U64 *x_dims, const U64 *y_dims, float c, const Extra *extra) noexcept;
 
 namespace {
 struct Call {
@@ -17,7 +19,7 @@ struct Call {
   const float *x, *y;
   float *out;
   const U64 *xd, *yd;
-  const float *const *extra;
+  const Extra *extra;
 };
 
 float reference(float s, float c, U64 n) {
@@ -39,7 +41,7 @@ void exercise(bool dense, U64 literal) {
   auto dims = shape;
   auto input = seed;
   auto *x = input.data() + 1;
-  const float *extra[] = {x, x};
+  const Extra extra{{x,x},nullptr};
   std::array<float, 8> output;
   U64 count = literal;
   const Call valid{site, dense ? 797u : 28u, x, nullptr, output.data() + 1,
@@ -56,7 +58,7 @@ void exercise(bool dense, U64 literal) {
         call.site, call.spec, call.x, call.y, call.out, call.xd, call.yd, c, call.extra);
     auto bits = [](float v) { return std::bit_cast<std::uint32_t>(v); };
     bool ok = status == (accept ? 1u : 0u) && count == before && dims == shape &&
-              extra[0] == x && extra[1] == x;
+              extra.inputs[0] == x && extra.inputs[1] == x;
     for (unsigned i = 0; i < output.size(); ++i)
       ok = ok && bits(input[i]) == bits(seed[i]) && bits(output[i]) == bits(expected[i]);
     if (!ok) {
@@ -86,7 +88,7 @@ void exercise(bool dense, U64 literal) {
   reject("missing seed", [](Call &q) { q.x = nullptr; });
   reject("missing output", [](Call &q) { q.out = nullptr; });
   reject("unexpected rhs", [&](Call &q) { q.y = x; });
-  reject("unexpected extra operands", [&](Call &q) { q.extra = extra; });
+  reject("unexpected extra operands", [&](Call &q) { q.extra = &extra; });
   if (dense) {
     reject("missing count", [](Call &q) { q.yd = nullptr; });
     reject("missing shape", [](Call &q) { q.xd = nullptr; });
