@@ -2,6 +2,7 @@
 #define MATCORE_MDSLC_CLOSED_HOST_DERIVED_PLAN_H
 
 #include "../frontend/ClosedRegionAdmission.h"
+#include <map>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -28,7 +29,8 @@ constexpr bool validLifetime(TensorLifetime mode) noexcept {
 // Private compilation choice, orthogonal to candidate/target selection.
 enum class ClosedHostOptimization {
   None, PublicationReadForwarding, StrictFusedPair, ReuseLastUse, ProjectBroadcast,
-  ProjectThenReuse, FuseMapSum, CarryReductions, FuseMapChain, FuseBroadcastReduction
+  ProjectThenReuse, FuseMapSum, CarryReductions, FuseMapChain, FuseBroadcastReduction,
+  UnrollIterate
 };
 const char *closedHostOptimizationName(ClosedHostOptimization) noexcept;
 constexpr bool projectsBroadcast(ClosedHostOptimization opt) noexcept {
@@ -47,7 +49,7 @@ constexpr bool supportsReadLoans(ClosedHostOptimization opt) noexcept {
 }
 constexpr bool isGeneralTensorOptimization(ClosedHostOptimization optimization) noexcept {
   return reusesLastUse(optimization) || projectsBroadcast(optimization) ||
-         fusesTensorMap(optimization);
+         fusesTensorMap(optimization) || optimization == ClosedHostOptimization::UnrollIterate;
 }
 
 // A schedule over strict GEMV bodies does not require a general tensor kit.
@@ -59,11 +61,14 @@ constexpr bool isSourceMathOptimization(ClosedHostOptimization opt) noexcept {
 // last edge supplies the private runtime shape signature; earlier opcodes
 // remain part of the issuer's recipe, not an extension of the ABI.
 inline constexpr unsigned maxMapChainOperations = 8;
+// A compiler expansion budget, not a limit on the mathematical trip count.
+inline constexpr unsigned maxUnrolledIterations = 8;
 
 // Ordered one-based sites of an already verified straight-line Program.
 // Projection and fusion record the guarded producer; reuse the consuming map.
 struct TensorFrontiers {
   std::vector<std::uint64_t> projected, consumed, mapped, bridged;
+  std::map<std::uint64_t, unsigned> unrolled; // selected site -> source trip count
   bool bridges(std::uint64_t frontier) const;
   bool projects(std::uint64_t frontier) const;
   bool fusesMap(std::uint64_t frontier) const;

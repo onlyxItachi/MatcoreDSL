@@ -1,4 +1,5 @@
 #include "GeneralTensor.h"
+#include "ClosedHostDerivedPlan.h"
 #include "../mlir/StrictReductionCarry.h"
 #include "../mlir/MatcoreBufferizedGemmHandoff.h"
 #include "../mlir/MatcoreClosedRegion.h"
@@ -15,6 +16,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/SCF/Utils/Utils.h"
 #include "mlir/IR/AffineMap.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
@@ -370,6 +372,7 @@ static mlir::Value mapProducer(mlir::OpBuilder &b, mlir::Location loc, Sig s, bo
 // session call, allocation, hidden initial value or effect token per trip.
 static bool seedIteration(mlir::ModuleOp module, const Recipe &recipe) {
   if (recipe.projectedLhs || recipe.dst!=Destination::Fresh || !recipe.prefix.empty() || !recipe.tail.empty() ||
+      recipe.unrolled>maxUnrolledIterations ||
       recipe.steps.empty() || recipe.steps.size()>cr::maxIterationBodyOps) return false;
   std::array<bool,cr::maxIterationBodyOps+3> live{};
   unsigned result=recipe.steps.size()+2;
@@ -450,7 +453,7 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
       }
       continue;
     }
-    if (!spec.steps.empty()) { error="recurrence attached to non-iterate body"; return false; }
+    if (!spec.steps.empty() || spec.unrolled) { error="recurrence attached to non-iterate body"; return false; }
     if (!validOperands(spec)) { error="invalid strict map chain operands"; return false; }
     if (!validPrefix(spec)) {
       error="invalid strict map chain prefix"; return false;
@@ -650,30 +653,78 @@ bool seed(mlir::ModuleOp module, const Recipes &recipes, std::string &error) {
 }
 
 namespace {
+bool strictBinary(mlir::Operation *op,T code) {
+  namespace ar=mlir::arith;
+  if (auto add=mlir::dyn_cast<ar::AddFOp>(op))
+    return code==T::Add && add.getFastmath()==ar::FastMathFlags::none;
+  if (auto sub=mlir::dyn_cast<ar::SubFOp>(op))
+    return code==T::Sub && sub.getFastmath()==ar::FastMathFlags::none;
+  if (auto mul=mlir::dyn_cast<ar::MulFOp>(op))
+    return code==T::Mul && mul.getFastmath()==ar::FastMathFlags::none;
+  if (auto div=mlir::dyn_cast<ar::DivFOp>(op))
+    return code==T::Div && div.getFastmath()==ar::FastMathFlags::none;
+  return false;
+}
+
+// The checked source operand still reaches the leaf. Only the selected
+// private copy may see a constant; the ABI prologue checks it before use.
+// At this point replay has proved exactly one carried loop, no implicit
+// outer state and (for dense values) the identity-indexed Linalg domain.
+static bool unrollIteration(mlir::func::FuncOp fn,const Recipe &r) {
+  using namespace mlir;
+  SmallVector<scf::ForOp> loops;
+  fn.walk([&](scf::ForOp loop){loops.push_back(loop);});
+  if (loops.size()!=1 || r.steps.empty() || !r.unrolled ||
+      r.unrolled>maxUnrolledIterations) return false;
+  auto loop=loops.front();
+  auto *scope=loop->getBlock();
+  const bool dense=Sig(r.spec).tensorIterationValid();
+  auto invariant=fn.getArgument(dense ? 2 : 1);
+  if (loop.getUpperBound()!=fn.getArgument(dense ? 3 : 2) || loop.getInitArgs().size()!=1)
+    return false;
+  Value state=loop.getInitArgs().front();
+  OpBuilder b(loop);
+  loop.getUpperBoundMutable().assign(
+      arith::ConstantOp::create(b,loop.getLoc(),b.getI64IntegerAttr(r.unrolled)).getResult());
+  if (failed(loopUnrollFull(loop))) return false;
+
+  // Check every use, not just the number of cloned operations. The same
+  // invariant and the previous rounded yield are the only two live-ins.
+  SmallVector<Operation *> ops;
+  for (auto &op:scope->without_terminator()) {
+    if (isa<arith::ConstantOp>(op) && op.getResult(0).getType().isInteger(64)) continue;
+    ops.push_back(&op);
+  }
+  if (ops.size()!=r.unrolled*r.steps.size()) return false;
+  auto *yield=scope->getTerminator();
+  if (yield->getNumOperands()!=1 || !(dense ? isa<linalg::YieldOp>(yield) : isa<func::ReturnOp>(yield)))
+    return false;
+  unsigned next=0;
+  for (unsigned i=0;i<r.unrolled;++i) {
+    SmallVector<Value> values{Value{},state,invariant};
+    for (const auto &s:r.steps) {
+      auto *op=ops[next++];
+      if (!strictBinary(op,*binaryMap(s.kind)) ||
+          op->getOperand(0)!=values[s.lhs] || op->getOperand(1)!=values[s.rhs]) return false;
+      values.push_back(op->getResult(0));
+    }
+    state=values.back();
+  }
+  return yield->getOperand(0)==state;
+}
+
 // Check the exact f32 dataflow both in the bufferized Linalg payload and
 // again against actual loads/stores in SCF. Counting operations alone would
 // miss skipped rounded values, reordered x/y or a wrong fold recurrence.
 bool orderedArithmetic(const Recipe &recipe, llvm::ArrayRef<mlir::Operation *> ops,
                        mlir::Value x, mlir::Value y, mlir::Value acc, mlir::Value result,
                        mlir::Value scalar, mlir::Value w) {
-  namespace ar=mlir::arith;
-  auto matches=[](mlir::Operation *op,T code) {
-    if (auto add=mlir::dyn_cast<ar::AddFOp>(op))
-      return code==T::Add && add.getFastmath()==ar::FastMathFlags::none;
-    if (auto sub=mlir::dyn_cast<ar::SubFOp>(op))
-      return code==T::Sub && sub.getFastmath()==ar::FastMathFlags::none;
-    if (auto mul=mlir::dyn_cast<ar::MulFOp>(op))
-      return code==T::Mul && mul.getFastmath()==ar::FastMathFlags::none;
-    if (auto div=mlir::dyn_cast<ar::DivFOp>(op))
-      return code==T::Div && div.getFastmath()==ar::FastMathFlags::none;
-    return false;
-  };
   auto codes=fusedArithmetic(recipe);
   if (!validOperands(recipe) || ops.size()!=codes.size()) return false;
   mlir::Value prev;
   for (auto [i,op]:llvm::enumerate(ops)) {
     auto [left,right]=sourceOperands(recipe,i,x,y,prev,i+1==codes.size() ? acc : mlir::Value{},scalar,w);
-    if (!matches(op,codes[i]) || !op->getResult(0).getType().isF32() ||
+    if (!strictBinary(op,codes[i]) || !op->getResult(0).getType().isF32() ||
         op->getOperand(0)!=left || op->getOperand(1)!=right) return false;
     prev=op->getResult(0);
   }
@@ -1186,6 +1237,17 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,bool inputOr
       valid=b.CreateAnd(valid,b.CreateIsNull(fn->getArg(3)));
       relation(2,4,false);
     }
+    llvm::Value *trips=nullptr;
+    if (spec.unrolled) {
+      if (!s.iterationValid() && !s.tensorIterationValid()) return false;
+      auto *guard=block("literal");
+      b.CreateCondBr(valid,guard,invalid);
+      b.SetInsertPoint(guard);
+      // The pointer was checked above. A mismatched count never reaches
+      // the parameter expansion, payload or output, even for a shared body.
+      trips=b.CreateLoad(i64,fn->getArg(s.iterationValid() ? 5 : 6));
+      valid=b.CreateICmpEQ(trips,b.getInt64(spec.unrolled));
+    }
     b.CreateCondBr(valid,apply,invalid);
     b.SetInsertPoint(apply);
     if (s.scalarValid() || s.iterationValid()) {
@@ -1193,7 +1255,7 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,bool inputOr
       // in typed f32 SSA, with no descriptor or rank-zero tensor fiction.
       List operands{b.CreateLoad(b.getFloatTy(),fn->getArg(2))};
       if (scalarBinary(s) || s.iterationValid()) operands.push_back(fn->getArg(7));
-      if (s.iterationValid()) operands.push_back(b.CreateLoad(i64,fn->getArg(5)));
+      if (s.iterationValid()) operands.push_back(trips ? trips : b.CreateLoad(i64,fn->getArg(5)));
       if (kernel->arg_size()!=operands.size()) return false;
       b.CreateStore(b.CreateCall(kernel,operands),fn->getArg(4));
       b.CreateRet(b.getInt32(1));
@@ -1244,7 +1306,7 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,bool inputOr
     expand(b,args,fn->getArg(4),dst);
     if (s.tensorIterationValid()) {
       args.push_back(fn->getArg(7));
-      args.push_back(b.CreateLoad(i64,fn->getArg(6)));
+      args.push_back(trips ? trips : b.CreateLoad(i64,fn->getArg(6)));
     }
     if (spec.capturesScalar()) args.push_back(fn->getArg(7));
     if (kernel->arg_size()!=args.size()) return false;
@@ -1342,6 +1404,15 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     if (mlir::failed(mlir::verify(actual))) return fail("invalid fused tensor outline");
   }
   a.bufferized_ir=paired ? cr::printModule(actual) : a.structured_ir;
+  bool unrolled=false;
+  for (const auto &[recipe,sites]:recipes) {
+    if (!recipe.unrolled) continue;
+    auto fn=actual.lookupSymbol<mlir::func::FuncOp>(name(recipe));
+    if (carry || inputOrder || paired || !fn || sites.empty() || !unrollIteration(fn,recipe))
+      return fail("unroll-iterate did not preserve strict step dependencies");
+    unrolled=true;
+  }
+  if (unrolled && mlir::failed(mlir::verify(actual))) return fail("invalid unrolled tensor outline");
   if (inputOrder) {
     bool changed=false;
     for (const auto &[recipe,sites] : recipes) {
@@ -1408,6 +1479,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     "\ntoolchain=21.1.8\ntarget="+std::string(cpu_candidate::kCpuTargetV1)+
     "\naddress_sanitizer="+(sanitized ? "function_attributes" : "off")+
     "\nsemantic_sha256="+digest(a.semantic_ir)+"\nstructured_sha256="+digest(a.structured_ir)+
+    (unrolled ? "\nschedule=unroll-iterate-v1" : "")+
     (carry ? "\nschedule=general-reduction-carry-v1" : "")+
     (inputOrder ? "\nschedule=mapped-sum-input-order-v1" : "")+
     (paired ? "\nfused_sha256="+digest(a.bufferized_ir) : "")+

@@ -352,6 +352,12 @@ tensor::Recipe siteRecipe(const cr::Region &region, const cr::RegionValueTypes &
       recipe.steps.push_back({*kind,node.lhs,node.rhs});
     }
     if (op.iteration->yield != recipe.steps.size()+2) return {0};
+    if (auto selected=tensorSites.unrolled.find(frontier); selected!=tensorSites.unrolled.end()) {
+      const auto &count=op.iteration->count;
+      if (count.kind!=cr::Dimension::Kind::Literal || count.literal!=selected->second ||
+          !selected->second || selected->second>maxUnrolledIterations) return {0};
+      recipe.unrolled=selected->second;
+    }
     return recipe;
   }
   if (tensorSites.projects(frontier-1))
