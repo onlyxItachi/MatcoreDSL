@@ -19,7 +19,7 @@ from iterate_ranks import rank_sweep
 b1 = scalar.b1
 check = b1.require
 STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|6square|11squareShift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay|8increase|8decrease|4grow|4step|4gain|6screen|6adjust|10compensate)ff"
-STEP_SYMBOL += r"|_ZL(?:8moveRows|11moveColumns|9valueRows|12valueColumns|9propagate|6relay[1-8])N"
+STEP_SYMBOL += r"|_ZL(?:8moveRows|11moveColumns|9valueRows|12valueColumns|9propagate|6relay[1-8]|3mix|7adjoint)N"
 
 
 def verify_carry(body, recipe, seed, invariant, outputs, tag, *, rank=0, dtype="float"):
@@ -117,23 +117,24 @@ def recurrences(lines):
         pair = re.fullmatch(r"frontier=(\d+) signature=(\w+)", line)
         check(pair and int(pair[1]) not in seen, "duplicate or malformed recipe")
         seen.add(int(pair[1]))
-        if (int(pair[2].split("_")[0]) & 255) in (28, 29, 30):
+        if (int(pair[2].split("_")[0]) & 255) in (28, 29, 30, 31):
             sites[int(pair[1])] = pair[2]
     return sites
 
 
 def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline", rank_eight_sum=False,
-              unrolled=None, spatial=False, other=None, carried_from=None, extra_folds=()):
+              unrolled=None, spatial=False, other=None, carried_from=None, extra_folds=(), sliced=False):
     record = reuse.checked_binding(exe)
     carrying = carried_from is not None
     bundle = Path(str(exe) + ".mdslc-private")
     check(bytes.fromhex(record["region_name_hex"]).decode() == region and
           record["manifest_authority"] == "inspection_only_never_imported" and
           record["optimization"] == (
-              carry.OPT[1] if carrying else
+              "slice-iterate" if sliced else carry.OPT[1] if carrying else
               "vectorize-iterate" if spatial else "unroll-iterate" if unrolled else "none"),
           "unexpected region, execution authority or plan")
     check(("vectorized_iteration_sites" in record) == spatial, "unexpected spatial site binding")
+    check(("sliced_iteration_sites" in record) == sliced, "unexpected slice site binding")
     stages = {}
     for i in range(int(record["stage_count"])):
         key = f"stage_{i}"
@@ -150,7 +151,16 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
         check(stages["tensor.ll" + suffix] == manifest[key + "_sha256"], "unbound " + key)
     sites = recurrences((bundle / "tensor.ll.sites.txt").read_text().splitlines())
     check(sites == expected, f"wrong recurrences {sites}")
-    if carrying:
+    if sliced:
+        bound = (bundle / "source-pattern.manifest").read_text().partition("\nbinding_sha256=")[0]
+        for field in ("optimization", "sliced_iteration_sites", "pattern_parameters"):
+            check(f"{field}={record[field]}" in bound.splitlines(), "unbound " + field)
+        check(sites and not (unrolled or spatial or carrying) and "unrolled_iteration_sites" not in record and
+              all(int(tag) & 255 == 31 for tag in sites.values()) and
+              record["sliced_iteration_sites"] == ",".join(map(str, sorted(sites))) and
+              record["pattern_parameters"] == "none;slice-iterate-right-v1" and
+              manifest["schedule"] == "slice-iterate-right-v1", "wrong slice coverage")
+    elif carrying:
         check(not (unrolled or spatial) and "unrolled_iteration_sites" not in record and
               record["pattern_parameters"] == "none;strict-reduction-carry-v1", "mixed iteration policy")
         frontiers = sorted([*sites, *extra_folds])
@@ -188,8 +198,10 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
         if "_u" in recipe:
             unroll_iterate.recipe_flow(fn, bundle, recipe, symbol, ir, linked_ir)
             continue
-        if int(recipe.split("_")[0]) & 255 == 30:
-            iterate_contract.flow(fn, bundle, recipe, symbol, ir, linked_ir, carrying=carrying)
+        if int(recipe.split("_")[0]) & 255 in (30, 31):
+            iterate_contract.flow(fn, bundle, recipe, symbol, ir, linked_ir, carrying=carrying or sliced)
+            if sliced:
+                iterate_contract.slice_order(fn[0], recipe)
             continue
         if int(recipe.split("_")[0]) & 255 == 29:
             if spatial:
@@ -241,7 +253,7 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
     leaf = "__matcore_strict_tensor_v2"
     for tag, adapter in (((28, False), "13strictIterate"), ((29, False), "19strictIterateTensor"),
                          ((29, True), "24strictIterateTensorField"),
-                         ((30, True), "21strictIterateContract")):
+                         ((31 if sliced else 30, True), "21strictIterateContract")):
         checked = [n.removesuffix("@plt") for n in calls if "SessionAbiV2" + adapter + "E" in n]
         check(len(checked) == int(tag in tags) and (not checked or leaf in b1.reachable(linked, checked)),
               "wrong checked route to generated dispatch: " + adapter)
@@ -261,7 +273,7 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
     if spatial:
         spatial_iterate.packed(disassembly, selected, expected, sanitized)
     required = {op for recipe in expected.values() for op in re.findall(r"_(add|mul|sub|div)", recipe)}
-    if (30, True) in tags:
+    if (31 if sliced else 30, True) in tags:
         required.update(("mul", "add"))
     if rank_eight_sum:
         check("frontier=9 signature=2053" in (bundle / "tensor.ll.sites.txt").read_text().splitlines(),
