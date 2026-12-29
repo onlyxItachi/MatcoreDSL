@@ -121,7 +121,7 @@ namespace {
 extern "C" std::uint32_t __matcore_strict_tensor_v2(
     std::uint64_t frontier, std::uint64_t spec, const float *x, const float *y,
     float *out, const std::uint64_t *x_dims, const std::uint64_t *y_dims,
-    float scalar_rhs, const float *const *extra) noexcept;
+    float scalar_rhs, const TensorExtraV2 *extra) noexcept;
 #endif
 #if defined(MDSLC_CLOSED_HOST_SOURCE_DENSE) && !defined(MDSLC_CLOSED_HOST_SOURCE_MATRIX)
 #error "The dense bundle must also bind the matrix family"
@@ -1228,6 +1228,7 @@ Code SessionAbiV2::TensorShape::bind(const TensorSignature &sig, TensorInputV1 x
   case TensorOp::ScalarSqrt:
   case TensorOp::ScalarIterate:
   case TensorOp::TensorIterate:
+  case TensorOp::ContractIterate:
   case TensorOp::ScalarExp:
     return Code::invalid_value;
   case TensorOp::ReshapeLike: {
@@ -1338,16 +1339,26 @@ Status SessionAbiV2::strictIterateTensor(Frontier f, std::uint64_t spec, const V
 
 Status SessionAbiV2::strictIterateTensorInput(Frontier f, std::uint64_t spec, TensorInputV1 initial,
                                               float invariant, std::uint64_t count, Value &out) noexcept {
-  return invokeTensorIteration(f, spec, initial, invariant, nullptr, count, out);
+  return invokeTensorIteration(IterationBody::Pointwise, f, spec, initial, invariant,
+                               nullptr, count, out);
 }
 
 Status SessionAbiV2::strictIterateTensorField(Frontier f, std::uint64_t spec, const Value &initial,
                                               const Value &invariant, std::uint64_t count,
                                               Value &out) noexcept {
-  return invokeTensorIteration(f, spec, TensorInputV1{&initial}, 0.0F, &invariant, count, out);
+  return invokeTensorIteration(IterationBody::Pointwise, f, spec, TensorInputV1{&initial},
+                               0.0F, &invariant, count, out);
 }
 
-Status SessionAbiV2::invokeTensorIteration(Frontier f, std::uint64_t spec, TensorInputV1 initial,
+Status SessionAbiV2::strictIterateContract(Frontier f, std::uint64_t spec, const Value &initial,
+                                           const Value &matrix, std::uint64_t count,
+                                           Value &out) noexcept {
+  return invokeTensorIteration(IterationBody::Contract, f, spec, TensorInputV1{&initial},
+                               0.0F, &matrix, count, out);
+}
+
+Status SessionAbiV2::invokeTensorIteration(IterationBody body, Frontier f, std::uint64_t spec,
+                                           TensorInputV1 initial,
                                            float scalar, const Value *field, std::uint64_t count,
                                            Value &out) noexcept {
   if (!begin(f)) return status_;
@@ -1358,7 +1369,9 @@ Status SessionAbiV2::invokeTensorIteration(Frontier f, std::uint64_t spec, Tenso
     return fail(code, f);
   };
   const TensorSignature sig(spec);
-  if (!sig.tensorIterationValid() || (sig.rhs_rank != 0) != (field != nullptr) ||
+  const bool contract = body == IterationBody::Contract;
+  if (!(contract ? sig.contractIterationValid() : sig.tensorIterationValid()) ||
+      (sig.rhs_rank != 0) != (field != nullptr) ||
       !initial.valid(this, status_.publications) || &out == initial.owner() ||
       (field && (initial.borrowed_ || !field->valid() || &out == field)))
     return reject(Code::invalid_value);
@@ -1367,7 +1380,13 @@ Status SessionAbiV2::invokeTensorIteration(Frontier f, std::uint64_t spec, Tenso
   std::array<std::uint64_t, maxTensorRank> dims{};
   for (std::uint64_t i = 0; i < sig.rank; ++i) {
     dims[i] = initial.extent(i);
-    if (field && field->extent(i) != dims[i]) return reject(Code::shape_mismatch);
+    if (field && !contract && field->extent(i) != dims[i]) return reject(Code::shape_mismatch);
+  }
+  if (contract) {
+    // Both the reduction and the surviving edge must match. An empty
+    // interior dimension never excuses a shape-changing backedge.
+    const auto edge = dims[sig.axis ? sig.rank - 1 : 0];
+    if (field->rows() != edge || field->columns() != edge) return reject(Code::shape_mismatch);
   }
   // The trip count is independent of cardinality. Even an empty domain
   // must reject a count outside the signed SCF loop's range at this site.
@@ -1387,13 +1406,24 @@ Status SessionAbiV2::invokeTensorIteration(Frontier f, std::uint64_t spec, Tenso
   if (code != Code::ok) return reject(code);
   const auto available = initial.borrowed_ ? initial.loan_->count_
                                            : initial.owned_->storage_->elements.size();
-  if (elements != available || (field && field->storage_->elements.size() != elements))
+  std::size_t field_elements = elements;
+  if (contract) {
+    code = extent(field->rows(), field->columns(), field_elements);
+    if (code != Code::ok) return reject(code);
+  }
+  if (elements != available || (field && field->storage_->elements.size() != field_elements))
     return reject(Code::invalid_value);
-  Value result;
+  Value result, scratch;
   const bool execute = count && elements;
   if (execute || initial.borrowed_) {
     code = allocateRanked(sig.rank, dims.data(), elements, result);
     if (code != Code::ok) return reject(code);
+    // The issued loop chooses the first destination by parity so that
+    // the final state always lands in result, with no copy on return.
+    if (contract && count > 1) {
+      code = allocateRanked(sig.rank, dims.data(), elements, scratch);
+      if (code != Code::ok) return reject(code);
+    }
   }
   ScopedFp fp;
   if (!fp.valid()) return reject(Code::unsupported_fp_environment);
@@ -1406,14 +1436,17 @@ Status SessionAbiV2::invokeTensorIteration(Frontier f, std::uint64_t spec, Tenso
     else if (elements)
       std::memcpy(result.storage_->elements.data(), initial.data(), elements * sizeof(float));
   } else {
-    candidate_report_.actual = Implementation::generated_strict_tensor_iterate;
+    candidate_report_.actual = contract ? Implementation::generated_strict_contract_iterate
+                                        : Implementation::generated_strict_tensor_iterate;
     candidate_report_.invocation_attempted = true;
     candidate_report_.actual_threads = 1;
-    // x_dims covers both inputs. Even with a field, y_dims points to
-    // just one checked count, never a second shape.
+    // x_dims fixes the state shape and implies the entire invariant
+    // shape. y_dims points to just one checked count, never a shape.
+    const TensorExtraV2 extra{{nullptr, nullptr},
+                              scratch.valid() ? scratch.storage_->elements.data() : nullptr};
     if (__matcore_strict_tensor_v2(f, spec, initial.data(), field ? field->data() : nullptr,
                                    result.storage_->elements.data(), dims.data(), &count,
-                                   scalar, nullptr) != 1)
+                                   scalar, extra.scratch ? &extra : nullptr) != 1)
       code = Code::candidate_failure;
   }
   if (!fp.controlsUnchanged()) code = Code::candidate_failure;
@@ -1592,12 +1625,12 @@ Status SessionAbiV2::strictTensorInputs(Frontier f, std::uint64_t spec, TensorIn
     candidate_report_.actual_threads = 1;
     // ReshapeLike receives the shape witness, never its element buffer.
     const auto *rhs = y.present() && sig.op != TensorOp::ReshapeLike ? y.data() : nullptr;
-    const float *const extra[] = {aux0.present() ? aux0.data() : nullptr,
-                                  aux1.present() ? aux1.data() : nullptr};
+    const TensorExtraV2 extra{{aux0.present() ? aux0.data() : nullptr,
+                               aux1.present() ? aux1.data() : nullptr}, nullptr};
     if (__matcore_strict_tensor_v2(
             f, spec, x.data(), rhs,
             scalar ? &reduced : owned.storage_->elements.data(), shape.lhs.data(),
-            y.present() ? shape.rhs.data() : nullptr, scalar_rhs, select || bridge ? extra : nullptr) != 1)
+            y.present() ? shape.rhs.data() : nullptr, scalar_rhs, select || bridge ? &extra : nullptr) != 1)
       code = Code::candidate_failure;
   }
   if (!fp.controlsUnchanged()) code = Code::candidate_failure;
@@ -2217,6 +2250,7 @@ const char *implementationName(Implementation implementation) noexcept {
   case Implementation::generated_host_libm_exp: return "closed.generated.host_libm_exp_f32.mlir21.v1";
   case Implementation::generated_strict_scalar_iterate: return "closed.generated.strict_scalar_iterate_f32.mlir21.v1";
   case Implementation::generated_strict_tensor_iterate: return "closed.generated.strict_tensor_iterate_f32.mlir21.v1";
+  case Implementation::generated_strict_contract_iterate: return "closed.generated.strict_contract_iterate_f32.mlir21.v1";
   case Implementation::zero_iterations: return "closed.semantic.zero_iterations.v1";
   case Implementation::generated_strict_scalar_map: return "closed.generated.strict_scalar_map_f32.mlir21.v1";
   case Implementation::generated_host_libm_scalar_exp: return "closed.generated.host_libm_scalar_exp_f32.mlir21.v1";

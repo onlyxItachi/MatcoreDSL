@@ -1,0 +1,40 @@
+#include "iterate_contract_user.h"
+
+// A transition has entries [origin, destination]. Move mass forward;
+// propagate terminal rewards back to their expected value at each origin.
+using State = m::tensor_value<float, 3>; // [row, group, column]
+static State moveRows(State mass, m::Value transition) noexcept {
+  return m::contract<0, 0>(transition, mass, m::Numerics::strict_f32);
+}
+static State moveColumns(State mass, m::Value transition) noexcept {
+  return m::contract<2, 0>(mass, transition, m::Numerics::strict_f32);
+}
+static State valueColumns(State reward, m::Value transition) noexcept {
+  return m::contract<2, 1>(reward, transition, m::Numerics::strict_f32);
+}
+static State valueRows(State reward, m::Value transition) noexcept {
+  return m::contract<1, 0>(transition, reward, m::Numerics::strict_f32);
+}
+
+MATCORE_REGION
+m::Result pipeline(Grid mass, Matrix vertical, Matrix horizontal, Grid forecast,
+                   Grid reward, Grid score, Matrix alternate,
+                   Shape h, Shape groups, Shape w, Shape yr, Shape yc, Shape xr, Shape xc,
+                   Shape rh, Shape rw, Shape ar, Shape ac,
+                   Shape dy, Shape dx, Shape bx, Shape by, Shape trial) noexcept {
+  auto initial = m::read(mass, h, groups, w);
+  auto y = m::read(vertical, yr, yc);
+  auto x = m::read(horizontal, xr, xc);
+  auto shifted = m::iterate(dy, initial, moveRows, y);
+  auto projected = m::iterate(dx, shifted, moveColumns, x);
+  m::publish(projected, forecast);
+  m::observe(forecast);
+  auto terminal = m::read(reward, rh, groups, rw);
+  auto across = m::iterate(bx, terminal, valueColumns, x);
+  auto expected = m::iterate(by, across, valueRows, y);
+  m::publish(expected, score);
+  m::observe(score);
+  auto other = m::read(alternate, ar, ac);
+  auto unused = m::iterate(trial, initial, moveRows, other);
+  return m::complete();
+}

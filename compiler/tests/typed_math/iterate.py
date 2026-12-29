@@ -12,11 +12,13 @@ import spatial_iterate
 import iterate_loans
 import iterate_field_user
 import iterate_field_ranks
+import iterate_contract
 from iterate_ranks import rank_sweep
 
 b1 = scalar.b1
 check = b1.require
-STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|6square|11squareShift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay|8increase|8decrease|4grow|4step|4gain|6screen|6adjust)ff"
+STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|6square|11squareShift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay|8increase|8decrease|4grow|4step|4gain|6screen|6adjust|10compensate)ff"
+STEP_SYMBOL += r"|_ZL(?:8moveRows|11moveColumns|9valueRows|12valueColumns|9propagate|6relay[1-8])N"
 
 
 def verify_carry(body, recipe, seed, invariant, outputs, tag, *, rank=0, dtype="float"):
@@ -114,7 +116,7 @@ def recurrences(lines):
         pair = re.fullmatch(r"frontier=(\d+) signature=(\w+)", line)
         check(pair and int(pair[1]) not in seen, "duplicate or malformed recipe")
         seen.add(int(pair[1]))
-        if (int(pair[2].split("_")[0]) & 255) in (28, 29):
+        if (int(pair[2].split("_")[0]) & 255) in (28, 29, 30):
             sites[int(pair[1])] = pair[2]
     return sites
 
@@ -173,6 +175,9 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
         if "_u" in recipe:
             unroll_iterate.recipe_flow(fn, bundle, recipe, symbol, ir, linked_ir)
             continue
+        if int(recipe.split("_")[0]) & 255 == 30:
+            iterate_contract.flow(fn, bundle, recipe, symbol, ir, linked_ir)
+            continue
         if int(recipe.split("_")[0]) & 255 == 29:
             if spatial:
                 spatial_iterate.flow(fn, recipe, symbol, (ir, linked_ir), verify_carry)
@@ -222,7 +227,8 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
     linked = b1.calls(disassembly)
     leaf = "__matcore_strict_tensor_v2"
     for tag, adapter in (((28, False), "13strictIterate"), ((29, False), "19strictIterateTensor"),
-                         ((29, True), "24strictIterateTensorField")):
+                         ((29, True), "24strictIterateTensorField"),
+                         ((30, True), "21strictIterateContract")):
         checked = [n.removesuffix("@plt") for n in calls if "SessionAbiV2" + adapter + "E" in n]
         check(len(checked) == int(tag in tags) and (not checked or leaf in b1.reachable(linked, checked)),
               "wrong checked route to generated dispatch: " + adapter)
@@ -242,6 +248,8 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
     if spatial:
         spatial_iterate.packed(disassembly, selected, expected, sanitized)
     required = {op for recipe in expected.values() for op in re.findall(r"_(add|mul|sub|div)", recipe)}
+    if (30, True) in tags:
+        required.update(("mul", "add"))
     if rank_eight_sum:
         check("frontier=9 signature=2053" in (bundle / "tensor.ll.sites.txt").read_text().splitlines(),
               "rank-eight full sum missing")
@@ -432,6 +440,9 @@ def main():
     screen = "197405_mul1_2_sub2_3_add1_4"
     artifacts(field, sdk, dict.fromkeys((2, 6, 7, 11), screen), sanitized, library=bool(sdk))
     iterate_field_ranks.exercise(driver, root, sdk, sanitized, artifacts)
+    iterate_contract.transport(driver, root, sdk, sanitized, artifacts)
+    iterate_contract.sweep(driver, root, sdk, sanitized, artifacts)
+    iterate_contract.compose(driver, root, sdk, sanitized, artifacts)
     if not sdk:
         refusals(driver, root)
         # Zero-step results can retain another owner of the same storage.

@@ -1,7 +1,9 @@
 #ifndef MATCORE_MDSLC_RUNTIME_STRICT_TENSOR_SPEC_H
 #define MATCORE_MDSLC_RUNTIME_STRICT_TENSOR_SPEC_H
 
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace matcore::mdslc::runtime::closed_host_v1 {
 
@@ -15,9 +17,22 @@ enum class TensorOp : std::uint8_t {
   MappedSum = 20, MappedSumAxis = 21, MapPair = 22,
   ProjectedMapPair = 23, ProjectedMappedSum = 24, ProjectedMappedSumAxis = 25,
   BridgedMappedSum = 26, BridgedMappedSumAxis = 27,
-  ScalarIterate = 28, TensorIterate = 29
+  ScalarIterate = 28, TensorIterate = 29, ContractIterate = 30
 };
 inline constexpr std::uint64_t maxTensorRank = 8;
+
+// Optional final pointer of __matcore_strict_tensor_v2. Select and bridge
+// retain their two read-only slots. Only a multi-step contraction receives
+// writable scratch, never through a read-only input pointer.
+struct TensorExtraV2 {
+  const float *inputs[2];
+  float *scratch;
+};
+static_assert(std::is_standard_layout_v<TensorExtraV2> &&
+              offsetof(TensorExtraV2, inputs) == 0 &&
+              offsetof(TensorExtraV2, scratch) == 2 * sizeof(float *) &&
+              sizeof(TensorExtraV2) == 3 * sizeof(float *) &&
+              alignof(TensorExtraV2) == alignof(float *));
 
 // Fields occupy successive bytes, low to high. Keep unused axes zero.
 // SelectCmp uses the axis byte for lt/le/eq/ne/gt/ge (0..5).
@@ -61,6 +76,13 @@ struct TensorSignature {
   constexpr bool tensorIterationValid() const noexcept {
     return op == TensorOp::TensorIterate && rank && rank <= maxTensorRank &&
            (!rhs_rank || rhs_rank == rank) && !axis && !axis2;
+  }
+  // x always carries the state and y the square matrix A. The side byte
+  // chooses A on the left (state axis 0) or right (last state axis);
+  // axis2 is the contracted axis of A, including all reserved high bits.
+  constexpr bool contractIterationValid() const noexcept {
+    return op == TensorOp::ContractIterate && rank && rank <= maxTensorRank &&
+           rhs_rank == 2 && axis <= 1 && axis2 <= 1;
   }
   constexpr bool scalarValid() const noexcept {
     return !rank && !rhs_rank && !axis && !axis2 &&
@@ -165,6 +187,7 @@ struct TensorSignature {
     case TensorOp::ScalarSqrt:
     case TensorOp::ScalarIterate:
     case TensorOp::TensorIterate:
+    case TensorOp::ContractIterate:
     case TensorOp::ScalarExp:
       return false;
     }

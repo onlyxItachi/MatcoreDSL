@@ -43,7 +43,11 @@ not imply execution support.
    of identical shape. A field excludes optimization and lifetime flags
    throughout that region. Check mismatched axes even at zero trips. Define
    the named `static float step(float, float) noexcept` in the same TU
-   with strict arithmetic only. No host callbacks or neighbor reads.
+   with strict arithmetic only. For updates that mix coordinates, a
+   [coupled step](../../../docs/mdslc/ITERATE_SCALAR_V1.md#couple-coordinates-with-a-contraction)
+   instead takes and returns the dense state with one fixed square matrix
+   as the second operand. Use a single strict contraction on the first or
+   last state axis. No optimization or lifetime flags. No host callbacks.
    Split at required observations. Test zero trips (bitwise seed), one,
    several and invalid counts, including after a publication. Start with
    baseline shims and no other optimization or lifetime flags.

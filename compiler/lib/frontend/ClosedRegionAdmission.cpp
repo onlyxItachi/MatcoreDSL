@@ -155,7 +155,10 @@ public:
 // This is AST-to-semantics lowering, not an evaluator. It never runs a body,
 // constructs a user object, substitutes a template, or chooses a shape-if arm.
 class Admission {
-  enum class Scope { Entry, Nested, Helper, IterationStep };
+  enum class Scope { Entry, Nested, Helper, ScalarStep, WholeStateStep };
+  static bool isStep(Scope scope) {
+    return scope == Scope::ScalarStep || scope == Scope::WholeStateStep;
+  }
 
 public:
   Admission(clang::ASTContext &context, const clang::Decl *anchor,
@@ -189,7 +192,7 @@ public:
       return reject(result_type_ ? result_type_->getLocation() : clang::SourceLocation{},
                     "canonical storage declaration set is incomplete");
     if (!value_type_ || !storage_type_ || !numerics_type_ ||
-        ops_.size() != (policy_.experimental ? 43 : 6) ||
+        ops_.size() != (policy_.experimental ? 44 : 6) ||
         (policy_.experimental && (!result_type_ || !view_template_ || !value_template_ ||
                                   !orientation_type_ || !predicate_type_)))
       return reject({}, "tool-owned declaration set is incomplete");
@@ -797,7 +800,7 @@ private:
       const auto *declaration = llvm::dyn_cast<clang::FunctionDecl>(raw_declaration);
       if (!declaration)
         return reject(function->getLocation(), "unexpected non-function redeclaration");
-      if (scope == Scope::IterationStep && declaration != function)
+      if (isStep(scope) && declaration != function)
         return reject(declaration->getLocation(), "iterate step redeclarations are not admitted");
       const bool header_prototype = policy_.experimental && entry &&
           !inMain(declaration->getLocation()) && !declaration->doesThisDeclarationHaveABody();
@@ -820,26 +823,33 @@ private:
         }
       }
       for (const clang::ParmVarDecl *parameter : declaration->parameters()) {
-        const bool invariant = scope == Scope::IterationStep && declaration->getNumParams() == 2 &&
+        const bool invariant = scope == Scope::ScalarStep && declaration->getNumParams() == 2 &&
                                parameter == declaration->getParamDecl(1);
         if (!validateParameter(parameter, declaration == function && !invariant, declaration_owner))
           return false;
       }
     }
     const auto *entry_prototype = function->getType()->getAs<clang::FunctionProtoType>();
-    if (scope == Scope::IterationStep) {
+    if (isStep(scope)) {
       if (!inMain(function->getLocation()) || !function->getIdentifier() ||
           function->getDeclContext() != function->getLexicalDeclContext() ||
           !function->getDeclContext()->isFileContext() || !function->isStatic() ||
           function->getTemplatedKind() != clang::FunctionDecl::TK_NonTemplate ||
           function->isConstexpr() || function->isInlineSpecified() ||
           entry_prototype->getExceptionSpecType() != clang::EST_BasicNoexcept ||
-          !context_.hasSameType(function->getReturnType(), context_.FloatTy) ||
-          function->getNumParams() != 2 ||
-          !scalarType(function->getParamDecl(0)->getType()) ||
-          !scalarType(function->getParamDecl(1)->getType()))
+          function->getNumParams() != 2)
         return reject(function->getLocation(),
-                      "iterate requires a main-file static float step(float, float) noexcept definition");
+                      "iterate requires a main-file static noexcept step with two by-value parameters");
+      const auto state = function->getParamDecl(0)->getType();
+      const auto invariant = function->getParamDecl(1)->getType();
+      if (scope == Scope::WholeStateStep) {
+        if (!valueType(state) || !isRecord(invariant, value_type_) ||
+            !context_.hasSameType(function->getReturnType(), state.getUnqualifiedType()))
+          return reject(function->getLocation(), "whole-state iterate requires X step(X, Value) noexcept");
+      } else if (!context_.hasSameType(function->getReturnType(), context_.FloatTy) ||
+                 !scalarType(state) || !scalarType(invariant)) {
+        return reject(function->getLocation(), "pointwise iterate requires float step(float, float) noexcept");
+      }
       for (const auto *candidate : function->getDeclContext()->lookup(function->getDeclName()))
         if (candidate != function)
           return reject(function->getLocation(), "iterate step must not be overloaded");
@@ -1082,7 +1092,7 @@ private:
     else return reject(written.getLocation(), "unsupported select_cmp predicate");
     return true;
   }
-  bool iterationBody(const clang::FunctionDecl *function, cr::Iteration &step) {
+  bool iterationBody(const clang::FunctionDecl *function, Scope scope, cr::Iteration &step) {
     const auto *body = llvm::dyn_cast<clang::CompoundStmt>(function->getBody());
     if (!body || !sourceNode(body))
       return reject(function->getLocation(), "iterate step requires an ordinary compound body");
@@ -1095,10 +1105,22 @@ private:
         if (!sourceNode(yield) || stmt != body->body_back() || !yield->getRetValue())
           return reject(yield->getReturnLoc(), "iterate step requires a single terminal return");
         Binding next;
-        if (!expression(yield->getRetValue(), local, step.body, Scope::IterationStep, next))
+        if (!expression(yield->getRetValue(), local, step.body, scope, next))
           return false;
         if (next.kind != BindingKind::Value || next.id < 3)
           return reject(yield->getReturnLoc(), "iterate step must yield a local arithmetic result");
+        if (scope == Scope::WholeStateStep) {
+          if (step.body.size() != 1 || next.id != 3)
+            return reject(yield->getReturnLoc(), "whole-state iterate must yield its single contraction");
+          const auto &op = step.body.front();
+          const auto rank = valueRank(function->getReturnType());
+          const bool left = op.lhs == 2 && op.rhs == 1 && op.axis < 2 && op.axis2 == 0;
+          const bool right = rank && op.lhs == 1 && op.rhs == 2 && op.axis == *rank - 1 && op.axis2 < 2;
+          if (!rank || op.kind != cr::Operation::Kind::Contract || !(left || right))
+            return reject(yield->getReturnLoc(),
+                          "iterate must contract the matrix with the first state axis from the left "
+                          "or the last state axis from the right");
+        }
         // Source-specific diagnostics in addition to the neutral graph check.
         // All operands already dominate their uses in this closed local scope.
         std::set<cr::Id> used{next.id};
@@ -1119,16 +1141,16 @@ private:
       // one local arithmetic operation; verifyProgram independently checks
       // reachability from yield, state use and the closed operand namespace.
       if (!llvm::isa<clang::DeclStmt>(stmt))
-        return reject(stmt->getBeginLoc(), "iterate step admits only f32 definitions and return");
+        return reject(stmt->getBeginLoc(), "iterate step admits only value definitions and return");
       const auto before = step.body.size();
-      if (!statement(stmt, local, step.body, Scope::IterationStep)) return false;
+      if (!statement(stmt, local, step.body, scope)) return false;
       if (step.body.size() != before + 1)
-        return reject(stmt->getBeginLoc(), "iterate local requires one strict f32 binary operation");
+        return reject(stmt->getBeginLoc(), "iterate local requires one strict operation");
     }
     return reject(function->getLocation(), "iterate step requires a terminal return");
   }
-  bool iteration(const clang::CallExpr *call, const Environment &environment,
-                 cr::Operation &operation) {
+  bool iteration(const clang::CallExpr *call, const clang::FunctionDecl *callee,
+                 const Environment &environment, cr::Operation &operation) {
     const auto *count = unwrap(call->getArg(0));
     const auto *parameter = llvm::dyn_cast_or_null<clang::DeclRefExpr>(count);
     Binding trips, initial, invariant;
@@ -1148,18 +1170,42 @@ private:
         !inMain(function->getLocation()) || !function->doesThisDeclarationHaveABody())
       return reject(call->getArg(2)->getExprLoc(),
                     "iterate requires a direct unambiguous main-file step definition");
-    if (!validateFunction(function, Scope::IterationStep)) return false;
+    // Bind the exact named definition to the trusted iterate overload.
+    // A matrix seed and a matrix invariant can also denote a scalar lift.
+    const auto stepType = callee->getParamDecl(2)->getType();
+    if (!stepType->isLValueReferenceType() ||
+        !context_.hasSameType(stepType->getPointeeType(), function->getType()))
+      return reject(ref->getExprLoc(), "iterate step type differs from its canonical overload");
+    const bool whole = valueType(function->getReturnType());
+    const auto scope = whole ? Scope::WholeStateStep : Scope::ScalarStep;
+    if (!validateFunction(function, scope)) return false;
+    const auto seed = call->getArg(1)->getType();
+    const auto resultType = callee->getReturnType();
+    const auto fixed = call->getArg(3)->getType();
+    if (whole) {
+      if (!callee->getPrimaryTemplate() || !context_.hasSameType(seed, function->getReturnType()) ||
+          !context_.hasSameType(seed, resultType) || !isRecord(fixed, value_type_))
+        return reject(call->getExprLoc(), "whole-state iterate requires dense state and a fixed matrix");
+    } else if (callee->getPrimaryTemplate()
+                   ? (!valueType(seed) || valueRank(seed) != valueRank(resultType) ||
+                      (!scalarType(fixed) && valueRank(seed) != valueRank(fixed)))
+                   : (!scalarType(seed) || !scalarType(resultType) || !scalarType(fixed)))
+      return reject(call->getExprLoc(),
+                    "pointwise iterate requires a scalar or dense state and a scalar or matching dense invariant");
     operation.lhs = initial.id;
     operation.rhs = invariant.id;
     auto &step = operation.iteration.emplace();
+    step.domain = whole ? cr::Iteration::Domain::WholeState : cr::Iteration::Domain::Pointwise;
     step.count = trips.dimension;
-    if (!iterationBody(function, step)) return false;
+    if (!iterationBody(function, scope, step)) return false;
     if (steps_.definitions.insert(function).second) {
       const auto symbol = mangle(function);
       if (!steps_.symbols.insert(symbol).second)
         return reject(function->getLocation(), "iterate step symbol binding collision");
+      using Kind = ClosedRegionHelperBinding::Kind;
       entry_binding_->iteration_steps.push_back(
-          {qualifiedName(function), symbol, site(function->getBody()->getSourceRange())});
+          {qualifiedName(function), symbol, site(function->getBody()->getSourceRange()),
+           whole ? Kind::WholeStateStep : Kind::ScalarStep});
     }
     steps_.operands.insert(ref);
     return error_.empty();
@@ -1167,7 +1213,7 @@ private:
   bool call(const clang::CallExpr *call, Environment &environment,
             std::vector<cr::Operation> &operations, Scope scope, Binding &result) {
     const bool helper = scope == Scope::Helper;
-    const bool step = scope == Scope::IterationStep;
+    const bool step = isStep(scope);
     if (!sourceNode(call) || llvm::isa<clang::CXXMemberCallExpr>(call) ||
         llvm::isa<clang::CXXOperatorCallExpr>(call))
       return reject(call->getExprLoc(), "member, virtual and operator calls are not admitted");
@@ -1188,12 +1234,16 @@ private:
     const auto *primary = callee->getPrimaryTemplate();
     const auto *pattern = primary ? primary->getTemplatedDecl() : callee;
     const auto found = ops_.find(pattern->getCanonicalDecl());
-    // This gate precedes helper expansion. Reuse the authenticated scalar
+    // Gate before helper expansion. Both scopes reuse the authenticated
     // overload and strict-profile checks, never the region's value allocator.
-    if (step && (found == ops_.end() || primary ||
-                 (found->second != "mul" && found->second != "add" &&
-                  found->second != "sub" && found->second != "div") ||
-                 operations.size() >= cr::maxIterationBodyOps))
+    if (scope == Scope::WholeStateStep &&
+        (found == ops_.end() || !primary || found->second != "contract" || !operations.empty()))
+      return reject(call->getExprLoc(), "whole-state iterate admits only one strict contract call");
+    if (scope == Scope::ScalarStep &&
+        (found == ops_.end() || primary ||
+         (found->second != "mul" && found->second != "add" &&
+          found->second != "sub" && found->second != "div") ||
+         operations.size() >= cr::maxIterationBodyOps))
       return reject(call->getExprLoc(), "iterate step admits only bounded strict f32 add/sub/mul/div calls");
     if (found == ops_.end()) return helperCall(call, callee, environment, operations, result);
     const std::string &name = found->second;
@@ -1230,16 +1280,8 @@ private:
     if (name == "iterate") {
       if (scope != Scope::Entry || !entry_binding_ || call->getNumArgs() != 4)
         return reject(call->getExprLoc(), "iterate requires a top-level experimental region site");
-      const auto seed = call->getArg(1)->getType();
-      const auto resultType = callee->getReturnType();
-      const auto invariant = call->getArg(3)->getType();
-      if (primary ? (!valueType(seed) || valueRank(seed) != valueRank(resultType) ||
-                     (!scalarType(invariant) &&
-                      (!valueType(invariant) || valueRank(seed) != valueRank(invariant))))
-                  : (!scalarType(seed) || !scalarType(resultType) || !scalarType(invariant)))
-        return reject(call->getExprLoc(), "iterate requires a scalar or dense state and a scalar or matching dense invariant");
       operation.kind = cr::Operation::Kind::Iterate;
-      if (!iteration(call, environment, operation)) return false;
+      if (!iteration(call, callee, environment, operation)) return false;
       operation.result = next_value_++;
       result = {BindingKind::Value, operation.result, {}};
     } else if (name == "read") {
@@ -1748,7 +1790,7 @@ bool sameClosedRegionEntryBinding(const ClosedRegionEntryBinding &a,
   const auto same_helpers = [&](const auto &left, const auto &right) {
     return std::equal(left.begin(), left.end(), right.begin(), right.end(),
         [&](const auto &x, const auto &y) {
-          return x.qualified_name == y.qualified_name && x.mangled_name == y.mangled_name &&
+          return x.kind == y.kind && x.qualified_name == y.qualified_name && x.mangled_name == y.mangled_name &&
                  same_site(x.body, y.body);
         });
   };

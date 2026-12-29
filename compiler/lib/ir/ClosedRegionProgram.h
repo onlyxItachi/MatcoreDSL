@@ -67,6 +67,10 @@ inline constexpr unsigned maxIterationBodyOps = 8;
 // the previous state and 2 to the invariant, then defines 3, 4, ... in
 // order. These are pure, strict steps, not individual checked frontiers.
 struct Iteration {
+  // Which values bind the step arguments. This is a mathematical dependency,
+  // not the choice to materialize, tile or physically sequence the state.
+  enum class Domain { Pointwise, WholeState };
+  Domain domain = Domain::Pointwise;
   Dimension count; // Literal or ShapeParameter; check [0, INT64_MAX] at the call.
   SourceSite site; // Step definition, not the outer operation's call site.
   SourceSite yield_site;
@@ -112,14 +116,14 @@ struct Operation {
   // f32 representation without arithmetic or a control-flow branch.
   Id on_true = 0;
   Id on_false = 0;
-  // Iterate only: lhs = scalar or dense seed. Bind the rhs scalar everywhere,
-  // or take rhs[p] once per coordinate from a same-shape immutable tensor.
-  // The same scalar SSA body applies to each state element independently.
-  // The result preserves every seed extent, with no cross-element edges.
+  // Iterate only: lhs = scalar or dense seed, rhs = immutable invariant.
+  // Pointwise: apply the scalar SSA body independently to each element
+  // with a shared scalar or matching field coordinate. WholeState: carry
+  // the entire previous tensor into the next step. Preserve every axis.
   // Both operands are evaluated even at zero, which forwards the seed bits.
   std::optional<Iteration> iteration;
 };
-// Inside an isolated step both operands are f32. Preserve the ordinary
+// Inside a pointwise step both operands are f32. Preserve the ordinary
 // Program encoding of scalar operators (notably sub and div are maps).
 inline std::optional<ElementwiseKind> iterationOperator(const Operation &op) {
   using K = Operation::Kind;

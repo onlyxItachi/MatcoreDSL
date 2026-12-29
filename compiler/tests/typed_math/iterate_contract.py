@@ -1,0 +1,217 @@
+"""Cross-coordinate temporal states: compare source and inspect the issued and linked bodies."""
+import os
+from pathlib import Path
+import re
+from string import Template
+
+import iterate_contract_user
+import reuse
+import scalar
+
+b1 = scalar.b1
+check = b1.require
+
+
+def contract(rank, right, matrix_axis):
+    return str(30 | (rank << 8) | (2 << 16) | (right << 24) | (matrix_axis << 32))
+
+
+def flow(fn, bundle, recipe, symbol, *modules):
+    rank = (int(recipe) >> 8) & 255
+    structured = (bundle / "tensor.ll.structured.mlir").read_text()
+    high = re.search("func.func @" + symbol + r"\(.*?\n  \}", structured, re.S)
+    check(high and high[0].count("scf.for") == 1 and high[0].count("iter_args") == 1 and
+          high[0].count("linalg.fill") == high[0].count("linalg.generic") == 1 and
+          high[0].count('"parallel"') == rank and high[0].count('"reduction"') == 1 and
+          high[0].index("scf.for") < high[0].index("linalg.fill") < high[0].index("linalg.generic"),
+          "whole state lost its enclosing loop or per-trip initialization: " + recipe)
+    check(fn and fn[0].count("scf.for") == 2*rank + 2 and
+          "to %arg4 " in fn[0].partition("iter_args")[0] and
+          not re.search(r"alloc|call|fastmath|memref\.copy", fn[0]),
+          "unexpected transition realization: " + recipe)
+    for module in modules:
+        body = re.search(r"^define internal void @" + symbol + r"\(.*?\n\}", module, re.M | re.S)
+        check(body and module.count("call void @" + symbol + "(") == 1,
+              "missing or disconnected whole-state kernel")
+        ops = re.findall(r"(%[\w.-]+) = f(\w+) float (%[\w.-]+), (%[\w.-]+)", body[0])
+        check([op[1] for op in ops] == ["mul", "add"] and ops[1][3] == ops[0][0] and
+              f"store float {ops[1][0]}," in body[0] and
+              not re.search(r"\b(fast|reassoc|contract|afn|arcp|nsz|nnan|ninf|call)\b", body[0]),
+              "step is not an ordered product followed by accumulation: " + recipe)
+
+
+def transport(driver, root, sdk, sanitized, artifacts):
+    output = iterate_contract_user.exercise(driver, root, sdk, sanitized)
+    sites = {4: contract(3, 0, 0), 5: contract(3, 1, 0), 9: contract(3, 1, 1),
+             10: contract(3, 0, 1), 14: contract(3, 0, 0)}
+    artifacts(output, sdk, sites, sanitized, library=bool(sdk))
+    if not sdk:
+        # Probe the issued dispatcher directly; this test link has no
+        # authority to replace the separately exercised region route.
+        llvm = Path(str(output) + ".mdslc-private") / "tensor.ll"
+        app = root / "contract_dispatch"
+        clang = [os.environ["MDSLC_TEST_CXX"], "--no-default-config", "-std=c++20", "-O2",
+                 "-fno-fast-math", "-ffp-contract=off"]
+        if sanitized:
+            clang.append("-fsanitize=address,undefined")
+        b1.cmd([*clang, scalar.HERE / "iterate_contract_dispatch.cpp", llvm, "-o", app])
+        check(b1.cmd([app]) == "contract dispatch passed\n", "private dispatcher")
+
+
+# One authenticated program exercises all ranks and both sides of the carried
+# edge. Observation and publication have their own event at every rank.
+GRAPH = Template("""#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using m::Shape;
+$steps
+MATCORE_REGION m::Result pipeline(Shape n, Shape width, m::tensor_view<float, 2> matrix,
+                                  $parameters) noexcept {
+  auto map = m::read(matrix, width, width);
+  $body
+  return m::complete();
+}
+""")
+
+RANKS = Template("""
+#include <new>
+// Identify the largest live tensor payload, not allocations in smaller
+// states or session metadata. No private ABI or callbacks in this test.
+static unsigned attempts, inject;
+static bool watch;
+void *operator new(__SIZE_TYPE__ bytes) {
+  if (watch && bytes == 3*128*sizeof(float) && ++attempts == inject)
+    throw std::bad_alloc();
+  if (auto *p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+void operator delete(void *p) noexcept { std::free(p); }
+void operator delete(void *p, __SIZE_TYPE__) noexcept { std::free(p); }
+
+static void run(Shape n, Shape width, unsigned fault=0) {
+  constexpr auto rw = m::Access::read_write;
+  F a{0.2F,0.7F,-0.32F, -0.55F,0.1F,0.25F, 0.F,0.0625F,-0.5F};
+  if (width==1) a[0] = 1.F;
+  F x[9], expected[9];
+  for (unsigned r=1; r<=8; ++r) {
+    const Shape lanes = 1U<<(r-1), size = lanes*width;
+    x[r].assign(size+2,-80.25F);
+    for (Shape i=0; i<size; ++i)
+      x[r][i+1] = !i ? -0.F : !n && i==1 ? std::bit_cast<float>(0x7fc12345U) :
+                   0.17F * float(int(i%11)-4);
+    expected[r] = x[r];
+    if (!width || (fault && r==8)) continue;
+    // Odd: matrix * state; even: state * matrix. Read an entire
+    // unmodified previous step even where the output overlaps the input.
+    auto at = [&](Shape g,Shape k) {
+      return 1+(r%2 ? k*lanes+g : g*width+k);
+    };
+    for (Shape t=0; t<n; ++t) {
+      const F before = expected[r];
+      for (Shape g=0; g<lanes; ++g) {
+        for (Shape i=0; i<width; ++i) {
+          float sum = 0.F;
+          for (Shape k=0; k<width; ++k)
+            sum = plus(sum, r%2 ? times(a[i*width+k], before[at(g,k)]) :
+                                  times(before[at(g,k)], a[k*width+i]));
+          expected[r][at(g,i)] = sum;
+        }
+      }
+    }
+  }
+  attempts = 0;
+  inject = fault;
+  watch = true;
+  auto result = checked([&] {
+    return pipeline(n, width, {a.data(), {width,width}, a.size(), m::Access::read_only},
+                    $arguments);
+  });
+  watch = false;
+  if (fault) {
+    failed(result, 31, m::Error::allocation_failure, 29, 7, $line);
+    need(attempts == fault, "retried allocation");
+  } else {
+    done(result, 34, 8);
+    // Snapshot and observation, plus result and at most one spare.
+    need(attempts == (width==3 ? 2U+(n!=0)+(n>1) : 0U), "unbounded step storage");
+  }
+  for (unsigned r=1; r<=8; ++r) {
+    auto o = result.observation(r-1);
+    need(o.valid() == (r!=8 || !fault), "observation prefix");
+    if (o.valid()) {
+      need(o.rank() == r && (o.data() || !width), "observation");
+      for (unsigned j=0; j<r; ++j)
+        need(o.extent(j)==(j==(r%2 ? 0 : r-1) ? width : 2), "axis order");
+    }
+    for (Shape i=0; i<expected[r].size(); ++i) {
+      unsigned word = std::bit_cast<unsigned>(expected[r][i]);
+      need(std::bit_cast<unsigned>(x[r][i])==word, "publication or guards");
+      if (o.valid() && i && i+1<expected[r].size())
+        need(std::bit_cast<unsigned>(o.data()[i-1])==word, "wrong transition");
+    }
+  }
+}
+
+int main() {
+  need(!std::fesetenv(FE_DFL_ENV), "oracle FP");
+  for (Shape n : {0,1,2,3,7,64}) run(n,3);
+  // A length-one negative-zero product must still be added to +0.
+  for (Shape n : {0,1,2}) run(n,1);
+  run((1ULL<<63)-1,0);
+  run(1,3,2);
+  run(2,3,2);
+  run(3,3,3);
+  std::puts("coupled ranks passed");
+}
+""")
+
+
+def compose(driver, root, sdk, sanitized, artifacts):
+    root = root / "coupled-compose"
+    root.mkdir()
+    src = reuse.comparison_source(root, "iterate_coupled.mdsl")
+    src.write_text((scalar.HERE / src.name).read_text())
+    out = root / "mixed_contract"
+    b1.cmd([driver, src, *scalar.FLAGS, "-o", out])
+    check(b1.cmd([out]) == "coupled composition passed\n", "same state and invariant")
+    artifacts(out, sdk, {2: contract(2, 0, 1), 5: "131613_sub1_2"}, sanitized)
+
+
+def sweep(driver, root, sdk, sanitized, artifacts):
+    root = root / "coupled-ranks"
+    root.mkdir()
+    steps, parameters, arguments, body, sites = [], [], [], [], {}
+    for rank in range(1, 9):
+        right = rank % 2 == 0
+        dims = ["2"] * rank
+        dims[-1 if right else 0] = "width"
+        axes = ", ".join(dims)
+        state = "m::Value" if rank == 2 else f"m::tensor_value<float,{rank}>"
+        operands = "state, a" if right else "a, state"
+        steps.append(f"static {state} relay{rank}({state} state, m::Value a) noexcept {{\n"
+                     f"  return m::contract<{rank-1 if right else 1}, 0>"
+                     f"({operands}, m::Numerics::strict_f32);\n}}")
+        parameters.append(f"m::tensor_view<float,{rank}> x{rank}")
+        arguments.append(f"{{x[{rank}].data()+1, {{{axes}}}, width<<{rank-1}, rw}}")
+        sites[len(body)+3] = contract(rank, int(right), 0 if right else 1)
+        body.extend([f"auto v{rank} = m::read(x{rank}, {axes});",
+                     f"auto y{rank} = m::iterate(n, v{rank}, relay{rank}, map);",
+                     f"m::publish(y{rank}, x{rank});", f"m::observe(x{rank});"])
+    producer = GRAPH.substitute(steps="\n".join(steps),
+                                parameters=",\n                                  ".join(parameters),
+                                body="\n  ".join(body))
+    line = next(i for i, s in enumerate(producer.splitlines(), 1) if "auto y8 =" in s)
+    caller = RANKS.substitute(arguments=",\n                    ".join(arguments), line=line)
+    src = reuse.comparison_source(root, "coupled.mdsl")
+    src.write_text(producer + (scalar.HERE / "strict_oracle.h").read_text() + caller)
+    out = root / "coupled"
+    b1.cmd([driver, src, *scalar.FLAGS, "-o", out])
+    check(b1.cmd([out]) == "coupled ranks passed\n", "coupled contracts")
+    artifacts(out, sdk, sites, sanitized)
+    if not sdk:
+        for flag in (["--borrow-inputs"], ["--retire-temporaries"],
+                     ["--optimization", "unroll-iterate"], ["--optimization", "vectorize-iterate"]):
+            forbidden = root / ("refused-" + flag[-1].lstrip("-"))
+            b1.cmd([driver, src, *scalar.FLAGS, *flag, "-o", forbidden],
+                   refuse="iterate with a tensor invariant requires")
+            check(not forbidden.exists() and not Path(str(forbidden) + ".mdslc-private").exists(),
+                  "unqualified coupled schedule issued an artifact")

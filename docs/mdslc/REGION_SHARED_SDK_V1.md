@@ -56,7 +56,8 @@ for dense steps, including dynamic counts.
 All three fusion policies also accept [input-order traversal](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order)
 when at least one fused sum drops a non-final axis.
 
-A [fixed tensor field](ITERATE_SCALAR_V1.md#use-a-fixed-field) requires
+A [fixed tensor field](ITERATE_SCALAR_V1.md#use-a-fixed-field) or
+[coupled contraction](ITERATE_SCALAR_V1.md#couple-coordinates-with-a-contraction) requires
 `--optimization none` and standard owned lifetimes throughout its region.
 For iteration with scalar invariants only, [retirement alone](ITERATE_SCALAR_V1.md#drop-dead-outer-handles)
 is available at producer compilation for a region containing a dense step

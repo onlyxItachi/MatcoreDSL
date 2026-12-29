@@ -63,13 +63,15 @@ Name each intermediate once. Use direct calls, one initialized local per
 declaration and exactly that final return. Include at least one supported
 math operation. Keep ordinary C++ loops, branches, helpers, macros,
 callbacks, pointer access, assignments and host arithmetic out of MLIR-native
-regions. For scalar and coordinate-wise updates see [iteration](ITERATE_SCALAR_V1.md):
+regions. For repeated updates see [iteration](ITERATE_SCALAR_V1.md):
 a named, statically bound step describes a closed mathematical body, **not**
 a callable host helper. Define the step in the same TU as the region;
 the [separate caller](../../compiler/examples/iterate_library/README.md)
-does not declare or invoke it. A dense step can take a shared float or
+does not declare or invoke it. A pointwise step can take a shared float or
 a [fixed value of identical shape](ITERATE_SCALAR_V1.md#use-a-fixed-field).
-For the latter use no optimization or lifetime flags.
+For a [coupled contraction](ITERATE_SCALAR_V1.md#couple-coordinates-with-a-contraction),
+the step takes the entire previous value and a fixed square matrix.
+Use no optimization or lifetime flags when the invariant is a tensor.
 
 ## Bind shapes and values
 

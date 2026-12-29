@@ -197,6 +197,15 @@ template<detail::DenseValue X>
 #endif
 X iterate(Shape count, X initial, float (&step)(float, float) noexcept,
           X invariant) noexcept;
+// Whole-state recurrence. With the matrix on the left, contract the first
+// state axis; with it on the right, contract the last. Each trip consumes
+// the complete previous value and preserves every extent.
+template<detail::DenseValue X>
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.iterate.v1")]]
+#endif
+X iterate(Shape count, X initial, X (&step)(X, Value) noexcept,
+          Value invariant) noexcept;
 // Scalar SSA stays f32. Subtraction, division and square root require
 // strict_f32; exp alone requires the explicit host_libm_f32 permission.
 #if defined(__clang__)

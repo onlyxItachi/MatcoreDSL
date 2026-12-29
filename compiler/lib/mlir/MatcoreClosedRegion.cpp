@@ -79,6 +79,7 @@ ADMISSION_OP(StepMulOp, "step_mul");
 ADMISSION_OP(StepAddOp, "step_add");
 ADMISSION_OP(StepSubOp, "step_sub");
 ADMISSION_OP(StepDivOp, "step_div");
+ADMISSION_OP(StepContractOp, "step_contract");
 #undef ADMISSION_OP
 class IterateOp : public mlir::Op<IterateOp, mlir::OpTrait::NOperands<4>::Impl,
                                   mlir::OpTrait::NResults<2>::Impl,
@@ -106,7 +107,7 @@ public:
                   ShapeIfOp, DimOp, YieldOp, DotOp, ScalarMulOp, ScalarAddOp, PublishScalarOp, ElementwiseBinaryOp,
                   SumOp, ReduceAxisOp, MaxOp, MaxAxisOp, ExpOp, BroadcastOp, ContractOp, SqrtOp,
                   SwapAxesOp, ReshapeLikeOp, SelectCmpOp, IterateOp, StepMulOp, StepAddOp,
-                  StepSubOp, StepDivOp>();
+                  StepSubOp, StepDivOp, StepContractOp>();
   }
   static llvm::StringRef getDialectNamespace() { return "mdsl_admission"; }
 };
@@ -191,11 +192,18 @@ const Arithmetic &arithmeticOp(Operation::Kind kind) {
 constexpr std::array<llvm::StringLiteral, 4> mapNames{"add", "mul", "sub", "div"};
 // In Comparison order. Only not_equal is true on unordered f32 inputs.
 constexpr std::array<llvm::StringLiteral, 6> selectPredicates{"olt", "ole", "oeq", "une", "ogt", "oge"};
+// Called only after building or verifying the two isolated arguments.
 llvm::StringRef iterationKind(mlir::Operation *op) {
+  if (!op->getRegion(0).front().getArgument(0).getType().isF32()) return "iterate_state";
   if (op->getOperand(2).getType().isF32()) return "iterate";
   return op->getOperand(3).getType().isF32() ? "iterate_elements" : "iterate_field";
 }
 mlir::DictionaryAttr obligations(mlir::Builder &b, llvm::StringRef kind) {
+  if (kind == "iterate_state")
+    return b.getDictionaryAttr({
+        b.getNamedAttr("runtime_required", strings(b, {"square_matrix_matches_state_axis_before_count", "count_in_0_to_int64_max_at_frontier", "rounding_nearest_ties_even", "gradual_underflow"})),
+        b.getNamedAttr("realization_required", strings(b, {"whole_previous_state", "same_shape", "invariant_unchanged", "zero_trips_preserve_seed_bits", "immutable_result"})),
+        b.getNamedAttr("dispatch_retained", strings(b, {"implementation_legality", "fp_status_traps_preservation", "completion", "failure_attribution"}))});
   if (kind == "iterate_field")
     return b.getDictionaryAttr({
         b.getNamedAttr("runtime_required", strings(b, {"invariant_same_shape_before_count", "count_in_0_to_int64_max_at_frontier", "rounding_nearest_ties_even", "gradual_underflow"})),
@@ -378,6 +386,7 @@ struct StepEncoding {
   ElementwiseKind elementwise = ElementwiseKind::Add;
 };
 const StepEncoding stepOps[] = {
+    {StepContractOp::getOperationName(), Operation::Kind::Contract},
     {StepAddOp::getOperationName(), Operation::Kind::ScalarAdd},
     {StepMulOp::getOperationName(), Operation::Kind::ScalarMul},
     {StepSubOp::getOperationName(), Operation::Kind::ElementwiseBinary, ElementwiseKind::Sub},
@@ -390,14 +399,22 @@ void buildIterationBody(mlir::OpBuilder &b, mlir::Operation *op, const Iteration
   auto *block = b.createBlock(&op->getRegion(0));
   // Positional binding is (previous state, invariant), never an outer lookup.
   std::map<Id, mlir::Value> locals;
-  locals[1] = block->addArgument(b.getF32Type(), b.getUnknownLoc());
-  locals[2] = block->addArgument(b.getF32Type(), b.getUnknownLoc());
+  const bool whole = iteration.domain == Iteration::Domain::WholeState;
+  for (unsigned i = 0; i != 2; ++i) {
+    mlir::Type type = whole ? op->getOperand(i + 2).getType() : b.getF32Type();
+    locals[i + 1] = block->addArgument(type, b.getUnknownLoc());
+  }
   for (const auto &step : iteration.body) {
     auto it = std::find_if(std::begin(stepOps), std::end(stepOps), [&](const StepEncoding &s) {
       return s.kind == step.kind && s.elementwise == step.elementwise;
     });
     assert(it != std::end(stepOps) && "verified step operator");
-    auto *math = create(b, it->name, {locals.at(step.lhs), locals.at(step.rhs)}, b.getF32Type());
+    auto *math = create(b, it->name, {locals.at(step.lhs), locals.at(step.rhs)}, locals.at(1).getType());
+    if (step.kind == Operation::Kind::Contract) {
+      math->setAttr("axis", b.getI64IntegerAttr(step.axis));
+      math->setAttr("axis2", b.getI64IntegerAttr(step.axis2));
+      math->setAttr("initial_accumulator", b.getStringAttr(arithmeticOp(step.kind).identity()));
+    }
     math->setAttr("source", sourceAttr(b, step.site));
     math->setAttr("local_id", b.getI64IntegerAttr(step.result));
     addNumerics(math, b, step.numerical_profile, &arithmeticOp(step.kind));
@@ -420,11 +437,11 @@ void buildBody(mlir::OpBuilder &b, const std::vector<Operation> &body,
       op = create(b, IterateOp::getOperationName(),
                   {state.order, count, seed, state.values.at(source.rhs)}, {seed.getType(), orderType}, 1);
       addNumerics(op, b, source.numerical_profile, &iterationMath);
+      buildIterationBody(b, op, *source.iteration);
       op->setAttr("obligations", obligations(b, iterationKind(op)));
       op->setAttr("evidence", b.getStringAttr("required_not_discharged"));
       op->setAttr("failure", b.getStringAttr("ordered_checked_failure_no_write"));
       op->setAttr("value_id", b.getI64IntegerAttr(source.result));
-      buildIterationBody(b, op, *source.iteration);
       state.values[source.result] = op->getResult(0);
       state.order = op->getResult(1);
       break;
@@ -673,15 +690,17 @@ bool verifyIteration(mlir::Operation *op, const VerifyState &state, std::string 
   if (block.empty() || block.getNumArguments() != 2)
     return fail(error, "iterate requires an isolated step with two arguments");
   llvm::DenseMap<mlir::Value, Id> locals;
+  const auto stateType = block.getArgument(0).getType();
+  const bool whole = tensor(stateType);
+  if (whole) iteration.domain = Iteration::Domain::WholeState;
   for (unsigned i = 0; i < 2; ++i) {
     auto value = op->getOperand(i + 2);
-    if (!state.values.count(value) || !block.getArgument(i).getType().isF32() ||
-        !(value.getType().isF32() || tensor(value.getType())))
-      return fail(error, "iterate requires dominating f32 operands and scalar step arguments");
+    auto type = block.getArgument(i).getType();
+    if (!state.values.count(value) || !(value.getType().isF32() || tensor(value.getType())) ||
+        (whole ? type != value.getType() : !type.isF32()))
+      return fail(error, "iterate argument does not match the state domain or invariant");
     locals[block.getArgument(i)] = i + 1;
   }
-  if (!detail::verifyIterationOperands(issuedType(op->getOperand(2)), issuedType(op->getOperand(3)), error))
-    return false;
   llvm::SmallVector<llvm::StringRef> allowed{"source", "local_id"};
   allowNumerics(allowed);
   for (auto &step : block.without_terminator()) {
@@ -689,12 +708,24 @@ bool verifyIteration(mlir::Operation *op, const VerifyState &state, std::string 
       return s.name == step.getName().getStringRef();
     });
     if (iteration.body.size() >= maxIterationBodyOps ||
-        it == std::end(stepOps) || step.getNumOperands() != 2 ||
-        step.getNumResults() != 1 || !step.getResult(0).getType().isF32() || step.getNumRegions())
-      return fail(error, "expected bounded pure binary f32 steps");
+        it == std::end(stepOps) || (it->kind == Operation::Kind::Contract) != whole ||
+        step.getNumOperands() != 2 || step.getNumResults() != 1 ||
+        step.getResult(0).getType() != stateType || step.getNumRegions())
+      return fail(error, "unexpected operation or type in iterate step");
     auto &math = iteration.body.emplace_back();
     math.kind = it->kind;
     math.elementwise = it->elementwise;
+    if (whole) {
+      if (iteration.body.size() != 1) return fail(error, "expected one whole-state contraction");
+      allowed.append({"axis", "axis2", "initial_accumulator"});
+      std::int64_t a, b;
+      if (!i64(step.getAttr("axis"), a) || a < 0 || a >= maxDenseRank ||
+          !i64(step.getAttr("axis2"), b) || b < 0 || b >= maxDenseRank ||
+          !textIs(&step, "initial_accumulator", arithmeticOp(math.kind).identity()))
+        return fail(error, "iterate contraction lost axes or initial accumulator");
+      math.axis = a;
+      math.axis2 = b;
+    }
     std::int64_t id;
     if (!attrsAre(&step, allowed, error) || !numericsValid(&step, &arithmeticOp(math.kind)) ||
         !sourceValid(step.getAttr("source"), files, &math.site) ||
@@ -710,7 +741,8 @@ bool verifyIteration(mlir::Operation *op, const VerifyState &state, std::string 
       !attrsAre(&yield, {"source"}, error) || !sourceValid(yield.getAttr("source"), files, &iteration.yield_site))
     return fail(error, "iterate step lacks a typed yield and source");
   iteration.yield = locals.lookup(yield.getOperand(0));
-  return detail::verifyIterationBody(iteration, files, error);
+  return detail::verifyIterationBody(iteration, issuedType(op->getOperand(2)),
+                                     issuedType(op->getOperand(3)), files, error);
 }
 std::int64_t knownExtent(mlir::Value value) {
   if (auto constant = value.getDefiningOp<mlir::arith::ConstantIntOp>())

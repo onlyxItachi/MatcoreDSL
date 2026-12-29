@@ -346,6 +346,11 @@ tensor::Recipe siteRecipe(const cr::Region &region, const cr::RegionValueTypes &
   auto dst=tensor::Destination::Fresh;
   if (op.kind==Kind::Iterate) {
     tensor::Recipe recipe{tensor::signature(op,types)};
+    if (op.iteration->domain==cr::Iteration::Domain::WholeState) {
+      if (!tensor::abi::TensorSignature(recipe.spec).contractIterationValid() ||
+          tensorSites.unrolled.contains(frontier)) return {0};
+      return recipe;
+    }
     for (const auto &node : op.iteration->body) {
       auto kind=cr::iterationOperator(node);
       if (!kind) return {0};

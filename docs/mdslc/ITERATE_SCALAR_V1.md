@@ -1,7 +1,9 @@
-# An experimental scalar step over scalar or dense state
+# Experimental iteration over scalar or dense state
 
 This is the first narrow case of [algorithmic intent](THREE_LEVEL_INTENT_V1.md).
-It is not a general C++ loop, host callback, coupled tensor loop or device scheduler.
+Two step domains are admitted: [pointwise](#lift-a-scalar-step-over-tensor-state)
+and [a single coupled contraction](#couple-coordinates-with-a-contraction).
+Neither is a general C++ loop, host callback or device scheduler.
 As with other [mathematical regions](WRITING_REGIONS.md), the ordinary C++
 source is input to the compiler. Including the header alone is not an
 implementation.
@@ -50,7 +52,7 @@ auto total = m::iterate(steps, initial, advance, rate);
 - Use one named, static, non-overloaded function definition in the main
   file, as above. Its name is for direct iterate operands only, not host
   calls or aliases. No templates, lambdas, captures or indirect dispatch.
-  Write one to eight explicit qualified strict FP32 `add`, `sub`, `mul`
+  For a scalar step write one to eight strict FP32 `add`, `sub`, `mul`
   or `div` operations. Division uses the same masked FP scope as ordinary
   scalar division: no reciprocal estimate, no additional checked failure
   for a zero divisor. For example, `s - (c / s)` rounds the division
@@ -70,7 +72,8 @@ internal definition before the final link; the caller sees only the
 ordinary region declaration. See the [two-stage reciprocal example](../../compiler/examples/iterate_library/README.md)
 for a published checkpoint and a second, independently counted stage.
 
-For a [fixed tensor field](#use-a-fixed-field), use only the default schedule,
+For a [fixed tensor field](#use-a-fixed-field) or a
+[coupled step](#couple-coordinates-with-a-contraction), use the default schedule,
 owned inputs and standard lifetimes for the **entire** region. With only
 scalar invariants, use the default schedule (`--optimization none`), request
 [short static expansion](#expand-short-static-steps) or
@@ -242,6 +245,54 @@ overlap can change that read, not the previously bound alpha.
 - This is still an identity-indexed Linalg map with one scalar time loop.
   It cannot exchange information between coordinates. See the
   [rank and failure oracle](../../compiler/tests/typed_math/iterate_field_ranks.py).
+
+## Couple coordinates with a contraction
+
+Use a **whole-state** step when a single fixed linear map changes one
+edge of a dense state. Here each of the last two axes is carried unchanged;
+the first is mixed by a square matrix:
+
+```cpp
+using Grid = m::tensor_value<float, 3>;
+static Grid mix(Grid state, m::Value a) noexcept {
+  return m::contract<1, 0>(a, state, m::Numerics::strict_f32);
+}
+// Inside the region, after reading the seed and matrix:
+auto result = m::iterate(count, seed, mix, matrix);
+```
+
+- Use a named function as above, returning just one strict contraction.
+  State type `X` is a dense FP32 value of rank R = 1…8 (`m::Value` for
+  R = 2). The second formal is always `m::Value`. The matrix can be
+  **left** (`contract<q,0>(a,state,…)`) or **right**
+  (`contract<R-1,q>(state,a,…)`), with literal axes and q = 0 or 1.
+  Contract the first or last state axis respectively. The surviving
+  matrix axis takes its place. The choice of q matters even for square
+  matrices. No general permutation or implicit transpose is inserted.
+- Both matrix extents must match that state axis. Reject static
+  contradictions. Dynamic mismatch fails at the iterate site **before**
+  checking the count, even for a dead result, zero trips or an empty axis.
+  Baseline shims, default schedule and standard owned lifetimes only.
+- Every trip reads an immutable previous state and the original fixed
+  matrix. Start each output at +0; round each product and each addition
+  separately in increasing contracted index order. Even one term is added
+  to +0. Do not reassociate across trips or substitute a matrix power.
+- Zero trips forward the exact seed. An empty state needs no loop.
+  Otherwise the implementation checks allocation of an output and,
+  only above one trip, one spare at this site. An allocation failure
+  does not roll back earlier publications or observations. The compiler
+  places the existing structured contraction inside a time loop. It
+  chooses the first destination by parity and alternates destinations
+  so the last write is to the result. It never overwrites the seed.
+  This bound is on **new state payloads** for one operation, not the
+  inputs, owning snapshots, full session footprint or a performance claim.
+
+See [the transport producer](../../compiler/tests/typed_math/iterate_contract_user.mdsl)
+for both edges. In the [overlap example](../../compiler/tests/typed_math/iterate_coupled.mdsl)
+the same immutable matrix seeds and drives the recurrence. Two trips
+compute `A * (A * A)`, not repeated squaring. Publication changes a
+subsequent read, never the old `A`. To expose an intermediate state,
+split the recurrence at a publication; there is no callback per trip.
 
 ## Pack independent coordinates
 

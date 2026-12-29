@@ -1,0 +1,47 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Matrix = m::tensor_view<float, 2>;
+using m::Shape;
+
+static m::Value propagate(m::Value state, m::Value map) noexcept {
+  return m::contract<1, 0>(map, state, m::Numerics::strict_f32);
+}
+static float compensate(float x, float initial) noexcept {
+  return m::sub(x, initial, m::Numerics::strict_f32);
+}
+
+MATCORE_REGION m::Result pipeline(Shape n, Matrix shared, Matrix update) noexcept {
+  auto a = m::read(shared, 2, 2);
+  auto b = m::iterate(n, a, propagate, a);
+  m::publish(b, shared);
+  m::observe(shared);
+  auto delta = m::iterate(1, b, compensate, a);
+  auto seen = m::read(shared, 2, 2);
+  auto c = m::contract<1, 0>(seen, delta, m::Numerics::strict_f32);
+  m::publish(c, update);
+  m::observe(update);
+  m::publish(a, shared);
+  m::observe(shared);
+  return m::complete();
+}
+
+#include <cstdio>
+int main() {
+  // A=I+N with N^2=0. b=A^(1+n)=I+(1+n)N; delta=nN, b*delta=nN.
+  // In particular for n=2 repeated squaring would produce 4, not 3.
+  for (Shape n=0; n!=5; ++n) {
+    float x[]{1.F,1.F,0.F,1.F};
+    Matrix both{x, {2,2}, 4, m::Access::read_write};
+    auto r = pipeline(n, both, both);
+    if (!r.ok() || r.completed_frontier()!=12 || r.observation_count()!=3 ||
+        r.publication_count()!=3) return 1;
+    float expected[][4]{{1.F,1.F+float(n),0.F,1.F},{0.F,float(n),0.F,0.F},{1.F,1.F,0.F,1.F}};
+    for (unsigned i=0; i<3; ++i) {
+      auto o = r.observation(i);
+      if (!o.valid() || o.rank()!=2 || o.rows()!=2 || o.columns()!=2 || !o.data()) return 2;
+      for (unsigned j=0; j<4; ++j)
+        if (x[j]!=expected[2][j] || o.data()[j]!=expected[i][j]) return 3;
+    }
+  }
+  std::puts("coupled composition passed");
+}
