@@ -34,7 +34,7 @@ def receipt(path, **expected):
 
 
 def issue(name, unit, source, out, driver, hashes, run, *, policy, count,
-          fused=None, ordered=None, unrolled=None, vectorized=None):
+          fused=None, ordered=None, unrolled=None, vectorized=None, borrowed=None):
     unit = out / "source" / unit
     unit.write_bytes(source)
     lib = out / f"lib{name}.so"
@@ -42,7 +42,7 @@ def issue(name, unit, source, out, driver, hashes, run, *, policy, count,
     run([driver, unit, "--region", name, "--pipeline", "mlir-native",
          "--native-shims", "baseline", "--candidate", "generated-strict",
          "--optimization", policy, *(["--mapped-sum-input-order"] if ordered else []),
-         "--shared-region", "-o", lib])
+         *(["--borrow-inputs"] if borrowed else []), "--shared-region", "-o", lib])
 
     bundle = Path(str(lib) + ".mdslc-private")
     m = receipt(bundle / "source-pattern.manifest",
@@ -56,15 +56,16 @@ def issue(name, unit, source, out, driver, hashes, run, *, policy, count,
                                               "unroll-iterate-v1" if unrolled else
                                               "mapped-sum-input-order-v1" if ordered else "baseline-only"),
                 region_name_hex=name.encode().hex(), target="x86_64-pc-linux-gnu",
-                address_sanitizer="off", provider_sha256="none", accelerator_count="0",
+                address_sanitizer="off", accelerator_count="0",
                 toolchain="21.1.8", stage_count=str(count), object_sha256=sha(bundle / "math.o"),
-                **{k + "_sha256": value for k, value in hashes.items()})
+                **{k + "_sha256": value for k, value in {"provider": "none", **hashes}.items()})
     require(m.get("fused_map_frontiers") == fused, "wrong fusion coverage")
     require(m.get("mapped_input_frontiers") == ordered, "wrong schedule")
     require(m.get("unrolled_iteration_sites") == unrolled, "wrong iteration count binding")
     require(m.get("vectorized_iteration_sites") == vectorized, "wrong iteration lane binding")
+    require(m.get("borrowed_tensor_reads") == borrowed, "wrong borrowed reads")
     unrelated = {"bridged_broadcast_frontiers", "retired_tensor_handles",
-                 "projected_broadcast_frontiers", "borrowed_tensor_reads",
+                 "projected_broadcast_frontiers",
                  "reuse_lhs_frontiers", "carried_reduction_frontiers"}
     require(unrelated.isdisjoint(m), "unexpected optimization in study arm")
     stages = {m[f"stage_{i}_name"]: m[f"stage_{i}_sha256"] for i in range(count)}
@@ -142,13 +143,15 @@ def validate(lines, owners, cpu, token, app, runtime, mode, cells, order, prefix
 
 
 def compare(description, here, sources, prepare, cells, order, prefix, *, runtime_arg=False,
-            consumer_flags=()):
+            consumer_flags=(), allow_openblas=False):
     ap = argparse.ArgumentParser(description=description)
     ap.add_argument("--sdk", type=Path, required=True)
     ap.add_argument("--driver-sha256", required=True)
     ap.add_argument("--cpu", type=int, required=True, help="one allowed logical CPU")
     ap.add_argument("--out", type=Path, required=True, help="new disposable output directory")
     ap.add_argument("--measure", action="store_true", help="also time one warm call study")
+    if allow_openblas:
+        ap.add_argument("--openblas", type=Path, help="pin the provider of an OpenBLAS-enabled SDK")
     args = ap.parse_args()
 
     require(platform.system() == "Linux" and platform.machine() == "x86_64" and
@@ -176,6 +179,10 @@ def compare(description, here, sources, prepare, cells, order, prefix, *, runtim
     sources = [here / n for n in ("api.h", "client.h", "consumer.cpp", "direct.cpp",
                                   "checked.cpp", "run.py", *sources)]
     sources.append(Path(__file__).resolve())
+    if allow_openblas and args.openblas:
+        provider = args.openblas.resolve(strict=True)
+        require(provider.is_file() and provider.name.startswith("libopenblas"), "not an OpenBLAS library")
+        inputs["provider"] = provider
     pins = {p: sha(p) for p in [driver, *sources, *inputs.values()]}
     require(pins[driver] == args.driver_sha256, "wrong mdslc-region digest")
 
@@ -223,6 +230,10 @@ def compare(description, here, sources, prepare, cells, order, prefix, *, runtim
         (out / (mode + ".txt")).write_text(stdout)
         report[mode] = validate(stdout.splitlines(), owners, cpu, token, app,
                                 inputs["canonical_runtime"], mode, cells, order, prefix)
+        if allow_openblas:
+            loaded = {Path(p) for p in report[mode]["mappings"] if Path(p).name.startswith("libopenblas")}
+            expected = {inputs["provider"]} if "provider" in inputs else set()
+            require(loaded == expected, "wrong OpenBLAS mapping")
         require(all(sha(p) == val for p, val in pins.items()), "post-run digest drift")
         require(report["check"]["mappings"] == report[mode]["mappings"], "mapping drift")
     report["files"][str(out / "log.jsonl")] = sha(out / "log.jsonl")
