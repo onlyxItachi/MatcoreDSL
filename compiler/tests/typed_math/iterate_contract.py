@@ -120,9 +120,10 @@ RANKS = Template("""
 // Identify the largest live tensor payload, not allocations in smaller
 // states or session metadata. No private ABI or callbacks in this test.
 constexpr bool sliced = $sliced;
+constexpr bool streamed = $streamed;
 constexpr unsigned first = sliced ? 2 : 1;
 constexpr unsigned observations = 9-first;
-static bool onLeft(unsigned r) { return !sliced && r%2; }
+static bool onLeft(unsigned r) { return !sliced && !(streamed && r==1) && r%2; }
 static unsigned attempts, shortRows, inject;
 static bool watch;
 void *operator new(__SIZE_TYPE__ bytes) {
@@ -268,12 +269,12 @@ def compose(driver, root, sdk, sanitized, artifacts):
     carry.arithmetic(bundle, carry.GENERAL, "__mdsl_tensor_body_" + str(0x0102020a), True, True)
 
 
-def sweep(driver, root, sdk, sanitized, artifacts, *, sliced=False):
+def sweep(driver, root, sdk, sanitized, artifacts, *, sliced=False, streamed=False):
     root = root / "coupled-ranks"
     root.mkdir()
     steps, parameters, arguments, body, sites = [], [], [], [], {}
     for rank in range(2 if sliced else 1, 9):
-        right = sliced or rank % 2 == 0
+        right = sliced or (streamed and rank == 1) or rank % 2 == 0
         # Keep 128 rows for allocation probes but make the highest rank
         # check distinct and singleton bounds plus a transposed matrix.
         transpose = sliced and rank == 8
@@ -296,10 +297,15 @@ def sweep(driver, root, sdk, sanitized, artifacts, *, sliced=False):
                                 body="\n  ".join(body))
     line = next(i for i, s in enumerate(producer.splitlines(), 1) if "auto y8 =" in s)
     caller = RANKS.substitute(arguments=",\n                    ".join(arguments), line=line,
-                              sliced=str(sliced).lower())
+                              sliced=str(sliced).lower(), streamed=str(streamed).lower())
     src = reuse.comparison_source(root, "coupled.mdsl")
     src.write_text(producer + (scalar.HERE / "strict_oracle.h").read_text() + caller)
     out = root / "coupled"
+    if streamed:
+        b1.cmd([driver, src, *scalar.FLAGS, "--optimization", "stream-columns", "-o", out])
+        check(b1.cmd([out]) == "coupled ranks passed\n", "streamed coupled contracts")
+        artifacts(out, sdk, sites, sanitized, streamed=True)
+        return
     if sliced:
         b1.cmd([driver, src, *scalar.FLAGS, "--optimization", "slice-iterate", "-o", out])
         check(b1.cmd([out]) == "coupled ranks passed\n", "sliced coupled contracts")

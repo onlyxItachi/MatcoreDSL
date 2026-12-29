@@ -19,7 +19,7 @@ from iterate_ranks import rank_sweep
 b1 = scalar.b1
 check = b1.require
 STEP_SYMBOL = r"_ZL(?:6affine|12square_shift|6square|11squareShift|4damp|7advance|6refine|6settle|7rescale|6newton|5decay|8increase|8decrease|4grow|4step|4gain|6screen|6adjust|10compensate)ff"
-STEP_SYMBOL += r"|_ZL(?:8moveRows|11moveColumns|9valueRows|12valueColumns|9propagate|6relay[1-8]|3mix|7adjoint)N"
+STEP_SYMBOL += r"|_ZL(?:8moveRows|11moveColumns|9valueRows|12valueColumns|9propagate|6filter|6relay[1-8]|3mix|7adjoint)N"
 
 
 def verify_carry(body, recipe, seed, invariant, outputs, tag, *, rank=0, dtype="float"):
@@ -123,18 +123,20 @@ def recurrences(lines):
 
 
 def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline", rank_eight_sum=False,
-              unrolled=None, spatial=False, other=None, carried_from=None, extra_folds=(), sliced=False):
+              unrolled=None, spatial=False, other=None, carried_from=None, extra_folds=(), sliced=False,
+              streamed=False):
     record = reuse.checked_binding(exe)
     carrying = carried_from is not None
     bundle = Path(str(exe) + ".mdslc-private")
     check(bytes.fromhex(record["region_name_hex"]).decode() == region and
           record["manifest_authority"] == "inspection_only_never_imported" and
           record["optimization"] == (
-              "slice-iterate" if sliced else carry.OPT[1] if carrying else
+              "stream-columns" if streamed else "slice-iterate" if sliced else carry.OPT[1] if carrying else
               "vectorize-iterate" if spatial else "unroll-iterate" if unrolled else "none"),
           "unexpected region, execution authority or plan")
     check(("vectorized_iteration_sites" in record) == spatial, "unexpected spatial site binding")
     check(("sliced_iteration_sites" in record) == sliced, "unexpected slice site binding")
+    check(("streamed_contract_sites" in record) == streamed, "unexpected column site binding")
     stages = {}
     for i in range(int(record["stage_count"])):
         key = f"stage_{i}"
@@ -151,7 +153,15 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
         check(stages["tensor.ll" + suffix] == manifest[key + "_sha256"], "unbound " + key)
     sites = recurrences((bundle / "tensor.ll.sites.txt").read_text().splitlines())
     check(sites == expected, f"wrong recurrences {sites}")
-    if sliced:
+    if streamed:
+        bound = (bundle / "source-pattern.manifest").read_text().partition("\nbinding_sha256=")[0]
+        for field in ("optimization", "streamed_contract_sites", "pattern_parameters"):
+            check(f"{field}={record[field]}" in bound.splitlines(), "unbound " + field)
+        check(not (unrolled or spatial or carrying or sliced) and "unrolled_iteration_sites" not in record and
+              record["streamed_contract_sites"] == ",".join(map(str, sorted([*sites, *(other or {})]))) and
+              record["pattern_parameters"] == "none;stream-columns-v1" and
+              manifest["schedule"] == "stream-columns-v1", "wrong column coverage")
+    elif sliced:
         bound = (bundle / "source-pattern.manifest").read_text().partition("\nbinding_sha256=")[0]
         for field in ("optimization", "sliced_iteration_sites", "pattern_parameters"):
             check(f"{field}={record[field]}" in bound.splitlines(), "unbound " + field)
@@ -293,12 +303,13 @@ def artifacts(exe, sdk, expected, sanitized, *, library=False, region="pipeline"
         for dep, owner in ((soname, bundle), ("libmatcore_runtime.so.0", sdk)):
             found = re.search(r"^\s*" + re.escape(dep) + r" => (.+?) \(0x", loaded, re.M)
             check(found and Path(found[1]).resolve(strict=True).is_relative_to(owner), "wrong " + dep)
+    return bundle, record, stages
 
 
 def shared_caller(lib, caller, sdk, expected, sanitized, *, region, stdout, fp_mode="-fno-fast-math",
-                  spatial=False, other=None, sliced=False):
-    artifacts(lib, sdk, expected, sanitized, library=True, region=region, spatial=spatial, other=other,
-              sliced=sliced)
+                  spatial=False, other=None, sliced=False, streamed=False):
+    receipt = artifacts(lib, sdk, expected, sanitized, library=True, region=region, spatial=spatial, other=other,
+                        sliced=sliced, streamed=streamed)
     root = lib.parent
     obj, app = root / "caller.o", root / "separate"
     include = sdk / "include" if sdk else scalar.HERE.parents[1] / "include"
@@ -311,6 +322,7 @@ def shared_caller(lib, caller, sdk, expected, sanitized, *, region, stdout, fp_m
     check(lib.name in b1.needed(app), "caller did not link " + lib.name)
     shared.check_owners(app, sdk, [lib])
     check(b1.cmd([app]) == stdout, f"{region} separate caller oracle did not finish")
+    return receipt
 
 
 def issue_fixture(driver, root, sdk, expected, sanitized, name, parameters):

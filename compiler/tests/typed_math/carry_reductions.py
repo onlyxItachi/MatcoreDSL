@@ -106,7 +106,7 @@ def arithmetic(bundle, stem, name, carried, product):
     return scheduled
 
 
-def matched_stages(before, after, selected):
+def matched_stages(before, after, selected, *, general_schedule="general-reduction-carry-v1"):
     old, a, left = before
     new, b, right = after
     for key in ("source_context_sha256", "relink_kit_sha256", "region_structured_sha256",
@@ -126,7 +126,7 @@ def matched_stages(before, after, selected):
             if stem != GENERAL:
                 check(stages[stem + ".bufferized.mlir"] == leaf["bufferized_sha256"], "bufferization changed")
             if directory == new:
-                expected = "general-reduction-carry-v1" if stem == GENERAL else "scalar-output-k-carry-v1"
+                expected = general_schedule if stem == GENERAL else "scalar-output-k-carry-v1"
                 check(leaf["schedule"] == expected, "wrong active schedule " + stem)
     delta = {name for name in left if left[name] != right.get(name)}
     check(left.keys() == right.keys() and delta == changed, f"unexpected changed stages: {delta ^ changed}")

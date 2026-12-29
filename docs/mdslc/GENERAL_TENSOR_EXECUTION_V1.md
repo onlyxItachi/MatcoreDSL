@@ -302,6 +302,36 @@ permission or a change to candidate dispatch.
   tests cover the existing runtime shortcuts, not physical loop execution.
   This schedule need not be faster.
 
+## Stream independent contraction columns
+
+On the same strict CPU pipeline, try `--optimization stream-columns`
+instead of carrying an accumulator. Use a source-issued executable or
+shared region, standard owned inputs, no other schedule or lifetime
+flags. This is a request for the general dense `m::contract` path, not
+a change to GEMM, GEMV or a provider.
+
+- At least one such contraction must occur. In **every** such site,
+  the **last** axis of the right operand must survive the reduction.
+  `contract<0, 1>(weights, samples, …)` qualifies for [K,R] × [B,K,C]
+  → [R,B,C]. Contracting axis 2 of samples would not.
+- Every iteration must be a [whole-state contraction](ITERATE_SCALAR_V1.md#carry-the-inner-reduction)
+  satisfying the same rule, even at zero trips. For a fixed matrix on
+  the **right**, reduce its axis 0. On the **left**, either orientation
+  works if the state on the right has rank at least two.
+- The issued Linalg interchange changes the final two loops from
+  `for j: for k:` to `for k: for j:`. It does not transpose the operands.
+  Independent j coordinates read contiguous RHS data and update a
+  contiguous row of the private result. Every element still starts at
+  +0 and accumulates in increasing k with separately rounded FP32
+  multiply and add. The whole previous state, time loop, check sites,
+  visible storage and observation order remain unchanged.
+- Look for `streamed_contract_sites` in the source manifest and
+  `schedule=stream-columns-v1` in `tensor.ll.manifest`. Check the
+  scheduled subscripts and linked instructions. This can increase
+  accumulator traffic; it promises neither SIMD nor a speedup. The
+  [station example](../../compiler/tests/typed_math/contract_stream_user.mdsl)
+  has sites 3, 7 and 9 with an intervening checkpoint and late read.
+
 ## Borrow inputs
 
 Add `--borrow-inputs` once to a CPU-only scalar MLIR-native `generated-strict`

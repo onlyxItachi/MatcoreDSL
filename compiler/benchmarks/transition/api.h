@@ -10,3 +10,4 @@ m::Result propagateK(Matrix X, Matrix A, Matrix Y, Shape h, Shape k, Shape count
 m::Result propagateM(Matrix X, Matrix A, Matrix Y, Shape h, Shape k, Shape count) noexcept;
 m::Result propagateS(Matrix X, Matrix A, Matrix Y, Shape h, Shape k, Shape count) noexcept;
 m::Result propagateF(Matrix X, Matrix A, Matrix Y, Shape h, Shape k, Shape count) noexcept;
+m::Result propagateT(Matrix X, Matrix A, Matrix Y, Shape h, Shape k, Shape count) noexcept;

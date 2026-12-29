@@ -208,6 +208,39 @@ bool deriveTensorFrontiers(const closed_region::Program &program, const closed_r
     error = "expected a tensor optimization";
     return false;
   }
+  if (optimization == ClosedHostOptimization::StreamColumns) {
+    // The last free coordinate must be the last axis of the RHS, for
+    // both a standalone contraction and the actual body of an iteration.
+    using namespace closed_region;
+    if (lifetime != TensorLifetime::Standard) {
+      error = "stream-columns requires standard owned inputs"; return false;
+    }
+    for (std::size_t i = 0; i < region.body.size(); ++i) {
+      const auto &op = region.body[i];
+      const auto *dot = &op;
+      auto right = op.rhs;
+      if (op.kind == Operation::Kind::Iterate) {
+        if (!op.iteration || op.iteration->domain != Iteration::Domain::WholeState ||
+            op.iteration->body.size() != 1) {
+          error = "stream-columns requires whole-state contraction steps"; return false;
+        }
+        dot = &op.iteration->body.front();
+        // Checked body operands 1 and 2 denote state and fixed matrix.
+        right = dot->rhs == 1 ? op.lhs : op.rhs;
+      } else if (op.kind != Operation::Kind::Contract) continue;
+      auto rhs = types.find(right);
+      if (dot->kind != Operation::Kind::Contract || rhs == types.end() ||
+          rhs->second.kind != ValueKind::Tensor || dot->axis2 + 1 >= rhs->second.shape.extents.size()) {
+        error = "stream-columns requires a free final RHS axis for every contraction"; return false;
+      }
+      sites.streamed.push_back(i + 1);
+    }
+    if (sites.streamed.empty()) {
+      error = "stream-columns requires a contraction"; return false;
+    }
+    out = std::move(sites);
+    return true;
+  }
   if (optimization == ClosedHostOptimization::SliceIterate) {
     // A right contraction changes only the last axis. Each fixed tuple
     // of leading coordinates has an independent trajectory. This is a
@@ -709,6 +742,10 @@ std::string planIdentity(const Snapshot &snapshot, ClosedHostOptimization optimi
           << ':' << pair.a_read_frontier << ':' << pair.b_read_frontier
           << ':' << pair.d_read_frontier;
   const auto &sites = snapshot.tensor_frontiers;
+  if (!sites.streamed.empty()) {
+    bytes << ":stream-columns-v1:" << sites.streamed.size();
+    for (auto site : sites.streamed) bytes << ':' << site;
+  }
   if (!sites.sliced.empty()) {
     bytes << ":slice-iterate-right-v1:" << sites.sliced.size();
     for (auto site : sites.sliced) bytes << ':' << site;
@@ -763,6 +800,7 @@ const char *closedHostOptimizationName(ClosedHostOptimization optimization) noex
   case ClosedHostOptimization::FuseMapSum: return "fuse-map-sum";
   case ClosedHostOptimization::UnrollIterate: return "unroll-iterate";
   case ClosedHostOptimization::SliceIterate: return "slice-iterate";
+  case ClosedHostOptimization::StreamColumns: return "stream-columns";
   case ClosedHostOptimization::VectorizeIterate: return "vectorize-iterate";
   case ClosedHostOptimization::CarryReductions: return "carry-reductions";
   case ClosedHostOptimization::FuseMapChain: return "fuse-map-chain";

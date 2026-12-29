@@ -531,7 +531,7 @@ MATCORE_REGION m::Result pipeline(m::tensor_view<float,3> X, m::tensor_view<floa
   ordinary(ten::abi::tensorSpec(T::SumAxis,2,0,0),{1,0},{});
 }
 
-void rejectMixedCarry() {
+void rejectMixedIterations() {
   using Opt=cg::ClosedHostOptimization;
   // A valid transition before AND after the incompatible step rules out
   // checking only the first/last iteration or only the eligible subset.
@@ -565,6 +565,9 @@ MATCORE_REGION m::Result pipeline(m::tensor_view<float,2> X, float c) noexcept {
     require(!cg::verifyMlirNativeRegionProposal(e,Opt::CarryReductions,base->structuredRegion(),error) &&
             error.starts_with("iterate currently requires"),
             "carry admitted a mixed iteration or rejected outside the schedule gate: "+error);
+    require(!cg::verifyMlirNativeRegionProposal(e,Opt::StreamColumns,base->structuredRegion(),error) &&
+            error.starts_with("stream-columns requires whole-state"),
+            "streamed a pointwise sibling or rejected outside the schedule gate: "+error);
   }
 }
 
@@ -619,10 +622,11 @@ MATCORE_REGION m::Result pipeline(m::Storage X, m::Shape n) noexcept {
           "sliced private shim accepted a loan");
   auto sealed=mlir::parseSourceString<mlir::ModuleOp>(issued->generalLeaf().structured_ir,&context);
   require(bool(sealed),"cannot parse right contraction");
-  for (auto schedule:{Schedule::Default,Schedule::Carry,Schedule::VectorizeIterate,Schedule::Input}) {
+  for (auto schedule:{Schedule::Default,Schedule::Carry,Schedule::StreamColumns,
+                      Schedule::VectorizeIterate,Schedule::Input}) {
     auto denied=ten::lower(*sealed,{{shortRow,{2,3}}},false,schedule);
-    require(!denied && denied.error.starts_with(schedule==Schedule::Default || schedule==Schedule::Carry ?
-            "whole-state iteration schedule" : "tensor iteration with a field"),
+    require(!denied && denied.error.starts_with(schedule==Schedule::VectorizeIterate || schedule==Schedule::Input ?
+            "tensor iteration with a field" : "whole-state iteration schedule"),
             "short spare used by full-state schedule or wrong rejection: "+denied.error);
   }
   for (bool mixed:{false,true}) {
@@ -637,6 +641,129 @@ MATCORE_REGION m::Result pipeline(m::Storage X, m::Shape n) noexcept {
   auto paired=ten::lower(*sealed,{{shortRow,{2,3}}},false,Schedule::SliceIterate);
   require(paired && paired.scheduled_ir==issued->generalLeaf().scheduled_ir,
           "could not reproduce the issued row-local traversal: "+paired.error);
+}
+
+void challengeStream(mlir::MLIRContext &context) {
+  using Opt=cg::ClosedHostOptimization;
+  using Life=cg::TensorLifetime;
+  using T=ten::abi::TensorOp;
+  constexpr auto opt=Opt::StreamColumns;
+  dr::Staging stage(std::filesystem::temp_directory_path());
+  // A vector * matrix update has no free lhs axis. Reversing it
+  // contracts away the entire RHS, even though the ABI still passes
+  // the matrix second. The ordinary contraction keeps two RHS axes.
+  const std::string source=R"cpp(
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Line = m::tensor_value<float,1>;
+static Line advance(Line s, m::Value a) noexcept {
+  return m::contract<0,0>(s,a,m::Numerics::strict_f32);
+}
+MATCORE_REGION m::Result pipeline(m::tensor_view<float,1> X, m::tensor_view<float,2> A,
+                                  m::tensor_view<float,3> B, m::Shape n) noexcept {
+  auto x = m::read(X,2);
+  auto a = m::read(A,2,2);
+  auto b = m::read(B,3,2,2);
+  auto y = m::iterate(n,x,advance,a);
+  m::publish(y,X);
+  m::observe(X);
+  auto z = m::contract<0,1>(y,b,m::Numerics::strict_f32);
+  auto v = m::sum_axis<0>(z,m::Numerics::strict_f32);
+  auto unused = m::iterate(0,v,advance,a);
+  return m::complete();
+}
+)cpp";
+  auto admission=admit(stage.path/"stream.mdsl",source);
+  require(bool(admission),admission.error);
+  const auto &e=*admission.evidence;
+  std::string error;
+  auto plan=cg::deriveClosedHostPlan(e,opt);
+  require(bool(plan),plan.error);
+  cg::TensorFrontiers expected;
+  expected.streamed={4,7,9};
+  require(plan.plan->tensorFrontiers()==expected && cg::verifyClosedHostPlan(e,*plan.plan,error),
+          "wrong streamed contraction sites: "+error);
+  auto base=cg::MlirNativeRegion::issue(e,Opt::None,false,error);
+  require(bool(base),error);
+  auto issued=cg::MlirNativeRegion::issue(e,opt,false,error);
+  require(bool(issued),error);
+  const auto &proposal=issued->structuredRegion();
+  const auto &leaf=issued->generalLeaf();
+  require(proposal==base->structuredRegion() && issued->controlLLVM()==base->controlLLVM() &&
+          leaf.semantic_ir==base->generalLeaf().semantic_ir && leaf.structured_ir==base->generalLeaf().structured_ir &&
+          leaf.scheduled_ir!=base->generalLeaf().scheduled_ir && issued->mathLLVM()!=base->mathLLVM() &&
+          issued->identity()!=base->identity() && issued->carriedReductions().empty(),
+          "streaming changed the signature or control graph, or failed to change the math schedule");
+  require(cg::verifyMlirNativeRegionProposal(e,opt,proposal,error) && issued->matches(e,opt,error),error);
+  require(!issued->matches(e,Opt::None,error) && !base->matches(e,opt,error) &&
+          !issued->matches(e,Opt::CarryReductions,error) &&
+          !cg::verifyMlirNativeRegionProposal(e,opt,leaf.scheduled_ir,error),
+          "accepted a stale schedule or the streamed outline as source authority");
+  for (auto mode : {Life::Borrow,Life::Retire,Life::BorrowAndRetire})
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,proposal,error,mode) && !error.empty(),
+            "streaming admitted a lifetime override");
+  require(!cg::verifyMlirNativeRegionProposal(e,opt,proposal,error,Life::Standard,cg::MappedSumOrder::Input),
+          "streaming admitted a second traversal");
+
+  const ten::Recipe step{ten::abi::tensorSpec(T::ContractIterate,1,2,1,0)};
+  const ten::Recipe dot{ten::abi::tensorSpec(T::Contract,1,3,0,1)};
+  const ten::Recipe sum{ten::abi::tensorSpec(T::SumAxis,2,0,0)};
+  const ten::Recipes recipes{{step,{4,9}},{dot,{7}},{sum,{8}}};
+  auto graph=mlir::parseSourceString<mlir::ModuleOp>(proposal,&context);
+  auto outline=mlir::parseSourceString<mlir::ModuleOp>(leaf.structured_ir,&context);
+  require(graph && outline,"parse streamed graph and transported outline");
+  auto direct=ten::lower(*outline,recipes,false,ten::OutlineSchedule::StreamColumns);
+  require(direct && direct.scheduled_ir==leaf.scheduled_ir && direct.semantic_ir==leaf.semantic_ir,
+          "streamed replay lost the ordinary, shared or unselected sibling: "+direct.error);
+  for (bool stale : {false,true}) {
+    mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone();
+    llvm::SmallVector<mlir::func::CallOp> calls;
+    copy->walk([&](mlir::func::CallOp call) {
+      if (call.getCallee().starts_with("__mdsl_native_checked_tensor_")) calls.push_back(call);
+    });
+    require(calls.size()==4 && calls[0].getCallee()==ten::checked(step) &&
+            calls[1].getCallee()==ten::checked(dot) && calls[2].getCallee()==ten::checked(sum) &&
+            calls[3].getCallee()==ten::checked(step),"wrong streamed source calls");
+    // Use the old seed at the contraction or the dynamic count at the dead step.
+    if (stale) calls[1]->setOperand(3,calls[0].getOperand(3));
+    else calls[3]->setOperand(5,calls[0].getOperand(5));
+    require(mlir::succeeded(mlir::verify(*copy)),"ill-typed streamed call change");
+    require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
+            error.starts_with("MLIR-native source frontier verification failed:"),
+            "streaming missed a changed operand or dead-site count: "+error);
+  }
+
+  // Keep the same valid result shapes while moving K onto the last
+  // physical RHS axis. Neither layer may stream just the eligible sites.
+  auto rejectPartial=[&](const std::string &before,const std::string &after,
+                         const ten::Recipe &original,std::uint64_t replacement) {
+    auto modified=source;
+    modified.replace(modified.find(before),before.size(),after);
+    auto sibling=admit(stage.path/"partial.mdsl",modified);
+    require(bool(sibling),sibling.error);
+    auto denied=cg::deriveClosedHostPlan(*sibling.evidence,opt);
+    require(!denied && denied.error.starts_with("stream-columns requires a free final RHS axis"),
+            "accepted a partial plan or failed before the axis gate: "+denied.error);
+    auto mixed=recipes;
+    mixed[{replacement}]=mixed.at(original);
+    mixed.erase(original);
+    mlir::OwningOpRef<mlir::ModuleOp> body=mlir::ModuleOp::create(graph->getLoc());
+    require(ten::seed(*body,mixed,error),error);
+    auto result=ten::lower(*body,mixed,false,ten::OutlineSchedule::StreamColumns);
+    require(!result && result.error.find("free final RHS axis")!=std::string::npos,
+            "accepted a partial outline or failed before the axis gate: "+result.error);
+  };
+  rejectPartial("<0,1>(y,b","<0,2>(y,b",dot,ten::abi::tensorSpec(T::Contract,1,3,0,2));
+  rejectPartial("<0,0>(s,a","<0,1>(s,a",step,ten::abi::tensorSpec(T::ContractIterate,1,2,1,1));
+  rejectPartial("<0,0>(s,a","<1,0>(a,s",step,ten::abi::tensorSpec(T::ContractIterate,1,2,0,1));
+
+  // A reduction with a free last dimension alone is not a contraction.
+  const ten::Recipes noProduct{{sum,{8}}};
+  mlir::OwningOpRef<mlir::ModuleOp> body=mlir::ModuleOp::create(graph->getLoc());
+  require(ten::seed(*body,noProduct,error),error);
+  auto denied=ten::lower(*body,noProduct,false,ten::OutlineSchedule::StreamColumns);
+  require(!denied && denied.error.find("streamed contraction")!=std::string::npos,
+          "accepted a vacuous stream schedule or failed before the schedule gate: "+denied.error);
 }
 
 void challengeContract() {
@@ -728,6 +855,8 @@ MATCORE_REGION m::Result pipeline(m::Storage X, m::Storage A, m::Shape n) noexce
   checkTransition(*body,post,true,{0,2},{2,1});
   challengeComposition(context);
   challengeSlices(context);
+  challengeStream(context);
+  require(cg::verifyMlirNativeRegionProposal(e,Opt::StreamColumns,proposal,error),error);
   require(!cg::verifyMlirNativeRegionProposal(e,Opt::SliceIterate,proposal,error) &&
           error.starts_with("slice-iterate requires every step"),
           "partial row schedule accepted an opposite-direction sibling: "+error);
@@ -755,7 +884,7 @@ MATCORE_REGION m::Result pipeline(m::Storage X, m::Storage A, m::Shape n) noexce
       call->setOperand(4,state);
     } else call->setOperand(5,calls[0].getOperand(5));
     require(mlir::succeeded(mlir::verify(*copy)),"ill-typed whole-state call change");
-    for (auto opt : {Opt::None,optCarry})
+    for (auto opt : {Opt::None,optCarry,Opt::StreamColumns})
       require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
               error.starts_with("MLIR-native source frontier verification failed:"),
               "whole-state substitution missed at source frontier: "+error);
@@ -831,10 +960,10 @@ MATCORE_REGION m::Result pipeline(m::Storage X, m::Storage A, m::Shape n) noexce
     mlir::OwningOpRef<mlir::ModuleOp> copy=graph->clone(), outline=leaf->clone();
     mutate(*copy,change);
     mutate(*outline,change);
-    for (auto opt : {Opt::None,optCarry})
+    for (auto opt : {Opt::None,optCarry,Opt::StreamColumns})
       require(!cg::verifyMlirNativeRegionProposal(e,opt,cr::printModule(*copy),error) &&
               error.starts_with("proposal differs from source-bound"),"changed loop in proposal: "+error);
-    for (auto schedule : {Schedule::Default,Schedule::Carry}) {
+    for (auto schedule : {Schedule::Default,Schedule::Carry,Schedule::StreamColumns}) {
       auto denied=ten::lower(*outline,recipes,false,schedule);
       require(!denied && denied.error=="source tensor body differs from the strict indexing contract",
               "changed loop reached lowering: "+denied.error);
@@ -857,10 +986,12 @@ MATCORE_REGION m::Result pipeline(m::Storage X, m::Storage A, m::Shape n) noexce
     ten::Recipes mixed{{preT,{3}},{other,{4}}};
     mlir::OwningOpRef<mlir::ModuleOp> outline=mlir::ModuleOp::create(graph->getLoc());
     require(ten::seed(*outline,mixed,error),error);
-    auto denied=ten::lower(*outline,mixed,false,Schedule::Carry);
-    require(!denied && !denied.error.empty() &&
-            denied.error!="source tensor body differs from the strict indexing contract",
-            "invalid private carry mixture admitted or failed before schedule check: "+denied.error);
+    for (auto schedule : {Schedule::Carry,Schedule::StreamColumns}) {
+      auto denied=ten::lower(*outline,mixed,false,schedule);
+      require(!denied && !denied.error.empty() &&
+              denied.error!="source tensor body differs from the strict indexing contract",
+              "invalid private mixture admitted or failed before schedule check: "+denied.error);
+    }
   }
   require(!ten::loanableInputs(preT) && ten::shim(preT,1).empty() && ten::shim(preT,2).empty(),
           "whole-state step admitted a borrowed seed or matrix");
@@ -1095,7 +1226,7 @@ int main(int argc, char **argv) {
     challenge(argv[3],Arithmetic::LiteralDense);
     challenge(argv[3],Arithmetic::Field);
     challengeContract();
-    rejectMixedCarry();
+    rejectMixedIterations();
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n'; return 1;

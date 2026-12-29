@@ -94,7 +94,10 @@ not imply execution support.
    For GEMV or [eligible general tensor folds](../../../docs/mdslc/GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction),
    try `carry-reductions` alone. DOT alone is not eligible. Check
    `carried_reduction_frontiers`; empty inputs can bypass the leaf.
-   Select at most one policy. On general tensor code without carry, the
+   For general contractions that all leave the last RHS axis free, compare
+   [`stream-columns`](../../../docs/mdslc/GENERAL_TENSOR_EXECUTION_V1.md#stream-independent-contraction-columns)
+   alone. Check `streamed_contract_sites`; this does not imply SIMD.
+   Select at most one policy. Outside carry and whole-state schedules, the
    separate `--retire-temporaries` flag can shorten private storage
    lifetimes after final use. Caller buffers still have to remain live.
    [`--borrow-inputs`](../../../docs/mdslc/GENERAL_TENSOR_EXECUTION_V1.md#borrow-inputs)

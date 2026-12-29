@@ -1,27 +1,28 @@
 # Checked right contractions in an installed SDK
 
-Two separate single-thread CPU experiments. Both apply `X ← X A` four
+Three separate single-thread CPU experiments. All apply `X ← X A` four
 times for X[H,K] and fixed A[K,K]. Each output element starts at +0 and
 accumulates separately rounded FP32 products in increasing K order.
 Strict operations are compared at the bit level. No provider dispatch,
-accelerator, fast math or optimization default is under test.
+accelerator or fast math is under test. No default change is proposed.
 
 | Arm | Program | Scope of comparison |
 | --- | --- | --- |
 | R | Dynamic-count `iterate`, default | Whole-state baseline |
 | K | Same with `carry-reductions` | Replace inner accumulation traffic with one ordered SSA fold |
+| T | R with `stream-columns` | Advance independent columns inside each reduction step |
 | M | Four explicit contracts, default | Fixed count, four checked steps |
 | F | Same with `carry-reductions` | Ordered SSA fold at each explicit site |
 | S | Dynamic-count `iterate`, `slice-iterate` | Per-row time traversal, one spare row, same SSA fold |
 | C | Ordinary checked Clang C++ | Snapshots, count, shape, status, FP controls, publication and owning observation |
 | D | Optimized direct Clang C++ | Valid disjoint caller storage, no checks or allocation in the math |
 
-R/K/S use one checked transition, M/F use four contractions, C/D share
+R/K/T/S use one checked transition, M/F use four contractions, C/D share
 one row-oriented arithmetic implementation. C approximates the six
-successful R/K/S boundaries, **not** the same failure or allocation trace.
+successful R/K/T/S boundaries, **not** the same failure or allocation trace.
 D is useful as a narrower baseline, not a contract match. See
 [controls](../../../docs/mdslc/agent-reports/transition-controls-v1.md).
-K/R and F/M isolate a schedule within one program; S/K changes both
+K/R, T/R and F/M isolate a schedule within one program; S/K changes both
 physical traversal and spare allocation. Do not subtract C or D to
 estimate the price of dispatch.
 
@@ -46,7 +47,10 @@ python3 -IB replay.py "$parent/run" --report-sha256 "$report_pin"
 ```
 
 For the second experiment use `slice.py` instead of `run.py` and append
-`--sliced` to replay. The normal procedure builds a fresh application
+`--sliced` to replay. For the third, use `stream.py` and `--stream`
+instead. The [stream study](../../../docs/performance/cpu/transition-stream-20261229.md)
+uses R/K/T/S/C/D, omitting the explicit M and F controls. Keep the
+order and flags of each experiment separate. The normal procedure builds a fresh application
 for each new directory. The retained studies used the already checked
 executable with new launch tokens, no rebuild. Those are distinct runs,
 not bit-reproducible elapsed times. Replay reads local evidence without
