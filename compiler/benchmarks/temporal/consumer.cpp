@@ -98,8 +98,16 @@ Stamp elapsed(Stamp t, clockid_t id) {
           clockNs(CLOCK_MONOTONIC) - t.mono, clockNs(id) - t.cpu};
 }
 
+// The same row positions in both studies. Only the first treatment changes.
+#ifdef MDSLC_TEMPORAL_SPECIALIZE
+constexpr char first = 'U';
+#else
+constexpr char first = 'N';
+#endif
+constexpr auto firstEntry = first == 'U' ? advanceU : advanceN;
+
 void owners(char **args) {
-  constexpr decltype(&advanceN) entries[]{advanceN, advanceF, advanceL, advanceR};
+  constexpr decltype(&advanceN) entries[]{firstEntry, advanceF, advanceL, advanceR};
   void *addresses[4]{};
   for (int index = 0; index < 4; ++index) {
     auto symbol = args[index * 2], expected = args[index * 2 + 1];
@@ -201,12 +209,13 @@ enum Case { regular, inPlace, ahead, behind, shortX, wrongX, shortY, wrongY, den
 
 template<char arm>
 void checkLocation(m::SourceLocation loc, bool read) {
-  constexpr bool unrolled = arm == 'N' || arm == 'F';
+  constexpr bool explicitMaps = arm == 'N' || arm == 'F';
   constexpr auto file = arm == 'N' ? "advanceN.mdsl" : arm == 'F' ? "advanceF.mdsl"
-                        : arm == 'L' ? "advanceL.mdsl" : "advanceR.mdsl";
+                        : arm == 'L' ? "advanceL.mdsl" : arm == 'U' ? "advanceU.mdsl"
+                        : "advanceR.mdsl";
   REQUIRE(loc.file && fs::path(loc.file).filename() == file);
-  REQUIRE(loc.line == (unrolled ? (read ? 5u : 14u) : (read ? 10u : 12u)));
-  REQUIRE(loc.column == (read ? (unrolled ? 13u : 15u) : 3u));
+  REQUIRE(loc.line == (explicitMaps ? (read ? 5u : 14u) : (read ? 10u : 12u)));
+  REQUIRE(loc.column == (read ? (explicitMaps ? 13u : 15u) : 3u));
 }
 
 // Keep each call edge independently visible at link time.
@@ -256,7 +265,7 @@ template<char arm>
   const auto t = timed ? start(CLOCK_THREAD_CPUTIME_ID) : Stamp{};
   for (int i = 0; i < count; ++i) {
     if constexpr (sdk) {
-      constexpr auto entry = arm == 'N' ? advanceN : arm == 'F' ? advanceF
+      constexpr auto entry = arm == first ? firstEntry : arm == 'F' ? advanceF
                             : arm == 'L' ? advanceL : advanceR;
       auto result = entry(x, y, a, b, c, d, cell.offset, 4);
       REQUIRE(result.ok() == !fail && result.error() == error &&
@@ -333,7 +342,7 @@ constexpr SV orders[]{"NFLRCD", "NFDLCR", "FLNRDC", "LRFCND", "RCLDFN", "CDRNLF"
 void run(Cell &cell, char arm, Case mode = regular, int count = 1,
          int trial = -1, const char *label = nullptr) {
   switch (arm) {
-  case 'N': return batch<'N'>(cell, mode, count, trial, label);
+  case 'N': return batch<first>(cell, mode, count, trial, label);
   case 'F': return batch<'F'>(cell, mode, count, trial, label);
   case 'L': return batch<'L'>(cell, mode, count, trial, label);
   case 'R': return batch<'R'>(cell, mode, count, trial, label);
@@ -344,7 +353,7 @@ void run(Cell &cell, char arm, Case mode = regular, int count = 1,
 }
 
 // The timed cells cannot detect an R hardwired to four or an L using
-// its unused caller count. Probe those source bindings outside all batches.
+// its (or U's) unused caller count. Probe those source bindings outside all batches.
 void countSource() {
   float seed = 2.F, output = sentinel;
   Grid x{&seed, {1, 1, 1, 1}, 1, m::Access::read_only};
@@ -352,6 +361,11 @@ void countSource() {
   constexpr Shape bad = 1ULL << 63;
   auto fixed = advanceL(x, y, 1, 1, 1, 1, 0.F, bad);
   REQUIRE(fixed && output == 65536.F);
+  if constexpr (first == 'U') {
+    output = sentinel;
+    auto expanded = advanceU(x, y, 1, 1, 1, 1, 0.F, bad);
+    REQUIRE(expanded && output == 65536.F);
+  }
   auto one = advanceR(x, y, 1, 1, 1, 1, 0.F, 1);
   REQUIRE(one && output == 4.F);
   auto invalid = advanceR(x, y, 1, 1, 1, 1, 0.F, bad);
@@ -408,7 +422,7 @@ int main(int argc, char **argv) {
   if (argc != 12 || std::strlen(argv[2]) != 32 ||
       (SV(argv[1]) != "check" && SV(argv[1]) != "measure")) {
     std::fputs("usage: compare check|measure TOKEN32 RUNTIME_PATH "
-               "N_SYMBOL N_PATH F_SYMBOL F_PATH L_SYMBOL L_PATH R_SYMBOL R_PATH\n",
+               "FIRST_SYMBOL FIRST_PATH F_SYMBOL F_PATH L_SYMBOL L_PATH R_SYMBOL R_PATH\n",
                stderr);
     return EXIT_FAILURE;
   }

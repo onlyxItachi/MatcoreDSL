@@ -34,7 +34,7 @@ def receipt(path, **expected):
 
 
 def issue(name, unit, source, out, driver, hashes, run, *, policy, count,
-          fused=None, ordered=None):
+          fused=None, ordered=None, unrolled=None):
     unit = out / "source" / unit
     unit.write_bytes(source)
     lib = out / f"lib{name}.so"
@@ -52,13 +52,15 @@ def issue(name, unit, source, out, driver, hashes, run, *, policy, count,
                 compiler_pipeline="mlir-native-v1", candidate="generated-strict",
                 realization="source-general-tensor-strict-f32",
                 optimization=policy,
-                pattern_parameters="none;" + ("mapped-sum-input-order-v1" if ordered else "baseline-only"),
+                pattern_parameters="none;" + ("unroll-iterate-v1" if unrolled else
+                                              "mapped-sum-input-order-v1" if ordered else "baseline-only"),
                 region_name_hex=name.encode().hex(), target="x86_64-pc-linux-gnu",
                 address_sanitizer="off", provider_sha256="none", accelerator_count="0",
                 toolchain="21.1.8", stage_count=str(count), object_sha256=sha(bundle / "math.o"),
                 **{k + "_sha256": value for k, value in hashes.items()})
     require(m.get("fused_map_frontiers") == fused, "wrong fusion coverage")
     require(m.get("mapped_input_frontiers") == ordered, "wrong schedule")
+    require(m.get("unrolled_iteration_sites") == unrolled, "wrong iteration count binding")
     unrelated = {"retired_tensor_handles", "projected_broadcast_frontiers", "borrowed_tensor_reads",
                  "reuse_lhs_frontiers", "carried_reduction_frontiers"}
     require(unrelated.isdisjoint(m), "unexpected optimization in study arm")
@@ -128,7 +130,8 @@ def validate(lines, owners, cpu, token, app, runtime, mode, cells, order, prefix
     return {"mappings": {str(p): sha(p) for p in mapped}, "median_ns_per_call": summary}
 
 
-def compare(description, here, sources, prepare, cells, order, prefix, *, runtime_arg=False):
+def compare(description, here, sources, prepare, cells, order, prefix, *, runtime_arg=False,
+            consumer_flags=()):
     ap = argparse.ArgumentParser(description=description)
     ap.add_argument("--sdk", type=Path, required=True)
     ap.add_argument("--driver-sha256", required=True)
@@ -189,7 +192,8 @@ def compare(description, here, sources, prepare, cells, order, prefix, *, runtim
     objects = []
     for name in ("consumer", "direct", "checked"):
         obj = out / (name + ".o")
-        run([*flags, "-c", here / (name + ".cpp"), "-o", obj])
+        extra = consumer_flags if name == "consumer" else ()
+        run([*flags, *extra, "-c", here / (name + ".cpp"), "-o", obj])
         objects.append(obj)
     app = out / "compare"
 
