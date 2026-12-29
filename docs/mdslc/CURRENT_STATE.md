@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#183](https://github.com/onlyxItachi/MatcoreDSL/pull/183),
-normal merge `64400b7e20e69f49393694f3f4e22ec4c375cd0e`.
+Latest canonical engineering checkpoint: [#184](https://github.com/onlyxItachi/MatcoreDSL/pull/184),
+normal merge `3d8a59a9a1c93c266dc06c60d732005052ec116f`.
 
 ## Architecture
 
@@ -24,7 +24,7 @@ normal merge `64400b7e20e69f49393694f3f4e22ec4c375cd0e`.
 
 ## Material change
 
-[Three levels of intent](THREE_LEVEL_INTENT_V1.md) distinguish mathematical values, algorithmic state over time and future workload objectives. Iteration is a Beta objective, not execution authority for callbacks.
+[SDK consumers](WRITING_REGIONS.md) exercise multiple translation units, rectangular axes, scalar snapshots and checked publication. The examples use ordinary supported operations; they do not add workload-specific compiler cases.
 
 ## Unsupported or unproven
 
@@ -35,4 +35,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Validate the documented SDK workflow with ordinary independent clients before introducing control flow into their programs.
+Admit one typed scalar recurrence with an explicit count and ordered failure behavior, then test the result in issued code and a relocated SDK.
