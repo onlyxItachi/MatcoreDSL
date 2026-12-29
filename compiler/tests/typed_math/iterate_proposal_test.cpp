@@ -12,6 +12,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/FMF.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/SourceMgr.h"
@@ -46,7 +47,8 @@ const Dispatch divisions={{3,settle},{6,rescale},{9,settle}};
 constexpr auto newton="__mdsl_tensor_body_797_mul1_1_sub3_2_add1_1_div4_5_sub1_6";
 const Dispatch grids={{3,newton},{7,newton},{10,newton}};
 
-void checkDispatch(const std::string &ir,const Dispatch &expected, bool dense) {
+void checkDispatch(const std::string &ir,const Dispatch &expected, bool dense,
+                   const std::map<std::uint64_t,unsigned> &literals={}) {
   llvm::LLVMContext ctx;
   llvm::SMDiagnostic diag;
   auto module=llvm::parseAssemblyString(ir,diag,ctx);
@@ -106,6 +108,29 @@ void checkDispatch(const std::string &ir,const Dispatch &expected, bool dense) {
               "missing required iteration guard for slot "+std::to_string(slot));
     if (dense) require(guards(guards,branch->getCondition(),0,false), "unguarded state mutation");
     auto *apply=branch->getSuccessor(0);
+    auto symbol=step->second.str();
+    const unsigned countSlot=dense ? 6 : 5;
+    llvm::LoadInst *checkedCount=nullptr;
+    if (auto selected=literals.find(f); selected!=literals.end()) {
+      // Only the signature-success edge may read the count. The mismatch
+      // edge must reach the same write-free rejection as a bad pointer.
+      auto *guard=apply;
+      auto *test=llvm::dyn_cast<llvm::BranchInst>(guard->getTerminator());
+      require(test && test->isConditional() && test->getSuccessor(1)==invalid,
+              "literal mismatch does not reject");
+      auto *eq=llvm::dyn_cast<llvm::ICmpInst>(test->getCondition());
+      require(eq && eq->getParent()==guard && eq->getPredicate()==llvm::CmpInst::ICMP_EQ,
+              "literal comparison does not guard the call");
+      checkedCount=llvm::dyn_cast<llvm::LoadInst>(eq->getOperand(0));
+      auto *bound=llvm::dyn_cast<llvm::ConstantInt>(eq->getOperand(1));
+      require(guard->size()==3 && checkedCount && checkedCount->getParent()==guard &&
+              checkedCount->isSimple() && checkedCount->getType()->isIntegerTy(64) &&
+              checkedCount->getPointerOperand()==fn->getArg(countSlot) &&
+              bound && bound->equalsInt(selected->second),
+              "wrong literal guard at frontier "+std::to_string(f));
+      apply=test->getSuccessor(0);
+      symbol+="_u"+std::to_string(selected->second);
+    }
     require(returns(apply,1),"successful dispatch must return success");
     llvm::CallInst *body=nullptr;
     llvm::StoreInst *output=nullptr;
@@ -119,19 +144,38 @@ void checkDispatch(const std::string &ir,const Dispatch &expected, bool dense) {
     }
     auto *callee=body ? body->getCalledFunction() : nullptr;
     require(callee && callee->hasInternalLinkage() && !callee->isDeclaration() &&
-            body->arg_size()==(dense ? 20u : 3u) && callee->getName()==step->second,
+            body->arg_size()==(dense ? 20u : 3u) && callee->getName()==symbol,
             "wrong step at frontier "+std::to_string(f));
     auto loadFrom=[&](unsigned arg,unsigned slot) {
       auto *value=llvm::dyn_cast<llvm::LoadInst>(body->getArgOperand(arg));
       return value && value->getParent()==apply && value->getPointerOperand()==fn->getArg(slot);
     };
+    const unsigned countArg=dense ? 19 : 2;
+    if (checkedCount) {
+      // Equal recipes share one guarded call, even at nonadjacent sites.
+      require(callee->hasOneUse() && checkedCount->hasNUses(2) &&
+              body->getArgOperand(countArg)==checkedCount,
+              "selected body must consume the exact checked count");
+      if (step->second==newton) {
+        unsigned divides=0;
+        for (auto &block:*callee) for (auto &op:block) {
+          if (op.getOpcode()!=llvm::Instruction::FDiv) continue;
+          require(op.getType()->isFloatTy() && !op.getFastMathFlags().any(),
+                  "relaxed Newton division");
+          ++divides;
+        }
+        require(divides==literals.at(f),"expected a division per unrolled Newton step");
+      }
+    } else {
+      require(loadFrom(countArg,countSlot),"generic loop lost its dynamic count");
+    }
     if (dense) {
       // Two flattened rank-three memrefs (9 arguments each). The invariant
       // and *one* count follow. Check actual uses, not just matching types.
       require(!output && body->getArgOperand(0)==fn->getArg(2) &&
               body->getArgOperand(1)==fn->getArg(2) && body->getArgOperand(9)==fn->getArg(4) &&
-              body->getArgOperand(10)==fn->getArg(4) && body->getArgOperand(18)==fn->getArg(7) &&
-              loadFrom(19,6), "wrong tensor recurrence ABI slots");
+              body->getArgOperand(10)==fn->getArg(4) && body->getArgOperand(18)==fn->getArg(7),
+              "wrong tensor recurrence ABI slots");
       for (unsigned axis=0;axis<3;++axis) {
         auto *dim=llvm::dyn_cast<llvm::LoadInst>(body->getArgOperand(3+axis));
         require(dim && dim->getParent()==apply && dim==body->getArgOperand(12+axis),
@@ -146,16 +190,17 @@ void checkDispatch(const std::string &ir,const Dispatch &expected, bool dense) {
       }
       continue;
     }
-    require(loadFrom(0,2) && body->getArgOperand(1)==fn->getArg(7) && loadFrom(2,5) &&
+    require(loadFrom(0,2) && body->getArgOperand(1)==fn->getArg(7) &&
             output && output->getValueOperand()==body && output->getPointerOperand()==fn->getArg(4),
-            "swapped state, invariant, count or output slot");
+            "swapped state, invariant or output slot");
   }
 }
 
-enum class Arithmetic { Product, Division, Dense };
+enum class Arithmetic { Product, Division, Dense, LiteralDense };
 void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
   const bool division=arithmetic==Arithmetic::Division;
-  const bool dense=arithmetic==Arithmetic::Dense;
+  const bool literalDense=arithmetic==Arithmetic::LiteralDense;
+  const bool dense=arithmetic==Arithmetic::Dense || literalDense;
   const auto &expected=dense ? grids : division ? divisions : products;
   dr::Staging stage(std::filesystem::temp_directory_path());
   const auto source=stage.path/"recurrences.mdsl";
@@ -163,16 +208,32 @@ void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
   const std::string contents((std::istreambuf_iterator<char>(input)),{});
   const auto mark=contents.find("// APPEND_ORACLE");
   require(mark!=std::string::npos,"expected complete source fixture");
-  dr::write(source,contents.substr(0,mark));
+  auto producer=contents.substr(0,mark);
+  if (literalDense) {
+    // The published first and unused last Newton results share a recipe.
+    // The middle site still takes k from the caller.
+    for (std::string needle : {"m::iterate(n,", "m::iterate(last,"}) {
+      auto pos=producer.find(needle);
+      require(pos!=std::string::npos,"missing Newton count in fixture");
+      producer.replace(pos,needle.size(),"m::iterate(3,");
+    }
+  }
+  dr::write(source,producer);
   const auto sdk=dr::Installation::pinnedBuildTreeForTesting();
   auto admission=fe::admitExperimentalRegionHost(sdk.options(source,{}),source.parent_path().string(),
       {sdk.public_header.path.string(),sdk.storage_header.path.string()},"pipeline");
   require(bool(admission),admission.error);
   const auto &e=*admission.evidence;
   std::string error;
-  const auto opt=cg::ClosedHostOptimization::None;
+  const auto opt=literalDense ? cg::ClosedHostOptimization::UnrollIterate :
+                                cg::ClosedHostOptimization::None;
   auto native=cg::MlirNativeRegion::issue(e,opt,false,error);
   require(bool(native),error);
+  if (literalDense) {
+    require(cg::verifyMlirNativeRegionProposal(e,opt,native->structuredRegion(),error),error);
+    checkDispatch(native->generalLeaf().llvm_ir,grids,true,{{3,3},{10,3}});
+    return;
+  }
   checkDispatch(native->generalLeaf().llvm_ir,expected,dense);
   ten::Recipe step{dense ? ten::abi::tensorSpec(ten::abi::TensorOp::TensorIterate,3)
                          : ten::abi::tensorSpec(ten::abi::TensorOp::ScalarIterate,0)};
@@ -194,6 +255,7 @@ void challenge(const std::filesystem::path &fixture, Arithmetic arithmetic) {
     const auto unroll=cg::ClosedHostOptimization::UnrollIterate;
     auto issued=cg::MlirNativeRegion::issue(e,unroll,false,error);
     require(bool(issued),error);
+    checkDispatch(issued->generalLeaf().llvm_ir,products,false,{{13,2}});
     require(cg::verifyMlirNativeRegionProposal(e,unroll,issued->structuredRegion(),error),error);
     require(!cg::verifyMlirNativeRegionProposal(e,unroll,native->structuredRegion(),error),
             "accepted generic source graph as specialized");
@@ -307,6 +369,7 @@ int main(int argc, char **argv) {
     challenge(argv[1],Arithmetic::Product);
     challenge(argv[2],Arithmetic::Division);
     challenge(argv[3],Arithmetic::Dense);
+    challenge(argv[3],Arithmetic::LiteralDense);
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n'; return 1;
