@@ -1,0 +1,32 @@
+#include "contract_stream_user.h"
+
+using Field = m::tensor_value<float, 3>; // station, batch, channel
+
+static Field propagate(Field x, m::Value ring) noexcept {
+  return m::contract<1, 0>(ring, x, m::Numerics::strict_f32);
+}
+
+static Field filter(Field x, m::Value response) noexcept {
+  return m::contract<2, 0>(x, response, m::Numerics::strict_f32);
+}
+
+// Reconstruct signals at stations on a ring. Propagate between stations
+// with a fixed transfer matrix, then apply the channel response repeatedly.
+MATCORE_REGION
+m::Result pipeline(Matrix basis, Bank samples, Matrix ring, Bank checkpoint,
+                   Matrix response, Bank output, Shape k, Shape rows, Shape batches,
+                   Shape bands, Shape channels, Shape from, Shape to, Shape inputs,
+                   Shape outputs, Shape shifts, Shape passes) noexcept {
+  auto weights = m::read(basis, k, rows);
+  auto signals = m::read(samples, batches, bands, channels);
+  auto field = m::contract<0, 1>(weights, signals, m::Numerics::strict_f32);
+  auto transition = m::read(ring, to, from);
+  m::publish(field, checkpoint);
+  m::observe(checkpoint);
+  auto shifted = m::iterate(shifts, field, propagate, transition);
+  auto calibration = m::read(response, inputs, outputs);
+  auto result = m::iterate(passes, shifted, filter, calibration);
+  m::publish(result, output);
+  m::observe(output);
+  return m::complete();
+}
