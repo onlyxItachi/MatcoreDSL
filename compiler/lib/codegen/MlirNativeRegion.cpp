@@ -306,6 +306,17 @@ tensor::Recipe siteRecipe(const cr::Region &region, const cr::RegionValueTypes &
                           std::uint64_t frontier, const TensorFrontiers &tensorSites) {
   const auto &op=region.body.at(frontier-1);
   auto dst=tensor::Destination::Fresh;
+  if (op.kind==Kind::Iterate) {
+    tensor::Recipe recipe{tensor::signature(op,types)};
+    using Step = tensor::ScalarStep;
+    for (const auto &node : op.iteration->body) {
+      if (node.kind != Kind::ScalarAdd && node.kind != Kind::ScalarMul) return {0};
+      recipe.steps.push_back({node.kind == Kind::ScalarAdd ? Step::Kind::Add : Step::Kind::Mul,
+                              node.lhs, node.rhs});
+    }
+    if (op.iteration->yield != recipe.steps.size()+2) return {0};
+    return recipe;
+  }
   if (tensorSites.projects(frontier-1))
     return {tensor::projectedSignature(region.body.at(frontier-2),op,types),dst};
   if (tensorSites.fusesMap(frontier-1)) {
@@ -613,6 +624,7 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
           entry->getArgument(slotIndices.at(op.result))}, {ptr}).getResult(0);
       break;
     }
+    case Kind::Iterate:
     case Kind::ElementwiseBinary:
     case Kind::ReduceAxis:
     case Kind::Contract:
@@ -652,6 +664,8 @@ bool buildGraph(mlir::MLIRContext &context, const frontend::AuthenticatedClosedR
         if (inputs.rhs)
           operands.push_back(values.at(tensorSites.projects(root-1)
               ? region.body.at(root-2).lhs : inputs.rhs));
+        if (op.kind==Kind::Iterate)
+          operands.push_back(dimension(op.iteration->count));
         if (spec.capturesScalar()) {
           // Pass the original SSA value, not a late load from a resource.
           // Its id is local to each site and never part of a shared kernel key.
@@ -1067,7 +1081,8 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
       }
       auto ref=operation.getOperand(0).getDefiningOp<mlir::func::ConstantOp>();
       if (operation.getCallee()!=tensor::checked(spec) || spec.capturesScalar()!=bool(parameter) ||
-          args.size()!=(op.kind==Kind::SelectCmp ? 5u : parameter ? 4u : rhs ? 3u : 2u) ||
+          args.size()!=(op.kind==Kind::SelectCmp ? 5u : (parameter || op.kind==Kind::Iterate) ? 4u : rhs ? 3u : 2u) ||
+          (op.kind==Kind::Iterate && !dimension(args[2],op.iteration->count)) ||
           (parameter && args[2]!=issued.at(parameter)) ||
           !ref || !ref->hasOneUse() || ref.getValue()!=tensor::name(spec) ||
           args[0]!=issued.at(lhs) || (rhs && args[1]!=issued.at(rhs)) ||
@@ -1307,6 +1322,10 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
   if (!buildGraph(context, e, plan, graph, error)) return false;
   ReadBindings bindings;
   const auto &region = e.program().regions.front();
+  if ((retire || order != MappedSumOrder::Default) &&
+      llvm::any_of(region.body, [](const auto &op) { return op.kind==Kind::Iterate; })) {
+    error = "iterate does not admit temporary retirement or alternate traversal"; return false;
+  }
   const auto &permissions = plan.forwardedReads();
   if (!sourceFrontiers(*graph.module, region, graph.types, permissions, error, &bindings, nullptr,
                        plan.tensorFrontiers())) return false;

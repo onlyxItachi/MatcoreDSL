@@ -1,0 +1,83 @@
+# An experimental scalar recurrence
+
+This is the first narrow case of [algorithmic intent](THREE_LEVEL_INTENT_V1.md).
+It is not a general C++ loop, host callback, tensor loop or device scheduler.
+As with other [mathematical regions](WRITING_REGIONS.md), the ordinary C++
+source is input to the compiler. Including the header alone is not an
+implementation.
+
+## Try it
+
+From the repository root with a matching Linux x86-64
+[scalar CPU SDK](REGION_COMPILER_V1.md#build-and-install):
+
+```sh
+set -eu
+out=$(mktemp -d)
+"$sdk/bin/mdslc-region" compiler/examples/experimental/iterate_total.mdsl \
+  --region pipeline --pipeline mlir-native --candidate generated-strict \
+  -o "$out/iterate"
+"$out/iterate"
+```
+
+The [example](../../compiler/examples/experimental/iterate_total.mdsl) sums
+a rank-four grid. The initial total is 16; three steps with rate -0.5
+produce 8, 4, 2. Only the last total is published, into a cell of the
+original input. Expect `total = 2`.
+
+```cpp
+namespace m = matcore::mdsl;
+static float advance(float total, float rate) noexcept {
+  auto increment = m::mul(total, rate, m::Numerics::strict_f32);
+  return m::add(total, increment, m::Numerics::strict_f32);
+}
+// In the top-level region body:
+auto total = m::iterate(steps, initial, advance, rate);
+```
+
+- Pass a nonnegative integer literal through `INT64_MAX` or a direct
+  by-value `m::Shape` entry parameter. Larger dynamic counts fail with
+  `extent_overflow` **at the iterate site**, not at entry. The check still
+  matters when no one uses the result. Count is not a time or work budget.
+- Seed and invariant are explicit FP32 **values**. Both have already
+  been evaluated, including any earlier checked reads. The body is
+  verified even when the count is zero. Zero performs no arithmetic,
+  forwarding the exact seed (including signed zero and NaN payloads).
+- For each step bind `(previous, invariant)` in that order. Return the
+  next state. Round each strict operation separately; do not substitute a
+  power, a fused multiply-add or a reordered expression. NaN payload
+  identity on the zero path is not a new promise about arithmetic NaNs.
+- Use one named, static, non-overloaded function definition in the main
+  file, as above. Its name is for direct iterate operands only, not host
+  calls or aliases. No templates, lambdas, captures or indirect dispatch.
+  Write one to eight explicit qualified strict FP32 `add`/`mul` operations.
+  All must feed the single returned result, which must use the state.
+  There is no nested control, storage access, publication or host effect.
+- Only the outer operation is a checked frontier. The body cannot create
+  a checked failure of its own. On failure, prior successful effects
+  remain and later effects do not occur. A result neither aliases a
+  descriptor nor publishes anything by itself. Observe and publish
+  explicitly outside the loop.
+
+Use a single TU with `main`, baseline private shims and the flags above.
+The hybrid default, shared producer, optimization, early retirement and
+alternate traversal paths do not gain iteration authority.
+
+## What carries the semantics
+
+The frontend binds a declaration, not a function pointer to invoke. The
+[Program](../../compiler/lib/ir/ClosedRegionProgram.h) records an isolated
+typed body with local state and invariant arguments, ordered definitions,
+source sites and a yield. Its original paired MLIR witness remains
+inspection-only. A different compiler-issued representation binds real
+operands to a checked site, including the count at that position in the
+effect trace. The [runtime](../../compiler/lib/runtime/closed_host_v1.cpp)
+owns the strict FP scope and private result slot. The
+[generated math](../../compiler/lib/codegen/GeneralTensor.cpp) carries
+FP32 state in a structured `scf.for`, not repeated entry into a session.
+Identical ordered bodies may share code. The dispatch site, count, seed and
+invariant are not interchangeable.
+
+This does not prove tensor storage reuse across a backedge. Before carrying
+a tensor, prove shape invariance, zero-trip ownership, live aliases and
+failure exits. A straight-line last use is not sufficient.

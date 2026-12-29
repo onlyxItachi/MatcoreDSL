@@ -274,6 +274,8 @@ static bool verifyBody(const std::vector<Operation> &body,
     };
     if (!profileValid(op) || !comparisonValid(op.comparison))
       return fail(error, "unsupported numerical profile for operation or unknown comparison");
+    if ((op.kind == Operation::Kind::Iterate) != op.iteration.has_value())
+      return fail(error, "missing or misplaced iteration body");
     const bool select = op.kind == Operation::Kind::SelectCmp;
     if (!select && (op.on_true || op.on_false))
       return fail(error, "selection operand on unrelated operation");
@@ -300,6 +302,21 @@ static bool verifyBody(const std::vector<Operation> &body,
     };
     auto knownValue = [&](Id id) { return values.find(id) != values.end(); };
     switch (op.kind) {
+    case Operation::Kind::Iterate: {
+      const auto scalar = ValueType::scalar(ElementType::F32);
+      if (depth || op.site.file_id != 1 || !op.helper_calls.empty() ||
+          op.resource || hasShape || hasControl || !knownValue(op.lhs) || !knownValue(op.rhs) ||
+          values.at(op.lhs) != scalar || values.at(op.rhs) != scalar)
+        return atSite(fail(error, "iterate requires a top-level scalar seed and invariant"));
+      const auto &count = op.iteration->count;
+      if (count.kind != Dimension::Kind::Literal && count.kind != Dimension::Kind::ShapeParameter)
+        return atSite(fail(error, "iterate count must be a literal or shape parameter"));
+      Extent ignored;
+      if (!atSite(dimension(count, parameters, values, ignored, error)) ||
+          !atSite(verifyIterationBody(*op.iteration, files, error)) || !newValue(scalar))
+        return false;
+      break;
+    }
     case Operation::Kind::ReadScalar:
     case Operation::Kind::Read: {
       if (!resources.count(op.resource) || op.lhs || op.rhs || hasControl ||
@@ -401,6 +418,41 @@ static bool verifyBody(const std::vector<Operation> &body,
     }
   }
   return true;
+}
+
+bool verifyIterationBody(const Iteration &iteration, const std::vector<SourceFile> &files,
+                         std::string &error) {
+  const auto &definition = iteration.site;
+  const auto withinDefinition = [&](const SourceSite &site) {
+    return siteValid(site, files) && site.file_id == definition.file_id &&
+           site.offset >= definition.offset &&
+           site.offset + site.length <= definition.offset + definition.length;
+  };
+  if (definition.file_id != 1 || !siteValid(definition, files) || !withinDefinition(iteration.yield_site))
+    return fail(error, "invalid iterate step definition or yield site");
+  if (iteration.body.empty() || iteration.body.size() > maxIterationBodyOps)
+    return fail(error, "iterate step must have one to eight operations");
+  Id next = 3;
+  for (const auto &op : iteration.body) {
+    if ((op.kind != Operation::Kind::ScalarAdd && op.kind != Operation::Kind::ScalarMul) ||
+        op.result != next || !op.helper_calls.empty() || !withinDefinition(op.site))
+      return fail(error, "iterate step requires local add/multiply definitions in order");
+    ++next;
+  }
+  // Reuse the ordinary scalar legality and dominance checks, with no outer
+  // names, resources or shape parameters. Never export these local facts.
+  const auto scalar = ValueType::scalar(ElementType::F32);
+  RegionValueTypes locals{{1, scalar}, {2, scalar}};
+  if (!verifyBody(iteration.body, {}, {}, locals, locals, files, 1, error)) return false;
+  if (iteration.yield < 3 || !locals.count(iteration.yield))
+    return fail(error, "iterate step must yield a local result");
+  std::set<Id> live{iteration.yield};
+  for (auto it = iteration.body.rbegin(); it != iteration.body.rend(); ++it) {
+    if (!live.count(it->result)) return fail(error, "iterate step contains a dead definition");
+    live.insert(it->lhs);
+    live.insert(it->rhs);
+  }
+  return live.count(1) || fail(error, "iterate step must use its previous state");
 }
 
 } // namespace detail

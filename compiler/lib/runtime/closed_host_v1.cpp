@@ -1142,6 +1142,7 @@ Code bindTensorShape(const TensorSignature &sig, const Value &x, const Value *y,
   case TensorOp::ScalarSub:
   case TensorOp::ScalarDiv:
   case TensorOp::ScalarSqrt:
+  case TensorOp::ScalarIterate:
   case TensorOp::ScalarExp:
     return Code::invalid_value;
   case TensorOp::ReshapeLike: {
@@ -1186,6 +1187,17 @@ struct RestoreExpErrno {
 
 Status SessionAbiV2::strictScalarMap(Frontier f, std::uint64_t spec, float x,
                                      float y, float &out) noexcept {
+  return invokeStrictScalar(f, spec, x, y, nullptr, out);
+}
+
+Status SessionAbiV2::strictIterate(Frontier f, float initial, float invariant,
+                                    std::uint64_t steps, float &out) noexcept {
+  return invokeStrictScalar(f, tensorSpec(TensorOp::ScalarIterate, 0),
+                            initial, invariant, &steps, out);
+}
+
+Status SessionAbiV2::invokeStrictScalar(Frontier f, std::uint64_t spec, float x, float y,
+                                        const std::uint64_t *steps, float &out) noexcept {
   const TensorSignature sig(spec);
   const bool host_exp = sig.op == TensorOp::ScalarExp;
   RestoreExpErrno restore_errno(host_exp);
@@ -1197,7 +1209,11 @@ Status SessionAbiV2::strictScalarMap(Frontier f, std::uint64_t spec, float x,
     candidate_report_.code = code;
     return fail(code, f);
   };
-  if (!sig.scalarValid()) return reject(Code::invalid_value);
+  if (steps ? !sig.iterationValid() : !sig.scalarValid()) return reject(Code::invalid_value);
+  // The generated SCF loop uses a signed i64 upper bound and unit step.
+  // Check *here*, including for a dead result, after all earlier frontiers.
+  if (steps && *steps > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+    return reject(Code::extent_overflow);
   if (options_.candidate != Candidate::generated_strict)
     return reject(Code::candidate_incompatible);
 #if defined(MDSLC_CLOSED_HOST_TESTING)
@@ -1211,12 +1227,14 @@ Status SessionAbiV2::strictScalarMap(Frontier f, std::uint64_t spec, float x,
   if (!fp.valid()) return reject(Code::unsupported_fp_environment);
   float value = 0.0F;
   const bool unary = host_exp || sig.op == TensorOp::ScalarSqrt;
-  candidate_report_.actual = host_exp ? Implementation::generated_host_libm_scalar_exp
-                                      : Implementation::generated_strict_scalar_map;
+  candidate_report_.actual = steps ? Implementation::generated_strict_scalar_iterate :
+      host_exp ? Implementation::generated_host_libm_scalar_exp : Implementation::generated_strict_scalar_map;
   candidate_report_.invocation_attempted = true;
   candidate_report_.actual_threads = 1;
+  // Only the Iterate tag assigns the private x_dims slot to a single
+  // count; no pointer to a descriptor or user memory crosses the call.
   const auto issued = __matcore_strict_tensor_v2(f, spec, &x, nullptr, &value,
-                                                nullptr, nullptr, unary ? 0.0F : y, nullptr);
+                                                steps, nullptr, unary ? 0.0F : y, nullptr);
   const bool unchanged = fp.controlsUnchanged();
   fp.restore();
   if (!status_) { candidate_report_.code = status_.code; return status_; }
@@ -1983,6 +2001,7 @@ const char *implementationName(Implementation implementation) noexcept {
   case Implementation::rank3_mul_vs: return "closed.generated.strict_rank3_mul_vs_f32.mlir21.v1";
   case Implementation::generated_strict_tensor: return "closed.generated.strict_tensor_f32.mlir21.v1";
   case Implementation::generated_host_libm_exp: return "closed.generated.host_libm_exp_f32.mlir21.v1";
+  case Implementation::generated_strict_scalar_iterate: return "closed.generated.strict_scalar_iterate_f32.mlir21.v1";
   case Implementation::generated_strict_scalar_map: return "closed.generated.strict_scalar_map_f32.mlir21.v1";
   case Implementation::generated_host_libm_scalar_exp: return "closed.generated.host_libm_scalar_exp_f32.mlir21.v1";
   case Implementation::empty_maximum: return "closed.semantic.empty_maximum.v1";

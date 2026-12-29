@@ -51,6 +51,8 @@ struct ClosedRegionEntryBinding {
   std::vector<ClosedRegionNamespaceBinding> namespaces;
   std::vector<ClosedRegionParameterBinding> parameters;
   std::vector<ClosedRegionHelperBinding> value_helpers;
+  // Retire these private source definitions independently of Value helpers.
+  std::vector<ClosedRegionHelperBinding> iteration_steps;
 };
 
 // An in-process inspection seal, not a signature, serialized authority, or

@@ -174,6 +174,14 @@ float mul(float, float, Numerics) noexcept;
 [[clang::annotate("matcore.experimental.add.v1")]]
 #endif
 float add(float, float, Numerics) noexcept;
+// The named step is source syntax for an isolated strict f32 recurrence.
+// It is never invoked as C++; initial and invariant are immutable SSA values.
+// Count: literal or Shape parameter in [0, INT64_MAX]. Zero forwards initial.
+#if defined(__clang__)
+[[clang::annotate("matcore.experimental.iterate.v1")]]
+#endif
+float iterate(Shape count, float initial, float (&step)(float, float) noexcept,
+              float invariant) noexcept;
 // Scalar SSA stays f32. Subtraction, division and square root require
 // strict_f32; exp alone requires the explicit host_libm_f32 permission.
 #if defined(__clang__)

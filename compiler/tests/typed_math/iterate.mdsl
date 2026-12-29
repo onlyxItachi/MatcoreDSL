@@ -1,0 +1,108 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using S = m::tensor_view<float,0>;
+using m::Shape;
+
+static float square_shift(float s, float c) noexcept {
+  auto z = m::mul(s, s, m::Numerics::strict_f32);
+  return m::add(z, c, m::Numerics::strict_f32);
+}
+static float affine(float s, float c) noexcept {
+  auto z = m::mul(s, c, m::Numerics::strict_f32);
+  return m::add(z, c, m::Numerics::strict_f32);
+}
+
+MATCORE_REGION m::Result pipeline(S X, S C, S A, S B, S D, S E,
+                                  Shape n, Shape k, Shape last) noexcept {
+  auto x = m::read(X);
+  auto c = m::read(C);
+  auto zero = m::iterate(0, x, square_shift, c);
+  m::publish(zero, A);
+  m::observe(A);
+  auto late = m::read(C);
+  auto y = m::iterate(n, x, square_shift, late);
+  m::publish(y, B);
+  m::observe(B);
+  auto z = m::iterate(k, y, affine, c);
+  m::publish(z, D);
+  m::observe(D);
+  auto r = m::iterate(2, z, square_shift, c);
+  m::publish(r, E);
+  m::observe(E);
+  auto unused = m::iterate(last, late, affine, c);
+  return m::complete();
+}
+
+// APPEND_ORACLE
+#include <immintrin.h>
+#include <cstring>
+static void test(float x, float c, Shape n, Shape k, bool overlap) {
+  float a=x, b=c, slots[]={91,92,93,94};
+  auto result=checked([&]{
+    return pipeline(one(&a),one(&b),one(overlap ? &b : slots),
+                    one(overlap ? &a : slots+1),one(slots+2),one(slots+3),n,k,3);
+  });
+  done(result,17,4);
+  need(result.completed_effect_frontier()==15,"completion is not an effect");
+  auto bits=[](float v){return std::bit_cast<unsigned>(v);};
+  float y=x;
+  for (Shape i=0;i<n;++i) y=plus(times(y,y),overlap ? x : c);
+  float z=y;
+  for (Shape i=0;i<k;++i) z=plus(times(z,c),c);
+  float r=z;
+  for (int i=0;i<2;++i) r=plus(times(r,r),c);
+  const float initial=overlap ? b : slots[0], first=overlap ? a : slots[1];
+  need(bits(initial)==bits(x) && same(first,y) && same(slots[2],z) && same(slots[3],r),
+       "state, trip count, dependency, rounding or alias");
+  if (!n) need(bits(first)==bits(x),"dynamic zero did arithmetic");
+  if (!n && !k) need(bits(slots[2])==bits(x),"composed zero lost representation");
+  a=b=101;
+  for(auto &value:slots) value=102;
+  observed(result.observation(0),x);
+  observed(result.observation(1),y);
+  observed(result.observation(2),z);
+  observed(result.observation(3),r);
+  need(bits(result.observation(0).data()[0])==bits(x),"observed zero did arithmetic");
+}
+
+static void errors() {
+  constexpr Shape bad=1ULL<<63;
+  for (unsigned f:{1,2,4,7,8,10,16}) {
+    float x=2,c=3,a=91,b=92,d=93,e=94;
+    auto result=checked([&] {
+      return pipeline(one(&x,f!=1),one(&c,f!=2),one(&a,f!=4),one(&b,f>8),one(&d,f>10),
+                      one(&e),f<=7 ? bad : 1,f<=10 ? ~0ULL : 1,bad);
+    });
+    const auto code=f==7||f==10||f==16 ? m::Error::extent_overflow : m::Error::insufficient_capacity;
+    const unsigned line=f==1?17:f==2?18:f==4?20:f==7?23:f==8?24:f==10?26:32;
+    const unsigned count=f<=4?0:f<=8?1:f==10?2:4;
+    failed(result,f,code,!count?0:count==1?5:count==2?9:15,count,line);
+    need(a==(count ? 2.F : 91.F) && b==(count>1 ? 7.F : 92.F) &&
+         d==(count>2 ? 24.F : 93.F) && e==(count>2 ? 335244.F : 94.F),
+         "wrong publication prefix");
+  }
+}
+
+int main() {
+  need(std::fesetenv(FE_DFL_ENV)==0,"default environment");
+  // checked() deliberately sets FTZ/DAZ. Never write a reserved bit.
+  alignas(16) unsigned char env[512];
+  _fxsave(env);
+  unsigned mask;
+  std::memcpy(&mask,env+28,sizeof(mask));
+  need((mask & 0x8040u)==0x8040u,"caller FP test requires DAZ and FTZ");
+  const float den=std::numeric_limits<float>::denorm_min();
+  for(bool alias:{false,true}) {
+    test(-0.F,0.F,0,0,alias);
+    test(std::bit_cast<float>(0x7fa12345u),1,0,0,alias);
+    test(std::bit_cast<float>(0xffc32109u),-0.F,0,0,alias);
+    test(0x1.000002p0F,-0x1.000004p0F,1,0,alias); // FMA discriminator
+    test(-0x1.fffffep-1F,0x1.000002p0F,0,1,alias);
+    test(0.625F,-0.3125F,7,3,alias);
+    test(den,den,1,2,alias);
+    test(0.125F,-0.25F,193,65,alias);
+    test(-0.125F,0.1875F,2,1,alias);
+  }
+  errors();
+  std::puts("iterate passed");
+}
