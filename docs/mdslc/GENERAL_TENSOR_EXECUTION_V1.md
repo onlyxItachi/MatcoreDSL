@@ -255,7 +255,7 @@ executable or `--shared-region` build. Use baseline shims and
 `--optimization none` (default), `fuse-map-sum` or `fuse-map-chain`. Both
 fusion options still accept
 [`--mapped-sum-input-order`](#traverse-a-mapped-sum-in-input-order) for a
-qualifying non-final axis. No `-c`, program mode, tiles, retirement or other
+qualifying non-final axis. No `-c`, program mode, tiles or other
 optimization. Borrowing alone does not promote fixed recipes such as a
 standalone vector sum to general tensor math.
 
@@ -308,8 +308,18 @@ becomes a scratch destination. See the [mixed-read controls](../../compiler/test
 `--retire-temporaries` is a separate opt-in for MLIR-native
 `generated-strict` general math with baseline shims. Keep
 `--optimization none` or select one eligible general tensor policy. Not with
-`--borrow-inputs`, `carry-reductions`, a fixed low-rank kit, output tiling or
+`carry-reductions`, a fixed low-rank kit, output tiling or
 a provider. A request with no eligible handle is an error.
+
+With **both** lifetime flags, first select eligible loans, then retire only
+remaining private owners. Flag order does not matter. Both actions must
+apply: for example, a rank-four read followed only by a full sum and scalar
+publication leaves no owner to retire after borrowing. In contrast, add
+`--retire-temporaries` to the `borrow_masks.mdsl` command above (use a new
+output path). Expect the same `1:6` loan and
+`retired_tensor_handles=4:2,4:3,6:4`. The last reset follows the scalar
+load at 6. Both lists are bound to this issuance. A borrowed handle is
+never passed to the reset function, even after its last use.
 
 Lifetimes come from the **realized** checked control graph, not source
 variable spelling. Shape getters, both arms of eager selection and

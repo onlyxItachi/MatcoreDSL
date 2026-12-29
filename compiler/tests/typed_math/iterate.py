@@ -124,11 +124,12 @@ def main():
         refusals(driver, root)
         # A real rank-four read feeding sum would otherwise be loanable.
         # Reject the mixed plan before issuing any private bundle.
-        output = root / "refuse-borrow"
-        b1.cmd([driver, total, *scalar.FLAGS, "--borrow-inputs", "-o", output],
-               refuse="iterate does not admit")
-        check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),
-              "borrowed recurrence published an artifact")
+        for suffix, extra in (("borrow", []), ("both", ["--retire-temporaries"])):
+            output = root / ("refuse-" + suffix)
+            b1.cmd([driver, total, *scalar.FLAGS, "--borrow-inputs", *extra, "-o", output],
+                   refuse="iterate does not admit")
+            check(not output.exists() and not Path(str(output) + ".mdslc-private").exists(),
+                  "borrowed recurrence published an artifact")
     print("strict recurrence, damping and ordered failures passed")
 
 

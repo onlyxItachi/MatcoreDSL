@@ -1,0 +1,21 @@
+#include "panel.h"
+
+MATCORE_REGION
+m::Result panel_energy(Panel x, Panel y, Weights weights, float scale,
+                       Energy out, Scalar total,
+                       Shape a, Shape b, Shape r, Shape c, Shape d) noexcept {
+  auto lhs = m::read(x, a, b, r, c, d);
+  auto rhs = m::read(y, a, b, r, c, d);
+  auto w = m::read(weights, b, r, c);
+  auto delta = m::sub(lhs, rhs, m::Numerics::strict_f32);
+  auto square = m::mul(delta, delta, m::Numerics::strict_f32);
+  auto grid = m::broadcast<1>(w, square, m::Numerics::strict_f32);
+  auto weighted = m::mul(square, grid, m::Numerics::strict_f32);
+  auto scaled = m::mul(weighted, scale, m::Numerics::strict_f32);
+  auto energy = m::sum_axis<2>(scaled, m::Numerics::strict_f32);
+  m::publish(energy, out);
+  m::observe(out);
+  auto sum = m::sum(energy, m::Numerics::strict_f32);
+  m::publish(sum, total);
+  return m::complete();
+}
