@@ -36,9 +36,12 @@ struct ClosedRegionNamespaceBinding {
   bool operator==(const ClosedRegionNamespaceBinding &) const = default;
 };
 struct ClosedRegionHelperBinding {
+  enum class Kind { Value, ScalarStep, WholeStateStep };
   std::string qualified_name;
   std::string mangled_name;
   closed_region::SourceSite body;
+  // The original step definition, not the outer seed's rank, selects its ABI.
+  Kind kind = Kind::Value;
 };
 // Frontend-specific rewrite witness. It is intentionally absent from semantic
 // Program and cannot be supplied by a serialized graph or imported MLIR.

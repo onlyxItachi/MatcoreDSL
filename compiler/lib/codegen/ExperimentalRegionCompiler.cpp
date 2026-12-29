@@ -282,10 +282,16 @@ static ExperimentalLLVMCompilationResult compileRegion(
     // the entry is still the sole producer definition after replacement.
     llvm::SmallPtrSet<const llvm::Function *, 4> steps;
     auto *f32 = llvm::Type::getFloatTy(context);
-    auto *stepType = llvm::FunctionType::get(f32,{f32,f32},false);
+    auto *scalarStep = llvm::FunctionType::get(f32,{f32,f32},false);
+    // In the admitted Linux x64 ABI Clang elides the empty source-only
+    // dense tokens, including the result. Never infer the kind from LLVM.
+    auto *wholeStep = llvm::FunctionType::get(llvm::Type::getVoidTy(context),false);
     for (const auto &step : evidence.entryBinding()->iteration_steps) {
+      using Kind = frontend::ClosedRegionHelperBinding::Kind;
+      const auto *stepType = step.kind == Kind::ScalarStep ? scalarStep :
+                             step.kind == Kind::WholeStateStep ? wholeStep : nullptr;
       const auto *fn = original_module->getFunction(step.mangled_name);
-      if (!fn || fn->isDeclaration() || !fn->hasInternalLinkage() ||
+      if (!stepType || !fn || fn->isDeclaration() || !fn->hasInternalLinkage() ||
           fn->getFunctionType()!=stepType || fn->getCallingConv()!=llvm::CallingConv::C ||
           fn->hasSection() || fn->hasComdat() || implementation->getNamedValue(step.mangled_name) ||
           !steps.insert(fn).second) {
