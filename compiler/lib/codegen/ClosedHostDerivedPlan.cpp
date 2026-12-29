@@ -208,7 +208,25 @@ bool deriveTensorFrontiers(const closed_region::Program &program, const closed_r
     error = "expected a tensor optimization";
     return false;
   }
-  if (optimization == ClosedHostOptimization::FuseBroadcastReduction) {
+  if (optimization == ClosedHostOptimization::UnrollIterate) {
+    if (lifetime != TensorLifetime::Standard) {
+      error = "unroll-iterate requires standard tensor lifetimes";
+      return false;
+    }
+    for (std::size_t i = 0; i < region.body.size(); ++i) {
+      const auto &op = region.body[i];
+      if (op.kind != closed_region::Operation::Kind::Iterate || !op.iteration) continue;
+      const auto &count = op.iteration->count;
+      if (count.kind == closed_region::Dimension::Kind::Literal && count.literal &&
+          count.literal <= maxUnrolledIterations)
+        sites.unrolled.emplace(i + 1, static_cast<unsigned>(count.literal));
+    }
+    if (sites.unrolled.empty()) {
+      error = "unroll-iterate requires a literal step count between 1 and " +
+              std::to_string(maxUnrolledIterations);
+      return false;
+    }
+  } else if (optimization == ClosedHostOptimization::FuseBroadcastReduction) {
     for (std::size_t first = 1; first < region.body.size();) {
       const auto end = matchBroadcastFold(region, types, first, sites);
       first = end ? end + 1 : first + 1;
@@ -406,10 +424,11 @@ bool authenticatedSnapshot(
     return false;
   const auto &region = program.regions.front();
   if (optimization != ClosedHostOptimization::None &&
+      optimization != ClosedHostOptimization::UnrollIterate &&
       std::any_of(region.body.begin(), region.body.end(), [](const auto &op) {
         return op.kind == cr::Operation::Kind::Iterate;
       })) {
-    error = "iterate currently requires --optimization none"; return false;
+    error = "iterate currently requires --optimization none or unroll-iterate"; return false;
   }
   if (isSourceMathOptimization(optimization)) {
     if (!evidence.entryBinding() || !evidence.entryBinding()->value_helpers.empty()) {
@@ -631,6 +650,10 @@ std::string planIdentity(const Snapshot &snapshot, ClosedHostOptimization optimi
           << ':' << pair.a_read_frontier << ':' << pair.b_read_frontier
           << ':' << pair.d_read_frontier;
   const auto &sites = snapshot.tensor_frontiers;
+  if (!sites.unrolled.empty()) {
+    bytes << ":unroll-iterate-v1:" << sites.unrolled.size();
+    for (const auto &[site, count] : sites.unrolled) bytes << ':' << site << ':' << count;
+  }
   if (fusesTensorMap(optimization)) {
     bytes << ':' << closedHostOptimizationName(optimization) << "-v1:" << sites.mapped.size();
     for (auto frontier : sites.mapped) bytes << ':' << frontier;
@@ -671,6 +694,7 @@ const char *closedHostOptimizationName(ClosedHostOptimization optimization) noex
   case ClosedHostOptimization::ProjectBroadcast: return "project-broadcast";
   case ClosedHostOptimization::ProjectThenReuse: return "project-then-reuse";
   case ClosedHostOptimization::FuseMapSum: return "fuse-map-sum";
+  case ClosedHostOptimization::UnrollIterate: return "unroll-iterate";
   case ClosedHostOptimization::CarryReductions: return "carry-reductions";
   case ClosedHostOptimization::FuseMapChain: return "fuse-map-chain";
   case ClosedHostOptimization::FuseBroadcastReduction: return "fuse-broadcast-reduction";

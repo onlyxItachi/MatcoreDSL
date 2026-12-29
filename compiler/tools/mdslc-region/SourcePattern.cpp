@@ -900,6 +900,12 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
         frontiers += (frontiers.empty() ? "" : ",") + std::to_string(f);
       if (!frontiers.empty()) add(key, frontiers);
     };
+    if (!sites.unrolled.empty()) {
+      std::string ledger;
+      for (const auto &[site, count] : sites.unrolled)
+        ledger += (ledger.empty() ? "" : ",") + std::to_string(site) + ":" + std::to_string(count);
+      add("unrolled_iteration_sites", ledger);
+    }
     bindSites("projected_broadcast_frontiers", sites.projected);
     bindSites("bridged_broadcast_frontiers", sites.bridged);
     bindSites("reuse_lhs_frontiers", sites.consumed);
@@ -908,6 +914,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     if (inputOrder) add("mapped_input_frontiers", mlir_native_->mappedInputSites());
   }
   add("pattern_parameters", inputOrder ? "none;mapped-sum-input-order-v1" :
+      optimization == codegen::ClosedHostOptimization::UnrollIterate ? "none;unroll-iterate-v1" :
       carry ? "none;strict-reduction-carry-v1" : math ? "none;baseline-only" : avx2 ? "none;row-contiguous-mkn" : pair ? "none;serial-row-panel-4" : scalar ? "none;scalar-mnk" :
       "M:" + std::to_string(tiles.m) + ",N:" + std::to_string(tiles.n) + ",K:untiled");
   add("toolchain", "21.1.8"); add("target", candidate::cpuTargetTripleV1(target));

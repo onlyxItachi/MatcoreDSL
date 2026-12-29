@@ -19,8 +19,8 @@ enum class Destination { Fresh, LastLhs, LastSelf };
 inline constexpr unsigned maxMapPrefix = 6;
 // A derived key, not another program or a host-provided recipe. The verifier
 // numbers state/invariant 1/2, then each definition in order. All are live,
-// so the last definition must be the yielded result. Count and f32 operands
-// are actual arguments, not values baked into the key.
+// so the last definition must be the yielded result. The count and f32
+// operands remain actual arguments, even when guarded for specialization.
 struct ScalarStep {
   using Kind = cr::ElementwiseKind;
   Kind kind;
@@ -40,6 +40,7 @@ struct Recipe {
   // Physical descriptors are always (full, small) for a projection.
   // Root and tail operand roles still refer to mathematical positions.
   bool projectedLhs = false;
+  unsigned unrolled = 0; // zero denotes a generic loop, NOT zero trips
   bool capturesScalar() const {
     return std::find(tail.begin(),tail.end(),MapInputs::PS)!=tail.end();
   }
@@ -50,6 +51,7 @@ struct Recipe {
     if (spec!=r.spec) return spec<r.spec;
     if (dst!=r.dst) return dst<r.dst;
     if (steps!=r.steps) return steps<r.steps;
+    if (unrolled!=r.unrolled) return unrolled<r.unrolled;
     if (projectedLhs!=r.projectedLhs) return projectedLhs<r.projectedLhs;
     return prefix!=r.prefix ? prefix<r.prefix : tail<r.tail;
   }
@@ -74,6 +76,7 @@ struct Recipe {
       }
       result+=std::to_string(s.lhs)+"_"+std::to_string(s.rhs);
     }
+    if (unrolled) result+="_u"+std::to_string(unrolled);
     if (projectedLhs) result+="_left";
     return result;
   }

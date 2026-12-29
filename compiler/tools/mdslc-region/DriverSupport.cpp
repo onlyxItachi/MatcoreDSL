@@ -156,6 +156,8 @@ codegen::ClosedHostOptimization parseOptimization(const std::string &name) {
     return codegen::ClosedHostOptimization::ProjectBroadcast;
   if (name == "project-then-reuse")
     return codegen::ClosedHostOptimization::ProjectThenReuse;
+  if (name == "unroll-iterate")
+    return codegen::ClosedHostOptimization::UnrollIterate;
   if (name == "carry-reductions")
     return codegen::ClosedHostOptimization::CarryReductions;
   if (name == "fuse-map-sum")
@@ -167,7 +169,7 @@ codegen::ClosedHostOptimization parseOptimization(const std::string &name) {
   reject("unknown region optimization: " + name);
 }
 const char *optimizationUsage() {
-  return "none|publication-read-forwarding|strict-fused-pair|reuse-last-use|project-broadcast|project-then-reuse|fuse-map-sum|carry-reductions|fuse-map-chain|fuse-broadcast-reduction";
+  return "none|publication-read-forwarding|strict-fused-pair|reuse-last-use|project-broadcast|project-then-reuse|fuse-map-sum|carry-reductions|fuse-map-chain|fuse-broadcast-reduction|unroll-iterate";
 }
 Installation::Installation() : Installation(layout()) {}
 Installation Installation::pinnedBuildTreeForTesting() {
