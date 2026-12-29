@@ -1,0 +1,33 @@
+#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using Grid = m::tensor_view<float, 3>;
+using m::Shape;
+m::Result pipeline(Grid, Grid, Grid, Grid, Grid, Grid, Grid, float,
+                   Shape, Shape, Shape, Shape) noexcept;
+
+static float decay(float state, float rate) noexcept {
+  auto loss = m::mul(state, rate, m::Numerics::strict_f32);
+  return m::sub(state, loss, m::Numerics::strict_f32);
+}
+
+// Same step, different storage epochs. The second read has to survive
+// publication; the other two are independent loans when requested.
+MATCORE_REGION m::Result pipeline(Grid Seed, Grid Prior, Grid Frame, Grid Late,
+                                  Grid History, Grid Current, Grid Replay, float rate,
+                                  Shape width, Shape n, Shape k, Shape h) noexcept {
+  auto seed = m::read(Seed, 1, 2, width);
+  auto old = m::read(Prior, 1, 2, width);
+  auto first = m::iterate(n, seed, decay, rate);
+  m::publish(first, Frame);
+  m::observe(Frame);
+  auto fresh = m::read(Late, 1, 2, width);
+  auto next = m::iterate(k, fresh, decay, rate);
+  auto saved = m::iterate(h, old, decay, rate);
+  m::publish(saved, History);
+  m::observe(History);
+  m::publish(next, Current);
+  m::observe(Current);
+  m::publish(first, Replay);
+  m::observe(Replay);
+  return m::complete();
+}
