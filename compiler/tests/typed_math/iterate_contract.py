@@ -56,3 +56,148 @@ def transport(driver, root, sdk, sanitized, artifacts):
             clang.append("-fsanitize=address,undefined")
         b1.cmd([*clang, scalar.HERE / "iterate_contract_dispatch.cpp", llvm, "-o", app])
         check(b1.cmd([app]) == "contract dispatch passed\n", "private dispatcher")
+
+
+# One authenticated program exercises all ranks and both sides of the carried
+# edge. Observation and publication have their own event at every rank.
+GRAPH = Template("""#include <matcore/region.h>
+namespace m = matcore::mdsl;
+using m::Shape;
+$steps
+MATCORE_REGION m::Result pipeline(Shape n, Shape width, m::tensor_view<float, 2> matrix,
+                                  $parameters) noexcept {
+  auto map = m::read(matrix, width, width);
+  $body
+  return m::complete();
+}
+""")
+
+RANKS = Template("""
+#include <new>
+// Identify the largest live tensor payload, not allocations in smaller
+// states or session metadata. No private ABI or callbacks in this test.
+static unsigned attempts, inject;
+static bool watch;
+void *operator new(__SIZE_TYPE__ bytes) {
+  if (watch && bytes == 3*128*sizeof(float) && ++attempts == inject)
+    throw std::bad_alloc();
+  if (auto *p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+void operator delete(void *p) noexcept { std::free(p); }
+void operator delete(void *p, __SIZE_TYPE__) noexcept { std::free(p); }
+
+static void run(Shape n, Shape width, unsigned fault=0) {
+  constexpr auto rw = m::Access::read_write;
+  F a{0.2F,0.7F,-0.32F, -0.55F,0.1F,0.25F, 0.F,0.0625F,-0.5F};
+  F x[9], expected[9];
+  for (unsigned r=1; r<=8; ++r) {
+    const Shape lanes = 1U<<(r-1), size = lanes*width;
+    x[r].assign(size+2,-80.25F);
+    for (Shape i=0; i<size; ++i)
+      x[r][i+1] = !i ? -0.F : !n && i==1 ? std::bit_cast<float>(0x7fc12345U) :
+                   0.17F * float(int(i%11)-4);
+    expected[r] = x[r];
+    if (!width || (fault && r==8)) continue;
+    // Odd: matrix * state; even: state * matrix. Read an entire
+    // unmodified previous step even where the output overlaps the input.
+    auto at = [&](Shape g,Shape k) {
+      return 1+(r%2 ? k*lanes+g : g*width+k);
+    };
+    for (Shape t=0; t<n; ++t) {
+      const F before = expected[r];
+      for (Shape g=0; g<lanes; ++g) {
+        for (Shape i=0; i<width; ++i) {
+          float sum = 0.F;
+          for (Shape k=0; k<width; ++k)
+            sum = plus(sum, r%2 ? times(a[i*width+k], before[at(g,k)]) :
+                                  times(before[at(g,k)], a[k*width+i]));
+          expected[r][at(g,i)] = sum;
+        }
+      }
+    }
+  }
+  attempts = 0;
+  inject = fault;
+  watch = true;
+  auto result = checked([&] {
+    return pipeline(n, width, {a.data(), {width,width}, a.size(), m::Access::read_only},
+                    $arguments);
+  });
+  watch = false;
+  if (fault) {
+    failed(result, 31, m::Error::allocation_failure, 29, 7, $line);
+    need(attempts == fault, "retried allocation");
+  } else {
+    done(result, 34, 8);
+    // Snapshot and observation, plus result and at most one spare.
+    need(attempts == (width ? 2U+(n!=0)+(n>1) : 0U), "unbounded step storage");
+  }
+  for (unsigned r=1; r<=8; ++r) {
+    auto o = result.observation(r-1);
+    need(o.valid() == (r!=8 || !fault), "observation prefix");
+    if (o.valid()) {
+      need(o.rank() == r && (o.data() || !width), "observation");
+      for (unsigned j=0; j<r; ++j)
+        need(o.extent(j)==(j==(r%2 ? 0 : r-1) ? width : 2), "axis order");
+    }
+    for (Shape i=0; i<expected[r].size(); ++i) {
+      unsigned word = std::bit_cast<unsigned>(expected[r][i]);
+      need(std::bit_cast<unsigned>(x[r][i])==word, "publication or guards");
+      if (o.valid() && i && i+1<expected[r].size())
+        need(std::bit_cast<unsigned>(o.data()[i-1])==word, "wrong transition");
+    }
+  }
+}
+
+int main() {
+  need(!std::fesetenv(FE_DFL_ENV), "oracle FP");
+  for (Shape n : {0,1,2,3,7,64}) run(n,3);
+  run((1ULL<<63)-1,0);
+  run(1,3,2);
+  run(2,3,2);
+  run(3,3,3);
+  std::puts("coupled ranks passed");
+}
+""")
+
+
+def sweep(driver, root, sdk, sanitized, artifacts):
+    root = root / "coupled-ranks"
+    root.mkdir()
+    steps, parameters, arguments, body, sites = [], [], [], [], {}
+    for rank in range(1, 9):
+        right = rank % 2 == 0
+        dims = ["2"] * rank
+        dims[-1 if right else 0] = "width"
+        axes = ", ".join(dims)
+        state = "m::Value" if rank == 2 else f"m::tensor_value<float,{rank}>"
+        operands = "state, a" if right else "a, state"
+        steps.append(f"static {state} relay{rank}({state} state, m::Value a) noexcept {{\n"
+                     f"  return m::contract<{rank-1 if right else 1}, 0>"
+                     f"({operands}, m::Numerics::strict_f32);\n}}")
+        parameters.append(f"m::tensor_view<float,{rank}> x{rank}")
+        arguments.append(f"{{x[{rank}].data()+1, {{{axes}}}, width<<{rank-1}, rw}}")
+        sites[len(body)+3] = contract(rank, int(right), 0 if right else 1)
+        body.extend([f"auto v{rank} = m::read(x{rank}, {axes});",
+                     f"auto y{rank} = m::iterate(n, v{rank}, relay{rank}, map);",
+                     f"m::publish(y{rank}, x{rank});", f"m::observe(x{rank});"])
+    producer = GRAPH.substitute(steps="\n".join(steps),
+                                parameters=",\n                                  ".join(parameters),
+                                body="\n  ".join(body))
+    line = next(i for i, s in enumerate(producer.splitlines(), 1) if "auto y8 =" in s)
+    caller = RANKS.substitute(arguments=",\n                    ".join(arguments), line=line)
+    src = reuse.comparison_source(root, "coupled.mdsl")
+    src.write_text(producer + (scalar.HERE / "strict_oracle.h").read_text() + caller)
+    out = root / "coupled"
+    b1.cmd([driver, src, *scalar.FLAGS, "-o", out])
+    check(b1.cmd([out]) == "coupled ranks passed\n", "coupled contracts")
+    artifacts(out, sdk, sites, sanitized)
+    if not sdk:
+        for flag in (["--borrow-inputs"], ["--retire-temporaries"],
+                     ["--optimization", "unroll-iterate"], ["--optimization", "vectorize-iterate"]):
+            forbidden = root / ("refused-" + flag[-1].lstrip("-"))
+            b1.cmd([driver, src, *scalar.FLAGS, *flag, "-o", forbidden],
+                   refuse="iterate with a tensor invariant requires")
+            check(not forbidden.exists() and not Path(str(forbidden) + ".mdslc-private").exists(),
+                  "unqualified coupled schedule issued an artifact")
