@@ -28,6 +28,27 @@ def report(*runs):
 
 
 class Accounting(unittest.TestCase):
+    def test_no_runner_before_supersession_is_not_computation(self):
+        # #209 job 162860917839: runner_id=0, no steps. GitHub supplied
+        # timestamps covering the 30 s wait all the same.
+        waiting = job(2, "plan", created=5, start=5, finish=35, conclusion="cancelled")
+        waiting[-1] = []
+        result = report(run(job(1), waiting, c="cancelled"))
+        self.assertEqual(result["totals"]["runner_s"], 10)
+        self.assertEqual(result["totals"]["unmeasured_jobs"], 1)
+        self.assertIsNone(result["prs"][0][METRIC])
+
+    def test_skipped_placeholder_can_end_before_its_creation(self):
+        # #208 jobs 162860491531 and 162860492817: no steps or runner,
+        # completed_at one second before created_at and started_at.
+        skipped = job(2, "not scheduled", created=6, start=6, finish=5, conclusion="skipped")
+        skipped[-1] = []
+        result = report(run(job(1), skipped))
+        self.assertEqual(result["totals"]["skipped_jobs"], 1)
+        self.assertEqual(result["totals"]["runner_s"], 10)
+        self.assertEqual(result["totals"]["jobs"], 1)
+        self.assertIsNone(result["prs"][0][METRIC])
+
     def test_retry_reorders_rows_but_retains_actual_work_and_failure(self):
         result = report(run(job(3, attempt=2, created=20),
                             job(4, "build", 2, 20, 25, 40),
