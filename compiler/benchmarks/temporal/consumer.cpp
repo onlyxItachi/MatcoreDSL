@@ -100,33 +100,48 @@ Stamp elapsed(Stamp t, clockid_t id) {
           clockNs(CLOCK_MONOTONIC) - t.mono, clockNs(id) - t.cpu};
 }
 
-// Keep the N and F positions of one fixed square for every study.
-#if defined(MDSLC_TEMPORAL_SPECIALIZE) && defined(MDSLC_TEMPORAL_VECTORIZE)
+// The same four SDK positions (N, F, L, R) in every study's square.
+#if defined(MDSLC_TEMPORAL_SPECIALIZE) + defined(MDSLC_TEMPORAL_VECTORIZE) + \
+    defined(MDSLC_TEMPORAL_SEEDS) > 1
 #error "select one temporal comparison"
 #endif
-#if defined(MDSLC_TEMPORAL_SPECIALIZE) || defined(MDSLC_TEMPORAL_VECTORIZE)
-constexpr char first = 'U';
-constexpr auto firstEntry = advanceU;
+
+struct Arm {
+  char tag;
+  decltype(&advanceR) entry;
+};
+
+constexpr Arm sdkArms[]{
+#if defined(MDSLC_TEMPORAL_SEEDS)
+    {'P', advanceP}, {'V', advanceV}, {'B', advanceB},
+#elif defined(MDSLC_TEMPORAL_VECTORIZE)
+    {'U', advanceU}, {'V', advanceV}, {'L', advanceL},
+#elif defined(MDSLC_TEMPORAL_SPECIALIZE)
+    {'U', advanceU}, {'F', advanceF}, {'L', advanceL},
 #else
-constexpr char first = 'N';
-constexpr auto firstEntry = advanceN;
+    {'N', advanceN}, {'F', advanceF}, {'L', advanceL},
 #endif
-#ifdef MDSLC_TEMPORAL_VECTORIZE
-constexpr char second = 'V';
-constexpr auto secondEntry = advanceV;
-#else
-constexpr char second = 'F';
-constexpr auto secondEntry = advanceF;
-#endif
+    {'R', advanceR}};
+static_assert(std::size(sdkArms) == 4);
+
+consteval auto entryFor(char arm) {
+  for (auto [tag, entry] : sdkArms)
+    if (tag == arm)
+      return entry;
+  std::abort();
+}
+
+constexpr bool dynamicCount(char arm) {
+  return SV("PVBR").find(arm) != SV::npos;
+}
 
 void owners(char **args) {
-  constexpr decltype(firstEntry) entries[]{firstEntry, secondEntry, advanceL, advanceR};
   void *addresses[4]{};
   for (int index = 0; index < 4; ++index) {
     auto symbol = args[index * 2], expected = args[index * 2 + 1];
     Dl_info info{};
     auto address = addresses[index] = dlsym(RTLD_DEFAULT, symbol);
-    REQUIRE(address == reinterpret_cast<void *>(entries[index]));
+    REQUIRE(address == reinterpret_cast<void *>(sdkArms[index].entry));
     REQUIRE(address && dladdr(address, &info) && info.dli_fname && info.dli_sname);
     REQUIRE(SV(info.dli_sname) == symbol && fs::canonical(info.dli_fname) == expected);
     for (int i = 0; i < index; ++i)
@@ -229,7 +244,7 @@ void checkLocation(m::SourceLocation loc, Shape fail) {
   const auto source = fs::canonical("/proc/self/exe").parent_path() / "source";
   REQUIRE(loc.file && fs::path(loc.file) == source / (std::string("advance") + arm + ".mdsl"));
   if (fail == 2) {
-    REQUIRE((arm == 'V' || arm == 'R') && loc.line == 11 && loc.column == 17);
+    REQUIRE(dynamicCount(arm) && loc.line == 11 && loc.column == 17);
     return;
   }
   const bool read = fail == 1;
@@ -241,7 +256,7 @@ void checkLocation(m::SourceLocation loc, Shape fail) {
 template<char arm, bool probe = false>
 [[gnu::noinline]] void batch(Cell &cell, Case mode, int count, int trial,
                              const char *label) {
-  static_assert(!probe || arm == 'V' || arm == 'R');
+  static_assert(!probe || dynamicCount(arm));
   constexpr bool sdk = arm != 'C' && arm != 'D';
   constexpr Shape publish = arm == 'N' || arm == 'F' ? 10 : 3;
   const bool timed = trial >= 0;
@@ -289,8 +304,7 @@ template<char arm, bool probe = false>
   const auto t = timed ? start(CLOCK_THREAD_CPUTIME_ID) : Stamp{};
   for (int i = 0; i < count; ++i) {
     if constexpr (sdk) {
-      constexpr auto entry = arm == first ? firstEntry : arm == second ? secondEntry
-                            : arm == 'L' ? advanceL : advanceR;
+      constexpr auto entry = entryFor(arm);
       auto result = entry(x, y, a, b, c, d, cell.offset, steps);
       REQUIRE(result.ok() == !fail && result.error() == error &&
               result.failed_frontier() == fail);
@@ -366,10 +380,10 @@ constexpr SV orders[]{"NFLRCD", "NFDLCR", "FLNRDC", "LRFCND", "RCLDFN", "CDRNLF"
 void run(Cell &cell, char arm, Case mode = regular, int count = 1,
          int trial = -1, const char *label = nullptr) {
   switch (arm) {
-  case 'N': return batch<first>(cell, mode, count, trial, label);
-  case 'F': return batch<second>(cell, mode, count, trial, label);
-  case 'L': return batch<'L'>(cell, mode, count, trial, label);
-  case 'R': return batch<'R'>(cell, mode, count, trial, label);
+  case 'N': return batch<sdkArms[0].tag>(cell, mode, count, trial, label);
+  case 'F': return batch<sdkArms[1].tag>(cell, mode, count, trial, label);
+  case 'L': return batch<sdkArms[2].tag>(cell, mode, count, trial, label);
+  case 'R': return batch<sdkArms[3].tag>(cell, mode, count, trial, label);
   case 'C': return batch<'C'>(cell, mode, count, trial, label);
   case 'D': return batch<'D'>(cell, mode, count, trial, label);
   default: std::abort();
@@ -382,13 +396,15 @@ void countSource() {
   float seed = 2.F, output = sentinel;
   Grid x{&seed, {1, 1, 1, 1}, 1, m::Access::read_only};
   Grid y{&output, {1, 1, 1, 1}, 1, write};
+#ifndef MDSLC_TEMPORAL_SEEDS
   auto fixed = advanceL(x, y, 1, 1, 1, 1, 0.F, badCount);
   REQUIRE(fixed && output == 65536.F);
-  if constexpr (first == 'U') {
+  if constexpr (sdkArms[0].tag == 'U') {
     output = sentinel;
-    auto expanded = advanceU(x, y, 1, 1, 1, 1, 0.F, badCount);
+    auto expanded = sdkArms[0].entry(x, y, 1, 1, 1, 1, 0.F, badCount);
     REQUIRE(expanded && output == 65536.F);
   }
+#endif
   auto one = advanceR(x, y, 1, 1, 1, 1, 0.F, 1);
   REQUIRE(one && output == 4.F);
   auto invalid = advanceR(x, y, 1, 1, 1, 1, 0.F, badCount);
@@ -402,12 +418,20 @@ void countSource() {
   REQUIRE(zero && std::bit_cast<unsigned>(output) == 0x80000000U);
 }
 
-#ifdef MDSLC_TEMPORAL_VECTORIZE
+#if defined(MDSLC_TEMPORAL_VECTORIZE) || defined(MDSLC_TEMPORAL_SEEDS)
 // Check-only: use the same result, FP, guard and observation checks as the
 // four-step study. Never send an alternate trip count to a timed batch.
-void probeBoth(Cell &cell, Case mode = regular) {
-  batch<'V', true>(cell, mode, 1, -1, nullptr);
-  batch<'R', true>(cell, mode, 1, -1, nullptr);
+template<char arm>
+void probeIfDynamic(Cell &cell, Case mode) {
+  if constexpr (dynamicCount(arm))
+    batch<arm, true>(cell, mode, 1, -1, nullptr);
+}
+
+void probeDynamic(Cell &cell, Case mode = regular) {
+  probeIfDynamic<sdkArms[0].tag>(cell, mode);
+  probeIfDynamic<sdkArms[1].tag>(cell, mode);
+  probeIfDynamic<sdkArms[2].tag>(cell, mode);
+  probeIfDynamic<sdkArms[3].tag>(cell, mode);
 }
 
 void spatialControls() {
@@ -427,15 +451,15 @@ void spatialControls() {
     for (Shape steps : {1, 2, 9}) {
       Cell dynamic(dims, seed, -2.F, steps);
       for (Case mode : {regular, inPlace, ahead, behind, deniedY})
-        probeBoth(dynamic, mode);
+        probeDynamic(dynamic, mode);
     }
     Cell zero(dims, bits, -0.F, 0);
     for (Case mode : {regular, inPlace, ahead, behind, shortX, deniedY})
-      probeBoth(zero, mode);
+      probeDynamic(zero, mode);
     Cell invalid(dims, seed, -2.F, badCount);
     // The count check follows a successful read but precedes publication.
     for (Case mode : {regular, wrongX, deniedY})
-      probeBoth(invalid, mode);
+      probeDynamic(invalid, mode);
 
     // For k=1..42 the separately rounded square drops k²*2^-46.
     // Cancellation exposes that term with FMA in every lane, including tails.
@@ -446,13 +470,13 @@ void spatialControls() {
       REQUIRE(std::fma(nearOne[i], nearOne[i], contraction.offset) != contraction.expected[i]);
       REQUIRE(std::bit_cast<unsigned>(gradual.expected[i]) == 2 * (i + 1) * (i + 1) + 1);
     }
-    probeBoth(contraction);
-    probeBoth(gradual);
+    probeDynamic(contraction);
+    probeDynamic(gradual);
   }
   Cell empty({2, 0, 3, 5}, {}, -2.F, badCount);
   Cell noColumns({2, 1, 3, 0}, {}, -2.F, badCount);
-  probeBoth(empty);
-  probeBoth(noColumns);
+  probeDynamic(empty);
+  probeDynamic(noColumns);
 }
 #endif
 
@@ -501,7 +525,7 @@ int main(int argc, char **argv) {
       (SV(argv[1]) != "check" && SV(argv[1]) != "measure")) {
     std::fputs("usage: compare check|measure TOKEN32 RUNTIME_PATH "
                "FIRST_SYMBOL FIRST_PATH SECOND_SYMBOL SECOND_PATH "
-               "L_SYMBOL L_PATH R_SYMBOL R_PATH\n",
+               "THIRD_SYMBOL THIRD_PATH R_SYMBOL R_PATH\n",
                stderr);
     return EXIT_FAILURE;
   }
@@ -517,7 +541,7 @@ int main(int argc, char **argv) {
   owners(argv + 4);
   mappings(argv[3]);
 
-#ifdef MDSLC_TEMPORAL_VECTORIZE
+#if defined(MDSLC_TEMPORAL_VECTORIZE) || defined(MDSLC_TEMPORAL_SEEDS)
   if (!timed)
     spatialControls();
 #endif
