@@ -314,6 +314,42 @@ states. Inspect `carried_reduction_frontiers` and
 whole-state carry, not a call per trip. See the
 [paired tests](../../compiler/tests/typed_math/iterate_contract.py).
 
+### Advance one row at a time
+
+Try `--optimization slice-iterate` when **every** iteration contracts a
+rank 2–8 state on the right with a fixed matrix. Either matrix axis is
+allowed. Use standard owned inputs; no lifetime flags or other schedule.
+A left-edge, rank-one or pointwise iteration disqualifies the request,
+even at zero trips. This is not a general loop interchange rule.
+
+For shape `[d0, …, dN, K]`, fix all coordinates except the last. Every
+element of the next row depends only on this row and the immutable matrix.
+The compiler can finish all trips for one row before advancing another:
+
+```text
+for each prefix:
+    previous = seed[prefix, :]
+    repeat count times:
+        compute the entire next row from previous, never in-place
+        rotate the previous and next roles
+```
+
+No per-trip check, callback or externally visible store may be moved
+across that traversal. The count and shape checks still happen at the
+original site. For a nonempty state with more than one trip, reserve
+one full result and just **K floats** of spare payload. Choose the first
+destination by parity so every final row lands in the result. One trip
+needs no spare; zero trips return the seed. This reduces requested scratch
+when there is more than one row, not the size of observations or the
+number of arithmetic operations. It does not promise a latency win.
+
+The scheduled artifact records `sliced_iteration_sites` and private
+schedule `slice-iterate-right-v1`. Look for prefix loops **outside** time
+and a strict inner accumulator **inside** it. The separate storage tag
+prevents a full-state leaf from consuming short scratch. See the
+[separately linked power example](../../compiler/examples/iterate_power/README.md)
+and [allocation probes](../../compiler/tests/typed_math/iterate_contract.py).
+
 ## Pack independent coordinates
 
 Use `--optimization vectorize-iterate` **instead of** time expansion.

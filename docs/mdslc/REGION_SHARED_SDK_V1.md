@@ -50,9 +50,11 @@ Eligible graphs can request one checked optimization:
 [`fuse-broadcast-reduction`](GENERAL_TENSOR_EXECUTION_V1.md#fuse-across-an-interior-broadcast),
 [`carry-reductions`](GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction),
 [`unroll-iterate`](ITERATE_SCALAR_V1.md#expand-short-static-steps) for strict
-scalar or dense steps with at least one literal count in 1…8, or
+scalar or dense steps with at least one literal count in 1…8,
 [`vectorize-iterate`](ITERATE_SCALAR_V1.md#pack-independent-coordinates)
-for dense steps, including dynamic counts.
+for independent dense coordinates, including dynamic counts, or
+[`slice-iterate`](ITERATE_SCALAR_V1.md#advance-one-row-at-a-time)
+for coupled right-edge steps only (rank 2–8).
 All three fusion policies also accept [input-order traversal](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order)
 when at least one fused sum drops a non-final axis.
 
