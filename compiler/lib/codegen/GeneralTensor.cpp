@@ -83,7 +83,8 @@ std::uint64_t signature(const cr::Operation &op, const cr::RegionValueTypes &typ
     return 0;
   }
   if (op.kind==K::Iterate)
-    return abi::tensorSpec(T::TensorIterate,types.at(op.lhs).shape.extents.size());
+    return abi::tensorSpec(T::TensorIterate,types.at(op.lhs).shape.extents.size(),
+                           types.at(op.rhs).shape.extents.size());
   T kind;
   switch (op.kind) {
   case K::SelectCmp: {
@@ -205,6 +206,10 @@ std::string shim(const Recipe &recipe, unsigned mask) {
   const bool take=recipe.dst!=Destination::Fresh;
   Sig s(spec);
   if (mask && (mask & ~loanableInputs(recipe))) return {};
+  if (s.tensorIterationValid() && s.rhs_rank)
+    return "void *"+bridge(recipe)+"(mch::Session *session,std::uint64_t f,const mch::Value *x,"
+           "const mch::Value *field,std::uint64_t count,mch::Value *out) noexcept {return session->strictIterateTensorField(f,"+
+           std::to_string(spec)+"ULL,*x,*field,count,*out)?out:nullptr;}\n";
   if (s.tensorIterationValid() && mask)
     return "void *"+bridge(recipe)+"_borrow_1(mch::Session *session,std::uint64_t f,const mch::ReadLoanV1 *x,"
            "float invariant,std::uint64_t count,mch::Value *out) noexcept {return session->strictIterateTensorInput(f,"+
@@ -296,7 +301,7 @@ static bool validPrefix(const Recipe &r) {
 
 static bool validIterationStep(const Recipe &recipe) {
   if (recipe.projectedLhs || recipe.dst!=Destination::Fresh || !recipe.prefix.empty() || !recipe.tail.empty() ||
-      recipe.unrolled>maxUnrolledIterations ||
+      recipe.unrolled>maxUnrolledIterations || (recipe.unrolled && Sig(recipe.spec).rhs_rank) ||
       recipe.steps.empty() || recipe.steps.size()>cr::maxIterationBodyOps) return false;
   std::array<bool,cr::maxIterationBodyOps+3> live{};
   unsigned result=recipe.steps.size()+2;
@@ -312,9 +317,8 @@ static bool validIterationStep(const Recipe &recipe) {
 
 unsigned loanableInputs(const Recipe &recipe) {
   Sig s(recipe.spec);
-  // The seed is the only read-only tensor. The scalar and the count
-  // are independent checked arguments, not implicit storage operands.
-  if (s.tensorIterationValid()) return validIterationStep(recipe) ? 1U : 0U;
+  // Only the scalar-invariant lift has a checked seed loan adapter.
+  if (s.tensorIterationValid()) return !s.rhs_rank && validIterationStep(recipe) ? 1U : 0U;
   if (!recipe.steps.empty() || recipe.unrolled) return 0;
   // A bridge has distinct shape adapters. Its two dense roots
   // can be borrowed, never the aligned tensor or the scalar.
@@ -400,10 +404,13 @@ static bool seedIteration(mlir::ModuleOp module, const Recipe &recipe) {
   mlir::OpBuilder b(ctx);
   auto loc=b.getUnknownLoc();
   auto f32=b.getF32Type();
-  const auto rank=Sig(recipe.spec).rank;
+  const Sig sig(recipe.spec);
+  const auto rank=sig.rank;
+  const bool field=sig.rhs_rank!=0;
   auto memref=mlir::MemRefType::get(
       llvm::SmallVector<int64_t>(rank,mlir::ShapedType::kDynamic),f32);
-  auto type=rank ? b.getFunctionType({memref,memref,f32,b.getI64Type()},{})
+  auto type=field ? b.getFunctionType({memref,memref,memref,b.getI64Type()},{})
+           : rank ? b.getFunctionType({memref,memref,f32,b.getI64Type()},{})
                  : b.getFunctionType({f32,f32,b.getI64Type()},{f32});
   auto fn=mlir::func::FuncOp::create(loc,name(recipe),type);
   module.push_back(fn);
@@ -411,9 +418,8 @@ static bool seedIteration(mlir::ModuleOp module, const Recipe &recipe) {
   b.setInsertionPointToStart(entry);
   auto zero=mlir::arith::ConstantOp::create(b,loc,b.getI64IntegerAttr(0));
   auto one=mlir::arith::ConstantOp::create(b,loc,b.getI64IntegerAttr(1));
-  auto invariant=entry->getArgument(rank ? 2 : 1);
   auto count=entry->getArgument(rank ? 3 : 2);
-  auto recur=[&](mlir::OpBuilder &at,mlir::Value seed) {
+  auto recur=[&](mlir::OpBuilder &at,mlir::Value seed,mlir::Value invariant) {
     auto loop=mlir::scf::ForOp::create(at,loc,zero,count,one,mlir::ValueRange{seed},
         [&](mlir::OpBuilder &body,mlir::Location l,mlir::Value,mlir::ValueRange carried) {
           llvm::SmallVector<mlir::Value> values{mlir::Value{},carried.front(),invariant};
@@ -428,15 +434,18 @@ static bool seedIteration(mlir::ModuleOp module, const Recipe &recipe) {
     // inside a parallel identity map, not a tensor allocation per trip.
     auto identity=b.getMultiDimIdentityMap(rank);
     llvm::SmallVector<mlir::utils::IteratorType> axes(rank,mlir::utils::IteratorType::parallel);
+    const unsigned inputs=field ? 2 : 1;
+    llvm::SmallVector<mlir::AffineMap> maps(inputs+1,identity);
     mlir::linalg::GenericOp::create(b,loc,mlir::TypeRange{},
-        mlir::ValueRange{entry->getArgument(0)},mlir::ValueRange{entry->getArgument(1)},
-        llvm::ArrayRef<mlir::AffineMap>{identity,identity},axes,"","",
+        entry->getArguments().take_front(inputs),mlir::ValueRange{entry->getArgument(inputs)},
+        maps,axes,"","",
         [&](mlir::OpBuilder &at,mlir::Location l,mlir::ValueRange args) {
-          mlir::linalg::YieldOp::create(at,l,mlir::ValueRange{recur(at,args.front())});
+          auto fixed=field ? args[1] : mlir::Value(entry->getArgument(2));
+          mlir::linalg::YieldOp::create(at,l,mlir::ValueRange{recur(at,args.front(),fixed)});
         });
     mlir::func::ReturnOp::create(b,loc);
   } else {
-    mlir::func::ReturnOp::create(b,loc,mlir::ValueRange{recur(b,entry->getArgument(0))});
+    mlir::func::ReturnOp::create(b,loc,mlir::ValueRange{recur(b,entry->getArgument(0),entry->getArgument(1))});
   }
   return true;
 }
@@ -1271,11 +1280,12 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,OutlineSched
       for (unsigned i : {3u,6u}) valid=b.CreateAnd(valid,b.CreateIsNull(fn->getArg(i)));
     }
     if (s.tensorIterationValid()) {
-      // x_dims still describes every axis. The otherwise unused y_dims
-      // points at exactly one checked count, never at a second descriptor.
+      // Both dense inputs use the one checked shape. y_dims is a
+      // single checked count, never a second array of extents.
       for (unsigned i : {2u,4u,5u,6u}) valid=b.CreateAnd(valid,b.CreateIsNotNull(fn->getArg(i)));
-      valid=b.CreateAnd(valid,b.CreateIsNull(fn->getArg(3)));
+      valid=b.CreateAnd(valid,s.rhs_rank ? b.CreateIsNotNull(fn->getArg(3)) : b.CreateIsNull(fn->getArg(3)));
       relation(2,4,false);
+      if (s.rhs_rank) relation(3,4,false); // x and y may coincide; neither is scratch.
     }
     llvm::Value *trips=nullptr;
     if (spec.unrolled) {
@@ -1307,9 +1317,11 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,OutlineSched
         result.push_back(b.CreateLoad(i64,b.CreateGEP(i64,fn->getArg(arg),b.getInt64(i))));
       return result;
     };
-    auto x=dimensions(5,s.rank), y=dimensions(6,s.rhs_rank);
+    auto x=dimensions(5,s.rank);
+    auto y=dimensions(6,s.tensorIterationValid() ? 0 : s.rhs_rank);
     List args,dst;
     if (!take) expand(b,args,fn->getArg(2),x);
+    if (s.tensorIterationValid() && s.rhs_rank) expand(b,args,fn->getArg(3),x);
     if ((choose || s.op==T::Contract || binary(s) || s.fusedMap()) && !self) {
       if (s.rhs_rank) expand(b,args,fn->getArg(3),y);
       else args.push_back(fn->getArg(7));
@@ -1345,7 +1357,7 @@ bool dispatch(llvm::Module &m,const Recipes &recipes,bool sanitized,OutlineSched
     if (dst.size()!=outputRank(s)) return false;
     expand(b,args,fn->getArg(4),dst);
     if (s.tensorIterationValid()) {
-      args.push_back(fn->getArg(7));
+      if (!s.rhs_rank) args.push_back(fn->getArg(7));
       args.push_back(trips ? trips : b.CreateLoad(i64,fn->getArg(6)));
     }
     if (spec.capturesScalar()) args.push_back(fn->getArg(7));
@@ -1425,6 +1437,11 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   for (const auto &[spec,sites] : recipes)
     for (auto site:sites) a.semantic_ir += "frontier="+std::to_string(site)+" signature="+spec.suffix()+"\n";
   a.structured_ir=cr::printModule(actual);
+  if (schedule!=OutlineSchedule::Default && llvm::any_of(recipes,[](const auto &r) {
+        Sig s(r.first.spec);
+        return s.tensorIterationValid() && s.rhs_rank;
+      }))
+    return fail("tensor iteration with a field requires the default schedule");
   const bool paired=llvm::any_of(recipes,[](const auto &r){return Sig(r.first.spec).fusedMap();});
   // Neither alternate traversal grants a last-use destination or a
   // standalone broadcast projection. A projection folded into a map

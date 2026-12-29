@@ -1335,7 +1335,8 @@ bool sourceFrontiers(mlir::ModuleOp module, const cr::Region &region, const cr::
                        2u+unsigned(rhs!=0)+unsigned(extra!=0)+unsigned(parameter!=0)) ||
           (op.kind==Kind::Iterate && (!rhs || extra || parameter ||
                                    (loans.mask(frontier) && (loans.mask(frontier)!=1 ||
-                                    !tensor::abi::TensorSignature(spec.spec).tensorIterationValid())) ||
+                                    !tensor::abi::TensorSignature(spec.spec).tensorIterationValid() ||
+                                    tensor::loanableInputs(spec)!=1)) ||
                                    !dimension(args[2],op.iteration->count))) ||
           (extra && args[2]!=issued.at(extra)) ||
           (parameter && args[extra ? 3 : 2]!=issued.at(parameter)) ||
@@ -1582,6 +1583,14 @@ bool deriveExecutionGraph(mlir::MLIRContext &context, const frontend::Authentica
   ReadBindings bindings;
   const auto &region = e.program().regions.front();
   const bool iterative = llvm::any_of(region.body, [](const auto &op) { return op.kind==Kind::Iterate; });
+  if (iterative && (mode != TensorLifetime::Standard || order != MappedSumOrder::Default ||
+                    plan.optimization()!=ClosedHostOptimization::None) &&
+      llvm::any_of(region.body, [&](const auto &op) {
+        return op.kind==Kind::Iterate && !tensor::scalarValue(graph.types,op.rhs);
+      })) {
+    error = "iterate with a tensor invariant requires the default schedule and owned inputs";
+    return false;
+  }
   if (iterative && (mode != TensorLifetime::Standard || order != MappedSumOrder::Default)) {
     // A dense lift reads its seed only within one checked call. On
     // success it always returns an owner, even for a borrowed seed and

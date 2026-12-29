@@ -208,6 +208,13 @@ bool deriveTensorFrontiers(const closed_region::Program &program, const closed_r
     error = "expected a tensor optimization";
     return false;
   }
+  for (const auto &op : region.body) {
+    if (op.kind != closed_region::Operation::Kind::Iterate) continue;
+    auto rhs = types.find(op.rhs);
+    if (rhs == types.end() || rhs->second.kind != closed_region::ValueKind::Scalar) {
+      error = "iterate with a tensor invariant requires --optimization none"; return false;
+    }
+  }
   if (optimization == ClosedHostOptimization::VectorizeIterate) {
     if (retiresTemporaries(lifetime)) {
       error = "vectorize-iterate cannot retire temporaries";
