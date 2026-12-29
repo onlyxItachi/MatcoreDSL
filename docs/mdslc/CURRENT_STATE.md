@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#185](https://github.com/onlyxItachi/MatcoreDSL/pull/185),
-normal merge `a2b58f4e965c9c42fea4b22839c0ff4d5acdbb5d`.
+Latest canonical engineering checkpoint: [#186](https://github.com/onlyxItachi/MatcoreDSL/pull/186),
+normal merge `01bd458cc775138b1288d171423da5416b068cde`.
 
 ## Architecture
 
@@ -24,7 +24,7 @@ normal merge `a2b58f4e965c9c42fea4b22839c0ff4d5acdbb5d`.
 
 ## Material change
 
-A [bounded scalar recurrence](ITERATE_SCALAR_V1.md) now has authenticated source, explicit loop-carried state and an executable strict path. A zero count preserves the seed; the compiler does not call a host callback.
+[Borrowed inputs](GENERAL_TENSOR_EXECUTION_V1.md#borrow-inputs) can avoid selected read snapshots under a separate opt-in. The issuer proves eligibility; overlapping or late-observed storage and recurrences retain their existing obligations.
 
 ## Unsupported or unproven
 
@@ -35,4 +35,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Establish when an immutable input can borrow external storage safely, without assuming distinct descriptors are disjoint or changing late-read behavior.
+Qualify input loans together with last-use temporary retirement; neither proof alone licenses the other policy.
