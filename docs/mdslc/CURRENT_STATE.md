@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#180](https://github.com/onlyxItachi/MatcoreDSL/pull/180),
-normal merge `c826fc815fbf9bb1bbc349b2c0e3479fb284510c`.
+Latest canonical engineering checkpoint: [#181](https://github.com/onlyxItachi/MatcoreDSL/pull/181),
+normal merge `7c6fe4fd3f9fb03bf506ac14b88f65c0232a3ccd`.
 
 ## Architecture
 
@@ -24,7 +24,7 @@ normal merge `c826fc815fbf9bb1bbc349b2c0e3479fb284510c`.
 
 ## Material change
 
-[Program units](MULTI_SOURCE_PROGRAMS_V1.md) now authenticate owning declarations even in utility TUs without direct region calls. This closes a demonstrated consumer/producer mismatch; it is not a general C++ ODR checker.
+The [controlled CPU studies](../performance/cpu/alpha-costs-20261228.md) are recorded separately from compiler support. The [native replay](../performance/cpu/native-replay-20261217.md) is not generated-code performance evidence.
 
 ## Unsupported or unproven
 
@@ -35,4 +35,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Reconcile the controlled CPU studies with this baseline before selecting an optimization. Kernel, private allocation and whole-region costs answer different questions.
+Keep full-suite qualification practical for the required OpenBLAS configuration without dropping any tests or relaxing individual test limits.
