@@ -1229,6 +1229,7 @@ Code SessionAbiV2::TensorShape::bind(const TensorSignature &sig, TensorInputV1 x
   case TensorOp::ScalarIterate:
   case TensorOp::TensorIterate:
   case TensorOp::ContractIterate:
+  case TensorOp::SlicedContractIterate:
   case TensorOp::ScalarExp:
     return Code::invalid_value;
   case TensorOp::ReshapeLike: {
@@ -1418,10 +1419,15 @@ Status SessionAbiV2::invokeTensorIteration(IterationBody body, Frontier f, std::
   if (execute || initial.borrowed_) {
     code = allocateRanked(sig.rank, dims.data(), elements, result);
     if (code != Code::ok) return reject(code);
-    // The issued loop chooses the first destination by parity so that
-    // the final state always lands in result, with no copy on return.
-    if (contract && count > 1) {
-      code = allocateRanked(sig.rank, dims.data(), elements, scratch);
+    // The issued loop ends in the full result. Only the sliced tag may
+    // reuse one right-edge row across independent prefix coordinates.
+    if (contract && count > 1 && elements) {
+      if (sig.slicedContractIterationValid()) {
+        const auto edge = dims[sig.rank - 1]; // bounded by the nonempty state
+        code = allocateRanked(1, &edge, edge, scratch);
+      } else {
+        code = allocateRanked(sig.rank, dims.data(), elements, scratch);
+      }
       if (code != Code::ok) return reject(code);
     }
   }

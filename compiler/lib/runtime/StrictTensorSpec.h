@@ -17,13 +17,15 @@ enum class TensorOp : std::uint8_t {
   MappedSum = 20, MappedSumAxis = 21, MapPair = 22,
   ProjectedMapPair = 23, ProjectedMappedSum = 24, ProjectedMappedSumAxis = 25,
   BridgedMappedSum = 26, BridgedMappedSumAxis = 27,
-  ScalarIterate = 28, TensorIterate = 29, ContractIterate = 30
+  ScalarIterate = 28, TensorIterate = 29, ContractIterate = 30,
+  SlicedContractIterate = 31
 };
 inline constexpr std::uint64_t maxTensorRank = 8;
 
 // Optional final pointer of __matcore_strict_tensor_v2. Select and bridge
 // retain their two read-only slots. Only a multi-step contraction receives
-// writable scratch, never through a read-only input pointer.
+// writable scratch, never through a read-only input pointer. ContractIterate
+// gets a full state; SlicedContractIterate gets just the last extent.
 struct TensorExtraV2 {
   const float *inputs[2];
   float *scratch;
@@ -80,9 +82,15 @@ struct TensorSignature {
   // x always carries the state and y the square matrix A. The side byte
   // chooses A on the left (state axis 0) or right (last state axis);
   // axis2 is the contracted axis of A, including all reserved high bits.
+  // Only right-edge contractions with a prefix can use slice scratch.
+  constexpr bool slicedContractIterationValid() const noexcept {
+    return op == TensorOp::SlicedContractIterate && rank >= 2 && rank <= maxTensorRank &&
+           rhs_rank == 2 && axis == 1 && axis2 <= 1;
+  }
   constexpr bool contractIterationValid() const noexcept {
-    return op == TensorOp::ContractIterate && rank && rank <= maxTensorRank &&
-           rhs_rank == 2 && axis <= 1 && axis2 <= 1;
+    return slicedContractIterationValid() ||
+           (op == TensorOp::ContractIterate && rank && rank <= maxTensorRank &&
+            rhs_rank == 2 && axis <= 1 && axis2 <= 1);
   }
   constexpr bool scalarValid() const noexcept {
     return !rank && !rhs_rank && !axis && !axis2 &&
@@ -188,6 +196,7 @@ struct TensorSignature {
     case TensorOp::ScalarIterate:
     case TensorOp::TensorIterate:
     case TensorOp::ContractIterate:
+    case TensorOp::SlicedContractIterate:
     case TensorOp::ScalarExp:
       return false;
     }
