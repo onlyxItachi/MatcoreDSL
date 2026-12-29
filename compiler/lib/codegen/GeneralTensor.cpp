@@ -1548,6 +1548,69 @@ bool inputOrderEligible(const Recipe &recipe) {
           s.op==T::BridgedMappedSumAxis) && s.axis+1<s.rank;
 }
 
+static std::optional<Sig> streamSignature(const Recipe &recipe) {
+  if (recipe.dst!=Destination::Fresh || recipe.unrolled) return std::nullopt;
+  const Sig issued(recipe.spec);
+  if (issued.slicedContractIterationValid()) return std::nullopt;
+  // An iteration signature has its own ABI (including a trip count).
+  // Only the math *inside* the checked time loop is a dense contraction.
+  const Sig dot=issued.contractIterationValid() ? transitionSignature(issued) : issued;
+  if (dot.op!=T::Contract || !dot.valid() || dot.axis2+1>=dot.rhs_rank) return std::nullopt;
+  return dot;
+}
+
+bool streamEligible(const Recipe &recipe) {
+  return streamSignature(recipe).has_value();
+}
+
+// Precondition: the actual function has been paired with its strict
+// structured body. Only swap K with the final, unit-stride RHS/output
+// coordinate J. There is no cross-J dependence: the destination is fresh
+// and reductions for distinct outputs never read each other's sums.
+// Preserve the original +0 fill, inner arithmetic, and any outer time loop.
+static bool streamColumns(mlir::func::FuncOp fn, const Recipe &recipe) {
+  const auto dot=streamSignature(recipe);
+  if (!dot) return false;
+  const Sig s=*dot;
+  const unsigned rank=outputRank(s), k=rank-1, j=rank;
+  auto find=[](mlir::func::FuncOp f) {
+    llvm::SmallVector<mlir::linalg::GenericOp> dots;
+    f.walk([&](mlir::linalg::GenericOp dot){ dots.push_back(dot); });
+    return dots.size()==1 ? dots.front() : mlir::linalg::GenericOp{};
+  };
+  mlir::OwningOpRef<mlir::func::FuncOp> reference=fn.clone();
+  auto actual=find(fn), expected=find(*reference);
+  if (!actual || !expected) return false;
+  auto *ctx=fn.getContext();
+  mlir::IRRewriter b(ctx);
+  using It=mlir::utils::IteratorType;
+  llvm::SmallVector<mlir::Attribute> iters;
+  llvm::SmallVector<unsigned> permutation;
+  for (unsigned i=0;i<=rank;++i) {
+    iters.push_back(mlir::linalg::IteratorTypeAttr::get(ctx,i==k ? It::reduction : It::parallel));
+    permutation.push_back(i);
+  }
+  std::swap(permutation[k],permutation[j]);
+
+  // Independent postcondition: the last RHS coordinate and last output
+  // coordinate are J. K indexes the selected operand axes and no output.
+  // All other free coordinates retain lhs-then-rhs order.
+  auto map=[&](unsigned n, unsigned axis, unsigned base, bool columns) {
+    llvm::SmallVector<mlir::AffineExpr> indices;
+    for (unsigned i=0;i<n;++i) {
+      unsigned d=i==axis ? k : (columns && i+1==n) ? j : base+i-unsigned(i>axis);
+      indices.push_back(b.getAffineDimExpr(d));
+    }
+    return mlir::AffineMap::get(rank+1,0,indices,ctx);
+  };
+  expected.setIndexingMapsAttr(b.getAffineMapArrayAttr({
+      map(s.rank,s.axis,0,false),map(s.rhs_rank,s.axis2,s.rank-1,true),
+      map(rank,rank,0,true)}));
+  expected.setIteratorTypesAttr(b.getArrayAttr(iters));
+  return mlir::succeeded(mlir::linalg::interchangeGenericOp(b,actual,permutation)) &&
+         mlir::OperationEquivalence::isEquivalentTo(fn,*reference,mlir::OperationEquivalence::IgnoreLocations);
+}
+
 bool carryEligible(const Recipe &recipe) {
   Sig s(recipe.spec);
   if (recipe.dst!=Destination::Fresh) return false;
@@ -1682,10 +1745,11 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   cpu_candidate::GemmArtifactV1 a;
   auto fail=[&](const char *error) { a.error=error; return a; };
   const bool carry=schedule==OutlineSchedule::Carry;
+  const bool stream=schedule==OutlineSchedule::StreamColumns;
   const bool slice=schedule==OutlineSchedule::SliceIterate;
   const bool inputOrder=schedule==OutlineSchedule::Input;
   const bool spatial=schedule==OutlineSchedule::VectorizeIterate;
-  if (!carry && !slice && !inputOrder && !spatial && schedule!=OutlineSchedule::Default)
+  if (!carry && !slice && !stream && !inputOrder && !spatial && schedule!=OutlineSchedule::Default)
     return fail("unknown tensor outline schedule");
   auto *ctx=actual.getContext();
   if(recipes.empty() || mlir::failed(mlir::verify(actual))) return fail("invalid tensor outline");
@@ -1709,7 +1773,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
         return fail("tensor iteration with a field requires the default schedule or an eligible contraction schedule");
       if (s.slicedContractIterationValid()!=slice)
         return fail("whole-state iteration schedule or private spare mismatch");
-    } else if ((slice || carry) && (s.iterationValid() || s.tensorIterationValid())) {
+    } else if ((slice || carry || stream) && (s.iterationValid() || s.tensorIterationValid())) {
       return fail("tensor iteration with a field requires the default schedule; only whole-state steps allow carry");
     } else if ((schedule!=OutlineSchedule::Default || expands) && s.tensorIterationValid() && s.rhs_rank) {
       return fail("tensor iteration with a field requires the default schedule");
@@ -1719,12 +1783,14 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
   // Neither alternate traversal grants a last-use destination or a
   // standalone broadcast projection. A projection folded into a map
   // chain has its own checked fused signature and a fresh destination.
-  if (carry || inputOrder || spatial || slice) {
+  if (carry || inputOrder || spatial || slice || stream) {
     const bool incompatible=llvm::any_of(recipes,[](const auto &r) {
       return r.first.dst!=Destination::Fresh || Sig(r.first.spec).projected() || r.second.empty();
     });
     if (spatial && (paired || incompatible || expands))
       return fail("vectorize-iterate requires fresh standalone recipes and general trip counts");
+    if (stream && (paired || incompatible || expands))
+      return fail("stream-columns requires fresh standalone recipes and general trip counts");
     if (slice && (paired || incompatible || expands))
       return fail("slice-iterate requires fresh standalone recipes and general trip counts");
     if (carry && (paired || incompatible))
@@ -1758,6 +1824,18 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
       return fail("unroll-iterate did not preserve strict step dependencies");
   }
   if (expands && mlir::failed(mlir::verify(actual))) return fail("invalid unrolled tensor outline");
+  if (stream) {
+    bool changed=false;
+    for (const auto &[recipe,sites] : recipes) {
+      const Sig s(recipe.spec);
+      if (s.op!=T::Contract && !s.contractIterationValid()) continue;
+      auto fn=actual.lookupSymbol<mlir::func::FuncOp>(name(recipe));
+      if (sites.empty() || !fn || !streamColumns(fn,recipe))
+        return fail("stream-columns requires an unchanged contraction with a free final RHS axis");
+      changed=true;
+    }
+    if (!changed || mlir::failed(mlir::verify(actual))) return fail("missing or invalid streamed contraction");
+  }
   if (inputOrder) {
     bool changed=false;
     for (const auto &[recipe,sites] : recipes) {
@@ -1842,6 +1920,7 @@ cpu_candidate::GemmArtifactV1 lower(mlir::ModuleOp actual,const Recipes &recipes
     "\ntoolchain=21.1.8\ntarget="+std::string(cpu_candidate::kCpuTargetV1)+
     "\naddress_sanitizer="+(sanitized ? "function_attributes" : "off")+
     "\nsemantic_sha256="+digest(a.semantic_ir)+"\nstructured_sha256="+digest(a.structured_ir)+
+    (stream ? "\nschedule=stream-columns-v1" : "")+
     (slice ? "\nschedule=slice-iterate-right-v1" : "")+
     (spatial ? "\nschedule=vectorize-iterate-x4-v1" : "")+
     (expands ? "\nschedule=unroll-iterate-v1" : "")+

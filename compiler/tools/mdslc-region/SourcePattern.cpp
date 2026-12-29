@@ -908,6 +908,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     }
     bindSites("vectorized_iteration_sites", sites.vectorized);
     bindSites("sliced_iteration_sites", sites.sliced);
+    bindSites("streamed_contract_sites", sites.streamed);
     bindSites("projected_broadcast_frontiers", sites.projected);
     bindSites("bridged_broadcast_frontiers", sites.bridged);
     bindSites("reuse_lhs_frontiers", sites.consumed);
@@ -916,6 +917,7 @@ SourcePatternInstance::SourcePatternInstance(const Installation &installation,
     if (inputOrder) add("mapped_input_frontiers", mlir_native_->mappedInputSites());
   }
   add("pattern_parameters", inputOrder ? "none;mapped-sum-input-order-v1" :
+      optimization == codegen::ClosedHostOptimization::StreamColumns ? "none;stream-columns-v1" :
       optimization == codegen::ClosedHostOptimization::SliceIterate ? "none;slice-iterate-right-v1" :
       optimization == codegen::ClosedHostOptimization::VectorizeIterate ? "none;vectorize-iterate-x4-v1" :
       optimization == codegen::ClosedHostOptimization::UnrollIterate ? "none;unroll-iterate-v1" :

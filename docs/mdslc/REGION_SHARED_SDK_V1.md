@@ -52,9 +52,11 @@ Eligible graphs can request one checked optimization:
 [`unroll-iterate`](ITERATE_SCALAR_V1.md#expand-short-static-steps) for strict
 scalar or dense steps with at least one literal count in 1…8,
 [`vectorize-iterate`](ITERATE_SCALAR_V1.md#pack-independent-coordinates)
-for independent dense coordinates, including dynamic counts, or
+for independent dense coordinates, including dynamic counts,
 [`slice-iterate`](ITERATE_SCALAR_V1.md#advance-one-row-at-a-time)
-for coupled right-edge steps only (rank 2–8).
+for coupled right-edge steps only (rank 2–8), or
+[`stream-columns`](GENERAL_TENSOR_EXECUTION_V1.md#stream-independent-contraction-columns)
+for dense contractions with a free final RHS axis throughout.
 All three fusion policies also accept [input-order traversal](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order)
 when at least one fused sum drops a non-final axis.
 

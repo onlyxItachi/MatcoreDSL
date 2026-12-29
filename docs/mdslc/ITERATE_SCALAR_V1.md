@@ -314,7 +314,11 @@ states. Inspect `carried_reduction_frontiers` and
 whole-state carry, not a call per trip. See the
 [paired tests](../../compiler/tests/typed_math/iterate_contract.py).
 
-### Advance one row at a time
+#An alternative, [`stream-columns`](GENERAL_TENSOR_EXECUTION_V1.md#stream-independent-contraction-columns),
+interchanges the final free coordinate and the fold **inside** each
+transition. It retains full-state storage. Never combine the requests.
+
+## Advance one row at a time
 
 Try `--optimization slice-iterate` when **every** iteration contracts a
 rank 2–8 state on the right with a fixed matrix. Either matrix axis is
