@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#184](https://github.com/onlyxItachi/MatcoreDSL/pull/184),
-normal merge `3d8a59a9a1c93c266dc06c60d732005052ec116f`.
+Latest canonical engineering checkpoint: [#185](https://github.com/onlyxItachi/MatcoreDSL/pull/185),
+normal merge `a2b58f4e965c9c42fea4b22839c0ff4d5acdbb5d`.
 
 ## Architecture
 
@@ -24,15 +24,15 @@ normal merge `3d8a59a9a1c93c266dc06c60d732005052ec116f`.
 
 ## Material change
 
-[SDK consumers](WRITING_REGIONS.md) exercise multiple translation units, rectangular axes, scalar snapshots and checked publication. The examples use ordinary supported operations; they do not add workload-specific compiler cases.
+A [bounded scalar recurrence](ITERATE_SCALAR_V1.md) now has authenticated source, explicit loop-carried state and an executable strict path. A zero count preserves the seed; the compiler does not call a host callback.
 
 ## Unsupported or unproven
 
-General math: experimental straight-line Linux x86-64, coherent 21.1.8,
+General math: experimental Linux x86-64, coherent 21.1.8,
 scalar installation, generated-strict, one producer TU per region. No dynamic
-rank, general strides, cross-DSO optimization, new accelerated target,
+rank, general strides, arbitrary callbacks or nested loops, cross-DSO optimization, new accelerated target,
 API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Admit one typed scalar recurrence with an explicit count and ordered failure behavior, then test the result in issued code and a relocated SDK.
+Establish when an immutable input can borrow external storage safely, without assuming distinct descriptors are disjoint or changing late-read behavior.
