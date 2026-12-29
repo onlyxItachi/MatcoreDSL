@@ -184,6 +184,115 @@ int main(int argc, char **argv) {
       reject("unsupported unary",body("return m::sqrt(x,"+strict+");"));
       reject("unqualified call",body("return add(x,c,"+strict+");"));
       reject("recurse",body("return m::iterate(1,x,step,c);"));
+
+      // The same two matrix operands can denote either domain. The resolved
+      // step, not the shape, distinguishes them. Also exercise the rank ends.
+      const std::string product = "m::contract<1,0>(a,s,"+strict+")";
+      const auto whole = [](const std::string &code) {
+        return "static Value update(Value s,Value a) noexcept {"+code+"}\n";
+      };
+      const auto update = whole("return "+product+";");
+      {
+        Fixture f(argv[1],argv[2],include,header+step+update+R"cpp(
+using V = tensor_value<float,1>;
+using T = tensor_value<float,8>;
+static V column(V s, Value a) noexcept {
+  auto next = m::contract<0,0>(a,s,Numerics::strict_f32);
+  return next;
+}
+static T row(T s, Value a) noexcept {
+  return m::contract<7,1>(s,a,Numerics::strict_f32);
+}
+static Value post(Value s, Value a) noexcept {
+  return m::contract<1,0>(s,a,Numerics::strict_f32);
+}
+MATCORE_REGION Result region(Storage X, Storage A, Shape n,
+                            tensor_view<float,1> Y, tensor_view<float,8> Z) noexcept {
+  auto x = read(X,2,2);
+  auto a = read(A,2,2);
+  auto p = m::iterate(n,x,step,a);
+  auto q = m::iterate(n,x,update,a);
+  auto r = m::iterate(0,q,update,a);
+  auto y = read(Y,2);
+  auto v = m::iterate(1,y,column,a);
+  auto z = read(Z,3,1,1,1,1,1,1,2);
+  auto t = m::iterate(n,z,row,a);
+  auto u = m::iterate(n,r,post,a);
+  return complete();
+}
+)cpp");
+        auto accepted=f.admit();
+        check(bool(accepted),"pointwise and whole-state steps: "+accepted.error);
+        paired(accepted,"whole-state frozen replay");
+        if (accepted) {
+          using Domain = cr::Iteration::Domain;
+          using Kind = fe::ClosedRegionHelperBinding::Kind;
+          const auto &ops = accepted.evidence->program().regions.front().body;
+          check(ops.at(2).iteration.value().domain == Domain::Pointwise &&
+                ops[2].lhs == ops.at(3).lhs && ops[2].rhs == ops[3].rhs &&
+                ops.at(4).lhs == ops[3].result &&
+                ops[4].iteration.value().count.kind == cr::Dimension::Kind::Literal &&
+                ops[4].iteration.value().count.literal == 0,
+                "same inputs with distinct domains, repeated definition and zero trip");
+          const auto contraction = [&](unsigned index, unsigned lhs, unsigned rhs,
+                                       unsigned axis, unsigned axis2) {
+            const auto &it = ops.at(index).iteration.value();
+            const auto &op = it.body.at(0);
+            check(it.domain == Domain::WholeState && it.body.size() == 1 && it.yield == 3 &&
+                  op.kind == cr::Operation::Kind::Contract && op.result == 3 &&
+                  op.lhs == lhs && op.rhs == rhs && op.axis == axis && op.axis2 == axis2 &&
+                  op.numerical_profile == cr::NumericalProfile::StrictF32,
+                  "isolated contraction bindings at operation "+std::to_string(index));
+          };
+          contraction(3,2,1,1,0);
+          contraction(4,2,1,1,0);
+          contraction(6,2,1,0,0);
+          contraction(8,1,2,7,1);
+          contraction(9,1,2,1,0);
+          const auto &entry = *accepted.evidence->entryBinding();
+          const auto &steps = entry.iteration_steps;
+          check(steps.size() == 5 && steps[0].kind == Kind::ScalarStep &&
+                std::all_of(steps.begin()+1,steps.end(),[](const auto &s) {
+                  return s.kind == Kind::WholeStateStep;
+                }) && entry.value_helpers.empty(),
+                "source ABI class bound once per step");
+          auto stale = entry;
+          stale.iteration_steps.at(1).kind = Kind::ScalarStep;
+          check(!fe::detail::sameClosedRegionEntryBinding(entry,stale),
+                "step ABI class cannot change in an otherwise identical binding");
+        }
+      }
+      // All are well-formed C++, with square matrices and zero trips: no
+      // shape error or executed step should be needed to reject the source.
+      const auto invoke = [](const std::string &callee = "m::iterate") {
+        return "MATCORE_REGION Result region(Storage X,Storage A) noexcept {"
+               "auto x=read(X,2,2);auto a=read(A,2,2);auto r="+callee+
+               "(0,x,update,a);publish(r,X);return complete();}\n";
+      };
+      reject("explicit whole-state specialization",update+invoke("m::iterate<Value>"));
+      for (const std::string mode : {"template<>", "extern template"}) {
+        reject("replaced whole-state iterate: "+mode,"namespace matcore::mdsl {"+mode+
+               " Value iterate<Value>(Shape,Value,Value (&)(Value,Value) noexcept,Value) noexcept; }\n"+
+               update+invoke());
+        reject("replaced step primitive: "+mode,"namespace matcore::mdsl {"+mode+
+               " Value contract<1,0,Value,Value>(Value,Value,Numerics) noexcept; }\n"+
+               update+invoke());
+      }
+      reject("step prototype","static Value update(Value,Value) noexcept;\n"+update+invoke());
+      reject("step escape",update+invoke()+"auto escape=&update;\n");
+      reject("step host call",update+invoke()+"Value leak(Value x){return update(x,x);}\n");
+      reject("step host effect","void side();\n"+whole("side();return "+product+";")+invoke());
+      reject("captured token","extern Value g;\n"+whole("return m::contract<1,0>(g,s,"+strict+");")+invoke());
+      reject("hidden operand effect","void side();\n"+
+             whole("return m::contract<1,0>((side(),a),s,"+strict+");")+invoke());
+      reject("coupled self-product",whole("return m::contract<1,0>(s,s,"+strict+");")+invoke());
+      reject("wrong state axis on left",whole("return m::contract<1,1>(a,s,"+strict+");")+invoke());
+      reject("wrong state axis on right",whole("return m::contract<0,0>(s,a,"+strict+");")+invoke());
+      reject("reassociation",whole("return m::contract<1,0>(a,s,Numerics::reassociate_f32);")+invoke());
+      reject("unqualified contract",whole("return contract<1,0>(a,s,"+strict+");")+invoke());
+      reject("different primitive",whole("return m::gemm(a,s,"+strict+");")+invoke());
+      reject("second contraction",whole("auto t="+product+";return m::contract<1,0>(a,t,"+strict+");")+invoke());
+      reject("ignored contraction",whole("auto t="+product+";return s;")+invoke());
     }
     const std::string vectorSignature =
         "MATCORE_REGION Result region(Storage A, tensor_view<float,1> X, tensor_view<float,1> Y,"
