@@ -12,7 +12,7 @@ PREFIX = "driver.typed_math_"
 SDK = "_installed_relocated"
 SHORT_SDK = set("gemv scalar vector rank3 matrix dense snapshot view2 axis closure general".split())
 CLIENTS = SHORT_SDK | set("reuse map_sum mapped_input map_pair map_chain project_chain root_maps scalar_chain".split())
-RELEASE_CLIENTS = CLIENTS | {"carry_reductions", "borrow_inputs", "retirement"}
+SDK_CLIENTS = CLIENTS | {"carry_reductions", "borrow_inputs", "retirement"}
 HARDWARE = {"frontend.mlir_native_avx2_report", "driver.mlir_native_avx2"}
 
 
@@ -39,18 +39,23 @@ def same_producer(cmd, build, install):
 def validate(full, serial, paired, build, *, release=False):
     if serial.keys() & paired.keys() or serial | paired != full:
         raise ValueError("CTest partition changed the selected tests")
-    clients = RELEASE_CLIENTS if release else CLIENTS
-    expected = {PREFIX + op + suffix for op in clients for suffix in ("", SDK)}
+    # The long direct ASan tests remain serial. Their private installations
+    # fit in the shorter SDK lane; that lane has one manifest lock.
+    direct = SDK_CLIENTS if release else CLIENTS
+    expected = {PREFIX + op for op in direct} | {PREFIX + op + SDK for op in SDK_CLIENTS}
+    standalone = {PREFIX + op for op in SDK_CLIENTS - direct}
     if paired.keys() != expected:
         raise ValueError(f"unexpected paired clients: {sorted(expected ^ paired.keys())}")
-    for name, (cmd, props) in paired.items():
+    for name in sorted(expected | standalone):
+        cmd, props = full.get(name, (None, {}))
         install = name.endswith(SDK)
         op = name.removeprefix(PREFIX).removesuffix(SDK)
         lock = "mdslc_sdk_install" if install else "mdslc_direct_client"
         timeout = 240 if install and op in SHORT_SDK else 600
+        isolated = (props.get("RUN_SERIAL") is True if name in standalone else
+                    not props.get("RUN_SERIAL") and props.get("RESOURCE_LOCK") == [lock])
         if (not cmd or len(cmd) < 4 or Path(cmd[1]).name != op + ".py" or
-                not same_producer(cmd, build, install) or
-                props.get("RUN_SERIAL") or props.get("RESOURCE_LOCK") != [lock] or
+                not same_producer(cmd, build, install) or not isolated or
                 props.get("TIMEOUT") != timeout or props.get("DISABLED") or
                 props.get("WILL_FAIL") or props.get("PASS_REGULAR_EXPRESSION") or
                 any(k.startswith(("SKIP_", "FIXTURES_")) or k == "DEPENDS" for k in props)):
