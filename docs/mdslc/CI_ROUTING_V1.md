@@ -253,6 +253,25 @@ as proof. Keep clean validation, Linux tuple checks and Windows archive
 verification. Median setup was less than 1% of median Release or ASan
 occupancy. No pinned Linux image or compiler cache promoted.
 
+**Pinned toolchain control (Windows only).** Four concurrent main pushes
+in the Dec 27 21:40–21:46 UTC launch window all logged a cache miss
+before the first save. In launch order, download / verify-and-extract /
+post-cache seconds:
+[7/67/22](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52175555767/job/161340607541),
+[5/49/5](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52175701615/job/161341086630),
+[4/53/4](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52175826653/job/161341489014),
+[5/56/3](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52176117409/job/161342431250).
+Only the second saved; the others could not reserve that key. The
+49 executed Windows jobs in the #180–206 snapshot all skipped the
+download via the exact-key condition. Median restore 10 s, median
+authentication and extraction 53 s. The old workflow blob `1dc581ef`
+and [new workflow](../../.github/workflows/mdslc-windows.yml) have
+the same archive checks; [#208 restored that key](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52628358678/job/162860488905).
+The 942,595,749 B cache envelope is **not** the 942,572,476 B LLVM
+payload. Keep the payload length, SHA-256 and post-extraction toolchain
+checks on both paths. No matched cache win, Linux extrapolation or
+justification for a cached extracted tree.
+
 **Bounded parallel trial (not hosted).** Local Linux x86-64 HX 370,
 two physical cores (2,3), Clang/MLIR 21.1.8, Debug -O1 ASan+UBSan,
 OpenBLAS off, scalar from the start, CTest 4.3.2. On the same warm
