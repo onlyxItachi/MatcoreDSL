@@ -57,7 +57,10 @@ def validate(full, serial, paired, build, *, release=False):
             raise ValueError(f"invalid direct/installed test: {name}")
 
 
-def hardware_skip(name, props, release_serial):
+def hardware_skip(name, row, release_serial):
+    if len(row) != 2:
+        return False
+    _, props = row
     if props.get("DISABLED"):
         return False
     code, pattern = props.get("SKIP_RETURN_CODE"), props.get("SKIP_REGULAR_EXPRESSION")
@@ -86,7 +89,7 @@ def check_report(path, rows, *, release_serial=False):
         if case.find("failure") is not None or case.find("error") is not None:
             failed.append(name)
         elif (case.get("status") == "notrun" and case.find("skipped") is not None and
-              hardware_skip(name, rows[name][1], release_serial)):
+              hardware_skip(name, rows[name], release_serial)):
             print(f"Hardware skip (not a pass): {name}")
         elif case.get("status") != "run" or case.find("skipped") is not None:
             failed.append(name)
