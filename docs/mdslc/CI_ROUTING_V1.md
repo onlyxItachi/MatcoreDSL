@@ -125,6 +125,15 @@ a 357 MB fetch in 39m06. That was not the only difference: the first
 [verdict](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52628358678/job/162961525698)
 failed. Keep the entire attempt in the cost even after a targeted retry.
 
+After the targeted [retry](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52628358678/job/162962019370)
+on the same H/B/M, the compiler install took 39 s; 462 tests ran
+without a skip in a 5,855 s test step. The job took 6,355 s and the
+[new verdict](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52628358678/job/163009755065)
+passed in 5 s. Fourteen inherited jobs checked against their original
+executions are **not** fresh runs. Both events through recovery: 22
+executions, 48,610 runner-s, 18,412 queue-s, 18,673 s to the PR gate.
+The successful retry does not erase a timeout or isolate its cause.
+
 #210 ran 20 selected jobs. Eight conditional empty records were not jobs.
 The sanitizer job had 19 conditional AVX-512 skips in its 259-case
 group; the MLIR-disabled provider Release job had one. All 98 sanitizer
