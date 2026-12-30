@@ -2,15 +2,16 @@
 # Shared by the Noble native and ARM64 jobs. Retry transport, not verification.
 set -euo pipefail
 
-apt_get=(sudo apt-get -o Acquire::Retries=4
-         -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+# The runner bounds stalled transfers differently on x64 and ARM.
+# Extra retries on the first mirror delay x64 failover.
 case "${1:-}" in
   update)
-    "${apt_get[@]}" -o APT::Update::Error-Mode=any update
+    apt-config dump Acquire::Retries Acquire::http::Timeout Acquire::https::Timeout
+    sudo apt-get -o APT::Update::Error-Mode=any update
     exit 0 ;;
   install)
     shift
-    "${apt_get[@]}" install -y --no-install-recommends "$@"
+    sudo apt-get install -y --no-install-recommends "$@"
     exit 0 ;;
   setup) arch='' ;;
   setup-arm64) arch='arch=arm64 ' ;;

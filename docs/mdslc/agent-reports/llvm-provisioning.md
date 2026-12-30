@@ -55,3 +55,20 @@ a synthetic 7 s update plus 3 s installation counts as 10 s of setup
 a failed update prevents a successful gate time. Compare historical
 combined clocks with the sum of both steps, not installation alone.
 No change to the job or test time limits, selection, or instrumentation.
+
+## Respect runner-specific failover
+
+[Release OFF](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52666421577/job/162987098446)
+spent 5,725 s in the original combined step, including 5,538 s fetching
+357 MB. The 3 h limit expired after only 39/44 clients. On the very same
+head the [replacement job](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52666421577/job/163065563274)
+took 29 s in that step. Neither attempt used the change here.
+
+The failed job reports image 20261129.29.1. Its
+[APT setup](https://github.com/actions/runner-images/blob/869a8c5bac4db14fb1aa56a3a3aa28db5b23e253/images/ubuntu/scripts/build/configure-apt.sh#L16-L42)
+intentionally sets one retry and a 15 s inactivity timeout for amd64 with
+mirror failover, three and 30 s for Noble ARM64 without it. Drop the earlier
+proposed 4/30 override. Report the actual settings, preserve the update
+error gate and do not wrap installation in a timeout. An idle timeout
+cannot bound a slow but progressing transfer; see the analogous
+[runner-images report](https://github.com/actions/runner-images/issues/14823).
