@@ -172,6 +172,26 @@ the paired schedule. Keep #211 as a trial, not standalone clearance.
 Require a new integrated run with the same inventories, all paired clients,
 and review every hardware exception separately.
 
+## Release overlap: count both the clients and their enclosing jobs
+
+[#212, OpenBLAS required](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52666421577/job/162987098494)
+on `36b1e972`: 2 s job queue, 5,727 s job including 5,147 s test step.
+Serial remainder 418 in 3,514.02 s, paired 44 in 1,632.18 s, all
+executed. Sum of individual client durations **increased** from
+[2,581.28](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52642683413/job/162908204190)
+to 2,654.51 s. The two longest were `typed_math_reuse_installed_relocated`
+(224.99 s) and `typed_math_reuse` (218.82 s). Elapsed client time
+fell 36.77% versus #211, 30.52% versus
+[#210](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52633953196/job/162883817703);
+job time fell 708 and 182 s respectively. Same test names, different
+hosts. This alone cannot qualify the other provider mode.
+
+[OpenBLAS disabled](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52666421577/job/162987098446)
+started at 02:53:32 UTC on Dec 30. Installing the compiler tuple
+(including index update) consumed 5,725 s. At 04:37:37 only 4,555 s
+of the 10,800 s budget remained for validation **and** the separate
+production build. Count the full job, not a hypothetical normal install.
+
 ## Watch both clocks as the stack grows
 
 Selected **successful** historical ASan PR jobs. Each checked out M with
