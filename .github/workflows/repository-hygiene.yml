@@ -3,6 +3,8 @@ name: repository-hygiene
 on:
   push:
   pull_request:
+    # Match ci.yml: a base edit can change the preview without a new head.
+    types: [opened, synchronize, reopened, edited]
   merge_group:
 
 permissions:
@@ -15,6 +17,11 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Check tracked paths and ignore policy
-        run: bash tests/check_repository_hygiene.sh
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git log -1 --format='checked=%H tree=%T'
+          bash tests/check_repository_hygiene.sh

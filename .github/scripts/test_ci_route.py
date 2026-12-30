@@ -71,6 +71,10 @@ class Routes(unittest.TestCase):
         self.assertEqual(result.returncode == 0, expected is not None, result.stderr[-800:])
         self.assertEqual(self.output.read_text(), "prior=value\n" +
                          (f"mode={expected}\n" if expected else ""))
+        if event == "push" and expected is not None:
+            receipt, = (json.loads(s.removeprefix("push=")) for s in result.stdout.splitlines()
+                        if s.startswith("push="))
+            self.assertEqual(receipt, {k: payload.get(k) for k in ("ref", "before", "after", "deleted")})
 
     def test_exact_preview(self):
         self.note.write_text("Résumé\tupdated\n", encoding="utf-8")
@@ -165,6 +169,12 @@ class Routes(unittest.TestCase):
                        {"repository": {"default_branch": None}}):
             with self.subTest(change=change):
                 self.plan("post", {**push, **change}, "push", FEATURE)
+
+    def test_branch_deletion_is_not_a_main_publication(self):
+        # A branch deletion can share HEAD and GITHUB_REF with main.
+        # Keep the conservative route but distinguish the original event.
+        self.plan("post", dict(ref=FEATURE, before=self.base, after="0" * 40, deleted=True,
+                               repository={"default_branch": "main"}), "push", "refs/heads/main")
 
     def test_other_events(self):
         self.plan("full", {}, "workflow_dispatch", FEATURE)

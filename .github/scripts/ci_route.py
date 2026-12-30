@@ -90,6 +90,9 @@ def classify(event, payload, commit, ref, protected):
             return "both"
         return "prose" if prose_only(base, commit) else "full"
     if event == "push":
+        # A deleted branch can use the default checkout. Retain the push
+        # identity separately; that run is not a main publication receipt.
+        print("push=" + json.dumps({k: payload.get(k) for k in ("ref", "before", "after", "deleted")}))
         default = payload.get("repository", {}).get("default_branch")
         if (protected == "false" and FEATURE.fullmatch(ref)
                 and payload.get("deleted") is False and payload.get("after") == commit
