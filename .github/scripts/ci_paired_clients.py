@@ -100,12 +100,22 @@ def check_report(path, rows, *, release_serial=False):
 def run(build, selector):
     base = ["ctest", "--test-dir", str(build), "--no-tests=error", "--output-on-failure"]
     release = selector == "--full-release"
+    required = set()
     if not release:
+        # Compare against the actual unfiltered registration. A stale selector
+        # and its matching count can omit a new *serial* client while all
+        # paired names and the partition still agree.
+        registered = inventory(base)
+        required = {name for name in registered
+                    if name.startswith(("frontend.mlir_native_", "driver.mlir_native_", PREFIX))}
         base += ["-R", selector]
     # Never run two CTest processes at once: this build owns one install manifest.
     serial = [*base, "-j1", "-LE", LABEL]
     paired = [*base, "-j2", "-L", LABEL]
     all_tests, rest, clients = map(inventory, (base, serial, paired))
+    missing = required - all_tests.keys()
+    if missing:
+        raise ValueError(f"sanitizer selector omitted registered tests: {sorted(missing)}")
     validate(all_tests, rest, clients, build, release=release)
     reports = Path(tempfile.mkdtemp(dir=build, prefix="native-ctest-"))
     print(f"Verified {len(all_tests)} tests: {len(rest)} serial + {len(clients)} paired. {reports}", flush=True)
