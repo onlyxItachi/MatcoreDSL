@@ -44,18 +44,14 @@ jobs:
           lscpu
       - name: Install exact official LLVM, Clang and MLIR 21.1.8
         run: |
-          sudo install -d -m 0755 /etc/apt/keyrings
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo tee /etc/apt/keyrings/apt.llvm.org.asc >/dev/null
-          echo "deb [arch=arm64 signed-by=/etc/apt/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
-            | sudo tee /etc/apt/sources.list.d/apt.llvm.org.list
-          sudo apt-get update
+          bash .github/scripts/mdslc-apt.sh setup-arm64
+          bash .github/scripts/mdslc-apt.sh update
           tuple='1:21.1.8~++20251221032922+2078da43e25a-1~exp1~20251221153059.70'
           packages=()
           for package in clang-21 libclang-21-dev libclang-cpp21-dev libclang-rt-21-dev llvm-21-dev libmlir-21-dev mlir-21-tools; do
             packages+=("${package}=${tuple}")
           done
-          sudo apt-get install -y --no-install-recommends "${packages[@]}" \
+          bash .github/scripts/mdslc-apt.sh install "${packages[@]}" \
             cmake ninja-build ccache pkg-config python3 rapidjson-dev
           clang++-21 --version | grep -F 'clang version 21.1.8'
           llvm-config-21 --version | grep -Fx 21.1.8

@@ -28,6 +28,16 @@ def report(*runs):
 
 
 class Accounting(unittest.TestCase):
+    def test_separate_index_clock_preserves_setup_total_and_failure(self):
+        install = "Install the audited compiler tuple"
+        old, split = job(1), job(2)
+        old[-1][0][1] = install
+        split[-1] = [[1, "Update Noble package indexes", time(4), time(11), "success"],
+                     [2, install, time(11), time(14), "success"]]
+        self.assertEqual(report(run(old))["totals"], report(run(split))["totals"])
+        split[-1][0][-1] = "failure"
+        self.assertIsNone(report(run(split))["prs"][0][METRIC])
+
     def test_no_runner_before_supersession_is_not_computation(self):
         # #209 job 162860917839: runner_id=0, no steps. GitHub supplied
         # timestamps covering the 30 s wait all the same.
