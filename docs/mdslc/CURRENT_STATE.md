@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#187](https://github.com/onlyxItachi/MatcoreDSL/pull/187),
-normal merge `53d1fa0324e11612378615879e2f0b089260b9f0`.
+Latest canonical engineering checkpoint: [#212](https://github.com/onlyxItachi/MatcoreDSL/pull/212),
+normal merge `1f55976c00e16cbde13963fb4ff8d297a34bf193`.
 
 ## Architecture
 
@@ -26,7 +26,7 @@ normal merge `53d1fa0324e11612378615879e2f0b089260b9f0`.
 
 ## Material change
 
-[Input borrowing](GENERAL_TENSOR_EXECUTION_V1.md#borrow-inputs) and private last-use retirement can now coexist in eligible straight-line programs. They are independent proofs, not blanket permission to recycle live or externally visible storage.
+CI now [qualifies the integration event](agent-reports/ci-routing-controls-v1.md) rather than repeating the full suite on every development push. The selected [sanitizer](agent-reports/ci-paired-clients-v1.md) and [Release](agent-reports/ci-release-pairing-v1.md) tests overlap one direct client with one isolated installation. No compiler, runtime, numerical or timeout change.
 
 ## Unsupported or unproven
 
@@ -37,4 +37,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Qualify an opt-in projected broadcast on the edge between two mapped reductions so an intermediate expansion need not acquire physical storage.
+Qualify LLVM package provisioning on native Linux and ARM64. Long downloads have consumed most of the job budget before tests begin, including on this stack.
