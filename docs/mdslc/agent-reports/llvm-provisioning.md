@@ -51,5 +51,7 @@ payloads match the previous repair after rejoining the four split steps.
 ARM64 keeps its pinned tuple. The 13 offline checks passed again, as did
 Bash, ShellCheck and workflow lint. All nine accounting tests passed:
 a synthetic 7 s update plus 3 s installation counts as 10 s of setup
-(previously 3 s), and a failed update prevents a successful gate time.
+(the previous classifier counted only 3 s on the **split** input), and
+a failed update prevents a successful gate time. Compare historical
+combined clocks with the sum of both steps, not installation alone.
 No change to the job or test time limits, selection, or instrumentation.
