@@ -235,6 +235,34 @@ Of these, 260 native or Windows push executions accounted for 897,278 s
 (46.3%). This is **exposure**, not recoverable savings. Pushes included
 distinct trees; routing has its own cost and main still runs after merge.
 
+**Backlog, not a capacity estimate.** The same 675 executed job IDs
+sum to 6,838,595 queued seconds. Sweep their UTC intervals from Dec 28
+21:17:20 to Dec 29 14:01:19. Count each ID once, including retries,
+excluding inherited copies. At most 40 jobs ran
+simultaneously. At Dec 29 05:16:01 another 271 jobs had been
+created but not started (118 push, 153 PR; 17 PR numbers).
+6,683,742 queued seconds coincided with at least 32 jobs running.
+These overlapping intervals include scheduling and dependencies,
+not a subscription limit or a prediction of recoverable hours. Reproduce from the raw rows
+retained by ID by summing the number of intervals covering each segment
+between consecutive distinct timestamps, using half-open
+`[created, started)` for queue and `[started, completed)` for work.
+
+- [#199, last PR job](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52434754731/job/162202919118):
+  created 1 s after the first PR workflow, waited 22,595 s, ran
+  7,499 s. Historical jobs only, not admission against a new base.
+- [#210](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52633953196/job/162883817494)
+  to [#211](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52642683413/job/162908203927):
+  sanitizer determined both gates. Of 1,769 s less elapsed, 565 s came
+  **before** sanitizer started (665 vs 100); 1,204 s from its duration.
+  Both verdicts finished 8 s later.
+
+In #210 and #211 the penultimate PR test job finished 3,985 and
+3,045 s before sanitizer. A reasonable place to start the next
+compatible wave is this low-concurrency tail, not a burst of updates
+to every sibling. Check live queue and other post-merge work first.
+Revalidate the actual base and tree at integration.
+
 Step medians (seconds), successful first-attempt jobs, both events, MLIR
 enabled with OpenBLAS off. Compute each column independently with the
 offline audit above; columns need not sum to the median job duration.
