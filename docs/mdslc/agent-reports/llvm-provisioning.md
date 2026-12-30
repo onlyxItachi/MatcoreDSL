@@ -180,5 +180,8 @@ The restored script matches `6554ea6e^`. A local offline replay verified
 failures, using mock network and elevation functions. The original mock
 receipt still expected the four pre-`78626865` command lines with forced
 timeouts. The replay uses the post-`78626865` expectations; no package
-was installed locally. Future transport changes need a new controlled
+was installed locally. Replaying a working-tree comparison on the committed
+rollback initially failed: the expected assignments were no longer in
+`HEAD`. Compare against the actual base `a6c12956`, not the candidate,
+when reproducing the inverse. Future transport changes need a new controlled
 sample, including inactive hosts.
