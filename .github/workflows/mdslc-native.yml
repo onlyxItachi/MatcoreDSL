@@ -90,17 +90,12 @@ jobs:
           git log -1 --format='checked=%H tree=%T'
 
       - name: Add the official LLVM 21 repository
-        run: |
-          sudo install -d -m 0755 /etc/apt/keyrings
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo tee /etc/apt/keyrings/apt.llvm.org.asc >/dev/null
-          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
-            | sudo tee /etc/apt/sources.list.d/apt.llvm.org.list
+        run: bash .github/scripts/mdslc-apt.sh setup
 
       - name: Install the audited compiler tuple
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/mdslc-apt.sh update
+          bash .github/scripts/mdslc-apt.sh install \
             ccache \
             clang-21 \
             cmake \
@@ -117,7 +112,7 @@ jobs:
       - name: Install the matching MLIR tuple
         if: matrix.mlir_enable == 'ON'
         run: |
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/mdslc-apt.sh install \
             libclang-rt-21-dev \
             libmlir-21-dev \
             mlir-21-tools
@@ -182,7 +177,7 @@ jobs:
       - name: Install independent SPIR-V validation tools
         if: matrix.spirv_issuer_enable == 'ON'
         run: |
-          sudo apt-get install -y --no-install-recommends spirv-tools
+          bash .github/scripts/mdslc-apt.sh install spirv-tools
           spirv-val --version
 
       - name: Configure standalone MDSLC
@@ -382,17 +377,12 @@ jobs:
           git log -1 --format='checked=%H tree=%T'
 
       - name: Add the official LLVM 21 repository
-        run: |
-          sudo install -d -m 0755 /etc/apt/keyrings
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo tee /etc/apt/keyrings/apt.llvm.org.asc >/dev/null
-          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
-            | sudo tee /etc/apt/sources.list.d/apt.llvm.org.list
+        run: bash .github/scripts/mdslc-apt.sh setup
 
       - name: Install the exact Clang and MLIR tuple
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/mdslc-apt.sh update
+          bash .github/scripts/mdslc-apt.sh install \
             ccache \
             clang-21 \
             cmake \
@@ -497,17 +487,12 @@ jobs:
           git log -1 --format='checked=%H tree=%T'
 
       - name: Add the official LLVM 21 repository
-        run: |
-          sudo install -d -m 0755 /etc/apt/keyrings
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo tee /etc/apt/keyrings/apt.llvm.org.asc >/dev/null
-          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
-            | sudo tee /etc/apt/sources.list.d/apt.llvm.org.list
+        run: bash .github/scripts/mdslc-apt.sh setup
 
       - name: Install the exact Clang and MLIR tuple
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/mdslc-apt.sh update
+          bash .github/scripts/mdslc-apt.sh install \
             ccache \
             clang-21 \
             cmake \
@@ -669,17 +654,12 @@ jobs:
           git log -1 --format='checked=%H tree=%T'
 
       - name: Add the official LLVM 21 repository
-        run: |
-          sudo install -d -m 0755 /etc/apt/keyrings
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo tee /etc/apt/keyrings/apt.llvm.org.asc >/dev/null
-          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
-            | sudo tee /etc/apt/sources.list.d/apt.llvm.org.list
+        run: bash .github/scripts/mdslc-apt.sh setup
 
       - name: Install the exact Clang tuple
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/mdslc-apt.sh update
+          bash .github/scripts/mdslc-apt.sh install \
             clang-21 \
             cmake \
             libclang-rt-21-dev \
