@@ -108,3 +108,80 @@ times or average only the successful attempts.
   a normal reviewed change. Leave the verified LLVM key, strict refresh,
   runner retries and separate step clocks intact. This small nonrandom
   comparison does not estimate tail probability or prove a speedup.
+
+## Decision after four events: remove the mirror override
+
+Return all rows to runner defaults. **No demonstrated win.** In the only
+active event with four Azure-mirror controls, setup medians were 46 vs
+45 seconds. No active setup crossed the stop limits. Mixed control
+mirrors in the next two events and no activation in the fourth do not
+justify retaining the extra runner-image assumptions, privileged edits
+or restoration path.
+This decision neither estimates rare stalls nor blames an endpoint.
+
+| Event | Release checkout / tree | Active pair median (s) | Four controls median (s) |
+| --- | --- | ---: | ---: |
+| #213 PR | `1de1b111 / e3d96b02` | 46 | 45 |
+| #213 main | `5640ba52 / e3d96b02` | 41.5 | 32.5 (one EC2) |
+| #214 PR | `9202d5dd / 64f354ee` | 44.5 | 36 (one EC2) |
+| #214 main | `a1d5a8df / 64f354ee` | — | 42 |
+
+The two **assigned** jobs on #214 main took 33 and 34 s but both reported
+an unrecognized layout, unchanged. Do not score them as active. All 24
+Release jobs succeeded on attempt 1. The links below are job logs, not
+a claim about the enclosing sanitizer or integration verdict.
+
+All used Ubuntu 24.04 image `20261129.29.1`, Acquire retries 1, HTTP and
+HTTPS timeouts 15 s. Both steps logged the indicated Ubuntu host:
+`azure.archive.ubuntu.com` (Azure), `archive.ubuntu.com` (archive), or
+`us-west-2.ec2.archive.ubuntu.com` (EC2). Each of the six active jobs
+confirmed restoration after **both** steps. Later installs stayed on
+defaults. The common install logged the same 92 package entries including
+versions, 357 MB, 47 upgraded, 45 new, zero removed, 1190 MB additional,
+Clang 21.1.8 (`2078da43e25a`). Not upgraded: 207 on EC2, 210 elsewhere.
+
+Full = assigned, off = MLIR disabled; row and pattern are alternate
+MLIR schedules. +/− means OpenBLAS required/disabled. Step times come
+from the Jobs API. Fetch is APT's **included** archive download time,
+not a third term, and includes multiple repositories.
+
+| Event | Row | Job | Host | Index + install (s) | Fetch (s) |
+| --- | --- | --- | --- | ---: | ---: |
+| 213 PR | full − | [163384795354](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52785391147/job/163384795354) | archive | 6 + 31 | 7 |
+| 213 PR | full + | [163384795145](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52785391147/job/163384795145) | archive | 11 + 44 | 17 |
+| 213 PR | off − | [163384795339](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52785391147/job/163384795339) | Azure | 7 + 296 | 271 |
+| 213 PR | off + | [163384795400](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52785391147/job/163384795400) | Azure | 8 + 41 | 6 |
+| 213 PR | row − | [163384795062](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52785391147/job/163384795062) | Azure | 7 + 34 | 7 |
+| 213 PR | pattern − | [163384795203](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52785391147/job/163384795203) | Azure | 6 + 29 | 6 |
+| 213 main | full − | [163459278782](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52807122024/job/163459278782) | archive | 10 + 30 | 4 |
+| 213 main | full + | [163459278821](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52807122024/job/163459278821) | archive | 8 + 35 | 13 |
+| 213 main | off − | [163459278774](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52807122024/job/163459278774) | Azure | 8 + 22 | 3 |
+| 213 main | off + | [163459278819](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52807122024/job/163459278819) | EC2 | 11 + 24 | 2 |
+| 213 main | row − | [163459278832](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52807122024/job/163459278832) | Azure | 8 + 21 | 4 |
+| 213 main | pattern − | [163459278886](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52807122024/job/163459278886) | Azure | 6 + 66 | 33 |
+| 214 PR | full − | [163461351006](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52807720275/job/163461351006) | archive | 8 + 35 | 12 |
+| 214 PR | full + | [163461350886](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52807720275/job/163461350886) | archive | 10 + 36 | 16 |
+| 214 PR | off − | [163461350902](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52807720275/job/163461350902) | EC2 | 14 + 31 | 3 |
+| 214 PR | off + | [163461350922](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52807720275/job/163461350922) | Azure | 6 + 33 | 2 |
+| 214 PR | row − | [163461351008](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52807720275/job/163461351008) | Azure | 8 + 25 | 5 |
+| 214 PR | pattern − | [163461350842](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52807720275/job/163461350842) | Azure | 8 + 24 | 3 |
+| 214 main | full − | [163542531857](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52831596667/job/163542531857) | EC2 (inactive) | 8 + 25 | 4 |
+| 214 main | full + | [163542531998](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52831596667/job/163542531998) | EC2 (inactive) | 8 + 26 | 4 |
+| 214 main | off − | [163542531828](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52831596667/job/163542531828) | Azure | 7 + 32 | 4 |
+| 214 main | off + | [163542531898](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52831596667/job/163542531898) | Azure | 7 + 101 | 82 |
+| 214 main | row − | [163542531795](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52831596667/job/163542531795) | Azure | 8 + 37 | 5 |
+| 214 main | pattern − | [163542531806](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52831596667/job/163542531806) | Azure | 7 + 30 | 5 |
+
+Rollback scope: remove only the two assignments, their step environment
+and the priority helper from `6554ea6e`. Keep the LLVM signing-key check,
+strict update, runner-specific retries, split clocks, all tests and limits.
+The restored script matches `6554ea6e^`. A local offline replay verified
+13 cases including wrong/multiple keys, interrupted download and package
+failures, using mock network and elevation functions. The original mock
+receipt still expected the four pre-`78626865` command lines with forced
+timeouts. The replay uses the post-`78626865` expectations; no package
+was installed locally. Replaying a working-tree comparison on the committed
+rollback initially failed: the expected assignments were no longer in
+`HEAD`. Compare against the actual base `a6c12956`, not the candidate,
+when reproducing the inverse. Future transport changes need a new controlled
+sample, including inactive hosts.
