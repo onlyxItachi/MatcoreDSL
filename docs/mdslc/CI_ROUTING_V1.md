@@ -107,8 +107,8 @@ it does not measure cancellation of a running build.
 
 Events on the recorded heads; runner and queue sum **both** events.
 M is the tested PR preview, **not** a refreshed preview or the later merge.
-Its first parent was `f1fe600e`, `7169dcca`, `53d1fa03` and `4c9ab870`
-respectively. All times in seconds.
+Its first parent was `f1fe600e`, `7169dcca`, `53d1fa03`, `4c9ab870`
+and `ee363840` respectively. All times in seconds.
 
 | Change / event | H / M / equal tree | Executed push + PR jobs | Runner | Queue | PR gate |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -116,6 +116,7 @@ respectively. All times in seconds.
 | [#187 compiler + docs](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52405667107) | 5a14906d / 1e178299 / 83db58a2 | 11 + 15 | 74,624 | 78,870 | 10,027 |
 | [#208 routing, attempt 1](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52628358678/attempts/1) | 4c9ab870 / ef4a2c60 / a21aa96f | 3 + 17 | 42,250 | 18,409 | **failed** |
 | [#210 stacked workflow](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52633953196) | ee363840 / 0df7b8c5 / c12137c3 | 3 + 17 | 40,268 | 8,405 | 11,399 |
+| [#211 stacked schedule + test registration](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52642683413) | 028947ce / 19584fea / 588d9f9c | 3 + 17 | 40,479 | 709 | 9,630 |
 
 #208 [Release with OpenBLAS](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52628358678/job/162860489103)
 stopped after 10,816 s during test 450. The preceding 449 rows included
