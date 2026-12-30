@@ -102,12 +102,12 @@ Invocation parse(int argc, char **argv) {
       !args.output_tiles && !args.optimize_native_shims;
   if (args.mapped_sum_order == codegen::MappedSumOrder::Input &&
       (!baselineMath || !codegen::fusesTensorMap(args.optimization)))
-    reject("--mapped-sum-input-order requires --optimization fuse-map-sum or fuse-map-chain "
+    reject("--mapped-sum-input-order requires --optimization fuse-map-sum, fuse-map-chain or fuse-broadcast-reduction "
            "with baseline MLIR-native generated-strict, no tiles and no -c");
   const bool tensorOpt = codegen::isGeneralTensorOptimization(args.optimization);
   if (codegen::borrowsInputs(args.lifetime) &&
       (!baselineMath || !codegen::supportsReadLoans(args.optimization)))
-    reject("--borrow-inputs requires baseline MLIR-native generated-strict with none, fuse-map-sum or fuse-map-chain");
+    reject("--borrow-inputs requires baseline MLIR-native generated-strict with none, fuse-map-sum, fuse-map-chain or fuse-broadcast-reduction");
   if (codegen::retiresTemporaries(args.lifetime) && (!baselineMath ||
       (!tensorOpt && args.optimization != codegen::ClosedHostOptimization::None)))
     reject("--retire-temporaries requires baseline MLIR-native generated-strict general tensor math");
@@ -156,7 +156,7 @@ int run(int argc, char **argv) {
         << "  --candidate " << candidatePolicyUsage() << "  (default automatic in hybrid)\n"
         << "  --optimization " << optimizationUsage() << "  (default none)\n"
         << "  --mapped-sum-input-order  (fused sums over non-final axes; "
-           "requires fuse-map-sum or fuse-map-chain)\n"
+           "requires fuse-map-sum, fuse-map-chain or fuse-broadcast-reduction)\n"
         << "  --borrow-inputs  (general MLIR-native; checked reads ending before any write)\n"
         << "  --retire-temporaries  (general tensor MLIR-native; release dead private handles)\n"
         << "    Both may be requested together; each must apply.\n"

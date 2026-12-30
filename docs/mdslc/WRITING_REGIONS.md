@@ -232,12 +232,18 @@ oracle before measuring performance.
   map. In the example the generated loop indexes the bias directly and
   computes `delta` and `square` on the way to the ordered sum. Publishing
   a temporary or using its shape later changes which runs are legal.
+- [`fuse-broadcast-reduction`](GENERAL_TENSOR_EXECUTION_V1.md#fuse-across-an-interior-broadcast):
+  a strict map result defines a broadcast shape and immediately consumes
+  that grid on the right, on its way to an ordered sum. For example, the
+  [weighted panel](../../compiler/examples/weighted_panel/README.md) can
+  skip storing both the square and the expanded weights. Check
+  `bridged_broadcast_frontiers` for the eliminated grid.
 - [`carry-reductions`](GENERAL_TENSOR_EXECUTION_V1.md#carry-one-strict-reduction):
   use a loop accumulator for GEMV or an eligible one-axis dense reduction.
   A fixed vector sum or DOT alone is not eligible. Check
   `carried_reduction_frontiers`. Do not combine with retirement.
 
-For `fuse-map-sum` or `fuse-map-chain`, try
+For `fuse-map-sum`, `fuse-map-chain` or `fuse-broadcast-reduction`, try
 [`--mapped-sum-input-order`](GENERAL_TENSOR_EXECUTION_V1.md#traverse-a-mapped-sum-in-input-order)
 only if a fused sum drops a non-final axis. The row example above drops
 the **last** axis, so this request would fail. The [packed aggregation](../../compiler/examples/experimental/attention_residuals.mdsl)
@@ -250,8 +256,10 @@ both if at least one read can be borrowed and a separate owned value can
 still be retired:
 
 - [`--borrow-inputs`](GENERAL_TENSOR_EXECUTION_V1.md#borrow-inputs) with
-  `none`, `fuse-map-sum` or `fuse-map-chain` lets checked math use eligible
-  inputs directly. A fused run must be unprojected and capture no scalar.
+  `none`, `fuse-map-sum`, `fuse-map-chain` or `fuse-broadcast-reduction`
+  lets checked math use eligible inputs directly. Ordinary map chains must
+  be unprojected and capture no scalar to borrow. A bridged reduction can
+  borrow its full-size inputs through the sum, not its smaller weights.
   In `row_distance` above, `points` is last used by the subtraction and
   `reference` by the broadcast, both before publication. Look for
   `borrowed_tensor_reads=1:4,2:3` in `source-pattern.manifest`. If a read
