@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#212](https://github.com/onlyxItachi/MatcoreDSL/pull/212),
-normal merge `1f55976c00e16cbde13963fb4ff8d297a34bf193`.
+Latest canonical engineering checkpoint: [#213](https://github.com/onlyxItachi/MatcoreDSL/pull/213),
+normal merge `5640ba52afcd8f0dd4c4830268e17d5b149d49dc`.
 
 ## Architecture
 
@@ -26,7 +26,7 @@ normal merge `1f55976c00e16cbde13963fb4ff8d297a34bf193`.
 
 ## Material change
 
-CI now [qualifies the integration event](agent-reports/ci-routing-controls-v1.md) rather than repeating the full suite on every development push. The selected [sanitizer](agent-reports/ci-paired-clients-v1.md) and [Release](agent-reports/ci-release-pairing-v1.md) tests overlap one direct client with one isolated installation. No compiler, runtime, numerical or timeout change.
+Linux CI now [verifies LLVM provisioning and separates download costs](agent-reports/llvm-provisioning.md). Two Release jobs test a different mirror order. The first event measured 46 s vs 45 s median setup, not a demonstrated win. No compiler, numerical or timeout change.
 
 ## Unsupported or unproven
 
@@ -37,4 +37,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Qualify LLVM package provisioning on native Linux and ARM64. Long downloads have consumed most of the job budget before tests begin, including on this stack.
+Qualify the opt-in projected fold bridge against the installed compiler. Its purpose is to avoid intermediate storage between dependent reductions while preserving checked failures, strict order and publication.
