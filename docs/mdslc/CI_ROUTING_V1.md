@@ -103,6 +103,35 @@ verdict still waited. It then queued 553 s and ran 7 s. This tests
 admission past a pending verdict. The failed child was already terminal:
 it does not measure cancellation of a running build.
 
+## Hosted full-matrix controls
+
+Events on the recorded heads; runner and queue sum **both** events.
+M is the tested PR preview, **not** a refreshed preview or the later merge.
+Its first parent was `f1fe600e`, `7169dcca`, `53d1fa03` and `4c9ab870`
+respectively. All times in seconds.
+
+| Change / event | H / M / equal tree | Executed push + PR jobs | Runner | Queue | PR gate |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [#185 compiler + workflow + docs](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52397991870) | 371933bb / 42da4611 / ddf732bc | 11 + 15 | 62,082 | 10,923 | 7,032 |
+| [#187 compiler + docs](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52405667107) | 5a14906d / 1e178299 / 83db58a2 | 11 + 15 | 74,624 | 78,870 | 10,027 |
+| [#208 routing, attempt 1](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52628358678/attempts/1) | 4c9ab870 / ef4a2c60 / a21aa96f | 3 + 17 | 42,250 | 18,409 | **failed** |
+| [#210 stacked workflow](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52633953196) | ee363840 / 0df7b8c5 / c12137c3 | 3 + 17 | 40,268 | 8,405 | 11,399 |
+
+#208 [Release with OpenBLAS](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52628358678/job/162860489103)
+stopped after 10,816 s during test 450. The preceding 449 rows included
+19 hardware skips. Installing the compiler tuple took 2,468 s, including
+a 357 MB fetch in 39m06. That was not the only difference: the first
+449 tests also took 7,522.63 vs 5,404.78 s summed on #211. The
+[verdict](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52628358678/job/162961525698)
+failed. Keep the entire attempt in the cost even after a targeted retry.
+
+#210 ran 20 selected jobs. Eight conditional empty records were not jobs.
+The sanitizer job had 19 conditional AVX-512 skips in its 259-case
+group; the MLIR-disabled provider Release job had one. All 98 sanitizer
+cases **after** the row → scalar switch ran. No missing client treated
+as a pass. The gate was slower than on either earlier compiler head.
+This is a routing comparison, not a controlled before/after build.
+
 ## Why routing first
 
 On the recorded #180–206 snapshot, 675 executions cost 1,936,948 runner-s.
