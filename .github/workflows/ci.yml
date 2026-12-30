@@ -2,41 +2,39 @@ name: ci
 
 on:
   push:
-    branches:
-      - main
   pull_request:
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+  merge_group:
+
+permissions:
+  contents: read
 
 jobs:
-  build-and-test:
+  # Only the cancellable work holds the group. An older verdict may need
+  # a runner after supersession; it must not hold back the new revision.
+  qualify:
+    # Do not group by branch or base: every member of a stack can share one.
+    # Replays and non-PR runs have their own group, even while pending.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.event.pull_request.number && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.event.action == 'synchronize' }}
+    uses: ./.github/workflows/ci-matrix.yml
+
+  verdict:
+    name: MDSLC ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'integration' || github.event_name }} verdict
+    needs: qualify
+    if: always()
     runs-on: ubuntu-24.04
-
+    timeout-minutes: 5
     steps:
+      - name: Reject a failed, skipped or superseded suite before checkout
+        if: needs.qualify.result != 'success' || !needs.qualify.outputs.results
+        run: exit 1
       - uses: actions/checkout@v4
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            ccache \
-            clang \
-            cmake \
-            libcurl4-openssl-dev \
-            libedit-dev \
-            libmlir-18-dev \
-            libzstd-dev \
-            llvm-18-dev \
-            mlir-18-tools \
-            nanobind-dev \
-            ninja-build \
-            python3-dev \
-            python3-numpy \
-            robin-map-dev
-
-      - name: Configure
-        run: cmake -B build -G Ninja
-
-      - name: Build
-        run: ninja -C build
-
-      - name: Test
-        run: python3 tests/test_matmul.py
+        with:
+          persist-credentials: false
+      - name: Require the complete selected matrix
+        env:
+          RESULTS: ${{ needs.qualify.outputs.results }}
+        run: python3 -IB .github/scripts/ci_route.py verdict

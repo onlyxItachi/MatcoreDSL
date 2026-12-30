@@ -1,10 +1,9 @@
 name: mdslc-arm64-strict
 
 on:
+  workflow_call:
   push:
     branches: [mdslc/arm64-strict-execution-v1]
-  pull_request:
-    paths: ["compiler/**", ".github/workflows/mdslc-arm64.yml"]
   workflow_dispatch:
 
 permissions:
@@ -24,6 +23,16 @@ jobs:
         schedule: [scalar, row-contiguous, output-tiled]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify checked commit and record tree
+        shell: bash
+        env:
+          EXPECTED: ${{ github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git log -1 --format='checked=%H tree=%T'
       - name: Authenticate native machine and task storage
         run: |
           test "$(uname -m)" = aarch64

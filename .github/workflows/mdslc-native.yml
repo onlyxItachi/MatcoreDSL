@@ -1,18 +1,12 @@
 name: mdslc-native
 
 on:
-  push:
-    paths:
-      - ".github/workflows/mdslc-native.yml"
-      - "AGENTS.md"
-      - "compiler/**"
-      - "docs/mdslc/**"
-  pull_request:
-    paths:
-      - ".github/workflows/mdslc-native.yml"
-      - "AGENTS.md"
-      - "compiler/**"
-      - "docs/mdslc/**"
+  workflow_call:
+    inputs:
+      use_pr_head:
+        required: true
+        type: boolean
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -37,6 +31,7 @@ jobs:
             openblas_require: "ON"
             mlir_label: Matcore MLIR enabled
             full_suite_minutes: 180
+            pair_clients: "RELEASE"
             mlir_enable: "ON"
             vector_readiness_enable: "OFF"
             default_semantic_pipeline: matcore-mlir
@@ -52,6 +47,7 @@ jobs:
             openblas_require: "OFF"
             mlir_label: Matcore MLIR enabled
             full_suite_minutes: 180
+            pair_clients: "RELEASE"
             mlir_enable: "ON"
             vector_readiness_enable: "ON"
             spirv_issuer_enable: "ON"
@@ -84,6 +80,16 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checked commit and record tree
+        shell: bash
+        env:
+          EXPECTED: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git log -1 --format='checked=%H tree=%T'
 
       - name: Add the official LLVM 21 repository
         run: |
@@ -197,6 +203,9 @@ jobs:
               -DMDSLC_EXPERIMENTAL_CPU_OUTPUT_TILE_M=${{ matrix.cpu_tile_m || '4' }}
               -DMDSLC_EXPERIMENTAL_CPU_OUTPUT_TILE_N=${{ matrix.cpu_tile_n || '16' }}
             )
+          fi
+          if [[ "${{ matrix.pair_clients }}" == RELEASE ]]; then
+            mlir_options+=(-DMDSLC_CI_PAIR_TYPED_CLIENTS=RELEASE)
           fi
           cmake -S compiler -B build-mdslc -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -328,7 +337,11 @@ jobs:
               --no-tests=error \
               -R '^mlir\.structured\.gemm-vector-readiness-v1$'
           fi
-          ctest --test-dir build-mdslc --output-on-failure -j1
+          if [[ "${{ matrix.pair_clients }}" == RELEASE ]]; then
+            python3 -IB .github/scripts/ci_paired_clients.py build-mdslc --full-release
+          else
+            ctest --test-dir build-mdslc --output-on-failure -j1
+          fi
 
       - name: Prove opt-in production build without test targets
         if: matrix.mlir_enable == 'ON' && matrix.openblas_enable == 'OFF'
@@ -366,6 +379,16 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checked commit and record tree
+        shell: bash
+        env:
+          EXPECTED: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git log -1 --format='checked=%H tree=%T'
 
       - name: Add the official LLVM 21 repository
         run: |
@@ -466,11 +489,21 @@ jobs:
     runs-on: ubuntu-24.04
     # Run 49939404197 hit the 135-minute job limit in the last 1 of 72
     # source-connected checks, after the instrumented build and prior scopes.
-    # Keep individual timeouts, instrumentation, scopes and workers unchanged.
+    # Retain all per-test limits, instrumentation and scopes on one runner.
     timeout-minutes: 180
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checked commit and record tree
+        shell: bash
+        env:
+          EXPECTED: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git log -1 --format='checked=%H tree=%T'
 
       - name: Add the official LLVM 21 repository
         run: |
@@ -502,6 +535,11 @@ jobs:
           /usr/bin/mlir-opt-21 --version | grep -F "LLVM version 21.1.8"
           /usr/bin/mlir-tblgen-21 --version | grep -F "LLVM version 21.1.8"
           test -f /usr/lib/llvm-21/lib/cmake/mlir/MLIRConfig.cmake
+
+      - name: Exercise CTest scheduling and failure propagation
+        run: |
+          ctest --version
+          python3 -IB .github/scripts/test_ci_paired_clients.py
 
       - name: Configure exact-MLIR ASan+UBSan validation
         run: |
@@ -615,7 +653,8 @@ jobs:
           cp build-mdslc-asan-ubsan/lib/regions/strict-normal.ll.manifest \
             build-mdslc-asan-ubsan/qualified-row-contiguous.manifest
           cmake -S compiler -B build-mdslc-asan-ubsan \
-            -DMDSLC_EXPERIMENTAL_CPU_GEMM_SCHEDULE=scalar
+            -DMDSLC_EXPERIMENTAL_CPU_GEMM_SCHEDULE=scalar \
+            -DMDSLC_CI_PAIR_TYPED_CLIENTS=ON
           cmake --build build-mdslc-asan-ubsan -- -j2
           grep -Fx 'schedule=scalar-mnk' \
             build-mdslc-asan-ubsan/lib/regions/strict-normal.ll.manifest
@@ -623,8 +662,8 @@ jobs:
           ctest --test-dir build-mdslc-asan-ubsan -N -R "${native_region_tests}" \
             | tee build-mdslc-asan-ubsan/mlir-native-test-list.txt
           grep -Fx 'Total Tests: 98' build-mdslc-asan-ubsan/mlir-native-test-list.txt
-          ctest --test-dir build-mdslc-asan-ubsan --output-on-failure -j1 \
-            --no-tests=error -R "${native_region_tests}"
+          python3 -IB .github/scripts/ci_paired_clients.py \
+            build-mdslc-asan-ubsan "${native_region_tests}"
 
   clang-21-tsan-runtime:
     name: Clang 21.1.8 TSan runtime (Matcore MLIR and OpenBLAS disabled)
@@ -633,6 +672,16 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checked commit and record tree
+        shell: bash
+        env:
+          EXPECTED: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git log -1 --format='checked=%H tree=%T'
 
       - name: Add the official LLVM 21 repository
         run: |
