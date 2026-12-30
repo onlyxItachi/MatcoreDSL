@@ -18,7 +18,7 @@ MATCORE_REGION m::Result pipeline(Cube X,Cube Y,Plane W,Plane Out,
   auto grid = m::broadcast<1>(w,z,m::Numerics::strict_f32);
   auto c = m::sub(z,grid,m::Numerics::strict_f32);
   auto d = m::div(c,scale,m::Numerics::strict_f32);
-  auto e = m::mul(d,d,m::Numerics::strict_f32);
+  auto e = m::add(d,d,m::Numerics::strict_f32);
   auto f = m::add(e,e,m::Numerics::strict_f32);
   auto total = m::sum_axis<1>(f,m::Numerics::strict_f32);
   m::publish(total,Out);
@@ -28,7 +28,7 @@ MATCORE_REGION m::Result pipeline(Cube X,Cube Y,Plane W,Plane Out,
 
 #include "strict_oracle.h"
 
-static void overlapping() {
+static void overlapping(m::Access access) {
   constexpr Shape b = 3, t = 5, n = b*t*2;
   constexpr float scale = -0.37F;
   F data(n), y(n);
@@ -37,6 +37,7 @@ static void overlapping() {
     y[i] = float(i*5%29+1)/7.F;
   }
   // X, W and Out partially overlap. Use the pre-publication bytes.
+  const F before=data;
   F expected=data;
   for (Shape out=0; out<b*2; ++out) {
     float sum=0.F;
@@ -46,15 +47,20 @@ static void overlapping() {
       float a=times(times(p,p),scale);
       volatile float c=plus(a,a)-data[1+col];
       volatile float d=c/scale;
-      float e=times(d,d);
+      float e=plus(d,d);
       sum=plus(sum,plus(e,e));
     }
     expected[2+out]=sum;
   }
   auto r=checked([&]{
     return pipeline({data.data(),{b,t,2},n},{y.data(),{b,t,2},n},
-                    {data.data()+1,{t,2},t*2},{data.data()+2,{b,2},b*2},b,t,t,scale);
+                    {data.data()+1,{t,2},t*2},{data.data()+2,{b,2},b*2,access},b,t,t,scale);
   });
+  if (access==m::Access::read_only) {
+    failed(r,14,m::Error::access_denied,0,0,24);
+    for (Shape i=0; i<n; ++i) need(same(data[i],before[i]),"failed publish modified storage");
+    return;
+  }
   done(r,16,1);
   auto obs=r.observation(0);
   need(obs.valid() && obs.rank()==2 && obs.extent(0)==b && obs.extent(1)==2 && obs.data(),
@@ -77,7 +83,8 @@ static void empty(Shape u) {
 }
 
 int main() {
-  overlapping();
+  overlapping(m::Access::read_only);
+  overlapping(m::Access::read_write);
   empty(0);
   empty(1);
   std::puts("bridge suffix oracle passed");

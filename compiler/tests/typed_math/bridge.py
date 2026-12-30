@@ -129,7 +129,12 @@ def bounded_suffix(driver, root):
           "expected the prefix and terminal sites")
     ir = (bundle / "region.control.ll").read_text()
     handles = re.findall(r"(%[\w.$-]+) = phi ptr ", ir)
-    terminal, = re.findall(r"\bcall ptr @__mdsl_native_\w+\(ptr [^,]+, i64 13, ([^)]*)\)", ir)
+    scale, = re.findall(r"^define void @__mdsl_native_control_v1\([^)]*float (%[\w.$-]+),", ir, re.M)
+    check(re.search(r"call ptr @__mdsl_native_tensor_\d+_borrow_3\(ptr [^,]+, i64 4,", ir),
+          "prefix must receive both loans")
+    terminal, = re.findall(r"call ptr @__mdsl_native_tensor_\d+_pre221341_args506500"
+                           r"\(ptr [^,]+, i64 13, ([^)]*)\)", ir)
+    check(re.findall(r"float (%[\w.$-]+)", terminal) == [scale], "wrong captured scale")
     check(len(handles) == 5 and re.findall(r"ptr (%[\w.$-]+)", terminal)[:-1] ==
           [handles[3], handles[3], handles[2]], "suffix must use the owned prefix twice and W")
     shared.check_owners(exe, None, [bundle / record["candidate_soname"]])
