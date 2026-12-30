@@ -322,6 +322,10 @@ Three other steps failed and [one cancelled after 10,808 s](https://github.com/o
 during index setup, **before** the archive download. No compiler or
 test result there. Track provisioning separately from client pairing.
 
+The [four-event Release trial](agent-reports/llvm-provisioning.md#decision-after-four-events-remove-the-mirror-override)
+did not justify changing mirror priority. Keep the separate index and
+install clocks. Runner image and actual host matter even within one matrix.
+
 **Cache decision.** With Clang 21.1.8 and ccache 4.12.3 on Linux x86-64,
 two local Release Ninja commands (`ClosedRegionProgram.cpp` and
 `MatcoreContractionModel.cpp`, research build `9a9af210`) each produced
