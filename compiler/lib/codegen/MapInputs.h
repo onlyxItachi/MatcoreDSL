@@ -7,7 +7,8 @@ namespace matcore::mdslc::codegen::tensor {
 // Compiler-only operand identities, not runtime tags. P is the immediately
 // preceding rounded result. X,Y are the immutable inputs of the first map.
 // Position matters even for mathematically commutative operations.
-enum class MapInputs : unsigned char { PP, PX, PY, XP, YP, PS };
+// W is an aligned, smaller tensor, not a materialized broadcast.
+enum class MapInputs : unsigned char { PP, PX, PY, XP, YP, PS, PW };
 
 // An ordinary f32 SSA argument, computed value or ordered read snapshot.
 // A storage descriptor is never the scalar itself.

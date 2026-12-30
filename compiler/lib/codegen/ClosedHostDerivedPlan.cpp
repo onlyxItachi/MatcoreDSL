@@ -48,11 +48,13 @@ bool mayConsumeLhs(const closed_region::Region &region, const closed_region::Reg
 // *consumer* is required, not one use: op(p,p) uses the SSA element twice.
 bool mayFuseMap(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
                 std::uint64_t frontier, const closed_region::Operation *chainRoot,
-                std::uint64_t *laterUse) {
+                std::uint64_t *laterUse, bool throughBroadcast = false) {
   using namespace closed_region;
   if (!frontier || frontier >= region.body.size()) return false;
   const auto &map = region.body[frontier - 1];
-  const auto &consumer = region.body[frontier];
+  const auto next = frontier + throughBroadcast;
+  if (next >= region.body.size()) return false;
+  const auto &consumer = region.body[next];
   const auto strictBinary = [](const Operation &op) {
     if (op.kind != Operation::Kind::ElementwiseBinary) return false;
     switch (op.elementwise) {
@@ -69,7 +71,12 @@ bool mayFuseMap(const closed_region::Region &region, const closed_region::Region
     return false;
   // Only the chain policy admits an additional binary consumer. The
   // original map/sum selector still proves a single adjacent fold.
-  if (chainRoot && strictBinary(consumer)) {
+  if (throughBroadcast) {
+    const auto &grid = region.body[frontier];
+    if (!chainRoot || grid.kind != Operation::Kind::Broadcast || grid.rhs != map.result ||
+        !strictBinary(consumer) || consumer.lhs != map.result || consumer.rhs != grid.result)
+      return false;
+  } else if (chainRoot && strictBinary(consumer)) {
     if (!tensor::mapInputs(*chainRoot, map.result, consumer, types)) return false;
   } else if (consumer.lhs != map.result || consumer.rhs ||
              (consumer.kind != Operation::Kind::Sum && consumer.kind != Operation::Kind::ReduceAxis)) {
@@ -90,7 +97,7 @@ bool mayFuseMap(const closed_region::Region &region, const closed_region::Region
          (scalar || tensorRhs) &&
          rank && rank <= maxDenseRank &&
          (consumer.kind != Operation::Kind::ReduceAxis || (rank > 1 && consumer.axis < rank)) &&
-         lastUseInStraightLine(region, map.result, frontier + 1, laterUse);
+         lastUseInStraightLine(region, map.result, next + 1, laterUse);
 }
 
 bool mayProjectBroadcast(const closed_region::Region &region, const closed_region::RegionValueTypes &types,
@@ -126,8 +133,55 @@ bool mayProjectBroadcast(const closed_region::Region &region, const closed_regio
          lastUseInStraightLine(region, producer.result, frontier + 1);
 }
 
+// A shape use is not a license to skip a producer. Here and only here,
+// the next two operations prove what it means: broadcast(W,P) consumes
+// P's shape; map(P,grid) consumes its elements. Nothing else may use
+// either value. The tensor/tensor root and every later map preserve the
+// full shape, so the original lhs can witness those checks at run time.
+std::uint64_t matchBroadcastFold(const closed_region::Region &region,
+                                 const closed_region::RegionValueTypes &types,
+                                 std::uint64_t first, TensorFrontiers &sites) {
+  using namespace closed_region;
+  using Kind = Operation::Kind;
+  const auto &root = region.body.at(first - 1);
+  Id scalar = 0;
+  std::uint64_t bridge = 0, pos = first;
+  for (unsigned maps = 1; maps < maxMapChainOperations && pos < region.body.size(); ++maps) {
+    const auto &map = region.body[pos - 1];
+    const auto &next = region.body[pos];
+    if (!bridge && next.kind == Kind::Broadcast) {
+      if (!mayProjectBroadcast(region, types, pos + 1) || next.rhs != map.result ||
+          !mayFuseMap(region, types, pos, &root, nullptr, true)) return 0;
+      bridge = pos + 1;
+      pos += 2;
+      continue;
+    }
+    if (!mayFuseMap(region, types, pos, &root, nullptr)) return 0;
+    if (next.kind == Kind::Sum || next.kind == Kind::ReduceAxis) {
+      if (!bridge) return 0;
+      sites.bridged.push_back(bridge);
+      sites.projected.push_back(bridge);
+      for (auto f = first; f <= pos; ++f)
+        if (f != bridge) sites.mapped.push_back(f);
+      return pos + 1;
+    }
+    // No fourth tensor role: the full-shape roots are consumed exactly
+    // once in the element expression. Preserve PP and one scalar SSA.
+    if (next.lhs != map.result) return 0;
+    if (next.rhs != map.result) {
+      if (!tensor::scalarValue(types, next.rhs) || (scalar && scalar != next.rhs)) return 0;
+      scalar = next.rhs;
+    }
+    ++pos;
+  }
+  return 0;
+}
+
 } // namespace
 
+bool TensorFrontiers::bridges(std::uint64_t frontier) const {
+  return std::binary_search(bridged.begin(), bridged.end(), frontier);
+}
 bool TensorFrontiers::projects(std::uint64_t frontier) const {
   return std::binary_search(projected.begin(), projected.end(), frontier);
 }
@@ -151,7 +205,16 @@ bool deriveTensorFrontiers(const closed_region::Program &program, const closed_r
     error = "expected a tensor optimization";
     return false;
   }
-  if (fusesTensorMap(optimization)) {
+  if (optimization == ClosedHostOptimization::FuseBroadcastReduction) {
+    for (std::size_t first = 1; first < region.body.size();) {
+      const auto end = matchBroadcastFold(region, types, first, sites);
+      first = end ? end + 1 : first + 1;
+    }
+    if (sites.bridged.empty()) {
+      error = "fuse-broadcast-reduction requires an exclusive strict map, broadcast, map and ordered sum";
+      return false;
+    }
+  } else if (fusesTensorMap(optimization)) {
     const bool chain = optimization == ClosedHostOptimization::FuseMapChain;
     // Both callers have verified source identities and site bounds.
     const auto location = [&](const closed_region::Operation &op) {
@@ -548,6 +611,10 @@ std::string planIdentity(const Snapshot &snapshot, ClosedHostOptimization optimi
     bytes << ':' << closedHostOptimizationName(optimization) << "-v1:" << sites.mapped.size();
     for (auto frontier : sites.mapped) bytes << ':' << frontier;
   }
+  if (!sites.bridged.empty()) {
+    bytes << ":bridged-broadcast-v1:" << sites.bridged.size();
+    for (auto frontier : sites.bridged) bytes << ':' << frontier;
+  }
   if (!sites.projected.empty()) {
     bytes << ":project-broadcast-v1:" << sites.projected.size();
     for (auto frontier : sites.projected) bytes << ':' << frontier;
@@ -581,6 +648,7 @@ const char *closedHostOptimizationName(ClosedHostOptimization optimization) noex
   case ClosedHostOptimization::FuseMapSum: return "fuse-map-sum";
   case ClosedHostOptimization::CarryReductions: return "carry-reductions";
   case ClosedHostOptimization::FuseMapChain: return "fuse-map-chain";
+  case ClosedHostOptimization::FuseBroadcastReduction: return "fuse-broadcast-reduction";
   }
   return nullptr;
 }

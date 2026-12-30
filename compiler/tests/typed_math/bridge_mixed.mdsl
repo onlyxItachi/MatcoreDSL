@@ -1,0 +1,91 @@
+#include <matcore/region.h>
+namespace m=matcore::mdsl;
+using X4=m::tensor_view<float,4>;
+using Out3=m::tensor_view<float,3>;
+using Bias=m::tensor_view<float,1>;
+using Total=m::tensor_view<float,0>;
+using m::Shape;
+
+// A full fold captures scale before the projection. The next fold
+// has no scalar and reduces outside the projection. Old may alias Late.
+MATCORE_REGION m::Result pipeline(X4 Old,X4 Y,Bias W,Total Energy,
+                                  X4 Late,Out3 Out,Shape batches,float scale) noexcept {
+  auto x=m::read(Old,batches,2,3,5);
+  auto y=m::read(Y,batches,2,3,5);
+  auto w=m::read(W,5);
+  auto delta=m::sub(x,y,m::Numerics::strict_f32);
+  auto scaled=m::mul(delta,scale,m::Numerics::strict_f32);
+  auto divisor=m::broadcast<3>(w,scaled,m::Numerics::strict_f32);
+  auto ratio=m::div(scaled,divisor,m::Numerics::strict_f32);
+  auto energy=m::sum(ratio,m::Numerics::strict_f32);
+  m::publish(energy,Energy);
+  m::observe(Energy);
+  auto now=m::read(Late,batches,2,3,5);
+  auto change=m::sub(now,x,m::Numerics::strict_f32);
+  auto weight=m::broadcast<3>(w,change,m::Numerics::strict_f32);
+  auto weighted=m::mul(change,weight,m::Numerics::strict_f32);
+  auto crop=m::sum_axis<0>(weighted,m::Numerics::strict_f32);
+  m::publish(crop,Out);
+  m::observe(Out);
+  return m::complete();
+}
+
+#include "strict_oracle.h"
+static void run(Shape batches,unsigned fault=0) {
+  constexpr float scale=-0.67F;
+  constexpr Shape stride=30, slot=7;
+  const Shape n=batches*stride;
+  F x(n+stride+2,-73.F), y(n+1,-21.F), w={1.2F,-0.9F,3.F,0.3F,-4.F};
+  float sum=0.F;
+  for (Shape i=0;i<n;++i) {
+    x[i]=float(int(i*11%37)-19)/7.F;
+    y[i]=float(int(i*7%31)-14)/3.F;
+    volatile float diff=x[i]-y[i];
+    volatile float value=times(diff,scale)/w[i%5];
+    sum=plus(sum,value);
+  }
+  const F old=x, oldY=y, oldW=w;
+  F expected=x, crop(stride);
+  expected[slot]=sum;
+  if (!fault) {
+    for (Shape i=0;i<stride;++i) {
+      for (Shape b=0;b<batches;++b) {
+        const Shape j=b*stride+i;
+        volatile float difference=expected[j]-old[j];
+        crop[i]=plus(crop[i],times(difference,w[i%5]));
+      }
+    }
+    for (Shape i=0;i<stride;++i) expected[1+i]=crop[i];
+  }
+  m::Observation before,after;
+  {
+    auto result=checked([&]{
+      return pipeline({x.data(),{batches,2,3,5},n},
+                      {y.data(),{batches,2,3,5},n},vec(w.data(),5,5),one(&x[slot]),
+                      {x.data(),{batches,2,3,5},fault==11 ? 0 : n},
+                      {x.data()+1,{2,3,5},stride,fault ? m::Access::read_only : m::Access::read_write},
+                      batches,scale);
+    });
+    if (fault)
+      failed(result,fault,fault==11 ? m::Error::insufficient_capacity : m::Error::access_denied,
+             10,1,12+fault);
+    else {
+      done(result,18,2);
+      after=result.observation(1);
+    }
+    before=result.observation(0);
+  }
+  need(y==oldY && w==oldW,"mutated read-only payload");
+  for (Shape i=0;i<x.size();++i) need(same(expected[i],x[i]),"incorrect late read or write");
+  for (auto &v:x) v=-1.F;
+  observed(before,sum);
+  if (!fault) {
+    need(after.valid() && after.rank()==3 && after.extent(0)==2 && after.extent(1)==3 &&
+         after.extent(2)==5 && after.data(),"wrong axis result shape");
+    for (Shape i=0;i<stride;++i) need(same(after.data()[i],crop[i]),"non-owning observation");
+  }
+}
+int main() {
+  run(0); run(1); run(7); run(7,11); run(7,16);
+  std::puts("mixed bridge oracle passed");
+}

@@ -65,6 +65,26 @@ class Pairing(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check(self.rest | modified, self.rest, modified, self.root)
 
+    def test_same_count_stale_selector(self):
+        # Pair labels and the total both agree. An unpaired recipe can still
+        # disappear from the scalar sanitizer gate, e.g. on a stack merge.
+        self.outside.write_text("pass\n")
+        required = ["frontend.mlir_native_new_proposal", "driver.mlir_native_new",
+                    "driver.typed_math_new", "driver.typed_math_new_installed_relocated"]
+        with (self.root / "CTestTestfile.cmake").open("a") as f:
+            for name in required:
+                f.write(f'add_test({name} "{sys.executable}" "{self.serial}")\n')
+        for name in required:
+            with self.subTest(missing=name):
+                selected = (self.all.keys() | set(required) | {"outside"}) - {name}
+                selector = "^(" + "|".join(sorted(selected)).replace(".", r"\.") + ")$"
+                tests = ci["inventory"]([*self.cmd[:-1], selector])
+                self.assertEqual(len(tests), len(self.all) + len(required))
+                self.assertNotIn(name, tests)
+                with self.assertRaisesRegex(ValueError, "sanitizer selector omitted.*" + name):
+                    ci["run"](self.root, selector)
+                self.assertFalse(list(self.root.glob("native-ctest-*")))
+
     def test_producer_path_and_uniqueness(self):
         for suffix, flag in (("", "--driver"), (ci["SDK"], "--install-build")):
             key = "driver.typed_math_gemv" + suffix
