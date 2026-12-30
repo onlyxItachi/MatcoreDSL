@@ -24,7 +24,13 @@ def inventory(command):
     return rows
 
 
-def validate(full, serial, paired):
+def same_producer(cmd, build, install):
+    flag, expected = ("--install-build", build) if install else ("--driver", build / "bin/mdslc-region")
+    slots = [i for i, word in enumerate(cmd) if word.partition("=")[0] in {"--driver", "--install-build"}]
+    return len(slots) == 1 and cmd[slots[0]:slots[0] + 2] == [flag, str(expected)]
+
+
+def validate(full, serial, paired, build):
     if serial.keys() & paired.keys() or serial | paired != full:
         raise ValueError("CTest partition changed the selected tests")
     expected = {PREFIX + op + suffix for op in CLIENTS for suffix in ("", SDK)}
@@ -36,9 +42,10 @@ def validate(full, serial, paired):
         lock = "mdslc_sdk_install" if install else "mdslc_direct_client"
         timeout = 240 if install and op in SHORT_SDK else 600
         if (not cmd or len(cmd) < 4 or Path(cmd[1]).name != op + ".py" or
-                ("--install-build" in cmd) != install or ("--driver" in cmd) == install or
+                not same_producer(cmd, build, install) or
                 props.get("RUN_SERIAL") or props.get("RESOURCE_LOCK") != [lock] or
                 props.get("TIMEOUT") != timeout or props.get("DISABLED") or
+                props.get("WILL_FAIL") or props.get("PASS_REGULAR_EXPRESSION") or
                 any(k.startswith(("SKIP_", "FIXTURES_")) or k == "DEPENDS" for k in props)):
             raise ValueError(f"invalid direct/installed test: {name}")
 
@@ -53,6 +60,7 @@ def check_report(path, rows):
         if case.find("failure") is not None or case.find("error") is not None:
             failed.append(name)
         elif (name in HARDWARE and rows[name][1].get("SKIP_RETURN_CODE") == 77 and
+              not rows[name][1].get("SKIP_REGULAR_EXPRESSION") and
               case.get("status") == "notrun" and case.find("skipped") is not None):
             print(f"Hardware skip (not a pass): {name}")
         elif case.get("status") != "run" or case.find("skipped") is not None:
@@ -67,7 +75,7 @@ def run(build, selector):
     serial = [*base, "-j1", "-LE", LABEL]
     paired = [*base, "-j2", "-L", LABEL]
     all_tests, rest, clients = map(inventory, (base, serial, paired))
-    validate(all_tests, rest, clients)
+    validate(all_tests, rest, clients, build)
     reports = Path(tempfile.mkdtemp(dir=build, prefix="native-ctest-"))
     print(f"Verified {len(all_tests)} tests: {len(rest)} serial + {len(clients)} paired. {reports}", flush=True)
     # An ordinary failure in the first group must not suppress the second.

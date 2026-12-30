@@ -527,6 +527,11 @@ jobs:
           /usr/bin/mlir-tblgen-21 --version | grep -F "LLVM version 21.1.8"
           test -f /usr/lib/llvm-21/lib/cmake/mlir/MLIRConfig.cmake
 
+      - name: Exercise CTest scheduling and failure propagation
+        run: |
+          ctest --version
+          python3 -IB .github/scripts/test_ci_paired_clients.py
+
       - name: Configure exact-MLIR ASan+UBSan validation
         run: |
           cmake -S compiler -B build-mdslc-asan-ubsan -G Ninja \
@@ -648,8 +653,6 @@ jobs:
           ctest --test-dir build-mdslc-asan-ubsan -N -R "${native_region_tests}" \
             | tee build-mdslc-asan-ubsan/mlir-native-test-list.txt
           grep -Fx 'Total Tests: 98' build-mdslc-asan-ubsan/mlir-native-test-list.txt
-          ctest --version
-          python3 -IB .github/scripts/test_ci_paired_clients.py
           python3 -IB .github/scripts/ci_paired_clients.py \
             build-mdslc-asan-ubsan "${native_region_tests}"
 

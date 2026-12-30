@@ -27,7 +27,8 @@ class Pairing(unittest.TestCase):
                 name = ci["PREFIX"] + op + suffix
                 lock = "mdslc_sdk_install" if suffix else "mdslc_direct_client"
                 timeout = 240 if suffix and op in ci["SHORT_SDK"] else 600
-                args = "--cmake cmake --install-build ." if suffix else "--driver mdslc-region"
+                args = (f'--cmake cmake --install-build "{self.root}"' if suffix else
+                        f'--driver "{self.root}/bin/mdslc-region"')
                 tests += [f'add_test({name} "{sys.executable}" "{script}" {args})',
                           f"set_tests_properties({name} PROPERTIES LABELS mdslc_ci_pair "
                           f"RESOURCE_LOCK {lock} TIMEOUT {timeout})"]
@@ -46,17 +47,29 @@ class Pairing(unittest.TestCase):
     def test_exact_partition(self):
         check = ci["validate"]
         self.assertEqual((len(self.all), len(self.rest), len(self.pairs)), (40, 2, 38))
-        check(self.all, self.rest, self.pairs)
+        check(self.all, self.rest, self.pairs, self.root)
         for serial in ({}, self.rest | self.pairs):
             with self.assertRaises(ValueError):
-                check(self.all, serial, self.pairs)
+                check(self.all, serial, self.pairs, self.root)
         key = "driver.typed_math_matrix_installed_relocated"
         command, props = self.pairs[key]
         for change in ({"RESOURCE_LOCK": ["other"]}, {"TIMEOUT": 600}, {"RUN_SERIAL": True},
-                       {"DISABLED": True}, {"SKIP_RETURN_CODE": 77}, {"FIXTURES_REQUIRED": ["f"]}):
+                       {"DISABLED": True}, {"WILL_FAIL": True}, {"PASS_REGULAR_EXPRESSION": [".*"]},
+                       {"SKIP_RETURN_CODE": 77}, {"FIXTURES_REQUIRED": ["f"]}):
             modified = self.pairs | {key: (command, props | change)}
             with self.assertRaises(ValueError):
-                check(self.rest | modified, self.rest, modified)
+                check(self.rest | modified, self.rest, modified, self.root)
+
+    def test_producer_path_and_uniqueness(self):
+        for suffix, flag in (("", "--driver"), (ci["SDK"], "--install-build")):
+            key = "driver.typed_math_gemv" + suffix
+            cmd, props = self.pairs[key]
+            wrong = cmd.copy()
+            wrong[cmd.index(flag) + 1] += ".stale"
+            for bad in (wrong, cmd + [flag + "=old"], cmd + [flag, "other"]):
+                changed = self.pairs | {key: (bad, props)}
+                with self.assertRaises(ValueError):
+                    ci["validate"](self.rest | changed, self.rest, changed, self.root)
 
     def exercise(self, failure=""):
         p = subprocess.run([sys.executable, "-IB", SCRIPT, self.root, SELECTOR],
