@@ -163,6 +163,31 @@ the paired schedule. Keep #211 as a trial, not standalone clearance.
 Require a new integrated run with the same inventories, all paired clients,
 and review every hardware exception separately.
 
+## Watch both clocks as the stack grows
+
+Selected **successful** historical ASan PR jobs. Each checked out M with
+parents B,H and identical H/M trees. From the final serial CTest after
+the schedule change: sum exactly the future 19 direct / 19 installed
+[paired names](../../.github/scripts/ci_paired_clients.py). Report
+`driver.typed_math_iterate` and its installed variant separately: neither
+is paired. No hardware skips in these jobs. Seconds, not forecasts.
+
+| PR | B / H / M / tree | Job | Final tests | Pairable sums | Iterate |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [#188](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52407050603/job/162109540216) | `5a14906d / 8316da75 / 3936826d / 488bce65` | 10715 | 101 | 2201.06 / 1276.09 | 87.87 / 72.77 |
+| [#193](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52416688614/job/162141956289) | `c33e7525 / 5846ae28 / bd5d5f91 / 1e0a8e24` | 8154 | 101 | 1634.54 / 932.90 | 185.61 / 169.01 |
+| [#199](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52434754731/job/162202918815) | `3bdcce2e / 3fde3c87 / 46805541 / 3a80c3c2` | 7934 | 101 | 1499.54 / 852.91 | 329.40 / 273.05 |
+| [#201](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52441882927/job/162226676556) | `eda1af66 / b8cb5571 / 11ac44f8 / ccee01ce` | 8029 | 101 | 1489.20 / 846.74 | 445.08 / 335.50 |
+| [#204](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52453637200/job/162265478872) | `2ef3cc63 / 81452854 / e7ee91de / bc6ade44` | 8446 | 103 | 1507.12 / 855.91 | 509.66 / 387.06 |
+
+One job came within 85 s of the three-hour budget. Another's direct
+iterate check used 509.66 of 600 s. At fixed client costs, overlapping
+two lanes cannot save more than the shorter lane, and saves **nothing**
+inside that individual test. Preserve the same-build schedule switch
+and verify both clocks separately. The fixtures and runners differ;
+these are not matched speedups, a sample of all attempts or evidence
+that later split tests or stream instrumentation already passed.
+
 ## Why routing first
 
 On the recorded #180–206 snapshot, 675 executions cost 1,936,948 runner-s.
