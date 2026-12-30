@@ -92,9 +92,11 @@ jobs:
       - name: Add the official LLVM 21 repository
         run: bash .github/scripts/mdslc-apt.sh setup
 
+      - name: Update Noble package indexes
+        run: bash .github/scripts/mdslc-apt.sh update
+
       - name: Install the audited compiler tuple
         run: |
-          bash .github/scripts/mdslc-apt.sh update
           bash .github/scripts/mdslc-apt.sh install \
             ccache \
             clang-21 \
@@ -379,9 +381,11 @@ jobs:
       - name: Add the official LLVM 21 repository
         run: bash .github/scripts/mdslc-apt.sh setup
 
+      - name: Update Noble package indexes
+        run: bash .github/scripts/mdslc-apt.sh update
+
       - name: Install the exact Clang and MLIR tuple
         run: |
-          bash .github/scripts/mdslc-apt.sh update
           bash .github/scripts/mdslc-apt.sh install \
             ccache \
             clang-21 \
@@ -489,9 +493,11 @@ jobs:
       - name: Add the official LLVM 21 repository
         run: bash .github/scripts/mdslc-apt.sh setup
 
+      - name: Update Noble package indexes
+        run: bash .github/scripts/mdslc-apt.sh update
+
       - name: Install the exact Clang and MLIR tuple
         run: |
-          bash .github/scripts/mdslc-apt.sh update
           bash .github/scripts/mdslc-apt.sh install \
             ccache \
             clang-21 \
@@ -656,9 +662,11 @@ jobs:
       - name: Add the official LLVM 21 repository
         run: bash .github/scripts/mdslc-apt.sh setup
 
+      - name: Update Noble package indexes
+        run: bash .github/scripts/mdslc-apt.sh update
+
       - name: Install the exact Clang tuple
         run: |
-          bash .github/scripts/mdslc-apt.sh update
           bash .github/scripts/mdslc-apt.sh install \
             clang-21 \
             cmake \
