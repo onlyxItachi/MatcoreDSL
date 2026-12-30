@@ -72,3 +72,39 @@ proposed 4/30 override. Report the actual settings, preserve the update
 error gate and do not wrap installation in a timeout. An idle timeout
 cannot bound a slow but progressing transfer; see the analogous
 [runner-images report](https://github.com/actions/runner-images/issues/14823).
+
+## Bounded Release mirror trial (#207)
+
+Test a **priority**, not another package source. In the two full MLIR
+Release rows only, try HTTPS archive before Azure HTTP during the index
+update and the common compiler install. Leave the other four Release
+rows on runner defaults. All six request the same initial packages. Use
+the runner order for later MLIR and SPIR-V installs and all other jobs.
+
+Require [GitHub-hosted](https://docs.github.com/en/actions/reference/workflows-and-actions/variables)
+Linux x64, Noble, the active mirror URI and exactly the
+[runner's three Azure entries](https://github.com/actions/runner-images/blob/869a8c5bac4db14fb1aa56a3a3aa28db5b23e253/images/ubuntu/scripts/build/configure-apt-sources.sh#L16-L33).
+[Lower numbers go first](https://manpages.ubuntu.com/manpages/noble/man1/apt-transport-mirror.1.html).
+Keep security third. No URL, repository signature or key changes.
+On each ordinary exit verify the original order or restore it from the
+exact trial state. Fail on unexpected content or failed restoration.
+An uncatchable termination can discard the disposable VM before cleanup.
+AWS, ARM, unrecognized and self-hosted layouts keep their own defaults.
+
+**Stop rule, recorded before launch.** Examine the first four full CI
+events starting with this PR, including main pushes and failures. Retain
+all attempts. Record per job the selected order, actual Ubuntu hosts in
+the APT log, update and common install times, solver/download summary,
+restoration and job result. Keep mixed and unactivated runs separate.
+For each event compare the median of both active jobs against the other
+four, summing both steps in each job. Do not use the different CTest
+times or average only the successful attempts.
+
+- Block on a bad restore, package/verification change, lost execution or
+  failed required check. Stop the trial for a treated setup over 600 s,
+  or a treatment median over both 1.5× control and control + 10 s.
+- Review after four events, or earlier on a stop. Unless the measurements
+  support retaining this order, remove the flags and helper functions in
+  a normal reviewed change. Leave the verified LLVM key, strict refresh,
+  runner retries and separate step clocks intact. This small nonrandom
+  comparison does not estimate tail probability or prove a speedup.
