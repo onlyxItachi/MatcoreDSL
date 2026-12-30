@@ -52,7 +52,13 @@ full matrix. An unauthenticated checkout cannot earn a verdict.
    Do not use force pushes or branch-setting overrides to recover CI.
 
 For cost measurement, use the [offline timing audit](agent-reports/ci-costs-v1.md).
-Its completion time is not proof of the expected suite or checkout.
+Use the parser at `ee363840` or newer: six #209 no-step skip records
+even report completion one second *before* creation. The generic
+all-listed-success span intentionally stays null for routed skips.
+After separately verifying the selected jobs, exact trees and verdict,
+calculate the PR gate as max(completion of executed PR jobs) minus
+min(creation of PR workflows) for that head. Do not impute a pass for
+a missing execution or include a superseded head in that span.
 
 ## Observed pilot, not a billing estimate
 
@@ -73,13 +79,17 @@ same tree; the old PR later targeted a different equal-tree base. The new
 [push](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52628668603)
 and PR both verified the plan, verdict and hygiene. Twelve intentional
 empty placeholders were not executions. Neither head had retries.
-The workload and service conditions differ: no fixed speedup implied.
+These heads used 987.88 vs 0.83 runner-min respectively. Queue wait
+**increased**; independent hygiene determined the #209 gate 33 s after
+the verdict. Different workloads and service conditions: no fixed
+speedup implied.
 
 The [older revision](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52628594069)
 was cancelled. Its required verdict failed, waited 664 s and ran 5 s.
 The replacement's plan was created 671 s after the PR workflow, then
-queued another 37 s. Those are separate delays. This exposed a cost of
-holding a PR concurrency group around an always-run verdict.
+queued another 37 s. Creation one second after the old verdict ended
+is consistent with waiting on the PR concurrency group. It does not
+attribute the full delay to concurrency or predict savings.
 
 The [same two failing timing tests](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52629197976)
 also [failed the nested suite](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52632789143/job/162875081138)
@@ -109,6 +119,10 @@ offline audit above; columns need not sum to the median job duration.
 | Release scalar | 52 | 51 | 4 | 412.5 | 6,093 | 86 | 6,646 |
 | Debug | 52 | 49.5 | 5 | 411 | 2,928.5 | 0 | 3,404.5 |
 | ASan + UBSan | 39 | 47 | 5 | 565 | — | 7,338 | 7,994 |
+
+For sanitizer specifically the table excludes 12 cancelled and one
+failed first attempt (138,231 runner-s); the all-52 median was 8,334 s.
+Failures are included in the snapshot total, not qualification.
 
 **Cache decision.** With Clang 21.1.8 and ccache 4.12.3 on Linux x86-64,
 two local Release Ninja commands (`ClosedRegionProgram.cpp` and
