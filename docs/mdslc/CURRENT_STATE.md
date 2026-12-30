@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#167](https://github.com/onlyxItachi/MatcoreDSL/pull/167),
-normal merge `0f38ab1a64b2c6a08d892a45e6af67fccb8044ae`.
+Latest canonical engineering checkpoint: [#212](https://github.com/onlyxItachi/MatcoreDSL/pull/212),
+normal merge `1f55976c00e16cbde13963fb4ff8d297a34bf193`.
 
 ## Architecture
 
@@ -16,22 +16,25 @@ normal merge `0f38ab1a64b2c6a08d892a45e6af67fccb8044ae`.
 - [Dense math](GENERAL_TENSOR_EXECUTION_V1.md) supports ranks 1–8, dynamic extents,
   explicit broadcast, single-axis contraction, ordered reductions and maps.
 - Only exp uses explicit host_libm_f32; it is not a general numerical relaxation.
+- [Scalar iterate](ITERATE_SCALAR_V1.md) carries strict FP32 state through a
+  checked add/mul recurrence in one executable TU. Zero steps return the seed.
 - Selection is eager. Reshape and axis exchange are dense, not zero-copy views.
 - [Issued libraries](REGION_SHARED_SDK_V1.md) link with matching ordinary C++ callers.
-- Private last-use reuse and broadcast projection are alternative opt-ins.
+- Projection and last-use reuse work alone or together. Map/sum fusion is a
+  separate opt-in. Private temporary retirement is independent of these policies.
 - Pair fusion, CPU schedules, provider and GPU candidates keep separate gates.
 
 ## Material change
 
-An [independent filter bank](../../compiler/examples/filter_bank/README.md) now runs through three separately issued libraries with ordinary C++ callers. [Replay and evidence](agent-reports/general-math-candidate-replay.md).
+CI now [qualifies the integration event](agent-reports/ci-routing-controls-v1.md) rather than repeating the full suite on every development push. The selected [sanitizer](agent-reports/ci-paired-clients-v1.md) and [Release](agent-reports/ci-release-pairing-v1.md) tests overlap one direct client with one isolated installation. No compiler, runtime, numerical or timeout change.
 
 ## Unsupported or unproven
 
-General math: experimental straight-line Linux x86-64, coherent 21.1.8,
+General math: experimental Linux x86-64, coherent 21.1.8,
 scalar installation, generated-strict, one producer TU per region. No dynamic
-rank, general strides, cross-DSO optimization, new accelerated target,
+rank, general strides, arbitrary callbacks or nested loops, cross-DSO optimization, new accelerated target,
 API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Qualify projection plus last-use reuse together on packed aggregation. Projection extends an operand lifetime and displaces some storage takes; verify the combined plan and compare it with each separate policy.
+Qualify LLVM package provisioning on native Linux and ARM64. Long downloads have consumed most of the job budget before tests begin, including on this stack.

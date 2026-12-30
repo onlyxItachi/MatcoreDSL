@@ -31,6 +31,7 @@ jobs:
             openblas_require: "ON"
             mlir_label: Matcore MLIR enabled
             full_suite_minutes: 180
+            archive_first: "1"
             pair_clients: "RELEASE"
             mlir_enable: "ON"
             vector_readiness_enable: "OFF"
@@ -47,6 +48,7 @@ jobs:
             openblas_require: "OFF"
             mlir_label: Matcore MLIR enabled
             full_suite_minutes: 180
+            archive_first: "1"
             pair_clients: "RELEASE"
             mlir_enable: "ON"
             vector_readiness_enable: "ON"
@@ -94,10 +96,16 @@ jobs:
       - name: Add the official LLVM 21 repository
         run: bash .github/scripts/mdslc-apt.sh setup
 
+      # Compare the common package setup against the other four Release
+      # jobs. Later installs use the runner order. See llvm-provisioning.md.
       - name: Update Noble package indexes
+        env:
+          MDSLC_APT_ARCHIVE_FIRST: ${{ matrix.archive_first || '0' }}
         run: bash .github/scripts/mdslc-apt.sh update
 
       - name: Install the audited compiler tuple
+        env:
+          MDSLC_APT_ARCHIVE_FIRST: ${{ matrix.archive_first || '0' }}
         run: |
           bash .github/scripts/mdslc-apt.sh install \
             ccache \

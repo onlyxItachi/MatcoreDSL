@@ -55,3 +55,56 @@ a synthetic 7 s update plus 3 s installation counts as 10 s of setup
 a failed update prevents a successful gate time. Compare historical
 combined clocks with the sum of both steps, not installation alone.
 No change to the job or test time limits, selection, or instrumentation.
+
+## Respect runner-specific failover
+
+[Release OFF](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52666421577/job/162987098446)
+spent 5,725 s in the original combined step, including 5,538 s fetching
+357 MB. The 3 h limit expired after only 39/44 clients. On the very same
+head the [replacement job](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52666421577/job/163065563274)
+took 29 s in that step. Neither attempt used the change here.
+
+The failed job reports image 20261129.29.1. Its
+[APT setup](https://github.com/actions/runner-images/blob/869a8c5bac4db14fb1aa56a3a3aa28db5b23e253/images/ubuntu/scripts/build/configure-apt.sh#L16-L42)
+intentionally sets one retry and a 15 s inactivity timeout for amd64 with
+mirror failover, three and 30 s for Noble ARM64 without it. Drop the earlier
+proposed 4/30 override. Report the actual settings, preserve the update
+error gate and do not wrap installation in a timeout. An idle timeout
+cannot bound a slow but progressing transfer; see the analogous
+[runner-images report](https://github.com/actions/runner-images/issues/14823).
+
+## Bounded Release mirror trial (#207)
+
+Test a **priority**, not another package source. In the two full MLIR
+Release rows only, try HTTPS archive before Azure HTTP during the index
+update and the common compiler install. Leave the other four Release
+rows on runner defaults. All six request the same initial packages. Use
+the runner order for later MLIR and SPIR-V installs and all other jobs.
+
+Require [GitHub-hosted](https://docs.github.com/en/actions/reference/workflows-and-actions/variables)
+Linux x64, Noble, the active mirror URI and exactly the
+[runner's three Azure entries](https://github.com/actions/runner-images/blob/869a8c5bac4db14fb1aa56a3a3aa28db5b23e253/images/ubuntu/scripts/build/configure-apt-sources.sh#L16-L33).
+[Lower numbers go first](https://manpages.ubuntu.com/manpages/noble/man1/apt-transport-mirror.1.html).
+Keep security third. No URL, repository signature or key changes.
+On each ordinary exit verify the original order or restore it from the
+exact trial state. Fail on unexpected content or failed restoration.
+An uncatchable termination can discard the disposable VM before cleanup.
+AWS, ARM, unrecognized and self-hosted layouts keep their own defaults.
+
+**Stop rule, recorded before launch.** Examine the first four full CI
+events starting with this PR, including main pushes and failures. Retain
+all attempts. Record per job the selected order, actual Ubuntu hosts in
+the APT log, update and common install times, solver/download summary,
+restoration and job result. Keep mixed and unactivated runs separate.
+For each event compare the median of both active jobs against the other
+four, summing both steps in each job. Do not use the different CTest
+times or average only the successful attempts.
+
+- Block on a bad restore, package/verification change, lost execution or
+  failed required check. Stop the trial for a treated setup over 600 s,
+  or a treatment median over both 1.5× control and control + 10 s.
+- Review after four events, or earlier on a stop. Unless the measurements
+  support retaining this order, remove the flags and helper functions in
+  a normal reviewed change. Leave the verified LLVM key, strict refresh,
+  runner retries and separate step clocks intact. This small nonrandom
+  comparison does not estimate tail probability or prove a speedup.
