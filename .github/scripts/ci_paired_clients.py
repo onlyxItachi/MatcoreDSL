@@ -1,4 +1,4 @@
-"""Schedule one audited direct and one private SDK client on a rebuilt ASan tree."""
+"""Overlap audited direct and private SDK clients in one CTest, only on scalar builds."""
 
 import json
 import subprocess
@@ -12,6 +12,7 @@ PREFIX = "driver.typed_math_"
 SDK = "_installed_relocated"
 SHORT_SDK = set("gemv scalar vector rank3 matrix dense snapshot view2 axis closure general".split())
 CLIENTS = SHORT_SDK | set("reuse map_sum mapped_input map_pair map_chain project_chain root_maps scalar_chain".split())
+RELEASE_CLIENTS = CLIENTS | {"carry_reductions", "borrow_inputs", "retirement"}
 HARDWARE = {"frontend.mlir_native_avx2_report", "driver.mlir_native_avx2"}
 
 
@@ -35,10 +36,11 @@ def same_producer(cmd, build, install):
     return options["--install-build"] == str(build) and options["--bindir"] == "bin"
 
 
-def validate(full, serial, paired, build):
+def validate(full, serial, paired, build, *, release=False):
     if serial.keys() & paired.keys() or serial | paired != full:
         raise ValueError("CTest partition changed the selected tests")
-    expected = {PREFIX + op + suffix for op in CLIENTS for suffix in ("", SDK)}
+    clients = RELEASE_CLIENTS if release else CLIENTS
+    expected = {PREFIX + op + suffix for op in clients for suffix in ("", SDK)}
     if paired.keys() != expected:
         raise ValueError(f"unexpected paired clients: {sorted(expected ^ paired.keys())}")
     for name, (cmd, props) in paired.items():
@@ -55,7 +57,26 @@ def validate(full, serial, paired, build):
             raise ValueError(f"invalid direct/installed test: {name}")
 
 
-def check_report(path, rows):
+def hardware_skip(name, props, release_serial):
+    if props.get("DISABLED"):
+        return False
+    code, pattern = props.get("SKIP_RETURN_CODE"), props.get("SKIP_REGULAR_EXPRESSION")
+    if name in HARDWARE:
+        return code == 77 and not pattern
+    # The full Release inventory also exercises ISA-conditional CPU clients.
+    # Do not inherit those skip rules for ASan or for either paired lane.
+    if not release_serial:
+        return False
+    if name.startswith(("generated_cpu.strict_isa.", "generated_cpu.output_pattern.")):
+        return ((code == 77 and not pattern) or
+                (code is None and pattern == ["SKIP strict ISA"]))
+    return (code == 77 and not pattern and
+            (name.startswith("generated_cpu.reassociate_") or
+             name in {"runtime.cpu.packed_avx512", "platform.closed_fp_environment.v1",
+                      "driver.program_reassociate"}))
+
+
+def check_report(path, rows, *, release_serial=False):
     cases = ET.parse(path).findall("testcase")
     if len(cases) != len(rows) or {c.get("name") for c in cases} != set(rows):
         raise ValueError(f"missing or duplicate results in {path}")
@@ -64,9 +85,8 @@ def check_report(path, rows):
         name = case.get("name")
         if case.find("failure") is not None or case.find("error") is not None:
             failed.append(name)
-        elif (name in HARDWARE and rows[name][1].get("SKIP_RETURN_CODE") == 77 and
-              not rows[name][1].get("SKIP_REGULAR_EXPRESSION") and
-              case.get("status") == "notrun" and case.find("skipped") is not None):
+        elif (case.get("status") == "notrun" and case.find("skipped") is not None and
+              hardware_skip(name, rows[name][1], release_serial)):
             print(f"Hardware skip (not a pass): {name}")
         elif case.get("status") != "run" or case.find("skipped") is not None:
             failed.append(name)
@@ -75,12 +95,15 @@ def check_report(path, rows):
 
 
 def run(build, selector):
-    base = ["ctest", "--test-dir", str(build), "--no-tests=error", "--output-on-failure", "-R", selector]
+    base = ["ctest", "--test-dir", str(build), "--no-tests=error", "--output-on-failure"]
+    release = selector == "--full-release"
+    if not release:
+        base += ["-R", selector]
     # Never run two CTest processes at once: this build owns one install manifest.
     serial = [*base, "-j1", "-LE", LABEL]
     paired = [*base, "-j2", "-L", LABEL]
     all_tests, rest, clients = map(inventory, (base, serial, paired))
-    validate(all_tests, rest, clients, build)
+    validate(all_tests, rest, clients, build, release=release)
     reports = Path(tempfile.mkdtemp(dir=build, prefix="native-ctest-"))
     print(f"Verified {len(all_tests)} tests: {len(rest)} serial + {len(clients)} paired. {reports}", flush=True)
     # An ordinary failure in the first group must not suppress the second.
@@ -93,7 +116,7 @@ def run(build, selector):
         if status:
             errors.append(f"{label}: CTest exited {status}")
         try:
-            check_report(path, rows)
+            check_report(path, rows, release_serial=release and label == "serial")
         except (ValueError, OSError, ET.ParseError) as error:
             errors.append(f"{label}: {error}")
     if errors:
