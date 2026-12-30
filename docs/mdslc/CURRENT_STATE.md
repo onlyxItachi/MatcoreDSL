@@ -16,6 +16,8 @@ normal merge `53d1fa0324e11612378615879e2f0b089260b9f0`.
 - [Dense math](GENERAL_TENSOR_EXECUTION_V1.md) supports ranks 1–8, dynamic extents,
   explicit broadcast, single-axis contraction, ordered reductions and maps.
 - Only exp uses explicit host_libm_f32; it is not a general numerical relaxation.
+- [Scalar iterate](ITERATE_SCALAR_V1.md) carries strict FP32 state through a
+  checked add/mul recurrence in one executable TU. Zero steps return the seed.
 - Selection is eager. Reshape and axis exchange are dense, not zero-copy views.
 - [Issued libraries](REGION_SHARED_SDK_V1.md) link with matching ordinary C++ callers.
 - Projection and last-use reuse work alone or together. Map/sum fusion is a
