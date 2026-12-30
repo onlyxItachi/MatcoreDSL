@@ -27,7 +27,7 @@ class Pairing(unittest.TestCase):
                 name = ci["PREFIX"] + op + suffix
                 lock = "mdslc_sdk_install" if suffix else "mdslc_direct_client"
                 timeout = 240 if suffix and op in ci["SHORT_SDK"] else 600
-                args = (f'--cmake cmake --install-build "{self.root}"' if suffix else
+                args = (f'--cmake cmake --install-build "{self.root}" --bindir bin' if suffix else
                         f'--driver "{self.root}/bin/mdslc-region"')
                 tests += [f'add_test({name} "{sys.executable}" "{script}" {args})',
                           f"set_tests_properties({name} PROPERTIES LABELS mdslc_ci_pair "
@@ -66,7 +66,7 @@ class Pairing(unittest.TestCase):
             cmd, props = self.pairs[key]
             wrong = cmd.copy()
             wrong[cmd.index(flag) + 1] += ".stale"
-            for bad in (wrong, cmd + [flag + "=old"], cmd + [flag, "other"]):
+            for bad in (wrong, cmd + [flag + "=old"], cmd + [flag, "other"], cmd + [flag[:4], "other"]):
                 changed = self.pairs | {key: (bad, props)}
                 with self.assertRaises(ValueError):
                     ci["validate"](self.rest | changed, self.rest, changed, self.root)

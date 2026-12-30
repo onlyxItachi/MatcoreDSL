@@ -25,9 +25,14 @@ def inventory(command):
 
 
 def same_producer(cmd, build, install):
-    flag, expected = ("--install-build", build) if install else ("--driver", build / "bin/mdslc-region")
-    slots = [i for i, word in enumerate(cmd) if word.partition("=")[0] in {"--driver", "--install-build"}]
-    return len(slots) == 1 and cmd[slots[0]:slots[0] + 2] == [flag, str(expected)]
+    args = cmd[2:]
+    if not install:
+        return args == ["--driver", str(build / "bin/mdslc-region")]
+    # GEMV puts --cmake first. Require exactly one of each option in either order.
+    if len(args) != 6 or set(args[::2]) != {"--install-build", "--cmake", "--bindir"}:
+        return False
+    options = dict(zip(args[::2], args[1::2]))
+    return options["--install-build"] == str(build) and options["--bindir"] == "bin"
 
 
 def validate(full, serial, paired, build):
