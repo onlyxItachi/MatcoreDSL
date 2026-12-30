@@ -11,6 +11,7 @@ PHASES = {
     "setup_s": {
         "Set up job", "Run actions/checkout@v4", "Install system dependencies",
         "Add the official LLVM 21 repository", "Install the audited compiler tuple",
+        "Update Noble package indexes",
         "Install the matching MLIR tuple", "Install the exact Clang tuple",
         "Install the exact Clang and MLIR tuple", "Install independent SPIR-V validation tools",
         "Authenticate native machine and task storage", "Install exact official LLVM, Clang and MLIR 21.1.8",
