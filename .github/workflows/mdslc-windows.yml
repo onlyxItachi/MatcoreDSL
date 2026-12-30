@@ -1,19 +1,12 @@
 name: mdslc-windows
 
 on:
+  workflow_call:
+    inputs:
+      use_pr_head:
+        required: true
+        type: boolean
   workflow_dispatch:
-  push:
-    paths:
-      - ".github/workflows/mdslc-windows.yml"
-      - "AGENTS.md"
-      - "compiler/**"
-      - "docs/mdslc/**"
-  pull_request:
-    paths:
-      - ".github/workflows/mdslc-windows.yml"
-      - "AGENTS.md"
-      - "compiler/**"
-      - "docs/mdslc/**"
 
 permissions:
   contents: read
@@ -37,6 +30,16 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checked commit and record tree
+        shell: bash
+        env:
+          EXPECTED: ${{ inputs.use_pr_head && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git log -1 --format='checked=%H tree=%T'
 
       - name: Restore the audited LLVM development archive
         id: llvm-cache
@@ -578,7 +581,7 @@ jobs:
       - name: Upload Windows x64 distribution candidate
         uses: actions/upload-artifact@v4
         with:
-          name: MatcoreDSL-windows-x64-clang21
+          name: MatcoreDSL-windows-x64-clang21${{ github.event_name == 'pull_request' && !inputs.use_pr_head && '-preview' || '' }}
           path: |
             ${{ env.MDSLC_WINDOWS_ZIP }}
             ${{ env.MDSLC_WINDOWS_REPORT }}
