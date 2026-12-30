@@ -19,8 +19,13 @@ class Pairing(unittest.TestCase):
         self.root = Path(temp.name)
         self.matrix = self.root / "matrix.py"
         self.serial = self.root / "serial.py"
+        self.outside = self.root / "outside.py"
+        self.outside.write_text("raise SystemExit(1)\n")
+        self.register(ci["CLIENTS"])
+
+    def register(self, clients):
         tests = []
-        for op in sorted(ci["CLIENTS"]):
+        for op in sorted(clients):
             script = self.root / (op + ".py")
             script.write_text("pass\n")
             for suffix in ("", ci["SDK"]):
@@ -37,7 +42,7 @@ class Pairing(unittest.TestCase):
             f'add_test(serial "{sys.executable}" "{self.serial}")',
             f'add_test(driver.mlir_native_avx2 "{sys.executable}" -c "exit(77)")',
             "set_tests_properties(driver.mlir_native_avx2 PROPERTIES SKIP_RETURN_CODE 77)",
-            f'add_test(outside "{sys.executable}" -c "exit(1)")',
+            f'add_test(outside "{sys.executable}" "{self.outside}")',
         ]) + "\n")
         self.cmd = ["ctest", "--test-dir", str(self.root), "-R", SELECTOR]
         self.all = ci["inventory"](self.cmd)
@@ -90,6 +95,44 @@ class Pairing(unittest.TestCase):
     def test_paired_failure_propagates(self):
         self.matrix.write_text("raise SystemExit(1)\n")
         self.exercise("paired")
+
+    def run_release(self, outcome, extra=""):
+        self.register(ci["CLIENTS"] | {"retirement", "carry_reductions", "borrow_inputs"})
+        path = self.root / "CTestTestfile.cmake"
+        path.write_text(path.read_text() + """
+add_test(generated_cpu.strict_isa.avx2.normal.corruption "%s" -c "print('SKIP strict ISA')")
+set_tests_properties(generated_cpu.strict_isa.avx2.normal.corruption
+                     PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP strict ISA")
+%s
+""" % (sys.executable, extra))
+        p = subprocess.run([sys.executable, "-IB", SCRIPT, self.root, "--full-release"],
+                           text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(p.returncode == 0, not outcome, p.stdout)
+        self.assertIn("44/44 Test", p.stdout)
+        self.assertIn("Hardware skip (not a pass): generated_cpu.strict_isa", p.stdout)
+        if outcome:
+            self.assertIn(outcome, p.stdout)
+
+    def test_release_is_unfiltered(self):
+        # 'outside' fails and must run unlike with the ASan selector.
+        self.run_release("serial: CTest exited")
+
+    def test_release_explains_both_hardware_skips(self):
+        self.outside.write_text("pass\n")
+        self.run_release("")
+
+    def test_release_rejects_undeclared_hardware_cases(self):
+        self.run_release("failed or missing executions: ['outside']",
+                         "set_tests_properties(outside PROPERTIES SKIP_RETURN_CODE 1)")
+
+    def test_release_requires_every_new_client(self):
+        self.outside.write_text("pass\n")
+        # Omit a pair even though the split still covers the inventory.
+        self.register(ci["CLIENTS"] | {"retirement", "carry_reductions"})
+        p = subprocess.run([sys.executable, "-IB", SCRIPT, self.root, "--full-release"],
+                           text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("unexpected paired clients", p.stdout)
 
     def test_bad_receipts(self):
         p = self.root / "results.xml"
