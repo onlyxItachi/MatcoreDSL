@@ -168,7 +168,7 @@ and review every hardware exception separately.
 Selected **successful** historical ASan PR jobs. Each checked out M with
 parents B,H and identical H/M trees. From the final serial CTest after
 the schedule change: sum exactly the future 19 direct / 19 installed
-[paired names](../../.github/scripts/ci_paired_clients.py). Report
+[paired names](https://github.com/onlyxItachi/MatcoreDSL/blob/028947ce995205639ad0fb75b14a7cb338b75a56/.github/scripts/ci_paired_clients.py). Report
 `driver.typed_math_iterate` and its installed variant separately: neither
 is paired. No hardware skips in these jobs. Seconds, not forecasts.
 
