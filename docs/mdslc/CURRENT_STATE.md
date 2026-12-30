@@ -37,4 +37,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Qualify the opt-in projected fold bridge against the installed compiler. Its purpose is to avoid intermediate storage between dependent reductions while preserving checked failures, strict order and publication.
+Qualify fusion across an interior broadcast into a reduction. Shape checks need the input dimensions, not a materialized grid. Check the installed path, strict arithmetic and effect order.
