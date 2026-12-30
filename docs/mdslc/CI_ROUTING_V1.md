@@ -184,6 +184,27 @@ For sanitizer specifically the table excludes 12 cancelled and one
 failed first attempt (138,231 runner-s); the all-52 median was 8,334 s.
 Failures are included in the snapshot total, not qualification.
 
+**The setup tail matters.** In the same snapshot, use executed IDs only,
+all Release rows, step name exactly `Install the audited compiler tuple`.
+Among 311 successful steps (not necessarily green jobs), median 38 s,
+nearest-rank p95 57 s, p99 2,005 s. Seven over ten minutes account for
+13,392 of 25,278 s. Each log shows a 357 MB archive fetch; these fetches
+alone total 12,655 s. Step/fetch seconds:
+[1146/1108](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52389296362/job/162049482609),
+[2005/1918](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52405667107/job/162104875604),
+[2272/2124](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52407761421/job/162111920312),
+[2429/2350](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52412237109/job/162126888933),
+[3347/3259](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52428354689/job/162181365597),
+[606/508](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52433447759/job/162198510842),
+[1587/1388](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52450132939/job/162253955274).
+The longest gaps between consecutive APT download notices in those
+transactions were between Ubuntu GCC and CPP entries. APT can overlap
+sources. This is not per-package attribution, nor evidence an LLVM
+cache alone would solve the stalls. Keep the ELF32 multilib probe.
+Three other steps failed and [one cancelled after 10,808 s](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52455008955/job/162269961493)
+during index setup, **before** the archive download. No compiler or
+test result there. Track provisioning separately from client pairing.
+
 **Cache decision.** With Clang 21.1.8 and ccache 4.12.3 on Linux x86-64,
 two local Release Ninja commands (`ClosedRegionProgram.cpp` and
 `MatcoreContractionModel.cpp`, research build `9a9af210`) each produced
