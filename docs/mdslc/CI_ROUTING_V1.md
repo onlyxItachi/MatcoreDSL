@@ -184,6 +184,11 @@ longest client 339.19 s). Elapsed client time fell 49.05% relative to
 #210, 32.42% relative to #208. Even the serial remainder ran 24.5%
 faster here than on #210: do not credit the entire difference to pairing.
 
+**Follow-up.** [Moving three installed clients](agent-reports/ci-asan-sdk-balance-v1.md#hosted-result-keep-the-bounded-move)
+kept 101 tests after the sanitizer build switch (60 serial, 41 paired).
+The #215 PR met the scoped wall-time gates. Different runner speeds and
+the MLIR Release critical path limit conclusions about end-to-end benefit.
+
 ## Release overlap: count both the clients and their enclosing jobs
 
 [#212, OpenBLAS required](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52666421577/job/162987098494)
