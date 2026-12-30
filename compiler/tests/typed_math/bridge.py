@@ -86,6 +86,55 @@ def inspect(output, flags, sdk):
     return record
 
 
+def bounded_suffix(driver, root):
+    root.mkdir()
+    source = reuse.comparison_source(root, "bridge_suffix.mdsl")
+    for item in (source.name, "strict_oracle.h"):
+        shutil.copyfile(scalar.HERE / item, source.parent / item)
+    text = source.read_text()
+
+    # Make both potential suffix roots tensor/scalar. The remaining
+    # eight-map candidate exceeds the bridge budget. Separately, leave
+    # the seven-map root intact but require two distinct scalar SSAs.
+    common = ("add(a,a,", "add(a,scale,")
+    for label, edits in (
+        ("over-budget", (common, ("mul(p,p,", "mul(p,scale,"))),
+        ("two-scalars", (common, ("float scale) noexcept", "float scale,float other) noexcept"),
+                         ("div(c,scale,", "div(c,other,"), ("b,t,t,scale);", "b,t,t,scale,scale);"),
+                         ("b,0,u,1.F);", "b,0,u,1.F,1.F);"))),
+    ):
+        changed = text
+        for token, replacement in edits:
+            check(changed.count(token) == 1, "stale suffix edit: " + token)
+            changed = changed.replace(token, replacement)
+        rejected = source.with_name(label + ".mdsl")
+        rejected.write_text(changed)
+        dest = root / label
+        b1.cmd([driver, rejected, *FLAGS, "-o", dest], refuse=POLICY + " requires")
+        check(not dest.exists() and not Path(str(dest) + ".mdslc-private").exists(),
+              "published rejected suffix: " + label)
+
+    exe = root / "suffix"
+    b1.cmd([driver, source, *FLAGS, LOAN, ORDER, retirement.FLAG, "-o", exe])
+    check(b1.cmd([exe]) == "bridge suffix oracle passed\n", "suffix results")
+    record = reuse.checked_binding(exe)
+    check(record["projected_broadcast_frontiers"] == record["bridged_broadcast_frontiers"] == "8" and
+          record["fused_map_frontiers"] == "5,6,7,9,10,11,12" and
+          record["mapped_input_frontiers"] == "13" and
+          record["borrowed_tensor_reads"] == "1:4,2:4", "wrong bridge suffix or lifetime")
+    retirement.control_edges(exe, record, 15, "13:3,13:4,14:13")
+    bundle = Path(str(exe) + ".mdslc-private")
+    sites = (bundle / "tensor.ll.sites.txt").read_text()
+    check(sorted(re.findall(r"^frontier=(\d+) ", sites, re.M), key=int) == ["4", "13"],
+          "expected the prefix and terminal sites")
+    ir = (bundle / "region.control.ll").read_text()
+    handles = re.findall(r"(%[\w.$-]+) = phi ptr ", ir)
+    terminal, = re.findall(r"\bcall ptr @__mdsl_native_\w+\(ptr [^,]+, i64 13, ([^)]*)\)", ir)
+    check(len(handles) == 5 and re.findall(r"ptr (%[\w.$-]+)", terminal)[:-1] ==
+          [handles[3], handles[3], handles[2]], "suffix must use the owned prefix twice and W")
+    shared.check_owners(exe, None, [bundle / record["candidate_soname"]])
+
+
 def mixed_axes(driver, root):
     # Full fold with a pre-broadcast scalar capture. A publication into
     # the old input separates it from a second, axis-specific bridge
@@ -124,6 +173,7 @@ def main():
     if not sdk:
         shutil.copyfile(scalar.HERE / "bridge.h", root / "bridge.h")
         refusals(driver, root, producer)
+        bounded_suffix(driver, root / "bounded-suffix")
         mixed_axes(driver, root / "mixed-axes")
     source = reuse.comparison_source(root, "bridge.mdsl")
     for header in ("bridge.h", "strict_oracle.h"):
