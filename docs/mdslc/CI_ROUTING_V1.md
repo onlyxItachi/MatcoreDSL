@@ -132,6 +132,37 @@ cases **after** the row → scalar switch ran. No missing client treated
 as a pass. The gate was slower than on either earlier compiler head.
 This is a routing comparison, not a controlled before/after build.
 
+## First hosted scheduling trial
+
+[#211](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52642683413)
+stacked on #210: H `028947ce`, B `ee363840`, M `19584fea`, common tree
+`588d9f9c`. Push 3 + PR 17 executions; 40,479 runner-s; 709 queue-s;
+9,630 s to the PR gate. Eight empty placeholders. The table compares the
+**same names** after the same in-place switch. Durations in seconds.
+For serial jobs sum printed case durations; for paired use CTest wall
+time. Do not treat elapsed sums as CPU time.
+
+| ASan control | 38 clients (sum) | 38 elapsed | Other 60 (sum) | Job |
+| --- | ---: | ---: | ---: | ---: |
+| [#208](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52628358678/job/162860489019) serial | 2661.65 | 2661.65 | 2412.97 | 8198 |
+| [#210](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52633953196/job/162883817494) serial | 3530.60 | 3530.60 | 3202.20 | 10726 |
+| [#211](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52642683413/job/162908203927) paired | 3665.09 | 2304.40 | 3203.42 | 9522 |
+
+Compared with the preselected #210, clients were 34.73% shorter together,
+3.81% longer summed, with similar serial remainder and 1,204 s lower job
+time. Against #208, clients were 13.42% shorter but the **job was longer**
+by 1,324 s, with a much slower remainder. No general speedup follows.
+
+#210 and #211 had the same 3,306 CTest entries across 13 jobs (match
+invocation, number and name after rejoining the partition). All 98
+post-switch tests ran on both. Both had 19 AVX-512 skips earlier in
+ASan. The pilot's **whole-matrix no-additional-skips target was missed**:
+20 → 57 hardware skips. Debug and parameterized Release each added 19;
+MLIR-disabled provider Release removed one. Those jobs did not opt into
+the paired schedule. Keep #211 as a trial, not standalone clearance.
+Require a new integrated run with the same inventories, all paired clients,
+and review every hardware exception separately.
+
 ## Why routing first
 
 On the recorded #180–206 snapshot, 675 executions cost 1,936,948 runner-s.
