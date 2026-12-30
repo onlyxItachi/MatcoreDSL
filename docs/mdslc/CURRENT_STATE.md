@@ -1,7 +1,7 @@
 # MDSLC current state
 
-Latest canonical engineering checkpoint: [#213](https://github.com/onlyxItachi/MatcoreDSL/pull/213),
-normal merge `5640ba52afcd8f0dd4c4830268e17d5b149d49dc`.
+Latest canonical engineering checkpoint: [#214](https://github.com/onlyxItachi/MatcoreDSL/pull/214),
+normal merge `a1d5a8dfce71bde972300aaedb481d0c40c1e7a0`.
 
 ## Architecture
 
@@ -26,7 +26,7 @@ normal merge `5640ba52afcd8f0dd4c4830268e17d5b149d49dc`.
 
 ## Material change
 
-Linux CI now [verifies LLVM provisioning and separates download costs](agent-reports/llvm-provisioning.md). Two Release jobs test a different mirror order. The first event measured 46 s vs 45 s median setup, not a demonstrated win. No compiler, numerical or timeout change.
+[`fuse-broadcast-reduction`](GENERAL_TENSOR_EXECUTION_V1.md#fuse-across-an-interior-broadcast) can keep a strict map chain virtual across a checked broadcast and into an ordered reduction. An [independent caller](agent-reports/bridge-independent-consumer-v1.md) verified the installed path, failures and allocations. No default or numerical change.
 
 ## Unsupported or unproven
 
@@ -37,4 +37,4 @@ API/ABI freeze, release, general speedup or BLAS-parity claim.
 
 ## Exactly one next boundary
 
-Qualify fusion across an interior broadcast into a reduction. Shape checks need the input dimensions, not a materialized grid. Check the installed path, strict arithmetic and effect order.
+Test whether three isolated SDK clients fit in the measured idle time of the sanitizer installer lane. Keep the same test inventory, per-test limits, schedule switch and artifact checks.
