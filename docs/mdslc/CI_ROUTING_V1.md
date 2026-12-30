@@ -107,8 +107,8 @@ it does not measure cancellation of a running build.
 
 Events on the recorded heads; runner and queue sum **both** events.
 M is the tested PR preview, **not** a refreshed preview or the later merge.
-Its first parent was `f1fe600e`, `7169dcca`, `53d1fa03`, `4c9ab870`
-and `ee363840` respectively. All times in seconds.
+Its first parent was `f1fe600e`, `7169dcca`, `53d1fa03`, `4c9ab870`,
+`ee363840` and `53d1fa03` respectively. All times in seconds.
 
 | Change / event | H / M / equal tree | Executed push + PR jobs | Runner | Queue | PR gate |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -117,6 +117,7 @@ and `ee363840` respectively. All times in seconds.
 | [#208 routing, attempt 1](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52628358678/attempts/1) | 4c9ab870 / ef4a2c60 / a21aa96f | 3 + 17 | 42,250 | 18,409 | **failed** |
 | [#210 stacked workflow](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52633953196) | ee363840 / 0df7b8c5 / c12137c3 | 3 + 17 | 40,268 | 8,405 | 11,399 |
 | [#211 stacked schedule + test registration](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52642683413) | 028947ce / 19584fea / 588d9f9c | 3 + 17 | 40,479 | 709 | 9,630 |
+| [#212 including retry](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52666421577) | 36b1e972 / 8d9a9b73 / 6eee1386 | 3 + 19 | 46,680 | 53 | 15,263 |
 
 #208 [Release with OpenBLAS](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52628358678/job/162860489103)
 stopped after 10,816 s during test 450. The preceding 449 rows included
@@ -202,6 +203,29 @@ started at 02:53:32 UTC on Dec 30. Installing the compiler tuple
 (including index update) consumed 5,725 s. At 04:37:37 only 4,555 s
 of the 10,800 s budget remained for validation **and** the separate
 production build. Count the full job, not a hypothetical normal install.
+
+That 10,815 s job ran the readiness check, all 419 serial tests and
+39/44 clients, **not** the production build. The
+[verdict failed](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52666421577/job/163065069703).
+The compiler step included 357 MB fetched in 5,538 s. Slow data transfer
+is observable; the particular cause or mirror at fault isn't established.
+
+The [single job retry](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52666421577/job/163065563274)
+on unchanged H/B/M queued 2 s and ran 4,345 s. Same compiler step:
+29 s (3 s fetch). Readiness 0.15 s, then 419 + 44 with no skips:
+2,629.57 + 1,204.44 s. The 44 summed to 1,960.04 s (1,204.42 direct,
+755.62 installed). Longest: again reuse, 167.69 installed and 164.09
+direct. Elapsed was 40.54% below the [#211 sum of 2,025.58](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52642683413/job/162908204153)
+and 47.14% below [#210](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52633953196/job/162883817635).
+The production build ran and the [new verdict passed](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52666421577/job/163097624752).
+
+Both modes cleared the [precommitted client threshold](agent-reports/ci-release-pairing-v1.md).
+Of 3,306 matching entries vs #211, 38 previous skips ran and 19
+[Debug AVX-512 entries](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52666421577/job/162987098375)
+still skipped. No new skips. Match the 14 copied successes by run, job
+name, head, actual start, completion and step history, not by new ID.
+Counting both attempts, #212 cost **more** than #211 and reached the
+PR gate later. Accept the overlap, not a general latency or timeout claim.
 
 ## Watch both clocks as the stack grows
 
