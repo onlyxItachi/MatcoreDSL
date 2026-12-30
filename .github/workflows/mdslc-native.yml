@@ -31,6 +31,7 @@ jobs:
             openblas_require: "ON"
             mlir_label: Matcore MLIR enabled
             full_suite_minutes: 180
+            pair_clients: "RELEASE"
             mlir_enable: "ON"
             vector_readiness_enable: "OFF"
             default_semantic_pipeline: matcore-mlir
@@ -46,6 +47,7 @@ jobs:
             openblas_require: "OFF"
             mlir_label: Matcore MLIR enabled
             full_suite_minutes: 180
+            pair_clients: "RELEASE"
             mlir_enable: "ON"
             vector_readiness_enable: "ON"
             spirv_issuer_enable: "ON"
@@ -202,6 +204,9 @@ jobs:
               -DMDSLC_EXPERIMENTAL_CPU_OUTPUT_TILE_N=${{ matrix.cpu_tile_n || '16' }}
             )
           fi
+          if [[ "${{ matrix.pair_clients }}" == RELEASE ]]; then
+            mlir_options+=(-DMDSLC_CI_PAIR_TYPED_CLIENTS=RELEASE)
+          fi
           cmake -S compiler -B build-mdslc -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=/usr/bin/clang-21 \
@@ -332,7 +337,11 @@ jobs:
               --no-tests=error \
               -R '^mlir\.structured\.gemm-vector-readiness-v1$'
           fi
-          ctest --test-dir build-mdslc --output-on-failure -j1
+          if [[ "${{ matrix.pair_clients }}" == RELEASE ]]; then
+            python3 -IB .github/scripts/ci_paired_clients.py build-mdslc --full-release
+          else
+            ctest --test-dir build-mdslc --output-on-failure -j1
+          fi
 
       - name: Prove opt-in production build without test targets
         if: matrix.mlir_enable == 'ON' && matrix.openblas_enable == 'OFF'

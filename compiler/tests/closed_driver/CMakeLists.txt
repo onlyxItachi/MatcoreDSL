@@ -407,16 +407,25 @@ if(TARGET mdslc-region)
     set_tests_properties(driver.typed_math_gemv_installed_relocated PROPERTIES RUN_SERIAL TRUE TIMEOUT 240
       ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
 
-    # CI-only, on the rebuilt scalar sanitizer tree. One CTest owns both
+    # CI-only on selected scalar builds. One CTest owns both
     # lanes. Each client stages its own SDK; cmake --install still writes
     # the producer's install_manifest.txt. Never overlap two installers.
     if(MDSLC_CI_PAIR_TYPED_CLIENTS)
-      if(NOT MDSLC_CLOSED_REGION_CXX_FLAGS MATCHES "fsanitize=.*address" OR
-         MDSLC_ENABLE_EXPERIMENTAL_NVVM OR MDSLC_ENABLE_EXPERIMENTAL_ROCDL)
-        message(FATAL_ERROR "Paired SDK tests require the CPU-only ASan runtime")
+      if(MDSLC_ENABLE_EXPERIMENTAL_NVVM OR MDSLC_ENABLE_EXPERIMENTAL_ROCDL)
+        message(FATAL_ERROR "Paired SDK tests require the CPU-only runtime")
       endif()
-      foreach(client IN ITEMS gemv scalar vector rank3 matrix dense snapshot view2 axis closure general
-                              reuse map_sum mapped_input map_pair map_chain project_chain root_maps scalar_chain)
+      set(paired_clients gemv scalar vector rank3 matrix dense snapshot view2 axis closure general
+                         reuse map_sum mapped_input map_pair map_chain project_chain root_maps scalar_chain)
+      if(MDSLC_CI_PAIR_TYPED_CLIENTS STREQUAL "RELEASE")
+        if(NOT CMAKE_BUILD_TYPE STREQUAL "Release" OR MDSLC_CLOSED_REGION_CXX_FLAGS MATCHES "fsanitize=")
+          message(FATAL_ERROR "Release pairing requires an unsanitized Release build")
+        endif()
+        list(APPEND paired_clients retirement carry_reductions borrow_inputs)
+      elseif(NOT MDSLC_CI_PAIR_TYPED_CLIENTS STREQUAL "ON" OR
+             NOT MDSLC_CLOSED_REGION_CXX_FLAGS MATCHES "fsanitize=.*address")
+        message(FATAL_ERROR "ON pairing requires the ASan runtime")
+      endif()
+      foreach(client IN LISTS paired_clients)
         set(direct "driver.typed_math_${client}")
         set(installed "${direct}_installed_relocated")
         set_property(TEST "${direct}" "${installed}" APPEND PROPERTY LABELS mdslc_ci_pair)
@@ -425,6 +434,7 @@ if(TARGET mdslc-region)
       endforeach()
       unset(direct)
       unset(installed)
+      unset(paired_clients)
     endif()
 
     add_test(NAME driver.mlir_native_installed_relocated
