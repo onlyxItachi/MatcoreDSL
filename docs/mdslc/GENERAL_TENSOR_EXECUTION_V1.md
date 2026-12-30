@@ -62,12 +62,13 @@ The session checks shapes, result footprint (including disappearing zero axes),
 FP state and private destination before invocation. No noalias from descriptor
 identity. Most dense recipes start directly at memory-DPS Linalg generic with affine
 maps and explicit reduction iterators; upstream loop, SCF, Arith/Math, MemRef
-and LLVM conversions lower the actual transported bodies. Only the two map
+and LLVM conversions lower the actual transported bodies. The map
 fusion policies below run One-Shot Bufferize. None require a Transform script here.
 Contiguous descriptors are expanded
 at the private boundary. Scalar bodies return f32 directly. There is no
-imported execution, dynamic callback or fallback. The private v2 slot adds
-eager arm pointers only for selection; old kits are not interchangeable.
+imported execution, dynamic callback or fallback. The private v2 slot's optional
+pointer array carries the two eager arms for selection or the smaller weight
+and a null slot for a bridged reduction; old kits are not interchangeable.
 
 On a CPU-only scalar installation, `--optimization reuse-last-use` may
 consume a unique, dead private binary-map lhs, not an external resource.
@@ -202,9 +203,42 @@ in the binding. Check the actual structured, fused and scheduled tensor IR
 beside the issued object. This is not reassociation, FMA, or a speed claim.
 See [mixed operands and effects](../../compiler/tests/typed_math/mixed_run.mdsl).
 
+## Fuse across an interior broadcast
+
+Use `--optimization fuse-broadcast-reduction` for a different case from
+`fuse-map-chain`. In the [weighted panel](../../compiler/examples/weighted_panel/panel.mdsl),
+the square supplies both the **shape** of the weight grid and the **data**
+multiplied by that grid. Materializing the square is not required to check
+that shape: the subtraction first checks both dense inputs, and each map
+preserves the shape of its lhs. Neither temporary needs a buffer.
+
+- Match 2–7 adjacent strict f32 add/sub/mul/div maps plus a final `sum` or
+  `sum_axis`. Start with a tensor/tensor map. Keep the previous result P
+  on the left. The right operand can be P itself or one shared scalar SSA
+  value. Exactly once, place `grid = broadcast<I>(W, P, ...)` immediately
+  before `map(P, grid, ...)`, with W smaller and its axes matched exactly.
+- P at this pair can have just those two uses, and the grid just that
+  one use. All other internal map results feed only the next operation.
+  A later use (including an extent query) or an intervening effect cuts
+  the match. Scan in source order and skip matched sites. A longer prefix
+  may stay materialized while a legal suffix qualifies. No match rejects
+  the request. This policy does not select unrelated map chains.
+- Keep each map and broadcast check at its source site, including for
+  empty shapes. The checked full-shape lhs stands in for P's dimensions.
+  Compute only at the reduction: project W, preserve every intermediate
+  rounding, start at +0 and add in order. The allocation qualification for
+  mapped sums still applies. There is no publication or loan of P or grid.
+
+Check `bridged_broadcast_frontiers` (a subset of
+`projected_broadcast_frontiers`), `fused_map_frontiers` and the reduction's
+entry in `tensor.ll.sites.txt`. In the panel the first five math sites
+(4–8) become guards, 9 computes the weighted reduction and 12 still reads
+the resulting energy. See [the two-signature example](../../compiler/tests/typed_math/bridge_mixed.mdsl).
+
 ## Traverse a mapped sum in input order
 
-With `--optimization fuse-map-sum` or `fuse-map-chain`, add
+With `--optimization fuse-map-sum`, `fuse-map-chain` or
+`fuse-broadcast-reduction`, add
 `--mapped-sum-input-order` to traverse each eligible fused fold in dense
 input order. For example, a product of two [B,R,D] inputs reduced over R
 visits B,R,D instead of B,D,R. Consecutive D elements can contribute to
@@ -252,19 +286,24 @@ permission or a change to candidate dispatch.
 
 Add `--borrow-inputs` once to a CPU-only scalar MLIR-native `generated-strict`
 executable or `--shared-region` build. Use baseline shims and
-`--optimization none` (default), `fuse-map-sum` or `fuse-map-chain`. Both
-fusion options still accept
+`--optimization none` (default), `fuse-map-sum`, `fuse-map-chain` or
+`fuse-broadcast-reduction`. All three fusion options also accept
 [`--mapped-sum-input-order`](#traverse-a-mapped-sum-in-input-order) for a
 qualifying non-final axis. No `-c`, program mode, tiles or other
 optimization. Borrowing alone does not promote fixed recipes such as a
 standalone vector sum to general tensor math.
 
-A chain may borrow the two original inputs of an unprojected tensor-only
+`fuse-map-chain` may borrow the two original inputs of an unprojected tensor-only
 run, independently of one another. For example, in `d = x - y; q = d * d`
 both reads must remain valid through the square, even though their last
 explicit occurrence is the subtraction. An input to a projected run or a
 run capturing a scalar stays owned. This does not prevent another eligible
 read in the same region from borrowing.
+
+The distinct `fuse-broadcast-reduction` path can borrow either full-size
+input through the **reduction**, including when there is a scalar capture.
+The smaller aligned input stays owned. No loan is inferred from the
+absence of a grid or intermediate allocation.
 
 By default general tensor reads copy their inputs. With the flag, the
 compiler considers each rank 1–8 read separately. It must have at least one
@@ -363,7 +402,7 @@ Replace the source path in the command above with any of:
 
 [Admission review](agent-reports/general-tensor-admission-v1.md) ·
 [Runtime review](agent-reports/general-tensor-runtime-v1.md).
-CTest: `general_(unavailable|strong_slot)|native_(general|map_sum|map_pair|map_chain|root_maps|scalar_chain|project_chain|retirement|carry_reductions)_proposal|typed_math_(axis|closure|general|reuse|shared|map_sum|map_pair|map_chain|root_maps|scalar_chain|project_chain|retirement|carry_reductions)`.
+CTest: `general_(unavailable|strong_slot)|native_(general|map_sum|map_pair|map_chain|root_maps|scalar_chain|project_chain|bridge|retirement|borrow_inputs|carry_reductions)_proposal|typed_math_(axis|closure|general|reuse|shared|map_sum|map_pair|map_chain|root_maps|scalar_chain|project_chain|bridge|retirement|borrow_inputs|carry_reductions)`.
 Independent programs exercise ranks 4, 5, 6 and 8, not all signatures. Tests
 check source and installed paths, sealed recipe substitutions, executable
 edges, numerical oracles, aliases and failure prefixes. No new accelerator,

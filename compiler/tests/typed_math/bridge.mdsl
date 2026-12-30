@@ -1,0 +1,21 @@
+#include "bridge.h"
+
+MATCORE_REGION m::Result pipeline(Cube X, Cube Y, Plane Bias, float gain,
+                                  Plane Out, Plane Late, Plane Shifted,
+                                  Shape b, Shape t, Shape d, Shape ty, Shape tw) noexcept {
+  auto x = m::read(X,b,t,d);
+  auto y = m::read(Y,b,ty,d);
+  auto w = m::read(Bias,tw,d);
+  auto ratio = m::div(x,y,m::Numerics::strict_f32);
+  auto twice = m::add(ratio,ratio,m::Numerics::strict_f32);
+  auto grid = m::broadcast<1>(w,twice,m::Numerics::strict_f32);
+  auto gap = m::sub(twice,grid,m::Numerics::strict_f32);
+  auto adjusted = m::mul(gap,gain,m::Numerics::strict_f32);
+  auto folded = m::sum_axis<1>(adjusted,m::Numerics::strict_f32);
+  m::publish(folded,Out);
+  m::observe(Out);
+  auto shifted = m::read(Late,b,d);
+  m::publish(shifted,Shifted);
+  m::observe(Shifted);
+  return m::complete();
+}
