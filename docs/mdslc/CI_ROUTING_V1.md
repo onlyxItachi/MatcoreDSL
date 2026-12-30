@@ -172,6 +172,16 @@ the paired schedule. Keep #211 as a trial, not standalone clearance.
 Require a new integrated run with the same inventories, all paired clients,
 and review every hardware exception separately.
 
+**Repeat on the combined head.** [#212 sanitizer job](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52666421577/job/162987098371)
+(`36b1e972`): 7,389 s overall, no skips in any of its CTest
+invocations. Same names per invocation as #210, including the 259-case
+group before the switch (19 more executions here). After the switch,
+60 serial tests took 2,417.27 s and 38 clients 1,798.81 s elapsed
+(1,798.80 direct + 1,073.28 installed in individual durations;
+longest client 339.19 s). Elapsed client time fell 49.05% relative to
+#210, 32.42% relative to #208. Even the serial remainder ran 24.5%
+faster here than on #210: do not credit the entire difference to pairing.
+
 ## Release overlap: count both the clients and their enclosing jobs
 
 [#212, OpenBLAS required](https://github.com/onlyxItachi/MatcoreDSL/actions/runs/52666421577/job/162987098494)
