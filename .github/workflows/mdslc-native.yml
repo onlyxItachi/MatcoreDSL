@@ -480,7 +480,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Run 49939404197 hit the 135-minute job limit in the last 1 of 72
     # source-connected checks, after the instrumented build and prior scopes.
-    # Keep individual timeouts, instrumentation, scopes and workers unchanged.
+    # Retain all per-test limits, instrumentation and scopes on one runner.
     timeout-minutes: 180
 
     steps:
@@ -526,6 +526,11 @@ jobs:
           /usr/bin/mlir-opt-21 --version | grep -F "LLVM version 21.1.8"
           /usr/bin/mlir-tblgen-21 --version | grep -F "LLVM version 21.1.8"
           test -f /usr/lib/llvm-21/lib/cmake/mlir/MLIRConfig.cmake
+
+      - name: Exercise CTest scheduling and failure propagation
+        run: |
+          ctest --version
+          python3 -IB .github/scripts/test_ci_paired_clients.py
 
       - name: Configure exact-MLIR ASan+UBSan validation
         run: |
@@ -639,7 +644,8 @@ jobs:
           cp build-mdslc-asan-ubsan/lib/regions/strict-normal.ll.manifest \
             build-mdslc-asan-ubsan/qualified-row-contiguous.manifest
           cmake -S compiler -B build-mdslc-asan-ubsan \
-            -DMDSLC_EXPERIMENTAL_CPU_GEMM_SCHEDULE=scalar
+            -DMDSLC_EXPERIMENTAL_CPU_GEMM_SCHEDULE=scalar \
+            -DMDSLC_CI_PAIR_TYPED_CLIENTS=ON
           cmake --build build-mdslc-asan-ubsan -- -j2
           grep -Fx 'schedule=scalar-mnk' \
             build-mdslc-asan-ubsan/lib/regions/strict-normal.ll.manifest
@@ -647,8 +653,8 @@ jobs:
           ctest --test-dir build-mdslc-asan-ubsan -N -R "${native_region_tests}" \
             | tee build-mdslc-asan-ubsan/mlir-native-test-list.txt
           grep -Fx 'Total Tests: 98' build-mdslc-asan-ubsan/mlir-native-test-list.txt
-          ctest --test-dir build-mdslc-asan-ubsan --output-on-failure -j1 \
-            --no-tests=error -R "${native_region_tests}"
+          python3 -IB .github/scripts/ci_paired_clients.py \
+            build-mdslc-asan-ubsan "${native_region_tests}"
 
   clang-21-tsan-runtime:
     name: Clang 21.1.8 TSan runtime (Matcore MLIR and OpenBLAS disabled)
